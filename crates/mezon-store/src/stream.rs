@@ -1114,7 +1114,22 @@ impl StreamStore {
                         Ok(pb) if !pb.token.is_empty() && !pb.hls_url.is_empty() => {
                             Some(pb.hls_url)
                         }
-                        _ => {
+                        Ok(pb) => {
+                            tracing::warn!(
+                                channel_id = channel_id.get(),
+                                has_token = !pb.token.is_empty(),
+                                has_url = !pb.hls_url.is_empty(),
+                                "stream join: server returned an incomplete playback address"
+                            );
+                            let msg = video_error_text(cx);
+                            this.fail_stream(msg, cx);
+                            None
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                channel_id = channel_id.get(),
+                                "stream join: playback address request failed: {err:#}"
+                            );
                             let msg = video_error_text(cx);
                             this.fail_stream(msg, cx);
                             None
@@ -1127,6 +1142,7 @@ impl StreamStore {
                 return;
             };
             let playlist_text = api.fetch_stream_playlist(&hls_url).await;
+            let playlist_fetched = playlist_text.is_some();
             let variants = playlist_text
                 .as_deref()
                 .map(|text| parse_hls_variants(&hls_url, text))
@@ -1161,6 +1177,11 @@ impl StreamStore {
                     return;
                 }
                 if variants.is_empty() {
+                    tracing::warn!(
+                        channel_id = channel_id.get(),
+                        playlist_fetched = playlist_fetched,
+                        "stream join: playlist has no playable variant; reconnecting"
+                    );
                     this.reconnect_playback(session_generation, clan_id, channel_id, cx);
                     return;
                 }
@@ -1177,6 +1198,10 @@ impl StreamStore {
             cx.background_executor().timer(JOIN_TIMEOUT).await;
             this.update(cx, |this, cx| {
                 if this.session_generation == session_generation && this.is_joining() {
+                    tracing::warn!(
+                        timeout_secs = JOIN_TIMEOUT.as_secs(),
+                        "stream join timed out before playback opened"
+                    );
                     this.fail_stream("Join timed out".into(), cx);
                 }
             })
@@ -1369,6 +1394,13 @@ impl StreamStore {
                             || last_progress_at.elapsed() >= STALL_TIMEOUT
                             || last_advance_at.elapsed() >= MAX_STALL_TIMEOUT
                         {
+                            tracing::warn!(
+                                failed,
+                                stalled_secs = last_advance_at.elapsed().as_secs(),
+                                no_progress_secs = last_progress_at.elapsed().as_secs(),
+                                current_time,
+                                "stream playback stopped; reconnecting"
+                            );
                             last_time = None;
                             last_advance_at = Instant::now();
                             last_buffered = None;
@@ -1442,6 +1474,9 @@ impl StreamStore {
                             return None;
                         }
                         if this.reconnects >= MAX_RECONNECTS {
+                            tracing::warn!(
+                                "stream playback failed {MAX_RECONNECTS} reconnects; giving up"
+                            );
                             this.reconnecting = false;
                             this.send_streaming_watch(channel_id, false, cx);
                             let msg = video_error_text(cx);
@@ -1468,17 +1503,36 @@ impl StreamStore {
                 if !still_valid {
                     return;
                 }
-                let Ok(playback) = api.get_stream_playback(channel_id.get(), false).await else {
-                    continue;
+                let playback = match api.get_stream_playback(channel_id.get(), false).await {
+                    Ok(playback) => playback,
+                    Err(err) => {
+                        tracing::warn!(
+                            channel_id = channel_id.get(),
+                            "stream reconnect: playback address request failed: {err:#}"
+                        );
+                        continue;
+                    }
                 };
                 if playback.token.is_empty() || playback.hls_url.is_empty() {
+                    tracing::warn!(
+                        channel_id = channel_id.get(),
+                        "stream reconnect: server returned an incomplete playback address"
+                    );
                     continue;
                 }
                 let Some(playlist_text) = api.fetch_stream_playlist(&playback.hls_url).await else {
+                    tracing::warn!(
+                        channel_id = channel_id.get(),
+                        "stream reconnect: playlist fetch failed"
+                    );
                     continue;
                 };
                 let variants = parse_hls_variants(&playback.hls_url, &playlist_text);
                 if variants.is_empty() {
+                    tracing::warn!(
+                        channel_id = channel_id.get(),
+                        "stream reconnect: playlist has no playable variant"
+                    );
                     continue;
                 }
                 let done = this
@@ -1813,6 +1867,7 @@ impl StreamStore {
     }
 
     fn fail_stream(&mut self, message: String, cx: &mut Context<Self>) {
+        tracing::warn!("stream join failed; showing \"{message}\"");
         self.disconnect_session();
         self.fullscreen = false;
         self.controls_hovered = false;

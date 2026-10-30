@@ -22,7 +22,9 @@ use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
     IMFMediaType, IMFSample, IMFSourceReader, MF_MEDIA_ENGINE_CALLBACK,
-    MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+    MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_ERROR,
+    MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
+    MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION,
     MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
@@ -63,9 +65,32 @@ struct EngineNotify {
 
 #[allow(non_snake_case)]
 impl IMFMediaEngineNotify_Impl for EngineNotify_Impl {
-    fn EventNotify(&self, event: u32, _param1: usize, _param2: u32) -> windows::core::Result<()> {
-        if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
-            self.failed.store(true, Ordering::SeqCst);
+    fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> windows::core::Result<()> {
+        match MF_MEDIA_ENGINE_EVENT(event as i32) {
+            MF_MEDIA_ENGINE_EVENT_ERROR => {
+                tracing::warn!(
+                    target: "mezon_video",
+                    code = param1,
+                    hresult = format_args!("{param2:#010x}"),
+                    "media foundation playback error"
+                );
+                self.failed.store(true, Ordering::SeqCst);
+            }
+            MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR => {
+                tracing::warn!(
+                    target: "mezon_video",
+                    param1 = format_args!("{param1:#x}"),
+                    param2 = format_args!("{param2:#010x}"),
+                    "media foundation stream rendering error"
+                );
+            }
+            MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => {
+                tracing::debug!(target: "mezon_video", "media foundation loaded the media");
+            }
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => {
+                tracing::debug!(target: "mezon_video", "media foundation decoded the first frame");
+            }
+            _ => {}
         }
         Ok(())
     }
