@@ -8,135 +8,57 @@ use windows::Win32::Foundation::{
     CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaEvent, IMFMediaType, IMFSample,
-    IMFTransform, IMFTransform_Impl, MF_E_INVALIDMEDIATYPE, MF_E_INVALIDSTREAMNUMBER,
-    MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING, MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING,
+    IMFAttributes, IMFMediaBuffer, IMFMediaEvent, IMFMediaType, IMFSample, IMFTransform,
+    IMFTransform_Impl, MF_E_INVALIDMEDIATYPE, MF_E_INVALIDSTREAMNUMBER, MF_E_NO_MORE_TYPES,
+    MF_E_NOTACCEPTING, MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_TYPE_NOT_SET, MF_MT_ALL_SAMPLES_INDEPENDENT,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_MAJOR_TYPE, MF_MT_MPEG4_SAMPLE_DESCRIPTION, MF_MT_SUBTYPE, MF_MT_USER_DATA,
     MFAudioFormat_Float, MFAudioFormat_Opus, MFAudioFormat_PCM, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio,
-    MFSampleExtension_Discontinuity, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_INPUT_STATUS_ACCEPT_DATA, MFT_INPUT_STREAM_INFO, MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMPEG4Format_Base, MFMediaType_Audio,
+    MFSampleExtension_Discontinuity, MFT_CATEGORY_AUDIO_DECODER, MFT_INPUT_STATUS_ACCEPT_DATA,
+    MFT_INPUT_STREAM_INFO, MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER,
     MFT_INPUT_STREAM_WHOLE_SAMPLES, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_TYPE, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STATUS_SAMPLE_READY,
     MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_OUTPUT_STREAM_WHOLE_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFT_SET_TYPE_TEST_ONLY, MFTEnumEx, MFTRegisterLocal,
+    MFT_REGISTER_TYPE_INFO, MFT_SET_TYPE_TEST_ONLY, MFTRegisterLocal,
 };
-use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, IClassFactory,
-    IClassFactory_Impl,
-};
+use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result, implement, w};
 
 pub(crate) const OPUS_FOURCC_SUBTYPE: GUID =
     GUID::from_u128(0x7375704f_0000_0010_8000_00aa00389b71);
+const OPUS_SAMPLE_ENTRY: [u8; 4] = *b"Opus";
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_FRAMES_PER_PACKET: usize = 5_760;
 const HNS_PER_SECOND: i64 = 10_000_000;
-const FORCE_ENV: &str = "MEZON_OPUS_DECODER";
+const MODE_ENV: &str = "MEZON_OPUS_DECODER";
 const CONCEAL_STEP: usize = 120;
 
 pub(crate) fn register_opus_decoder() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let force = std::env::var(FORCE_ENV).is_ok_and(|value| value == "in-app");
-        if force {
-            register_logged(&[OPUS_FOURCC_SUBTYPE, MFAudioFormat_Opus], true);
-            return;
-        }
-        register_logged(&[OPUS_FOURCC_SUBTYPE], false);
-        let spawned = std::thread::Builder::new()
-            .name("mezon-opus-mft".into())
-            .spawn(|| {
-                let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                let started = std::time::Instant::now();
-                match system_decoder_exists(MFAudioFormat_Opus) {
-                    Ok(system_decoder) => {
-                        tracing::info!(
-                            target: "mezon_video",
-                            system_decoder,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            "checked for a windows opus decoder"
-                        );
-                        if !system_decoder {
-                            register_logged(&[MFAudioFormat_Opus], false);
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "mezon_video",
-                            ?error,
-                            "could not check for a windows opus decoder; using the in-app one"
-                        );
-                        register_logged(&[MFAudioFormat_Opus], false);
-                    }
-                }
-                if com {
-                    unsafe { CoUninitialize() };
-                }
-            });
-        if let Err(error) = spawned {
-            tracing::warn!(
+        let keep_system = std::env::var(MODE_ENV).is_ok_and(|value| value == "system");
+        let subtypes: Vec<GUID> = opus_subtypes()
+            .into_iter()
+            .filter(|subtype| !keep_system || *subtype != MFAudioFormat_Opus)
+            .collect();
+        let standard_opus = subtypes.contains(&MFAudioFormat_Opus);
+        match register_for(&subtypes) {
+            Ok(()) => tracing::info!(
                 target: "mezon_video",
-                %error,
-                "could not start the opus decoder check"
-            );
+                standard_opus,
+                "registered in-app opus decoder"
+            ),
+            Err(error) => tracing::warn!(
+                target: "mezon_video",
+                ?error,
+                standard_opus,
+                "failed to register in-app opus decoder"
+            ),
         }
     });
-}
-
-fn register_logged(subtypes: &[GUID], force: bool) {
-    let standard_opus = subtypes.contains(&MFAudioFormat_Opus);
-    match register_for(subtypes) {
-        Ok(()) => tracing::info!(
-            target: "mezon_video",
-            standard_opus,
-            force,
-            "registered in-app opus decoder"
-        ),
-        Err(error) => tracing::warn!(
-            target: "mezon_video",
-            ?error,
-            standard_opus,
-            "failed to register in-app opus decoder"
-        ),
-    }
-}
-
-pub(crate) fn system_decoder_exists(subtype: GUID) -> Result<bool> {
-    let input = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Audio,
-        guidSubtype: subtype,
-    };
-    let flags = MFT_ENUM_FLAG_SYNCMFT
-        | MFT_ENUM_FLAG_ASYNCMFT
-        | MFT_ENUM_FLAG_HARDWARE
-        | MFT_ENUM_FLAG_SORTANDFILTER;
-    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count = 0u32;
-    let enumerated = unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_AUDIO_DECODER,
-            flags,
-            Some(&input as *const _),
-            None,
-            &mut activates,
-            &mut count,
-        )
-    };
-    if !activates.is_null() {
-        unsafe {
-            for index in 0..count as usize {
-                std::ptr::drop_in_place(activates.add(index));
-            }
-            CoTaskMemFree(Some(activates as *const c_void));
-        }
-    }
-    enumerated?;
-    Ok(count > 0)
 }
 
 fn register_for(subtypes: &[GUID]) -> Result<()> {
@@ -380,8 +302,19 @@ impl OpusDecoder {
     }
 }
 
+fn opus_subtypes() -> [GUID; 3] {
+    [
+        MFAudioFormat_Opus,
+        OPUS_FOURCC_SUBTYPE,
+        GUID {
+            data1: u32::from_be_bytes(OPUS_SAMPLE_ENTRY),
+            ..MFMPEG4Format_Base
+        },
+    ]
+}
+
 fn is_opus_subtype(subtype: GUID) -> bool {
-    subtype == MFAudioFormat_Opus || subtype == OPUS_FOURCC_SUBTYPE
+    opus_subtypes().contains(&subtype)
 }
 
 fn check_stream(stream: u32) -> Result<()> {
@@ -598,10 +531,9 @@ impl IMFTransform_Impl for OpusDecoder_Impl {
 
     fn GetInputAvailableType(&self, stream: u32, index: u32) -> Result<IMFMediaType> {
         check_stream(stream)?;
-        match index {
-            0 => partial_input_type(MFAudioFormat_Opus),
-            1 => partial_input_type(OPUS_FOURCC_SUBTYPE),
-            _ => Err(MF_E_NO_MORE_TYPES.into()),
+        match opus_subtypes().get(index as usize) {
+            Some(subtype) => partial_input_type(*subtype),
+            None => Err(MF_E_NO_MORE_TYPES.into()),
         }
     }
 
@@ -650,7 +582,7 @@ impl IMFTransform_Impl for OpusDecoder_Impl {
         state.input_type = Some(media_type.clone());
         tracing::info!(
             target: "mezon_video",
-            standard_subtype = subtype == MFAudioFormat_Opus,
+            ?subtype,
             channels,
             "in-app opus decoder accepted an audio stream"
         );
@@ -813,6 +745,14 @@ impl IMFTransform_Impl for OpusDecoder_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_the_mp4_source_label_for_an_unparsed_opus_entry() {
+        let label = GUID::from_u128(0x4f707573_767a_494d_b478_f29d25dc9037);
+        assert!(is_opus_subtype(label));
+        assert!(is_opus_subtype(MFAudioFormat_Opus));
+        assert!(!is_opus_subtype(MFAudioFormat_Float));
+    }
 
     #[test]
     fn reads_channels_from_mp4_dops_box() {
