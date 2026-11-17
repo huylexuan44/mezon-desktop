@@ -133,7 +133,6 @@ fn schedule_camera_tier(
     };
     Some((next, tokio::time::Instant::now() + delay))
 }
-const SCREEN_SCALABILITY_MODE: &str = "L1T1";
 
 #[derive(Clone, Copy, Default)]
 struct PublishTiers {
@@ -192,6 +191,16 @@ pub enum SfuRole {
 }
 
 impl SfuRole {
+    pub const AUDIENCE_BY_DEFAULT_PARTICIPANT_THRESHOLD: usize = 20;
+
+    pub fn default_for_participants(participant_count: usize) -> Self {
+        if participant_count >= Self::AUDIENCE_BY_DEFAULT_PARTICIPANT_THRESHOLD {
+            SfuRole::Audience
+        } else {
+            SfuRole::Speaker
+        }
+    }
+
     pub fn wire(self) -> &'static str {
         match self {
             SfuRole::Speaker => "speaker",
@@ -2824,7 +2833,7 @@ fn tune_uplinks(pc: &PeerConnection, local: &LocalTracks, tiers: PublishTiers) {
                     (
                         mode.max_bitrate_bps(),
                         screen_encode_fps(mode, tiers.screen),
-                        Some(SCREEN_SCALABILITY_MODE.to_owned()),
+                        Some(mode.scalability_mode().to_owned()),
                         mode.degradation(),
                         scale,
                         Priority::High,

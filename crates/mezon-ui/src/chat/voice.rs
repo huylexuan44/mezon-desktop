@@ -386,16 +386,16 @@ fn render_meeting_pre_join(
         avatar = avatar.fallback_src(avatar_raw);
     }
 
+    let join_role = voice.read(cx).join_role_for(code, 0);
     let join_action = {
         let voice = voice.clone();
         let code = code.to_string();
-        let role = voice.read(cx).pending_join_role();
         move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             voice.update(cx, |store, cx| {
                 store.join_external_meeting(
                     code.clone(),
                     label.to_string(),
-                    role,
+                    join_role,
                     input_device_id.clone(),
                     output_device_id.clone(),
                     camera_device_id.clone(),
@@ -451,7 +451,7 @@ fn render_meeting_pre_join(
                     .child(message),
             )
         })
-        .child(join_role_button(theme, locale, voice, join_action, cx));
+        .child(join_role_button(theme, locale, voice, code, join_role, join_action, cx));
 
     div()
         .flex()
@@ -1265,11 +1265,16 @@ fn render_pre_join(
         }
     };
 
+    let room_id = channel.id.to_string();
+    let participant_count = members.iter().filter(|m| m.user_id.0 > 0).count();
+    let join_role = voice.read(cx).join_role_for(&room_id, participant_count);
     let join = join_role_button(
         theme,
         locale,
         voice,
-        make_join_action(voice.read(cx).pending_join_role()),
+        &room_id,
+        join_role,
+        make_join_action(join_role),
         cx,
     );
 
@@ -1283,20 +1288,22 @@ fn render_pre_join(
         .gap_4()
         .px_4()
         .bg(theme.bg_tertiary)
-        .child(
-            div()
-                .size(px(80.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.bg_secondary)
-                .child(
-                    Icon::new(IconName::Speaker)
-                        .size(px(40.))
-                        .text_color(theme.text_primary),
-                ),
-        )
+        .when(members.is_empty(), |this| {
+            this.child(
+                div()
+                    .size(px(80.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.bg_secondary)
+                    .child(
+                        Icon::new(IconName::Speaker)
+                            .size(px(40.))
+                            .text_color(theme.text_primary),
+                    ),
+            )
+        })
         .children(avatars)
         .child(
             div()
@@ -1357,15 +1364,15 @@ fn join_role_button(
     theme: &Theme,
     locale: &str,
     voice: &Entity<VoiceStore>,
+    room_id: &str,
+    selected: SfuRole,
     on_join: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
     let green = theme.status_online;
     let green_hover = darken(theme.status_online, 0.12);
     let divider = darken(theme.status_online, 0.3);
-    let store = voice.read(cx);
-    let selected = store.pending_join_role();
-    let menu_open = store.join_role_menu_open();
+    let menu_open = voice.read(cx).join_role_menu_open();
 
     let role_label = |role: SfuRole| {
         let key = if role.is_audience() {
@@ -1378,6 +1385,7 @@ fn join_role_button(
 
     let role_row = |id: &'static str, role: SfuRole| {
         let voice = voice.clone();
+        let room_id = room_id.to_string();
         div()
             .id(id)
             .w_full()
@@ -1389,7 +1397,9 @@ fn join_role_button(
             .hover(|s| s.bg(theme.bg_tertiary))
             .child(role_label(role))
             .on_click(move |_, _, cx| {
-                voice.update(cx, |store, cx| store.set_pending_join_role(role, cx));
+                voice.update(cx, |store, cx| {
+                    store.set_pending_join_role(room_id.clone(), role, cx)
+                });
             })
     };
 
@@ -3674,6 +3684,34 @@ fn control_bar(
         cx,
     );
 
+    let vtbg_active = store.virtual_background().is_enabled();
+    let is_vtbg_open = store.device_menu() == Some(DeviceMenuKind::VirtualBackground);
+    let vtbg_button = {
+        let voice = voice.clone();
+        let (bg, hover, color): (Hsla, Hsla, Hsla) = if vtbg_active || is_vtbg_open {
+            (
+                gpui::rgb(ACCENT_BLUE).into(),
+                darken(gpui::rgb(ACCENT_BLUE), 0.1),
+                gpui::rgb(0xffffff).into(),
+            )
+        } else {
+            (neutral_bg.into(), neutral_hover, theme.text_primary.into())
+        };
+        circle_button("voice-vtbg-btn", bg, hover, IconName::Sparkles, color)
+            .tooltip(Tooltip::text("Virtual Background"))
+            .on_click(move |_, _, cx| {
+                voice.update(cx, |store, cx| {
+                    store.toggle_device_menu(DeviceMenuKind::VirtualBackground, cx);
+                });
+            })
+    };
+    let vtbg_flyout = is_vtbg_open.then(|| virtual_background_flyout(theme, locale, voice, store));
+    let vtbg_button = div()
+        .relative()
+        .child(vtbg_button)
+        .children(vtbg_flyout)
+        .into_any_element();
+
     let screen_button = {
         let voice = voice.clone();
         let settings = settings.clone();
@@ -4181,6 +4219,7 @@ fn control_bar(
         .children(ptt_button)
         .children((!is_audience).then_some(mic_button))
         .children((!is_audience).then_some(camera_button))
+        .children((!is_audience).then_some(vtbg_button))
         .children((!is_audience).then_some(screen_button))
         .children(agent_button)
         .children(breakout_button)
@@ -4778,6 +4817,7 @@ fn device_control(
         DeviceMenuKind::Microphone => "voice-mic-devices-btn",
         DeviceMenuKind::Camera => "voice-camera-devices-btn",
         DeviceMenuKind::ScreenShare => "voice-screen-mode-btn",
+        DeviceMenuKind::VirtualBackground => "voice-vtbg-devices-btn",
     };
     let arrow_hover = theme.bg_hover;
     let arrow = {
@@ -4816,7 +4856,7 @@ fn device_control(
     let permission_device = match menu_kind {
         DeviceMenuKind::Microphone => Some(MediaDevice::Microphone),
         DeviceMenuKind::Camera => Some(MediaDevice::Camera),
-        DeviceMenuKind::ScreenShare => None,
+        DeviceMenuKind::ScreenShare | DeviceMenuKind::VirtualBackground => None,
     };
     div()
         .relative()
@@ -4866,10 +4906,13 @@ fn device_flyout(
     if menu_kind == DeviceMenuKind::ScreenShare {
         return screen_mode_flyout(theme, locale, voice, store);
     }
+    if menu_kind == DeviceMenuKind::VirtualBackground {
+        return virtual_background_flyout(theme, locale, voice, store);
+    }
     let kinds: &[DeviceKind] = match menu_kind {
         DeviceMenuKind::Microphone => &[DeviceKind::AudioInput, DeviceKind::AudioOutput],
         DeviceMenuKind::Camera => &[DeviceKind::VideoInput],
-        DeviceMenuKind::ScreenShare => &[],
+        DeviceMenuKind::ScreenShare | DeviceMenuKind::VirtualBackground => &[],
     };
     let settings = settings.read(cx);
     let input_id = settings.input_device_id.clone();
@@ -4896,6 +4939,51 @@ fn device_flyout(
         )
     });
 
+    let vtbg_shortcut = (menu_kind == DeviceMenuKind::Camera).then(|| {
+        let voice = voice.clone();
+        let hover_bg = theme.bg_hover;
+        div()
+            .id("camera-flyout-vtbg-btn")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_2()
+            .rounded(px(6.))
+            .bg(theme.bg_secondary)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_, _, cx| {
+                voice.update(cx, |store, cx| {
+                    store.toggle_device_menu(DeviceMenuKind::VirtualBackground, cx);
+                });
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Sparkles)
+                            .size(px(14.))
+                            .text_color(theme.text_primary),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text_primary)
+                            .child("Virtual Background..."),
+                    ),
+            )
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size(px(12.))
+                    .text_color(theme.text_secondary),
+            )
+    });
+
     let rows_panel = div()
         .flex()
         .flex_col()
@@ -4907,7 +4995,8 @@ fn device_flyout(
         .border_1()
         .border_color(theme.border)
         .shadow_lg()
-        .children(rows);
+        .children(rows)
+        .children(vtbg_shortcut);
 
     let list_panel = submenu.filter(|kind| kinds.contains(kind)).map(|kind| {
         let entries = device_entries(kind, store, locale, cx);
@@ -5079,6 +5168,200 @@ fn screen_mode_row(
             voice.update(cx, |store, cx| store.set_screen_share_mode(mode, cx));
         })
         .into_any_element()
+}
+
+fn virtual_background_flyout(
+    theme: &Theme,
+    _locale: &str,
+    voice: &Entity<VoiceStore>,
+    store: &VoiceStore,
+) -> AnyElement {
+    let current_mode = store.virtual_background();
+    let options = [
+        (mezon_voice::VirtualBackgroundMode::None, "None", None),
+        (mezon_voice::VirtualBackgroundMode::Blur, "Blur", None),
+        (
+            mezon_voice::VirtualBackgroundMode::Bg1,
+            "Office 1",
+            Some(crate::util::assets::VTBG_BG1),
+        ),
+        (
+            mezon_voice::VirtualBackgroundMode::Bg2,
+            "Office 2",
+            Some(crate::util::assets::VTBG_BG2),
+        ),
+        (
+            mezon_voice::VirtualBackgroundMode::Bg3,
+            "Cafe",
+            Some(crate::util::assets::VTBG_BG3),
+        ),
+        (
+            mezon_voice::VirtualBackgroundMode::Bg4,
+            "Studio",
+            Some(crate::util::assets::VTBG_BG4),
+        ),
+        (
+            mezon_voice::VirtualBackgroundMode::Bg5,
+            "Living Room",
+            Some(crate::util::assets::VTBG_BG5),
+        ),
+    ];
+
+    let rows = options.into_iter().map(|(mode, label, img_path)| {
+        let selected = mode == current_mode;
+        let voice = voice.clone();
+        let hover_bg = theme.bg_hover;
+        let base_bg = if selected {
+            theme.bg_hover
+        } else {
+            theme.bg_secondary
+        };
+        let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
+        let muted: Hsla = theme.text_muted.into();
+
+        let preview = if let Some(path) = img_path {
+            div()
+                .w(px(48.))
+                .h(px(28.))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .flex_none()
+                .border_1()
+                .border_color(if selected {
+                    accent
+                } else {
+                    theme.border.into()
+                })
+                .child(img(path).size_full().object_fit(ObjectFit::Cover))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(48.))
+                .h(px(28.))
+                .rounded(px(4.))
+                .flex_none()
+                .bg(theme.bg_tertiary)
+                .border_1()
+                .border_color(if selected {
+                    accent
+                } else {
+                    theme.border.into()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(if mode == mezon_voice::VirtualBackgroundMode::Blur {
+                        IconName::Sparkles
+                    } else {
+                        IconName::VideoOff
+                    })
+                    .size(px(14.))
+                    .text_color(if selected {
+                        accent
+                    } else {
+                        theme.text_secondary.into()
+                    }),
+                )
+                .into_any_element()
+        };
+
+        let radio = div()
+            .flex_none()
+            .size(px(16.))
+            .rounded_full()
+            .border_2()
+            .border_color(if selected { accent } else { muted })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |radio| {
+                radio.child(div().size(px(8.)).rounded_full().bg(accent))
+            });
+
+        div()
+            .id(SharedString::from(format!("vtbg-{:?}", mode)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(base_bg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_, _, cx| {
+                voice.update(cx, |store, cx| {
+                    store.set_virtual_background(mode, cx);
+                });
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(preview)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(label),
+                    ),
+            )
+            .child(radio)
+            .into_any_element()
+    });
+
+    deferred(
+        div()
+            .id("voice-vtbg-flyout")
+            .absolute()
+            .bottom(px(56.))
+            .left(px(-80.))
+            .occlude()
+            .on_mouse_down_out({
+                let voice = voice.clone();
+                move |_: &MouseDownEvent, _, cx: &mut App| {
+                    voice.update(cx, |store, cx| store.close_device_menu(cx));
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w(px(280.))
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.tokens.bg_theme_contexify)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text_secondary)
+                            .child("VIRTUAL BACKGROUND"),
+                    )
+                    .children(rows),
+            ),
+    )
+    .into_any_element()
 }
 
 fn device_row(
