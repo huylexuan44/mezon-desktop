@@ -490,7 +490,7 @@ impl UserProfilePopover {
                                     style.text_color(gpui::black())
                                 }),
                         )
-                        .tooltip(ui::Tooltip::text(mezon_i18n::t(
+                        .tooltip(crate::components::primitives::Tooltip::text(mezon_i18n::t(
                             locale,
                             "userProfile.labels.removeRole",
                         )))

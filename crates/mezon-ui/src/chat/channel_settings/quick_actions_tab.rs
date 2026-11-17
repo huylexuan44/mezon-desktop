@@ -1,3 +1,4 @@
+use crate::components::primitives::Tooltip;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, SharedString, Subscription,
     Task, Window, div, prelude::*, px, rgb,
@@ -6,7 +7,6 @@ use mezon_store::{
     ChannelId, ClanId, QUICK_MENU_TYPE_FLASH, QUICK_MENU_TYPE_QUICK, QuickMenuStore, Settings,
     is_valid_action_msg, is_valid_menu_name, name_exists,
 };
-use ui::Tooltip;
 
 use crate::app::shell::Shell;
 use crate::components::primitives::{

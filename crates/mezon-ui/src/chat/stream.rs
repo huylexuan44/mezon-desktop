@@ -335,14 +335,14 @@ pub fn render_stream_connected_bar(
                                     .items_center()
                                     .gap_1()
                                     .child(
-                                        Icon::new(IconName::Wifi)
+                                        Icon::new(IconName::Live)
                                             .size(px(16.))
                                             .text_color(theme.status_online),
                                     )
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.status_online)
                                             .child("Stream Connected"),
                                     ),
@@ -352,7 +352,6 @@ pub fn render_stream_connected_bar(
                                     .id("stream-connected-jump")
                                     .cursor_pointer()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_secondary)
                                     .hover(move |s| s.text_color(hover_color))
                                     .child(address)
@@ -470,8 +469,8 @@ pub fn render_live_connected_bar(
                                     )
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.status_online)
                                             .child(mezon_i18n::t(
                                                 locale,
@@ -484,7 +483,6 @@ pub fn render_live_connected_bar(
                                     .id("live-connected-jump")
                                     .cursor_pointer()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_secondary)
                                     .hover(move |s| s.text_color(hover_color))
                                     .child(address)

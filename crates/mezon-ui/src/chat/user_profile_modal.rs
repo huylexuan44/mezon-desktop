@@ -5,6 +5,7 @@ use crate::chat::user_profile_popover::{
     share_contact_icon,
 };
 use crate::components::compositions::CustomStatusBubble;
+use crate::components::primitives::Tooltip;
 use crate::components::primitives::{Avatar, Icon, IconName};
 use crate::image_cache::LruImageCache;
 use crate::router::{Route, navigate};
@@ -19,7 +20,6 @@ use mezon_store::{
     DirectMessageStore, FriendState, FriendStore, PresenceStore, ProfileContext, Settings, UserId,
     UsersByUserStore,
 };
-use ui::Tooltip;
 
 pub struct UserProfileModal {
     focus_handle: FocusHandle,

@@ -1420,6 +1420,7 @@ impl CreateEventModal {
             })
             .flatten();
         div()
+            .w_full()
             .child(
                 div()
                     .text_center()
@@ -1439,6 +1440,7 @@ impl CreateEventModal {
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -2088,6 +2090,7 @@ impl Render for CreateEventModal {
             .child(
                 div()
                     .id("create-event-scroll")
+                    .w_full()
                     .max_h(px(520.))
                     .flex_shrink_1()
                     .min_h_0()
