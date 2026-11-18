@@ -931,6 +931,76 @@ fn voice_header<H: CallLayoutHost>(
             .flex_row()
             .items_center()
             .gap_4()
+            .when_some(voice.cloned(), |row, voice| {
+                let store = voice.read(cx);
+                let camera_enabled = store.camera_enabled() && !store.is_audience();
+                if !camera_enabled {
+                    return row;
+                }
+                let vtbg_active = store.virtual_background().is_enabled();
+                let is_vtbg_open = store.device_menu() == Some(DeviceMenuKind::VirtualBackground);
+                let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
+                let (bg, border_c, text_c): (Hsla, Hsla, Hsla) = if vtbg_active || is_vtbg_open {
+                    (
+                        with_alpha(accent, 0.15),
+                        accent,
+                        accent,
+                    )
+                } else {
+                    (
+                        theme.bg_secondary.into(),
+                        theme.border.into(),
+                        theme.text_primary.into(),
+                    )
+                };
+                let hover_bg = theme.bg_hover;
+
+                let btn = div()
+                    .id("voice-header-vtbg-btn")
+                    .occlude()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border_c)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(Tooltip::text("Backgrounds"))
+                    .on_click({
+                        let voice = voice.clone();
+                        move |_, _, cx| {
+                            voice.update(cx, |store, cx| {
+                                store.toggle_device_menu(DeviceMenuKind::VirtualBackground, cx);
+                            });
+                        }
+                    })
+                    .child(
+                        Icon::new(IconName::Sparkles)
+                            .size(px(14.))
+                            .text_color(text_c),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_c)
+                            .child("Backgrounds"),
+                    );
+
+                let flyout = is_vtbg_open.then(|| virtual_background_flyout(theme, locale, &voice, store));
+
+                row.child(
+                    div()
+                        .relative()
+                        .child(btn)
+                        .children(flyout),
+                )
+            })
             .when(show_inbox, |row| {
                 row.child(voice_inbox_button(
                     theme,
@@ -3692,34 +3762,6 @@ fn control_bar(
         cx,
     );
 
-    let vtbg_active = store.virtual_background().is_enabled();
-    let is_vtbg_open = store.device_menu() == Some(DeviceMenuKind::VirtualBackground);
-    let vtbg_button = {
-        let voice = voice.clone();
-        let (bg, hover, color): (Hsla, Hsla, Hsla) = if vtbg_active || is_vtbg_open {
-            (
-                gpui::rgb(ACCENT_BLUE).into(),
-                darken(gpui::rgb(ACCENT_BLUE), 0.1),
-                gpui::rgb(0xffffff).into(),
-            )
-        } else {
-            (neutral_bg.into(), neutral_hover, theme.text_primary.into())
-        };
-        circle_button("voice-vtbg-btn", bg, hover, IconName::Sparkles, color)
-            .tooltip(Tooltip::text("Virtual Background"))
-            .on_click(move |_, _, cx| {
-                voice.update(cx, |store, cx| {
-                    store.toggle_device_menu(DeviceMenuKind::VirtualBackground, cx);
-                });
-            })
-    };
-    let vtbg_flyout = is_vtbg_open.then(|| virtual_background_flyout(theme, locale, voice, store));
-    let vtbg_button = div()
-        .relative()
-        .child(vtbg_button)
-        .children(vtbg_flyout)
-        .into_any_element();
-
     let screen_button = {
         let voice = voice.clone();
         let settings = settings.clone();
@@ -4227,7 +4269,6 @@ fn control_bar(
         .children(ptt_button)
         .children((!is_audience).then_some(mic_button))
         .children((!is_audience).then_some(camera_button))
-        .children((!is_audience).then_some(vtbg_button))
         .children((!is_audience).then_some(screen_button))
         .children(agent_button)
         .children(breakout_button)
@@ -5336,8 +5377,8 @@ fn virtual_background_flyout(
         div()
             .id("voice-vtbg-flyout")
             .absolute()
-            .bottom(px(56.))
-            .left(px(-80.))
+            .top(px(36.))
+            .right(px(0.))
             .occlude()
             .on_mouse_down_out({
                 let voice = voice.clone();
