@@ -453,6 +453,8 @@ impl FriendStore {
                             }
                             cx.emit(FriendEvent::Changed);
                             cx.emit(FriendEvent::AddSucceeded);
+                            this.freshness.mark_stale();
+                            this.fetch(cx);
                         }
                         _ => {
                             tracing::warn!("add_friend: server returned no id");
@@ -518,6 +520,7 @@ impl FriendStore {
                     Ok(ids) => match ids.first() {
                         Some(&id) if id != 0 => {
                             let uid = UserId(id);
+                            let needs_profile = avatar_url.is_empty() || display_name.is_empty();
                             if let Some(existing) = this.friends.iter_mut().find(|f| f.id == uid) {
                                 existing.state = FriendState::InviteSent;
                                 existing.username = username;
@@ -539,6 +542,10 @@ impl FriendStore {
                             }
                             cx.emit(FriendEvent::Changed);
                             cx.emit(FriendEvent::AddSucceeded);
+                            if needs_profile {
+                                this.freshness.mark_stale();
+                                this.fetch(cx);
+                            }
                         }
                         _ => {
                             tracing::warn!("add_friend: server returned no id");
