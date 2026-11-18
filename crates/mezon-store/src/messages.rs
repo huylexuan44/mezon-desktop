@@ -25,7 +25,7 @@ use mezon_client::{
     ApiStatusError, AppApi, AttachmentUploadOutcome, ConnectionStatus, InboxCategory,
     InboxMentionSpan, MarkedInboxMessageInput, MezonTransport, PresignedAttachment, RealtimeEvent,
     UploadFile, UploadThumbnail, UrlAttachment, api_status_from_error,
-    inbox_notification_from_marked_message_local,
+    inbox_notification_from_marked_message_local, video_source::HlsCopy,
 };
 
 use crate::AppConfig;
@@ -11411,15 +11411,28 @@ fn remark_private_source_media(message: &mut Message, cfg: Option<&AppConfig>) -
 fn mark_private_source_media(attachments: &mut [MessageAttachment]) -> bool {
     let mut changed = false;
     for att in attachments.iter_mut().filter(|att| att.is_visual_media()) {
-        let denied = source_channel_denied(&att.url) && !plays_from_hls_copy(att);
+        let denied = source_channel_denied(&att.url)
+            && hidden_given_hls_copy(video_hls_copy(att), att.source_denied);
         changed |= att.source_denied != denied;
         att.source_denied = denied;
     }
     changed
 }
 
-fn plays_from_hls_copy(att: &MessageAttachment) -> bool {
-    att.is_video() && mezon_client::video_source::has_hls_copy(&att.url)
+fn video_hls_copy(att: &MessageAttachment) -> HlsCopy {
+    if att.is_video() {
+        mezon_client::video_source::hls_copy(&att.url)
+    } else {
+        HlsCopy::Missing
+    }
+}
+
+fn hidden_given_hls_copy(copy: HlsCopy, hidden_now: bool) -> bool {
+    match copy {
+        HlsCopy::Present => false,
+        HlsCopy::Missing => true,
+        HlsCopy::Unknown => hidden_now,
+    }
 }
 
 fn source_channel_denied(url: &str) -> bool {
@@ -14713,6 +14726,14 @@ mod tests {
         assert!(forwarded.attachments[1].source_denied);
         assert!(forwarded.attachments[2].source_denied);
         assert!(forwarded.attachments[3].source_denied);
+    }
+
+    #[test]
+    fn a_denied_video_keeps_its_current_tile_until_the_first_hls_probe_answers() {
+        assert!(!hidden_given_hls_copy(HlsCopy::Unknown, false));
+        assert!(hidden_given_hls_copy(HlsCopy::Unknown, true));
+        assert!(!hidden_given_hls_copy(HlsCopy::Present, true));
+        assert!(hidden_given_hls_copy(HlsCopy::Missing, false));
     }
 
     #[test]

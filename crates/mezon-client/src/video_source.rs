@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 
@@ -26,7 +26,6 @@ const HLS_END_TAG: &str = "#EXT-X-ENDLIST";
 const HLS_VARIANT_TAG: &str = "#EXT-X-STREAM-INF";
 const PLAYLIST_MAX_BYTES: usize = 2 * 1024 * 1024;
 const GROWING_PLAYLIST_NEEDS_SNAPSHOT: bool = cfg!(target_os = "linux");
-const HLS_COPY_RECHECK_AFTER: Duration = Duration::from_secs(5 * 60);
 const HLS_COPY_RETRY_DELAYS: [Duration; 8] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -39,14 +38,32 @@ const HLS_COPY_RETRY_DELAYS: [Duration; 8] = [
 ];
 const HLS_COPY_CACHE_LIMIT: usize = 512;
 
-enum HlsCopy {
-    Probing,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsCopy {
+    Unknown,
     Present,
-    Missing(Instant),
+    Missing,
+}
+
+enum HlsProbe {
+    First,
+    Retrying,
+    Present,
+    Missing,
+}
+
+impl HlsProbe {
+    fn copy(&self) -> HlsCopy {
+        match self {
+            Self::First => HlsCopy::Unknown,
+            Self::Present => HlsCopy::Present,
+            Self::Retrying | Self::Missing => HlsCopy::Missing,
+        }
+    }
 }
 
 struct HlsCopies {
-    known: Mutex<HashMap<String, HlsCopy>>,
+    known: Mutex<HashMap<String, HlsProbe>>,
     changes: tokio::sync::watch::Sender<u64>,
 }
 
@@ -108,43 +125,53 @@ pub async fn transcoded_hls_playlist(url: &str) -> Option<String> {
     hls_playlist_on(url, &hls_origins(), probe_nonce()).await
 }
 
-pub fn has_hls_copy(url: &str) -> bool {
+pub fn hls_copy(url: &str) -> HlsCopy {
     if !may_have_hls_stream(url) {
-        return false;
+        return HlsCopy::Missing;
     }
-    let copies = hls_copies();
-    let mut known = copies.known.lock();
-    match known.get(url) {
-        Some(HlsCopy::Present) => return true,
-        Some(HlsCopy::Probing) => return false,
-        Some(HlsCopy::Missing(at)) if at.elapsed() < HLS_COPY_RECHECK_AFTER => return false,
-        Some(HlsCopy::Missing(_)) | None => {}
+    let mut known = hls_copies().known.lock();
+    if let Some(probe) = known.get(url) {
+        return probe.copy();
     }
     if known.len() >= HLS_COPY_CACHE_LIMIT {
-        known.clear();
+        known.retain(|_, probe| !matches!(probe, HlsProbe::Missing));
+        if known.len() >= HLS_COPY_CACHE_LIMIT {
+            known.clear();
+        }
     }
-    known.insert(url.to_string(), HlsCopy::Probing);
+    known.insert(url.to_string(), HlsProbe::First);
     drop(known);
     let url = url.to_string();
-    crate::transport_runtime::handle().spawn(async move {
-        let present = probe_until_found(&HLS_COPY_RETRY_DELAYS, || {
-            let url = url.clone();
-            async move { transcoded_hls_playlist(&url).await.is_some() }
-        })
-        .await;
-        remember_hls_copy(&url, present);
-    });
-    false
+    crate::transport_runtime::handle().spawn(settle_hls_copy(url));
+    HlsCopy::Unknown
 }
 
-async fn probe_until_found<F, Fut>(delays: &[Duration], mut probe: F) -> bool
+async fn settle_hls_copy(url: String) {
+    let probe = || {
+        let url = url.clone();
+        async move { transcoded_hls_playlist(&url).await.is_some() }
+    };
+    if probe().await {
+        record_hls_probe(&url, HlsProbe::Present);
+        return;
+    }
+    record_hls_probe(&url, HlsProbe::Retrying);
+    let found = probe_after_delays(&HLS_COPY_RETRY_DELAYS, probe).await;
+    record_hls_probe(
+        &url,
+        if found {
+            HlsProbe::Present
+        } else {
+            HlsProbe::Missing
+        },
+    );
+}
+
+async fn probe_after_delays<F, Fut>(delays: &[Duration], mut probe: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
-    if probe().await {
-        return true;
-    }
     for delay in delays {
         tokio::time::sleep(*delay).await;
         if probe().await {
@@ -154,17 +181,24 @@ where
     false
 }
 
-pub fn remember_hls_copy(url: &str, present: bool) {
+fn record_hls_probe(url: &str, probe: HlsProbe) {
+    let changes_what_is_shown = !matches!(probe, HlsProbe::Missing);
     let copies = hls_copies();
-    let copy = if present {
-        HlsCopy::Present
-    } else {
-        HlsCopy::Missing(Instant::now())
-    };
-    copies.known.lock().insert(url.to_string(), copy);
-    if present {
+    copies.known.lock().insert(url.to_string(), probe);
+    if changes_what_is_shown {
         copies.changes.send_modify(|version| *version += 1);
     }
+}
+
+pub fn remember_hls_copy(url: &str, present: bool) {
+    record_hls_probe(
+        url,
+        if present {
+            HlsProbe::Present
+        } else {
+            HlsProbe::Missing
+        },
+    );
 }
 
 pub fn hls_copy_changes() -> tokio::sync::watch::Receiver<u64> {
@@ -510,17 +544,17 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        CDN_MEZON_MINIO, HLS_TRANSCODE_MIN_SIZE, TRANSCODING_ORIGINS, download_parts, has_hls_copy,
-        has_turned_video_track, hls_copy_changes, hls_playlist_candidate, hls_playlist_on,
-        index_playlist_candidate, ingest_playlist_on, may_be_transcoded, probe_until_found,
-        remember_hls_copy, safe_resume_point, segment_starts, sibling_url, snapshot_playlist,
-        wants_hls_transcode,
+        CDN_MEZON_MINIO, HLS_TRANSCODE_MIN_SIZE, HlsCopy, TRANSCODING_ORIGINS, download_parts,
+        has_turned_video_track, hls_copy, hls_copy_changes, hls_playlist_candidate,
+        hls_playlist_on, index_playlist_candidate, ingest_playlist_on, may_be_transcoded,
+        probe_after_delays, remember_hls_copy, safe_resume_point, segment_starts, sibling_url,
+        snapshot_playlist, wants_hls_transcode,
     };
 
     const VIDEO: &str = "1cf93b197d401000/2080000000000000001_clip.mp4";
 
     #[test]
-    fn a_remembered_hls_copy_answers_without_a_new_probe_and_only_a_found_copy_is_announced() {
+    fn a_settled_hls_copy_answers_from_memory_and_only_a_found_copy_is_announced() {
         let kept = "https://cdn.mezon.ai/1cb164dbdac01001/2123035187276156931_kept.mp4";
         let gone = "https://cdn.mezon.ai/1cb164dbdac01001/2123035187276156932_gone.mp4";
         let changes = hls_copy_changes();
@@ -530,11 +564,12 @@ mod tests {
         remember_hls_copy(kept, true);
         assert!(changes.has_changed().unwrap());
 
-        assert!(has_hls_copy(kept));
-        assert!(!has_hls_copy(gone));
-        assert!(!has_hls_copy(
-            "https://example.com/1cb164dbdac01001/2123035187276156931_kept.mp4"
-        ));
+        assert_eq!(hls_copy(kept), HlsCopy::Present);
+        assert_eq!(hls_copy(gone), HlsCopy::Missing);
+        assert_eq!(
+            hls_copy("https://example.com/1cb164dbdac01001/2123035187276156931_kept.mp4"),
+            HlsCopy::Missing
+        );
     }
 
     #[tokio::test]
@@ -542,23 +577,24 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = AtomicUsize::new(0);
-        let found = probe_until_found(&[std::time::Duration::ZERO; 3], || {
+        let found = probe_after_delays(&[std::time::Duration::ZERO; 3], || {
             let call = calls.fetch_add(1, Ordering::SeqCst);
-            async move { call == 2 }
+            async move { call == 1 }
         })
         .await;
         assert!(found);
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let calls = AtomicUsize::new(0);
-        let found = probe_until_found(&[std::time::Duration::ZERO; 3], || {
+        let found = probe_after_delays(&[std::time::Duration::ZERO; 3], || {
             calls.fetch_add(1, Ordering::SeqCst);
             async { false }
         })
         .await;
         assert!(!found);
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
+
     const MASTER: &str = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=3137344,RESOLUTION=1280x720\nstream_0/playlist.m3u8\n";
 
     async fn fake_minio(objects: Vec<(String, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
