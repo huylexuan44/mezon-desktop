@@ -27,6 +27,16 @@ const HLS_VARIANT_TAG: &str = "#EXT-X-STREAM-INF";
 const PLAYLIST_MAX_BYTES: usize = 2 * 1024 * 1024;
 const GROWING_PLAYLIST_NEEDS_SNAPSHOT: bool = cfg!(target_os = "linux");
 const HLS_COPY_RECHECK_AFTER: Duration = Duration::from_secs(5 * 60);
+const HLS_COPY_RETRY_DELAYS: [Duration; 8] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(32),
+    Duration::from_secs(64),
+    Duration::from_secs(128),
+    Duration::from_secs(256),
+];
 const HLS_COPY_CACHE_LIMIT: usize = 512;
 
 enum HlsCopy {
@@ -117,9 +127,30 @@ pub fn has_hls_copy(url: &str) -> bool {
     drop(known);
     let url = url.to_string();
     crate::transport_runtime::handle().spawn(async move {
-        let present = transcoded_hls_playlist(&url).await.is_some();
+        let present = probe_until_found(&HLS_COPY_RETRY_DELAYS, || {
+            let url = url.clone();
+            async move { transcoded_hls_playlist(&url).await.is_some() }
+        })
+        .await;
         remember_hls_copy(&url, present);
     });
+    false
+}
+
+async fn probe_until_found<F, Fut>(delays: &[Duration], mut probe: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if probe().await {
+        return true;
+    }
+    for delay in delays {
+        tokio::time::sleep(*delay).await;
+        if probe().await {
+            return true;
+        }
+    }
     false
 }
 
@@ -481,8 +512,9 @@ mod tests {
     use super::{
         CDN_MEZON_MINIO, HLS_TRANSCODE_MIN_SIZE, TRANSCODING_ORIGINS, download_parts, has_hls_copy,
         has_turned_video_track, hls_copy_changes, hls_playlist_candidate, hls_playlist_on,
-        index_playlist_candidate, ingest_playlist_on, may_be_transcoded, remember_hls_copy,
-        safe_resume_point, segment_starts, sibling_url, snapshot_playlist, wants_hls_transcode,
+        index_playlist_candidate, ingest_playlist_on, may_be_transcoded, probe_until_found,
+        remember_hls_copy, safe_resume_point, segment_starts, sibling_url, snapshot_playlist,
+        wants_hls_transcode,
     };
 
     const VIDEO: &str = "1cf93b197d401000/2080000000000000001_clip.mp4";
@@ -503,6 +535,29 @@ mod tests {
         assert!(!has_hls_copy(
             "https://example.com/1cb164dbdac01001/2123035187276156931_kept.mp4"
         ));
+    }
+
+    #[tokio::test]
+    async fn an_hls_copy_still_being_packaged_is_found_by_a_later_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let found = probe_until_found(&[std::time::Duration::ZERO; 3], || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move { call == 2 }
+        })
+        .await;
+        assert!(found);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let calls = AtomicUsize::new(0);
+        let found = probe_until_found(&[std::time::Duration::ZERO; 3], || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { false }
+        })
+        .await;
+        assert!(!found);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
     const MASTER: &str = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=3137344,RESOLUTION=1280x720\nstream_0/playlist.m3u8\n";
 
