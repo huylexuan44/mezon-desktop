@@ -502,6 +502,9 @@ struct MacWindowState {
 
 impl MacWindowState {
     fn move_traffic_light(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(traffic_light_position) = self.traffic_light_position {
             if self.is_fullscreen() {
                 // Moving traffic lights while fullscreen doesn't work,
@@ -553,6 +556,9 @@ impl MacWindowState {
     }
 
     fn start_display_link(&mut self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         unsafe {
             if !self
                 .native_window
@@ -1082,7 +1088,8 @@ impl Drop for MacWindow {
             eprintln!("[gpui_window_lifecycle] MacWindow::drop");
         }
         let mut this = self.0.lock();
-        drop(this.accesskit_adapter.take());
+        this.closed.store(true, Ordering::Release);
+        let accesskit_adapter = this.accesskit_adapter.take();
         let layer = this.renderer.layer_ptr() as *mut Object;
         if !layer.is_null() {
             unsafe {
@@ -1113,6 +1120,8 @@ impl Drop for MacWindow {
                 }
             })
             .detach();
+        drop(this);
+        drop(accesskit_adapter);
     }
 }
 
@@ -1930,10 +1939,10 @@ unsafe fn get_window_state(object: &Object) -> Arc<Mutex<MacWindowState>> {
     }
 }
 
-unsafe fn drop_window_state(object: &Object) {
+unsafe fn take_window_state(object: &Object) -> Arc<Mutex<MacWindowState>> {
     unsafe {
         let raw: *mut c_void = *object.get_ivar(WINDOW_STATE_IVAR);
-        Arc::from_raw(raw as *mut Mutex<MacWindowState>);
+        Arc::from_raw(raw as *mut Mutex<MacWindowState>)
     }
 }
 
@@ -1947,8 +1956,9 @@ extern "C" fn dealloc_window(this: &Object, _: Sel) {
         eprintln!("[gpui_window_lifecycle] dealloc_window");
     }
     unsafe {
-        drop_window_state(this);
+        let window_state = take_window_state(this);
         let _: () = msg_send![super(this, class!(NSWindow)), dealloc];
+        drop(window_state);
     }
 }
 
@@ -1958,8 +1968,9 @@ extern "C" fn dealloc_view(this: &Object, _: Sel) {
         eprintln!("[gpui_window_lifecycle] dealloc_view");
     }
     unsafe {
-        drop_window_state(this);
+        let window_state = take_window_state(this);
         let _: () = msg_send![super(this, class!(NSView)), dealloc];
+        drop(window_state);
     }
 }
 
@@ -2621,6 +2632,9 @@ extern "C" fn make_backing_layer(this: &Object, _: Sel) -> id {
 
 extern "C" fn view_did_change_backing_properties(this: &Object, _: Sel) {
     let window_state = unsafe { get_window_state(this) };
+    if window_state.lock().closed.load(Ordering::Acquire) {
+        return;
+    }
     update_window_scale_factor(&window_state);
 }
 
@@ -2634,6 +2648,14 @@ extern "C" fn set_frame_size(this: &Object, _: Sel, size: NSSize) {
 
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
+
+    if lock.closed.load(Ordering::Acquire) {
+        drop(lock);
+        unsafe {
+            let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
+        }
+        return;
+    }
 
     let new_size = convert(size);
     let old_size = unsafe {
@@ -2723,6 +2745,13 @@ extern "C" fn first_rect_for_character_range(
     range: NSRange,
     _: id,
 ) -> NSRect {
+    let closed = unsafe { get_window_state(this) }
+        .lock()
+        .closed
+        .load(Ordering::Acquire);
+    if closed {
+        return NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
+    }
     let frame = get_frame(this);
     with_input_handler(this, |input_handler| {
         input_handler.bounds_for_range(range.to_range()?)
