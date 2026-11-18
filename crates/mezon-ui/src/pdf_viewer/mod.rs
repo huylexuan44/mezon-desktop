@@ -22,7 +22,7 @@ use crate::app::title_bar::TitleBar;
 use crate::app::window_controls;
 use crate::components::primitives::{Icon, IconName, Spinner};
 use crate::theme::{ActiveTheme, Theme};
-use layout::{PageLayout, page_aspect};
+use layout::{PageLayout, Viewport};
 
 const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
@@ -31,6 +31,8 @@ const BASE_PAGE_WIDTH: f32 = 800.0;
 const PAGE_PADDING: f32 = 16.0;
 const PAGE_GAP: f32 = 16.0;
 const PREFETCH_PAGES: usize = 1;
+const PREFETCH_BYTE_BUDGET: u64 = 32 * 1024 * 1024;
+const BITMAP_BYTES_PER_PIXEL: u64 = 4;
 const KEY_SCROLL_LINES: f32 = 3.0;
 const PDF_FETCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -193,9 +195,51 @@ fn key_command(key: &str, shift: bool) -> Option<KeyCommand> {
     Some(command)
 }
 
-fn retain_range(visible: &Range<usize>, page_count: usize) -> Range<usize> {
-    let end = visible.end.saturating_add(PREFETCH_PAGES).min(page_count);
-    visible.start.saturating_sub(PREFETCH_PAGES).min(end)..end
+struct PagesInView {
+    visible: Range<usize>,
+    retain: Range<usize>,
+}
+
+fn page_bitmap_bytes(layout: &PageLayout, index: usize, device_width: u32) -> u64 {
+    layout.page_size(index).map_or(0, |page| {
+        let (width, height) = fit_page_pixels(page, device_width as f32);
+        u64::from(width) * u64::from(height) * BITMAP_BYTES_PER_PIXEL
+    })
+}
+
+fn prefetch_range(
+    visible: &Range<usize>,
+    page_count: usize,
+    page_bytes: impl Fn(usize) -> u64,
+) -> Range<usize> {
+    let mut start = visible.start.min(page_count);
+    let mut end = visible.end.min(page_count);
+    let mut spent: u64 = 0;
+    let mut try_take = |index: usize| {
+        let bytes = page_bytes(index);
+        let fits = spent.saturating_add(bytes) <= PREFETCH_BYTE_BUDGET;
+        if fits {
+            spent = spent.saturating_add(bytes);
+        }
+        fits
+    };
+    for _ in 0..PREFETCH_PAGES {
+        if end < page_count && try_take(end) {
+            end += 1;
+        }
+        if start > 0 && try_take(start - 1) {
+            start -= 1;
+        }
+    }
+    start..end
+}
+
+fn pages_in_view(layout: &PageLayout, view: Viewport, device_width: u32) -> PagesInView {
+    let visible = layout.visible_range(view.top, view.height);
+    let retain = prefetch_range(&visible, layout.page_count(), |index| {
+        page_bitmap_bytes(layout, index, device_width)
+    });
+    PagesInView { visible, retain }
 }
 
 fn render_order(visible: &Range<usize>, retain: &Range<usize>) -> impl Iterator<Item = usize> {
@@ -222,6 +266,7 @@ pub struct PdfViewer {
     scroll: ScrollHandle,
     sync_scheduled: bool,
     follow_scroll_pending: bool,
+    synced_viewport_height: f32,
     closing: bool,
     _load_task: Option<Task<()>>,
     _render_task: Option<Task<()>>,
@@ -246,7 +291,7 @@ impl PdfViewer {
             viewer.clear_pages(None, cx);
         });
         let window_bounds = cx.observe_window_bounds(window, |this, window, cx| {
-            this.schedule_sync(false, window, cx);
+            this.schedule_sync(true, window, cx);
         });
         let title_bar = cx.new(|cx| TitleBar::new(request.settings.clone(), cx));
         let mut this = Self {
@@ -266,6 +311,7 @@ impl PdfViewer {
             scroll: ScrollHandle::new(),
             sync_scheduled: false,
             follow_scroll_pending: false,
+            synced_viewport_height: 0.0,
             closing: false,
             _load_task: None,
             _render_task: None,
@@ -323,14 +369,14 @@ impl PdfViewer {
                 .background_executor()
                 .spawn(async move {
                     let document = PdfDocument::from_bytes(bytes)?;
-                    let aspects = (0..document.page_count())
-                        .map(|index| document.page_size(index).map(|page| page_aspect(&page)))
+                    let page_sizes = (0..document.page_count())
+                        .map(|index| document.page_size(index))
                         .collect::<anyhow::Result<Vec<_>>>()?;
-                    anyhow::Ok((document, aspects))
+                    anyhow::Ok((document, page_sizes))
                 })
                 .await;
-            let (document, aspects) = match opened {
-                Ok((document, aspects)) => (Arc::new(document), aspects),
+            let (document, page_sizes) = match opened {
+                Ok((document, page_sizes)) => (Arc::new(document), page_sizes),
                 Err(error) => {
                     let reason = error.to_string();
                     tracing::warn!("pdf open failed: {reason}");
@@ -340,7 +386,7 @@ impl PdfViewer {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.layout = Some(PageLayout::new(
-                    aspects,
+                    page_sizes,
                     BASE_PAGE_WIDTH * this.zoom,
                     PAGE_PADDING,
                     PAGE_GAP,
@@ -384,16 +430,26 @@ impl PdfViewer {
         }
     }
 
-    fn scroll_top(&self) -> f32 {
-        (-f32::from(self.scroll.offset().y)).max(0.0)
+    fn viewport(&self, window: &Window) -> Viewport {
+        let offset = self.scroll.offset();
+        let raw = Viewport {
+            left: -f32::from(offset.x),
+            top: -f32::from(offset.y),
+            width: self.viewport_width(window),
+            height: self.viewport_height(window),
+        };
+        match self.layout.as_ref() {
+            Some(layout) => layout.clamp_view(raw),
+            None => Viewport {
+                left: raw.left.max(0.0),
+                top: raw.top.max(0.0),
+                ..raw
+            },
+        }
     }
 
-    fn scroll_left(&self) -> f32 {
-        (-f32::from(self.scroll.offset().x)).max(0.0)
-    }
-
-    fn set_scroll(&self, left: f32, top: f32) {
-        self.scroll.set_offset(point(px(-left), px(-top)));
+    fn set_scroll(&self, view: Viewport) {
+        self.scroll.set_offset(point(px(-view.left), px(-view.top)));
     }
 
     fn device_page_width(&self, window: &Window) -> u32 {
@@ -421,7 +477,8 @@ impl PdfViewer {
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
-        let page = layout.current_page(self.scroll_top(), self.viewport_height(window));
+        let view = self.viewport(window);
+        let page = layout.current_page(view.top, view.height);
         if page != self.current_page {
             self.current_page = page;
             cx.notify();
@@ -435,9 +492,13 @@ impl PdfViewer {
         let (Some(document), Some(layout)) = (self.document.clone(), self.layout.as_ref()) else {
             return;
         };
-        let page_count = layout.page_count();
-        let visible = layout.visible_range(self.scroll_top(), self.viewport_height(window));
-        let retain = retain_range(&visible, page_count);
+        let view = self.viewport(window);
+        if view.height != self.synced_viewport_height {
+            self.synced_viewport_height = view.height;
+            cx.notify();
+        }
+        let device_width = self.device_page_width(window);
+        let PagesInView { visible, retain } = pages_in_view(layout, view, device_width);
         let evicted: Vec<usize> = self
             .pages
             .keys()
@@ -452,7 +513,6 @@ impl PdfViewer {
         if self.render_in_flight.is_some() {
             return;
         }
-        let device_width = self.device_page_width(window);
         let next = render_order(&visible, &retain).find(|index| {
             !self.failed_pages.contains(index)
                 && self
@@ -516,8 +576,8 @@ impl PdfViewer {
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
-        let visible = layout.visible_range(self.scroll_top(), self.viewport_height(window));
-        if !retain_range(&visible, layout.page_count()).contains(&index) {
+        let in_view = pages_in_view(layout, self.viewport(window), device_width);
+        if !in_view.retain.contains(&index) {
             return;
         }
         let page = RenderedPage {
@@ -571,12 +631,10 @@ impl PdfViewer {
             return;
         }
         let index = index.min(layout.page_count() - 1);
-        let top = layout.clamp_scroll_top(
-            layout.scroll_top_for_page(index),
-            self.viewport_height(window),
-        );
+        let view = self.viewport(window);
+        let top = layout.clamp_scroll_top(layout.scroll_top_for_page(index), view.height);
         self.current_page = index;
-        self.set_scroll(self.scroll_left(), top);
+        self.set_scroll(Viewport { top, ..view });
         self.sync_pages(window, cx);
         cx.notify();
     }
@@ -597,10 +655,10 @@ impl PdfViewer {
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
-        let viewport_height = self.viewport_height(window);
-        let top = layout.clamp_scroll_top(self.scroll_top() + delta, viewport_height);
-        self.current_page = layout.current_page(top, viewport_height);
-        self.set_scroll(self.scroll_left(), top);
+        let view = self.viewport(window);
+        let top = layout.clamp_scroll_top(view.top + delta, view.height);
+        self.current_page = layout.current_page(top, view.height);
+        self.set_scroll(Viewport { top, ..view });
         self.sync_pages(window, cx);
         cx.notify();
     }
@@ -620,20 +678,11 @@ impl PdfViewer {
             return;
         }
         self.zoom = zoom;
-        let viewport_width = self.viewport_width(window);
-        let viewport_height = self.viewport_height(window);
-        let (scroll_left, scroll_top) = (self.scroll_left(), self.scroll_top());
+        let view = self.viewport(window);
         if let Some(layout) = self.layout.as_mut() {
-            let anchor = layout.anchor_at(scroll_top);
-            let previous_width = layout.content_width();
-            layout.set_page_width(BASE_PAGE_WIDTH * zoom);
-            let top =
-                layout.clamp_scroll_top(layout.scroll_top_for_anchor(anchor), viewport_height);
-            let center = (scroll_left + viewport_width / 2.0) * layout.content_width()
-                / previous_width.max(1.0);
-            let max_left = (layout.content_width() - viewport_width).max(0.0);
-            let left = (center - viewport_width / 2.0).clamp(0.0, max_left);
-            self.set_scroll(left, top);
+            let zoomed = layout.zoom(BASE_PAGE_WIDTH * zoom, view);
+            self.current_page = layout.current_page(zoomed.top, zoomed.height);
+            self.set_scroll(zoomed);
         }
         self.sync_pages(window, cx);
         cx.notify();
@@ -951,9 +1000,12 @@ impl PdfViewer {
         window: &Window,
     ) -> impl IntoElement {
         let page_count = layout.page_count();
-        let window_height = f32::from(window.viewport_size().height);
-        let visible = layout.visible_range(self.scroll_top(), window_height);
-        let drawn = retain_range(&visible, page_count);
+        let drawn = pages_in_view(
+            layout,
+            self.viewport(window),
+            self.device_page_width(window),
+        )
+        .retain;
         let leading_space = layout.page_top(drawn.start) - layout.padding();
         let trailing_space = if drawn.end < page_count {
             layout.content_height() - layout.padding() - layout.page_top(drawn.end)
@@ -1073,16 +1125,93 @@ mod tests {
         assert_eq!(key_command("a", false), None);
     }
 
+    fn letter_layout(count: usize, zoom: f32) -> PageLayout {
+        PageLayout::new(
+            layout::pages_with_aspects(&vec![1.25; count]),
+            BASE_PAGE_WIDTH * zoom,
+            PAGE_PADDING,
+            PAGE_GAP,
+        )
+    }
+
+    fn device_width(zoom: f32, scale_factor: f32) -> u32 {
+        (BASE_PAGE_WIDTH * zoom * scale_factor).round() as u32
+    }
+
+    fn view_at(top: f32, height: f32) -> Viewport {
+        Viewport {
+            left: 0.0,
+            top,
+            width: 1000.0,
+            height,
+        }
+    }
+
     #[test]
-    fn retain_range_adds_prefetch_within_bounds() {
-        assert_eq!(retain_range(&(0..1), 5), 0..1 + PREFETCH_PAGES);
+    fn prefetch_adds_neighbours_when_they_fit_the_budget() {
+        let small = |_| 1;
+        assert_eq!(prefetch_range(&(0..1), 5, small), 0..1 + PREFETCH_PAGES);
         assert_eq!(
-            retain_range(&(2..3), 5),
+            prefetch_range(&(2..3), 5, small),
             2 - PREFETCH_PAGES..3 + PREFETCH_PAGES
         );
-        assert_eq!(retain_range(&(4..5), 5), 4 - PREFETCH_PAGES..5);
-        assert_eq!(retain_range(&(0..1), 1), 0..1);
-        assert_eq!(retain_range(&(0..0), 0), 0..0);
+        assert_eq!(prefetch_range(&(4..5), 5, small), 4 - PREFETCH_PAGES..5);
+        assert_eq!(prefetch_range(&(0..1), 1, small), 0..1);
+        assert_eq!(prefetch_range(&(0..0), 0, small), 0..0);
+    }
+
+    #[test]
+    fn prefetch_stops_at_the_byte_budget_but_keeps_visible_pages() {
+        let half = PREFETCH_BYTE_BUDGET / 2 + 1;
+        assert_eq!(prefetch_range(&(2..3), 5, |_| half), 2..4);
+        let huge = PREFETCH_BYTE_BUDGET + 1;
+        assert_eq!(prefetch_range(&(2..4), 6, |_| huge), 2..4);
+    }
+
+    #[test]
+    fn high_zoom_on_retina_skips_prefetch() {
+        let layout = letter_layout(10, MAX_ZOOM);
+        let width = device_width(MAX_ZOOM, 2.0);
+        assert!(page_bitmap_bytes(&layout, 0, width) > PREFETCH_BYTE_BUDGET);
+        let top = layout.page_top(4);
+        let in_view = pages_in_view(&layout, view_at(top, 800.0), width);
+        assert_eq!(in_view.retain, in_view.visible);
+    }
+
+    #[test]
+    fn normal_zoom_keeps_prefetch_on_both_sides() {
+        for scale_factor in [1.0, 2.0] {
+            let layout = letter_layout(10, 1.0);
+            let top = layout.page_top(4);
+            let in_view = pages_in_view(
+                &layout,
+                view_at(top, 800.0),
+                device_width(1.0, scale_factor),
+            );
+            assert_eq!(in_view.visible, 4..5);
+            assert_eq!(
+                in_view.retain,
+                4 - PREFETCH_PAGES..5 + PREFETCH_PAGES,
+                "scale factor {scale_factor}"
+            );
+        }
+    }
+
+    #[test]
+    fn overscroll_past_the_end_keeps_visible_upper_pages() {
+        let zoom = MIN_ZOOM;
+        let layout = letter_layout(6, zoom);
+        let viewport = 900.0;
+        let width = device_width(zoom, 1.0);
+        let max_top = layout.max_scroll_top(viewport);
+        let overshoot = max_top + layout.page_height(0) * 2.0;
+        let unclamped = layout.visible_range(overshoot, viewport);
+        let at_end = pages_in_view(&layout, view_at(max_top, viewport), width);
+        assert_ne!(unclamped, at_end.visible);
+        let clamped = layout.clamp_view(view_at(overshoot, viewport));
+        let in_view = pages_in_view(&layout, clamped, width);
+        assert_eq!(in_view.visible, at_end.visible);
+        assert_eq!(in_view.retain, at_end.retain);
     }
 
     #[test]
@@ -1095,13 +1224,15 @@ mod tests {
 
     #[test]
     fn rendered_pages_stay_bounded_while_scrolling_through_document() {
-        let layout = PageLayout::new(vec![1.25; 200], BASE_PAGE_WIDTH, PAGE_PADDING, PAGE_GAP);
+        let layout = letter_layout(200, 1.0);
         let viewport = 900.0;
+        let width = device_width(1.0, 2.0);
         let max_top = layout.max_scroll_top(viewport);
         let mut top = 0.0;
         while top <= max_top {
-            let visible = layout.visible_range(top, viewport);
-            let retain = retain_range(&visible, layout.page_count());
+            let PagesInView { visible, retain } =
+                pages_in_view(&layout, view_at(top, viewport), width);
+            assert!(retain.start <= visible.start && visible.end <= retain.end);
             assert!(retain.len() <= visible.len() + 2 * PREFETCH_PAGES);
             assert!(retain.contains(&layout.current_page(top, viewport)));
             top += viewport / 3.0;
