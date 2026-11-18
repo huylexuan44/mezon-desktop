@@ -490,7 +490,7 @@ impl UserProfilePopover {
                                     style.text_color(gpui::black())
                                 }),
                         )
-                        .tooltip(ui::Tooltip::text(mezon_i18n::t(
+                        .tooltip(crate::components::primitives::Tooltip::text(mezon_i18n::t(
                             locale,
                             "userProfile.labels.removeRole",
                         )))
@@ -825,12 +825,6 @@ impl Render for UserProfilePopover {
         };
         let mut avatar = Avatar::new()
             .size_px(px(AVATAR_SIZE))
-            .anonymous(match self.context {
-                ProfileContext::Clan(clan_id) => ClanMembersStore::global(cx)
-                    .read(cx)
-                    .is_known_non_member(clan_id, self.user_id),
-                ProfileContext::Direct(_) => false,
-            })
             .image_cache(self.avatar_image_cache.clone());
         if !avatar_proxied.is_empty() {
             avatar = avatar
@@ -919,6 +913,7 @@ impl Render for UserProfilePopover {
                     .children(self.banner_url.clone().map(|url| {
                         img(url)
                             .image_cache(&self.cover_image_cache)
+                            .id("profile-popover-cover")
                             .absolute()
                             .inset_0()
                             .size_full()

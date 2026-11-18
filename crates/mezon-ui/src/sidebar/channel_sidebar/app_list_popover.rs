@@ -1,11 +1,11 @@
 use crate::components::primitives::{Icon, IconName};
 
+use crate::components::primitives::Tooltip;
 use gpui::{
     App, FontWeight, MouseDownEvent, SharedString, WeakEntity, Window, deferred, div, prelude::*,
     px,
 };
 use mezon_store::PlatformStore;
-use ui::Tooltip;
 
 use crate::sidebar::channel_sidebar::ChannelSidebar;
 use crate::sidebar::channel_sidebar::items::AppChannelSlot;

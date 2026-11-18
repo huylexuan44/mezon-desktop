@@ -1,3 +1,4 @@
+use crate::components::primitives::Tooltip;
 use crate::components::primitives::{
     Icon, IconName, Label, Switch, TextArea, TextAreaEvent, TextAreaField, h_flex, v_flex,
 };
@@ -8,7 +9,6 @@ use gpui::{
 use mezon_store::{McpServerStatus, PlatformStore, Settings};
 use std::sync::OnceLock;
 use std::time::Duration;
-use ui::Tooltip;
 
 const MCP_STDIO_CONFIG: &str = r#"{
   "mcpServers": {

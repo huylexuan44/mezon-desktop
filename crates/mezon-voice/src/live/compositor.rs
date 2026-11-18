@@ -9,7 +9,7 @@ use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_stream::native::NativeVideoStream;
 use libwebrtc::video_track::RtcVideoTrack;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use super::LIVE_PREVIEW_KEY;
 use crate::runtime;
@@ -17,13 +17,133 @@ use crate::video::VideoFrameStore;
 
 pub(super) const CANVAS_WIDTH: u32 = 1920;
 pub(super) const CANVAS_HEIGHT: u32 = 1080;
-pub(super) const CANVAS_FPS: u32 = 30;
 const PREVIEW_WIDTH: u32 = 640;
 const PREVIEW_HEIGHT: u32 = 360;
 const PREVIEW_EVERY_N_TICKS: u64 = 3;
 const PIP_MARGIN: u32 = 32;
 const STUDIO_BLACK_Y: u8 = 16;
 const STUDIO_NEUTRAL_UV: u8 = 128;
+const IDLE_REPEAT: Duration = Duration::from_millis(100);
+const MAX_FRAME_GAP: Duration = Duration::from_secs(1);
+const FRAME_INTERVAL_SMOOTHING: f64 = 0.2;
+const SCREEN_DRIVE_TOLERANCE: f64 = 1.25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Feed {
+    Screen,
+    Camera,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct FeedClock {
+    last: Option<Instant>,
+    interval: Option<Duration>,
+    seq: u64,
+}
+
+impl FeedClock {
+    fn note(&mut self, now: Instant) {
+        if let Some(last) = self.last {
+            let gap = now.saturating_duration_since(last).min(MAX_FRAME_GAP);
+            self.interval = Some(match self.interval {
+                Some(interval) => {
+                    interval.mul_f64(1.0 - FRAME_INTERVAL_SMOOTHING)
+                        + gap.mul_f64(FRAME_INTERVAL_SMOOTHING)
+                }
+                None => gap,
+            });
+        }
+        self.last = Some(now);
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+        self.interval = None;
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    fn effective_interval(&self, now: Instant) -> Option<Duration> {
+        let last = self.last?;
+        Some(
+            self.interval
+                .unwrap_or_default()
+                .max(now.saturating_duration_since(last)),
+        )
+    }
+}
+
+fn pick_driver(screen: &FeedClock, camera: &FeedClock, now: Instant) -> Option<Feed> {
+    match (
+        screen.effective_interval(now),
+        camera.effective_interval(now),
+    ) {
+        (None, None) => None,
+        (Some(_), None) => Some(Feed::Screen),
+        (None, Some(_)) => Some(Feed::Camera),
+        (Some(screen), Some(camera)) => {
+            if screen.as_secs_f64() <= camera.as_secs_f64() * SCREEN_DRIVE_TOLERANCE {
+                Some(Feed::Screen)
+            } else {
+                Some(Feed::Camera)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PacerState {
+    screen: FeedClock,
+    camera: FeedClock,
+}
+
+impl PacerState {
+    fn clock_mut(&mut self, feed: Feed) -> &mut FeedClock {
+        match feed {
+            Feed::Screen => &mut self.screen,
+            Feed::Camera => &mut self.camera,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Pacer {
+    state: Mutex<PacerState>,
+    wake: Condvar,
+}
+
+impl Pacer {
+    fn note_frame(&self, feed: Feed) {
+        self.state.lock().clock_mut(feed).note(Instant::now());
+        self.wake.notify_one();
+    }
+
+    fn note_cleared(&self, feed: Feed) {
+        self.state.lock().clock_mut(feed).reset();
+        self.wake.notify_one();
+    }
+
+    fn wait_for_frame(&self, seen: &mut (u64, u64), last_emit: Instant, stop: &AtomicBool) {
+        let mut state = self.state.lock();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let now = Instant::now();
+            let fresh = match pick_driver(&state.screen, &state.camera, now) {
+                Some(Feed::Screen) => state.screen.seq != seen.0,
+                Some(Feed::Camera) => state.camera.seq != seen.1,
+                None => false,
+            };
+            let idle_deadline = last_emit + IDLE_REPEAT;
+            if fresh || now >= idle_deadline {
+                *seen = (state.screen.seq, state.camera.seq);
+                return;
+            }
+            self.wake.wait_for(&mut state, idle_deadline - now);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SlotState {
@@ -55,11 +175,28 @@ impl SlotState {
     }
 }
 
-pub(super) type FrameSlot = Arc<Mutex<SlotState>>;
+pub(super) struct SourceSlot {
+    state: Mutex<SlotState>,
+    pacer: Arc<Pacer>,
+    feed: Feed,
+}
+
+impl SourceSlot {
+    fn new(pacer: Arc<Pacer>, feed: Feed) -> Self {
+        Self {
+            state: Mutex::new(SlotState::default()),
+            pacer,
+            feed,
+        }
+    }
+}
+
+pub(super) type FrameSlot = Arc<SourceSlot>;
 
 pub(super) fn clear_slot(slot: &FrameSlot) {
-    let prev = slot.lock().clear();
+    let prev = slot.state.lock().clear();
     drop(prev);
+    slot.pacer.note_cleared(slot.feed);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +222,9 @@ impl Compositor {
             },
             false,
         );
-        let screen_slot: FrameSlot = Arc::new(Mutex::new(SlotState::default()));
-        let camera_slot: FrameSlot = Arc::new(Mutex::new(SlotState::default()));
+        let pacer = Arc::new(Pacer::default());
+        let screen_slot: FrameSlot = Arc::new(SourceSlot::new(pacer.clone(), Feed::Screen));
+        let camera_slot: FrameSlot = Arc::new(SourceSlot::new(pacer.clone(), Feed::Camera));
         let stop = Arc::new(AtomicBool::new(false));
 
         let task_output = output.clone();
@@ -100,6 +238,7 @@ impl Compositor {
                     task_output,
                     task_screen,
                     task_camera,
+                    pacer,
                     frame_store,
                     task_stop,
                 );
@@ -147,8 +286,9 @@ pub(super) fn spawn_slot_reader(
         let mut stream = NativeVideoStream::new(track);
         while let Some(frame) = stream.next().await {
             let i420 = frame.buffer.to_i420();
-            let prev = slot.lock().store(i420);
+            let prev = slot.state.lock().store(i420);
             drop(prev);
+            slot.pacer.note_frame(slot.feed);
         }
         clear_slot(&slot);
     })
@@ -159,10 +299,10 @@ fn scale_slot(
     rect_fn: fn((u32, u32), (u32, u32)) -> Rect,
     canvas_size: (u32, u32),
 ) -> Option<(I420Buffer, Rect)> {
-    let (mut buf, taken_epoch) = slot.lock().take()?;
+    let (mut buf, taken_epoch) = slot.state.lock().take()?;
     let rect = rect_fn((buf.width(), buf.height()), canvas_size);
     let scaled = (rect.w > 0 && rect.h > 0).then(|| buf.scale(rect.w as i32, rect.h as i32));
-    let rejected = slot.lock().put_back(buf, taken_epoch);
+    let rejected = slot.state.lock().put_back(buf, taken_epoch);
     drop(rejected);
     scaled.map(|s| (s, rect))
 }
@@ -171,17 +311,22 @@ fn run_compositor(
     output: NativeVideoSource,
     screen_slot: FrameSlot,
     camera_slot: FrameSlot,
+    pacer: Arc<Pacer>,
     frame_store: Arc<VideoFrameStore>,
     stop: Arc<AtomicBool>,
 ) {
-    let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(CANVAS_FPS));
     let started = Instant::now();
-    let mut next = started;
+    let mut last_emit = started;
+    let mut seen = (0u64, 0u64);
     let mut tick_count: u64 = 0;
     let mut preview_buf: Vec<u8> = Vec::new();
     let canvas_size = (CANVAS_WIDTH, CANVAS_HEIGHT);
 
     while !stop.load(Ordering::Acquire) {
+        pacer.wait_for_frame(&mut seen, last_emit, &stop);
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let mut canvas = new_studio_black_canvas(CANVAS_WIDTH, CANVAS_HEIGHT);
 
         if let Some((scaled_screen, screen_rect)) = scale_slot(&screen_slot, fit_rect, canvas_size)
@@ -215,14 +360,7 @@ fn run_compositor(
             buffer: canvas,
         };
         output.capture_frame(&frame);
-
-        next += frame_interval;
-        let now = Instant::now();
-        if now < next {
-            std::thread::sleep(next - now);
-        } else if now - next > frame_interval {
-            next = now;
-        }
+        last_emit = Instant::now();
     }
 }
 
@@ -344,6 +482,77 @@ pub(super) fn blit_i420(dst: &mut I420Buffer, src: &I420Buffer, x: u32, y: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clock_with_frames(start: Instant, gaps_ms: &[u64]) -> FeedClock {
+        let mut clock = FeedClock::default();
+        let mut at = start;
+        clock.note(at);
+        for gap in gaps_ms {
+            at += Duration::from_millis(*gap);
+            clock.note(at);
+        }
+        clock
+    }
+
+    #[test]
+    fn pick_driver_prefers_a_screen_as_fast_as_the_camera() {
+        let start = Instant::now();
+        let screen = clock_with_frames(start, &[33; 30]);
+        let camera = clock_with_frames(start, &[33; 30]);
+        let now = start + Duration::from_millis(33 * 30 + 5);
+        assert_eq!(pick_driver(&screen, &camera, now), Some(Feed::Screen));
+    }
+
+    #[test]
+    fn pick_driver_hands_a_slow_or_still_screen_to_the_camera() {
+        let start = Instant::now();
+        let slow_screen = clock_with_frames(start, &[500; 4]);
+        let camera = clock_with_frames(start, &[33; 60]);
+        let now = start + Duration::from_millis(2000);
+        assert_eq!(pick_driver(&slow_screen, &camera, now), Some(Feed::Camera));
+
+        let busy_screen = clock_with_frames(start, &[33; 30]);
+        let much_later = start + Duration::from_millis(33 * 30 + 400);
+        let live_camera = clock_with_frames(start, &[33; 42]);
+        assert_eq!(
+            pick_driver(&busy_screen, &live_camera, much_later),
+            Some(Feed::Camera)
+        );
+    }
+
+    #[test]
+    fn pick_driver_uses_whichever_source_exists() {
+        let start = Instant::now();
+        let none = FeedClock::default();
+        let camera = clock_with_frames(start, &[33; 10]);
+        let screen = clock_with_frames(start, &[33; 10]);
+        let now = start + Duration::from_millis(400);
+        assert_eq!(pick_driver(&none, &none, now), None);
+        assert_eq!(pick_driver(&none, &camera, now), Some(Feed::Camera));
+        assert_eq!(pick_driver(&screen, &none, now), Some(Feed::Screen));
+    }
+
+    #[test]
+    fn feed_clock_reset_forgets_the_source_but_moves_the_sequence() {
+        let start = Instant::now();
+        let mut clock = clock_with_frames(start, &[33; 3]);
+        let seq = clock.seq;
+        clock.reset();
+        assert!(
+            clock
+                .effective_interval(start + Duration::from_millis(200))
+                .is_none()
+        );
+        assert_ne!(clock.seq, seq);
+    }
+
+    #[test]
+    fn feed_clock_caps_a_long_pause_when_smoothing() {
+        let start = Instant::now();
+        let clock = clock_with_frames(start, &[33, 60_000]);
+        let interval = clock.interval.expect("interval after two gaps");
+        assert!(interval <= MAX_FRAME_GAP);
+    }
 
     #[test]
     fn fit_rect_handles_same_wider_taller_and_odd_sizes() {

@@ -16,6 +16,8 @@ const CARD_WIDTH: f32 = 280.0;
 const AVATAR_SIZE: f32 = 48.0;
 const STATUS_DOT_SIZE: f32 = 14.0;
 const AVATAR_BORDER: u32 = 0xff_ff_ff_4d;
+const CARD_RADIUS: f32 = 16.0;
+const INNER_RADIUS: f32 = CARD_RADIUS - 1.0;
 
 pub fn render_share_contact_card(
     embed: &Embed,
@@ -85,36 +87,40 @@ pub fn render_share_contact_card(
             .bg(dot_color),
     );
 
-    let header = div().bg(theme.surfaces.primary).p_4().child(
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(avatar_block)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .cursor(gpui::CursorStyle::IBeam)
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(16.))
-                            .text_color(theme.tokens.text_secondary)
-                            .child(name_text),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(14.))
-                            .text_color(theme.tokens.text_theme_primary)
-                            .child(username_text),
-                    ),
-            ),
-    );
+    let header = div()
+        .rounded_t(px(INNER_RADIUS))
+        .bg(theme.surfaces.primary.local_ramp())
+        .p_4()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(avatar_block)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .cursor(gpui::CursorStyle::IBeam)
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(16.))
+                                .text_color(theme.tokens.text_secondary)
+                                .child(name_text),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(14.))
+                                .text_color(theme.tokens.text_theme_primary)
+                                .child(username_text),
+                        ),
+                ),
+        );
 
     let target_user = user_id.parse::<i64>().ok().map(UserId);
     let message_error: SharedString =
@@ -160,6 +166,7 @@ pub fn render_share_contact_card(
 
     let footer = div()
         .flex()
+        .rounded_b(px(INNER_RADIUS))
         .bg(theme.surfaces.primary)
         .child(contact_action_button(
             "share-contact-call",
@@ -181,7 +188,7 @@ pub fn render_share_contact_card(
     div()
         .w(px(CARD_WIDTH))
         .mt_2()
-        .rounded(px(10.))
+        .rounded(px(CARD_RADIUS))
         .overflow_hidden()
         .border_1()
         .border_color(theme.tokens.border_primary)
@@ -222,8 +229,11 @@ fn contact_action_button(
         });
     if divided {
         button = button
+            .rounded_br(px(INNER_RADIUS))
             .border_l_1()
             .border_color(theme.tokens.border_primary);
+    } else {
+        button = button.rounded_bl(px(INNER_RADIUS));
     }
     button
         .child(Icon::new(icon).size_4().flex_none())

@@ -97,6 +97,16 @@ impl ThemeSurface {
         self.background
     }
 
+    pub fn local_ramp(&self) -> Background {
+        match self.gradient {
+            Some(mut gradient) if gradient.viewport_anchored => {
+                gradient.viewport_anchored = false;
+                Self::build_background(self.solid, Some(gradient))
+            }
+            _ => self.background,
+        }
+    }
+
     fn build_background(solid: Rgba, gradient: Option<SurfaceGradient>) -> Background {
         let Some(gradient) = gradient else {
             return Background::from(Hsla::from(solid));

@@ -766,14 +766,15 @@ pub fn render_call_mini_bar(theme: &Theme, cx: &App) -> Option<gpui::AnyElement>
                                     .items_center()
                                     .gap_1()
                                     .child(
-                                        Icon::new(IconName::Wifi)
+                                        Icon::new(IconName::Call)
                                             .size(px(16.))
                                             .text_color(rgb(CALL_GREEN)),
                                     )
                                     .child(
                                         div()
+                                            .text_sm()
                                             .text_color(rgb(CALL_GREEN))
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(FontWeight::MEDIUM)
                                             .child(status),
                                     ),
                             )

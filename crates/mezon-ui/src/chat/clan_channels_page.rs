@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::components::primitives::Tooltip;
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, ListAlignment, ListOffset, ListState,
     MouseButton, MouseDownEvent, Pixels, Point, Render, Subscription, WeakEntity, Window, deferred,
@@ -14,7 +15,6 @@ use mezon_store::{
     archive_allowed_by_server, archive_menu_hidden, channel_access_allowed,
     delete_allowed_by_server, manage_allowed_by_server,
 };
-use ui::Tooltip;
 
 use crate::app::shell::Shell;
 use crate::chat::clan_management_page::management_page;

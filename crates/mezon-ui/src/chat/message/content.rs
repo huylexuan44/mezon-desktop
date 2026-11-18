@@ -2574,7 +2574,13 @@ fn render_hashtag_chip(chip: HashtagChip, key: usize, ctx: &RowCtx) -> AnyElemen
         .min_w_0()
         .items_center()
         .gap_0p5()
-        .child(Icon::new(chip.icon).size_4().text_color(color))
+        .child(
+            div()
+                .flex_shrink_0()
+                .relative()
+                .top(px(1.))
+                .child(Icon::new(chip.icon).size_4().text_color(color)),
+        )
         .child(
             div()
                 .min_w_0()
