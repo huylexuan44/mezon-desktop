@@ -101,13 +101,31 @@ pub(crate) fn call_user(
 }
 
 fn start_call_in(target: &CallTarget, channel: ChannelId, video: bool, cx: &mut App) {
+    let dm = DirectMessageStore::try_global(cx).and_then(|store| {
+        store
+            .read(cx)
+            .find(channel)
+            .map(|dm| (dm.label.clone(), dm.avatar.clone()))
+    });
+    let (name, avatar) = call_peer_identity(dm, target);
     let peer = CallPeer {
         user_id: target.user.get(),
         channel_id: channel.get(),
-        name: target.label.to_string(),
-        avatar: (!target.avatar.is_empty()).then(|| target.avatar.to_string()),
+        name,
+        avatar,
     };
     CallStore::global(cx).update(cx, |store, cx| store.start_call(peer, video, cx));
+}
+
+fn call_peer_identity(
+    dm: Option<(String, String)>,
+    target: &CallTarget,
+) -> (String, Option<String>) {
+    let (name, avatar) = dm
+        .filter(|(label, _)| !label.is_empty())
+        .unwrap_or_else(|| (target.label.to_string(), target.avatar.to_string()));
+    let avatar = (!avatar.is_empty()).then_some(avatar);
+    (name, avatar)
 }
 
 fn is_blocked_with(user_id: UserId, cx: &App) -> bool {
@@ -128,4 +146,42 @@ fn info_toast(key: &'static str, cx: &mut App) {
         .unwrap_or_else(|| "en".to_string());
     let message = mezon_i18n::t(&locale, key).to_string();
     Shell::global(cx).update(cx, move |shell, cx| shell.info(message, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clan_target() -> CallTarget {
+        CallTarget {
+            user: UserId(7),
+            label: "Clan Nick".into(),
+            avatar: "clan.png".into(),
+            username: "user".into(),
+        }
+    }
+
+    #[test]
+    fn call_peer_uses_the_dm_account_profile_over_the_clan_card() {
+        let target = clan_target();
+        assert_eq!(
+            call_peer_identity(Some(("Account".into(), "acc.png".into())), &target),
+            ("Account".to_string(), Some("acc.png".to_string()))
+        );
+        assert_eq!(
+            call_peer_identity(Some(("Account".into(), String::new())), &target),
+            ("Account".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn call_peer_falls_back_to_the_card_without_a_named_dm() {
+        let target = clan_target();
+        let card = ("Clan Nick".to_string(), Some("clan.png".to_string()));
+        assert_eq!(call_peer_identity(None, &target), card);
+        assert_eq!(
+            call_peer_identity(Some((String::new(), "acc.png".into())), &target),
+            card
+        );
+    }
 }
