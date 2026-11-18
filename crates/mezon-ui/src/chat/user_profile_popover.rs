@@ -271,7 +271,7 @@ impl UserProfilePopover {
         let avatar_raw = resolve_user_profile(self.user_id, self.context, cx)
             .map(|profile| profile.avatar_url)
             .unwrap_or_default();
-        let avatar = crate::util::imgproxy::avatar_url(cx, &avatar_raw);
+        let avatar = crate::util::imgproxy::profile_url(cx, &avatar_raw);
         let cover = mezon_store::resolve_profile_banner(self.user_id, cx);
         let cover = cover
             .map(|url| {
@@ -821,7 +821,7 @@ impl Render for UserProfilePopover {
         let avatar_proxied = if avatar_raw.is_empty() {
             SharedString::default()
         } else {
-            SharedString::from(crate::util::imgproxy::avatar_url(cx, &avatar_raw))
+            SharedString::from(crate::util::imgproxy::profile_url(cx, &avatar_raw))
         };
         let mut avatar = Avatar::new()
             .size_px(px(AVATAR_SIZE))
