@@ -502,6 +502,9 @@ struct MacWindowState {
 
 impl MacWindowState {
     fn move_traffic_light(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(traffic_light_position) = self.traffic_light_position {
             if self.is_fullscreen() {
                 // Moving traffic lights while fullscreen doesn't work,
@@ -553,6 +556,9 @@ impl MacWindowState {
     }
 
     fn start_display_link(&mut self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         unsafe {
             if !self
                 .native_window
@@ -1082,6 +1088,7 @@ impl Drop for MacWindow {
             eprintln!("[gpui_window_lifecycle] MacWindow::drop");
         }
         let mut this = self.0.lock();
+        this.closed.store(true, Ordering::Release);
         drop(this.accesskit_adapter.take());
         let layer = this.renderer.layer_ptr() as *mut Object;
         if !layer.is_null() {
@@ -1930,10 +1937,10 @@ unsafe fn get_window_state(object: &Object) -> Arc<Mutex<MacWindowState>> {
     }
 }
 
-unsafe fn drop_window_state(object: &Object) {
+unsafe fn take_window_state(object: &Object) -> Arc<Mutex<MacWindowState>> {
     unsafe {
         let raw: *mut c_void = *object.get_ivar(WINDOW_STATE_IVAR);
-        Arc::from_raw(raw as *mut Mutex<MacWindowState>);
+        Arc::from_raw(raw as *mut Mutex<MacWindowState>)
     }
 }
 
@@ -1947,8 +1954,9 @@ extern "C" fn dealloc_window(this: &Object, _: Sel) {
         eprintln!("[gpui_window_lifecycle] dealloc_window");
     }
     unsafe {
-        drop_window_state(this);
+        let window_state = take_window_state(this);
         let _: () = msg_send![super(this, class!(NSWindow)), dealloc];
+        drop(window_state);
     }
 }
 
@@ -1958,8 +1966,9 @@ extern "C" fn dealloc_view(this: &Object, _: Sel) {
         eprintln!("[gpui_window_lifecycle] dealloc_view");
     }
     unsafe {
-        drop_window_state(this);
+        let window_state = take_window_state(this);
         let _: () = msg_send![super(this, class!(NSView)), dealloc];
+        drop(window_state);
     }
 }
 
