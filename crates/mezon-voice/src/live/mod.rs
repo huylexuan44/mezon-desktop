@@ -322,7 +322,7 @@ async fn session_main(
 
     let (compositor, compositor_source) = Compositor::start(preview_store.clone());
     let video_track = factory.create_video_track("mezon-live-video", compositor_source);
-    video_track.set_content_hint(ContentHint::Detailed);
+    video_track.set_content_hint(ContentHint::Fluid);
 
     let (mixer, audio_source) = Mixer::start(mic_enabled);
     let audio_track = factory.create_audio_track("mezon-live-audio", audio_source);

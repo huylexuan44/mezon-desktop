@@ -941,11 +941,7 @@ fn voice_header<H: CallLayoutHost>(
                 let is_vtbg_open = store.device_menu() == Some(DeviceMenuKind::VirtualBackground);
                 let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
                 let (bg, border_c, text_c): (Hsla, Hsla, Hsla) = if vtbg_active || is_vtbg_open {
-                    (
-                        with_alpha(accent, 0.15),
-                        accent,
-                        accent,
-                    )
+                    (with_alpha(accent, 0.15), accent, accent)
                 } else {
                     (
                         theme.bg_secondary.into(),
@@ -992,14 +988,10 @@ fn voice_header<H: CallLayoutHost>(
                             .child("Backgrounds"),
                     );
 
-                let flyout = is_vtbg_open.then(|| virtual_background_flyout(theme, locale, &voice, store));
+                let flyout =
+                    is_vtbg_open.then(|| virtual_background_flyout(theme, locale, &voice, store));
 
-                row.child(
-                    div()
-                        .relative()
-                        .child(btn)
-                        .children(flyout),
-                )
+                row.child(div().relative().child(btn).children(flyout))
             })
             .when(show_inbox, |row| {
                 row.child(voice_inbox_button(
