@@ -15,7 +15,13 @@ use super::LIVE_PREVIEW_KEY;
 use crate::runtime;
 use crate::video::VideoFrameStore;
 
+#[cfg(target_os = "windows")]
+pub(super) const CANVAS_WIDTH: u32 = 1280;
+#[cfg(target_os = "windows")]
+pub(super) const CANVAS_HEIGHT: u32 = 720;
+#[cfg(not(target_os = "windows"))]
 pub(super) const CANVAS_WIDTH: u32 = 1920;
+#[cfg(not(target_os = "windows"))]
 pub(super) const CANVAS_HEIGHT: u32 = 1080;
 const PREVIEW_WIDTH: u32 = 640;
 const PREVIEW_HEIGHT: u32 = 360;
@@ -622,6 +628,50 @@ mod tests {
         assert_eq!(odd.w % 2, 0);
         assert_eq!(odd.h % 2, 0);
         assert_eq!(odd.w, 480);
+    }
+
+    #[test]
+    fn fit_and_pip_rects_stay_even_on_a_720p_canvas() {
+        let canvas = (1280, 720);
+        assert_eq!(
+            fit_rect((1920, 1080), canvas),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1280,
+                h: 720
+            }
+        );
+        assert_eq!(
+            pip_rect((640, 360), canvas),
+            Rect {
+                x: 928,
+                y: 508,
+                w: 320,
+                h: 180
+            }
+        );
+
+        for rect in [fit_rect((1366, 769), canvas), pip_rect((1366, 769), canvas)] {
+            assert_eq!(rect.x % 2, 0);
+            assert_eq!(rect.y % 2, 0);
+            assert_eq!(rect.w % 2, 0);
+            assert_eq!(rect.h % 2, 0);
+            assert!(rect.w > 0);
+            assert!(rect.h > 0);
+            assert!(rect.x + rect.w <= canvas.0);
+            assert!(rect.y + rect.h <= canvas.1);
+        }
+    }
+
+    #[test]
+    fn live_canvas_is_720p_on_windows_and_1080p_elsewhere() {
+        let expected = if cfg!(target_os = "windows") {
+            (1280, 720)
+        } else {
+            (1920, 1080)
+        };
+        assert_eq!((CANVAS_WIDTH, CANVAS_HEIGHT), expected);
     }
 
     #[test]
