@@ -1705,7 +1705,9 @@ fn render_attachment_preview(
     let viewing_channel = media.as_ref().map_or(0, |media| media.channel_id.0);
     let is_image = attachment_link_is_image(link, filetype);
     let is_video = !is_image && attachment_link_is_video(link, filetype);
-    let preview = if (is_image || is_video) && mezon_store::hides_media(link, viewing_channel) {
+    let hidden =
+        (is_image || is_video) && mezon_store::hides_media(link, is_video, viewing_channel);
+    let preview = if hidden {
         crate::chat::message::parts::render_private_media_tile(theme, 150., 150.)
     } else if is_image {
         render_inbox_image(link, image_cache, media)

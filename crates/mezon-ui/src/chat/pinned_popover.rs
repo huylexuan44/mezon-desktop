@@ -1248,7 +1248,9 @@ fn render_pin_body(
         .iter()
         .find(|att| pin_image_attachment_has_src(att))
         .map(|att| {
-            if att.source_denied || mezon_store::hides_media(&att.url, viewing_channel) {
+            if att.source_denied
+                || mezon_store::hides_media(&att.url, att.is_video(), viewing_channel)
+            {
                 return div()
                     .mt_1()
                     .child(crate::chat::message::parts::render_private_media_tile(

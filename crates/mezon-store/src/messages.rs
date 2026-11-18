@@ -25,7 +25,7 @@ use mezon_client::{
     ApiStatusError, AppApi, AttachmentUploadOutcome, ConnectionStatus, InboxCategory,
     InboxMentionSpan, MarkedInboxMessageInput, MezonTransport, PresignedAttachment, RealtimeEvent,
     UploadFile, UploadThumbnail, UrlAttachment, api_status_from_error,
-    inbox_notification_from_marked_message_local,
+    inbox_notification_from_marked_message_local, video_source::HlsCopy,
 };
 
 use crate::AppConfig;
@@ -11411,12 +11411,33 @@ fn remark_private_source_media(message: &mut Message, cfg: Option<&AppConfig>) -
 fn mark_private_source_media(attachments: &mut [MessageAttachment]) -> bool {
     let mut changed = false;
     for att in attachments.iter_mut().filter(|att| att.is_visual_media()) {
-        mezon_client::cdn_signature::check_access(&att.url);
-        let denied = mezon_client::cdn_signature::is_denied(&att.url);
+        let denied = source_channel_denied(&att.url)
+            && hidden_given_hls_copy(video_hls_copy(att), att.source_denied);
         changed |= att.source_denied != denied;
         att.source_denied = denied;
     }
     changed
+}
+
+fn video_hls_copy(att: &MessageAttachment) -> HlsCopy {
+    if att.is_video() {
+        mezon_client::video_source::hls_copy(&att.url)
+    } else {
+        HlsCopy::Missing
+    }
+}
+
+fn hidden_given_hls_copy(copy: HlsCopy, hidden_now: bool) -> bool {
+    match copy {
+        HlsCopy::Present => false,
+        HlsCopy::Missing => true,
+        HlsCopy::Unknown => hidden_now,
+    }
+}
+
+fn source_channel_denied(url: &str) -> bool {
+    mezon_client::cdn_signature::check_access(url);
+    mezon_client::cdn_signature::is_denied(url)
 }
 
 fn build_media_presentation(
@@ -14667,6 +14688,52 @@ mod tests {
         merge_message_update(&mut existing, &incoming);
 
         assert!(existing.attachments[0].source_denied);
+    }
+
+    #[test]
+    fn a_forwarded_video_from_a_denied_channel_shows_only_when_its_hls_copy_exists() {
+        crate::cdn_test_signer::install();
+        let hls_video = "https://cdn.mezon.vn/1cb164dbdac01001/2123035187276156928_ad.mp4";
+        let hls_image = "https://cdn.mezon.vn/1cb164dbdac01001/2123035187376820224_thumb.png";
+        let plain_video = "https://cdn.example/1cb164dbdac01001/2123035187276156929_ad.mp4";
+        let video_without_hls = "https://cdn.mezon.vn/1cb164dbdac01001/2123035187276156930_ad.mp4";
+        for url in [hls_video, hls_image, plain_video, video_without_hls] {
+            assert!(futures::executor::block_on(
+                mezon_client::cdn_signature::access_denied(url)
+            ));
+        }
+        mezon_client::video_source::remember_hls_copy(hls_video, true);
+        mezon_client::video_source::remember_hls_copy(video_without_hls, false);
+        let attachment = |url: &str, filetype: &str| MessageAttachment {
+            url: url.to_string(),
+            filetype: filetype.to_string(),
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        let mut forwarded = Message::new(MessageId(12), "", "1", "Alice", 0)
+            .with_forwarded(true)
+            .with_attachments(vec![
+                attachment(hls_video, "video"),
+                attachment(hls_image, "image/png"),
+                attachment(plain_video, "video/mp4"),
+                attachment(video_without_hls, "video/mp4"),
+            ]);
+
+        assert!(remark_private_source_media(&mut forwarded, None));
+
+        assert!(!forwarded.attachments[0].source_denied);
+        assert!(forwarded.attachments[1].source_denied);
+        assert!(forwarded.attachments[2].source_denied);
+        assert!(forwarded.attachments[3].source_denied);
+    }
+
+    #[test]
+    fn a_denied_video_keeps_its_current_tile_until_the_first_hls_probe_answers() {
+        assert!(!hidden_given_hls_copy(HlsCopy::Unknown, false));
+        assert!(hidden_given_hls_copy(HlsCopy::Unknown, true));
+        assert!(!hidden_given_hls_copy(HlsCopy::Present, true));
+        assert!(hidden_given_hls_copy(HlsCopy::Missing, false));
     }
 
     #[test]
