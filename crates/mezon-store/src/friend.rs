@@ -140,12 +140,44 @@ fn apply_add_friend(list: &mut Vec<Friend>, e: &realtime::AddFriend) -> bool {
         let accepted = e.accepted || existing.state == FriendState::InviteSent;
         if accepted && !matches!(existing.state, FriendState::Friend | FriendState::Blocked) {
             existing.state = FriendState::Friend;
+            refresh_profile(existing, &e.username, &e.display_name, &e.avatar);
             return true;
         }
         return false;
     }
     list.push(friend_from_add(e));
     true
+}
+
+fn refresh_profile(friend: &mut Friend, username: &str, display_name: &str, avatar: &str) -> bool {
+    let mut changed = false;
+    for (field, value) in [
+        (&mut friend.username, username),
+        (&mut friend.display_name, display_name),
+        (&mut friend.avatar_url, avatar),
+    ] {
+        if !value.is_empty() && field != value {
+            value.clone_into(field);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn record_sent_invite(list: &mut Vec<Friend>, invite: Friend) {
+    if let Some(existing) = list.iter_mut().find(|f| f.id == invite.id) {
+        if existing.state != FriendState::Friend {
+            existing.state = FriendState::InviteSent;
+        }
+        refresh_profile(
+            existing,
+            &invite.username,
+            &invite.display_name,
+            &invite.avatar_url,
+        );
+    } else {
+        list.push(invite);
+    }
 }
 
 fn apply_friend_state_updated(
@@ -171,7 +203,8 @@ fn apply_friend_state_updated(
         let changed = existing.state != state || existing.source_id != source_id;
         existing.state = state;
         existing.source_id = source_id;
-        return changed;
+        let profile_changed = refresh_profile(existing, &e.username, &e.display_name, &e.avatar);
+        return changed || profile_changed;
     }
     list.push(Friend {
         id,
@@ -562,26 +595,17 @@ impl FriendStore {
                 match result {
                     Ok(ids) => match ids.first() {
                         Some(&id) if id != 0 => {
-                            let uid = UserId(id);
-                            if let Some(existing) = this.friends.iter_mut().find(|f| f.id == uid) {
-                                existing.state = FriendState::InviteSent;
-                                existing.username = username;
-                                if !display_name.is_empty() {
-                                    existing.display_name = display_name;
-                                }
-                                if !avatar_url.is_empty() {
-                                    existing.avatar_url = avatar_url;
-                                }
-                            } else {
-                                this.friends.push(Friend {
-                                    id: uid,
+                            record_sent_invite(
+                                &mut this.friends,
+                                Friend {
+                                    id: UserId(id),
                                     username,
                                     display_name,
                                     avatar_url,
                                     state: FriendState::InviteSent,
                                     source_id: me,
-                                });
-                            }
+                                },
+                            );
                             cx.emit(FriendEvent::Changed);
                             cx.emit(FriendEvent::AddSucceeded);
                         }
@@ -1125,5 +1149,80 @@ mod tests {
         let mut blocked = vec![blocked_row(42, 1)];
         assert!(!apply_add_friend(&mut blocked, &accepted));
         assert_eq!(blocked[0].state, FriendState::Blocked);
+    }
+
+    #[test]
+    fn friend_state_updated_fills_the_profile_of_a_nameless_row() {
+        let me = UserId(1);
+        let mut list = vec![Friend {
+            id: UserId(42),
+            username: String::new(),
+            display_name: String::new(),
+            avatar_url: String::new(),
+            state: FriendState::Blocked,
+            source_id: UserId(42),
+        }];
+        let blocked_by_me = realtime::FriendStateUpdated {
+            user_id: 42,
+            username: "carol".into(),
+            display_name: "Carol".into(),
+            avatar: "carol.png".into(),
+            state: 3,
+        };
+        assert!(apply_friend_state_updated(&mut list, &blocked_by_me, me));
+        assert_eq!(list[0].username, "carol");
+        assert_eq!(list[0].display_name, "Carol");
+        assert_eq!(list[0].avatar_url, "carol.png");
+        assert_eq!(list[0].source_id, me);
+        assert!(!apply_friend_state_updated(&mut list, &blocked_by_me, me));
+    }
+
+    #[test]
+    fn accepted_add_friend_fills_the_profile_of_an_outgoing_row() {
+        let mut list = vec![Friend {
+            id: UserId(42),
+            username: "carol".into(),
+            display_name: String::new(),
+            avatar_url: String::new(),
+            state: FriendState::InviteSent,
+            source_id: UserId(1),
+        }];
+        let accepted = realtime::AddFriend {
+            user_id: 42,
+            username: "carol".into(),
+            display_name: "Carol".into(),
+            avatar: "carol.png".into(),
+            accepted: true,
+        };
+        assert!(apply_add_friend(&mut list, &accepted));
+        assert_eq!(list[0].state, FriendState::Friend);
+        assert_eq!(list[0].display_name, "Carol");
+        assert_eq!(list[0].avatar_url, "carol.png");
+    }
+
+    #[test]
+    fn sent_invite_response_never_downgrades_a_friend() {
+        let me = UserId(1);
+        let invite = |display_name: &str| Friend {
+            id: UserId(42),
+            username: "carol".into(),
+            display_name: display_name.into(),
+            avatar_url: String::new(),
+            state: FriendState::InviteSent,
+            source_id: me,
+        };
+
+        let mut accepted_first = vec![Friend {
+            state: FriendState::Friend,
+            ..invite("")
+        }];
+        record_sent_invite(&mut accepted_first, invite("Carol"));
+        assert_eq!(accepted_first.len(), 1);
+        assert_eq!(accepted_first[0].state, FriendState::Friend);
+        assert_eq!(accepted_first[0].display_name, "Carol");
+
+        let mut missing = Vec::new();
+        record_sent_invite(&mut missing, invite("Carol"));
+        assert_eq!(missing, vec![invite("Carol")]);
     }
 }
