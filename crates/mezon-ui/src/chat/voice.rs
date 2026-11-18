@@ -451,7 +451,15 @@ fn render_meeting_pre_join(
                     .child(message),
             )
         })
-        .child(join_role_button(theme, locale, voice, code, join_role, join_action, cx));
+        .child(join_role_button(
+            theme,
+            locale,
+            voice,
+            code,
+            join_role,
+            join_action,
+            cx,
+        ));
 
     div()
         .flex()
