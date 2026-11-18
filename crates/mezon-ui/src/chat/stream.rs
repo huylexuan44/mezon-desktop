@@ -857,10 +857,8 @@ fn render_pre_join(
                     SharedString::from(mezon_i18n::t(locale, "channelStream.goLive"));
                 let elsewhere_tooltip =
                     SharedString::from(mezon_i18n::t(locale, "channelStream.liveElsewhere"));
-                let secondary_bg = theme.bg_secondary;
-                let secondary_hover = theme.tokens.bg_secondary_button_hover;
-                let secondary_text = theme.tokens.text_theme_primary;
-                let secondary_border = theme.border;
+                let primary_bg = theme.tokens.bg_button_primary;
+                let primary_hover = theme.tokens.bg_button_primary_hover;
 
                 let go_live_button = div()
                     .id("stream-go-live-button")
@@ -872,12 +870,10 @@ fn render_pre_join(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(secondary_bg)
-                    .border_1()
-                    .border_color(secondary_border)
+                    .bg(primary_bg)
                     .when(!live_elsewhere, |el| {
                         el.cursor_pointer()
-                            .hover(move |s| s.bg(secondary_hover))
+                            .hover(move |s| s.bg(primary_hover))
                             .on_click(move |_, window, cx| {
                                 if let Some(settings) = Settings::try_global(cx) {
                                     start_go_live_flow(clan_id, channel_id, settings, window, cx);
@@ -891,7 +887,7 @@ fn render_pre_join(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(secondary_text)
+                            .text_color(gpui::rgb(0xffffff))
                             .child(go_live_text),
                     );
 
