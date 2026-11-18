@@ -18,6 +18,7 @@ use mezon_video::needs_prepared_open;
 use mezon_video::{VideoFrame, VideoPlayer};
 
 use crate::app::shell::Shell;
+use crate::chat::stream::volume_icon;
 use crate::components::primitives::{Icon, IconName, h_flex};
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
@@ -31,6 +32,8 @@ const GROWING_REFRESH_LEAD_SECONDS: f64 = 3.0;
 const GROWING_RETRY_DELAY: Duration = Duration::from_secs(3);
 const THEATER_FILL: f32 = 0.92;
 const COMPACT_CARD_MAX_HEIGHT: f32 = 260.;
+const VOLUME_TRACK_WIDTH: f32 = 64.;
+const UNMUTE_FROM_ZERO_VOLUME: f32 = 1.0;
 const CONTROL_TINT: Rgba = Rgba {
     r: 1.0,
     g: 1.0,
@@ -89,7 +92,51 @@ struct SharedPlayback {
     live: bool,
     playing: bool,
     muted: bool,
+    volume: Option<f32>,
     failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AudioLevel {
+    muted: bool,
+    volume: f32,
+}
+
+impl AudioLevel {
+    fn is_silent(self) -> bool {
+        self.muted || self.volume <= 0.0
+    }
+
+    fn audible_fraction(self) -> f32 {
+        if self.is_silent() { 0.0 } else { self.volume }
+    }
+
+    fn toggled(self) -> Self {
+        if self.is_silent() {
+            let volume = if self.volume > 0.0 {
+                self.volume
+            } else {
+                UNMUTE_FROM_ZERO_VOLUME
+            };
+            Self {
+                muted: false,
+                volume,
+            }
+        } else {
+            Self {
+                muted: true,
+                volume: self.volume,
+            }
+        }
+    }
+
+    fn with_volume(self, volume: f32) -> Self {
+        let volume = volume.clamp(0.0, 1.0);
+        Self {
+            muted: self.muted && volume <= 0.0,
+            volume,
+        }
+    }
 }
 
 type Shared = Rc<RefCell<SharedPlayback>>;
@@ -114,10 +161,28 @@ enum VideoLoadState {
     Failed,
 }
 
-#[derive(Clone)]
-struct SeekDrag(EntityId);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Track {
+    Seek,
+    Volume,
+}
 
-impl Render for SeekDrag {
+impl Track {
+    fn element_id(self) -> &'static str {
+        match self {
+            Track::Seek => "video-seek",
+            Track::Volume => "video-volume",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TrackDrag {
+    owner: EntityId,
+    track: Track,
+}
+
+impl Render for TrackDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Empty
     }
@@ -141,6 +206,7 @@ pub struct VideoPlayerView {
     autoplay_when_ready: bool,
     shared: Shared,
     track_bounds: Bounds<Pixels>,
+    volume_track_bounds: Bounds<Pixels>,
     time_label: SharedString,
     last_label_seconds: (u64, u64),
     image_cache: Entity<LruImageCache>,
@@ -198,6 +264,7 @@ impl VideoPlayerView {
             autoplay_when_ready: true,
             shared,
             track_bounds: Bounds::default(),
+            volume_track_bounds: Bounds::default(),
             time_label: SharedString::new_static("00:00 / 00:00"),
             last_label_seconds: (0, 0),
             image_cache: cx.new(|cx| {
@@ -237,12 +304,16 @@ impl VideoPlayerView {
                 let duration = player.duration();
                 let player = Rc::new(player);
                 let should_play = self.autoplay_when_ready;
+                let mut shared = self.shared.borrow_mut();
+                match shared.volume {
+                    Some(volume) => player.set_volume(volume),
+                    None => shared.volume = Some(player.volume().clamp(0.0, 1.0)),
+                }
                 if should_play {
                     player.play();
                 }
                 self.player = Some(player);
                 self.load_state = VideoLoadState::Ready;
-                let mut shared = self.shared.borrow_mut();
                 shared.playing = should_play;
                 shared.failed = false;
                 shared.duration = duration;
@@ -593,6 +664,7 @@ impl VideoPlayerView {
             autoplay_when_ready: false,
             shared,
             track_bounds: Bounds::default(),
+            volume_track_bounds: Bounds::default(),
             time_label: SharedString::new_static("00:00 / 00:00"),
             last_label_seconds: (0, 0),
             image_cache: cx.new(|cx| {
@@ -731,6 +803,7 @@ impl VideoPlayerView {
         self.layout = layout;
         self.theater = false;
         self.track_bounds = Bounds::default();
+        self.volume_track_bounds = Bounds::default();
         self.time_label = SharedString::new_static("00:00 / 00:00");
         self.last_label_seconds = (0, 0);
         self.last_seek_at = None;
@@ -742,6 +815,7 @@ impl VideoPlayerView {
             shared.current_time = 0.0;
             shared.duration = 0.0;
             shared.live = false;
+            shared.volume = None;
         }
         self.decode_max_size = decode_max_size;
         self.autoplay_when_ready = true;
@@ -815,14 +889,69 @@ impl VideoPlayerView {
         cx.notify();
     }
 
-    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+    fn audio_level(&self) -> Option<AudioLevel> {
+        let shared = self.shared.borrow();
+        shared.volume.map(|volume| AudioLevel {
+            muted: shared.muted,
+            volume,
+        })
+    }
+
+    fn apply_audio(&mut self, next: AudioLevel, cx: &mut Context<Self>) {
         let Some(player) = self.player.clone() else {
             return;
         };
-        let next = !self.shared.borrow().muted;
-        player.set_muted(next);
-        self.shared.borrow_mut().muted = next;
+        if self.audio_level() == Some(next) {
+            return;
+        }
+        player.set_volume(next.volume);
+        match self.resume_unmute.as_mut() {
+            Some(pending) => *pending = next.muted,
+            None => player.set_muted(next.muted),
+        }
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.muted = next.muted;
+            shared.volume = Some(next.volume);
+        }
         cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(level) = self.audio_level() {
+            self.apply_audio(level.toggled(), cx);
+        }
+    }
+
+    fn set_volume_at_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let bounds = self.volume_track_bounds;
+        if bounds.size.width <= px(0.0) {
+            return;
+        }
+        if let Some(level) = self.audio_level() {
+            self.apply_audio(level.with_volume(fraction_from_position(bounds, x)), cx);
+        }
+    }
+
+    fn scrub(
+        &mut self,
+        track: Track,
+        x: Pixels,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match track {
+            Track::Seek => self.seek_to_x(x, force, window, cx),
+            Track::Volume => self.set_volume_at_x(x, cx),
+        }
+    }
+
+    fn store_track_bounds(&mut self, track: Track, bounds: Bounds<Pixels>) {
+        match track {
+            Track::Seek => self.track_bounds = bounds,
+            Track::Volume => self.volume_track_bounds = bounds,
+        }
     }
 
     fn seek_relative(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1088,7 +1217,6 @@ impl VideoPlayerView {
     }
 
     fn render_seek(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let entity_id = cx.entity_id();
         let fraction = {
             let shared = self.shared.borrow();
             if shared.duration > 0.0 {
@@ -1103,9 +1231,19 @@ impl VideoPlayerView {
                 0.0
             }
         };
+        self.render_track(Track::Seek, fraction, cx)
+    }
+
+    fn render_track(
+        &self,
+        track: Track,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let owner = cx.entity_id();
         let brand = cx.theme().brand;
         div()
-            .id("video-seek")
+            .id(track.element_id())
             .relative()
             .flex()
             .items_center()
@@ -1114,21 +1252,21 @@ impl VideoPlayerView {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                    view.seek_to_x(event.position.x, true, window, cx);
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    view.scrub(track, event.position.x, true, window, cx);
                 }),
             )
-            .on_drag(SeekDrag(entity_id), |drag, _, _, cx| {
+            .on_drag(TrackDrag { owner, track }, |drag, _, _, cx| {
                 cx.stop_propagation();
                 cx.new(|_| drag.clone())
             })
             .on_drag_move(
-                cx.listener(move |view, event: &DragMoveEvent<SeekDrag>, window, cx| {
-                    let SeekDrag(id) = event.drag(cx);
-                    if *id != entity_id {
+                cx.listener(move |view, event: &DragMoveEvent<TrackDrag>, window, cx| {
+                    let drag = event.drag(cx);
+                    if drag.owner != owner || drag.track != track {
                         return;
                     }
-                    view.seek_to_x(event.event.position.x, false, window, cx);
+                    view.scrub(track, event.event.position.x, false, window, cx);
                 }),
             )
             .child(
@@ -1152,7 +1290,9 @@ impl VideoPlayerView {
             .child({
                 let view = cx.entity();
                 canvas(
-                    move |bounds, _, cx| view.update(cx, |this, _| this.track_bounds = bounds),
+                    move |bounds, _, cx| {
+                        view.update(cx, |this, _| this.store_track_bounds(track, bounds))
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()
@@ -1324,21 +1464,18 @@ impl VideoPlayerView {
 
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theater = self.theater;
-        let (playing, muted) = {
-            let shared = self.shared.borrow();
-            (shared.playing, shared.muted)
-        };
+        let playing = self.shared.borrow().playing;
+        let audio = self.audio_level();
         let label = self.time_label.clone();
         let play_icon = if playing {
             IconName::Pause
         } else {
             IconName::Play
         };
-        let mute_icon = if muted {
-            IconName::SpeakerOff
-        } else {
-            IconName::Speaker
-        };
+        let mute_icon = audio.map_or(IconName::Speaker, |audio| {
+            volume_icon(audio.volume, audio.muted)
+        });
+        let volume_fraction = audio.map_or(0.0, AudioLevel::audible_fraction);
         let last_icon = if theater {
             IconName::FullscreenExit
         } else {
@@ -1374,6 +1511,12 @@ impl VideoPlayerView {
                         mute_icon,
                         cx.listener(|view, _, _window, cx| view.toggle_mute(cx)),
                     ))
+                    .child(
+                        div()
+                            .w(px(VOLUME_TRACK_WIDTH))
+                            .min_w_0()
+                            .child(self.render_track(Track::Volume, volume_fraction, cx)),
+                    )
                     .child(control_button(
                         "video-fullscreen",
                         last_icon,
@@ -1579,7 +1722,10 @@ fn format_seconds(total: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{THEATER_FILL, display_playhead, should_replay_from_start, theater_box};
+    use super::{
+        AudioLevel, THEATER_FILL, UNMUTE_FROM_ZERO_VOLUME, display_playhead,
+        should_replay_from_start, theater_box,
+    };
     use gpui::px;
 
     #[test]
@@ -1619,6 +1765,51 @@ mod tests {
         let (w, h) = theater_box(px(1000.), px(1000.), 100., 200.);
         assert_eq!(w, px(500.));
         assert_eq!(h, px(1000.));
+    }
+
+    fn level(muted: bool, volume: f32) -> AudioLevel {
+        AudioLevel { muted, volume }
+    }
+
+    #[test]
+    fn muting_keeps_the_chosen_volume_for_unmute() {
+        let muted = level(false, 0.4).toggled();
+        assert_eq!(muted, level(true, 0.4));
+        assert_eq!(muted.audible_fraction(), 0.0);
+        assert_eq!(muted.toggled(), level(false, 0.4));
+    }
+
+    #[test]
+    fn unmuting_from_zero_volume_becomes_audible() {
+        assert_eq!(
+            level(false, 0.0).toggled(),
+            level(false, UNMUTE_FROM_ZERO_VOLUME)
+        );
+        assert_eq!(
+            level(true, 0.0).toggled(),
+            level(false, UNMUTE_FROM_ZERO_VOLUME)
+        );
+    }
+
+    #[test]
+    fn raising_the_volume_while_muted_unmutes() {
+        assert_eq!(level(true, 0.7).with_volume(0.3), level(false, 0.3));
+        assert_eq!(level(true, 0.7).with_volume(0.0), level(true, 0.0));
+    }
+
+    #[test]
+    fn dragging_to_zero_is_silent_without_flipping_mute() {
+        let silent = level(false, 0.6).with_volume(0.0);
+        assert_eq!(silent, level(false, 0.0));
+        assert!(silent.is_silent());
+        assert_eq!(silent.audible_fraction(), 0.0);
+    }
+
+    #[test]
+    fn volume_is_clamped_to_the_player_range() {
+        assert_eq!(level(false, 0.5).with_volume(1.7), level(false, 1.0));
+        assert_eq!(level(false, 0.5).with_volume(-0.2), level(false, 0.0));
+        assert_eq!(level(false, 0.25).audible_fraction(), 0.25);
     }
 
     #[test]

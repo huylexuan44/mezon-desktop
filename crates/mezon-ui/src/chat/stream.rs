@@ -2067,7 +2067,7 @@ impl Render for StreamOutputMenu {
     }
 }
 
-fn volume_icon(volume: f32, muted: bool) -> IconName {
+pub(crate) fn volume_icon(volume: f32, muted: bool) -> IconName {
     if muted || volume <= 0.0 {
         IconName::SpeakerOff
     } else if volume < 0.5 {
