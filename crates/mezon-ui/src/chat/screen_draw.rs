@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::components::primitives::Tooltip;
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Context, CursorStyle, Div, Entity, FontWeight,
     IntoElement, KeyDownEvent, MouseButton, PathBuilder, Pixels, Point, Rgba, SharedString,
@@ -14,7 +15,6 @@ use mezon_store::{
     scale_alpha, text_font_px,
 };
 use mezon_theme::Theme;
-use ui::Tooltip;
 
 use crate::components::primitives::{Icon, IconName, Input, InputEvent, InputState, h_flex};
 

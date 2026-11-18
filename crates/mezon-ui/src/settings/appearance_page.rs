@@ -1,9 +1,10 @@
-use crate::components::primitives::{Avatar, Icon, IconName, Label, Switch, h_flex, v_flex};
+use crate::components::primitives::{
+    Avatar, Icon, IconName, Label, Switch, Tooltip, h_flex, v_flex,
+};
 use crate::image_cache::LruImageCache;
 use crate::theme::{ActiveTheme, Theme, preview_surface, resolve_theme, set_theme};
 use gpui::{Context, Entity, FontWeight, Rgba, Window, div, prelude::*, px};
 use mezon_store::{AccountStore, Settings};
-use ui::Tooltip;
 
 const THEME_KEYS: &[&str] = &[
     "dark",
@@ -135,14 +136,19 @@ fn theme_swatch(
             el.child(
                 div()
                     .absolute()
-                    .top_0()
-                    .right_0()
+                    .top(px(-6.0))
+                    .right(px(-6.0))
+                    .size(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded_full()
                     .bg(theme.brand)
-                    .p(px(2.0))
+                    .border_2()
+                    .border_color(theme.bg_secondary)
                     .child(
                         Icon::new(IconName::Check)
-                            .size(px(16.))
+                            .size(px(12.))
                             .text_color(rgba(255, 255, 255, 1.0)),
                     ),
             )
