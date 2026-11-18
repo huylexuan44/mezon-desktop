@@ -868,7 +868,10 @@ pub(crate) mod cdn_test_signer {
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
             mezon_client::cdn_signature::install(mezon_client::cdn_signature::CdnSigner::new(
-                vec!["https://cdn.example/".to_string()],
+                vec![
+                    "https://cdn.example/".to_string(),
+                    "https://cdn.mezon.vn/".to_string(),
+                ],
                 Vec::new(),
                 Arc::new(|channel_id| {
                     async move {

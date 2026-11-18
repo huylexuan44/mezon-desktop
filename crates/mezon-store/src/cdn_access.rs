@@ -1,7 +1,7 @@
 use gpui::{App, AppContext, Context, Entity, Global, Task};
 
 pub struct CdnAccess {
-    _watch: Option<Task<()>>,
+    _watches: Vec<Task<()>>,
 }
 
 struct GlobalCdnAccess(Entity<CdnAccess>);
@@ -10,7 +10,11 @@ impl Global for GlobalCdnAccess {}
 impl CdnAccess {
     pub fn init(cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|cx| Self {
-            _watch: Self::spawn_watch(cx),
+            _watches: mezon_client::cdn_signature::access_changes()
+                .into_iter()
+                .chain([mezon_client::video_source::hls_copy_changes()])
+                .map(|changes| Self::spawn_watch(changes, cx))
+                .collect(),
         });
         cx.set_global(GlobalCdnAccess(entity.clone()));
         entity
@@ -21,15 +25,17 @@ impl CdnAccess {
             .map(|global| global.0.clone())
     }
 
-    fn spawn_watch(cx: &mut Context<Self>) -> Option<Task<()>> {
-        let mut changes = mezon_client::cdn_signature::access_changes()?;
-        Some(cx.spawn(async move |this, cx| {
+    fn spawn_watch(
+        mut changes: tokio::sync::watch::Receiver<u64>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
             while changes.changed().await.is_ok() {
                 if this.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
                 }
             }
-        }))
+        })
     }
 }
 

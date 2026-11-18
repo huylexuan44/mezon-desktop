@@ -1,4 +1,8 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use crate::app_api::CDN_MEZON_MINIO;
 
@@ -22,6 +26,27 @@ const HLS_END_TAG: &str = "#EXT-X-ENDLIST";
 const HLS_VARIANT_TAG: &str = "#EXT-X-STREAM-INF";
 const PLAYLIST_MAX_BYTES: usize = 2 * 1024 * 1024;
 const GROWING_PLAYLIST_NEEDS_SNAPSHOT: bool = cfg!(target_os = "linux");
+const HLS_COPY_RECHECK_AFTER: Duration = Duration::from_secs(5 * 60);
+const HLS_COPY_CACHE_LIMIT: usize = 512;
+
+enum HlsCopy {
+    Probing,
+    Present,
+    Missing(Instant),
+}
+
+struct HlsCopies {
+    known: Mutex<HashMap<String, HlsCopy>>,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
+fn hls_copies() -> &'static HlsCopies {
+    static COPIES: OnceLock<HlsCopies> = OnceLock::new();
+    COPIES.get_or_init(|| HlsCopies {
+        known: Mutex::new(HashMap::new()),
+        changes: tokio::sync::watch::Sender::new(0),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HlsSnapshot {
@@ -71,6 +96,48 @@ pub fn may_have_hls_stream(url: &str) -> bool {
 
 pub async fn transcoded_hls_playlist(url: &str) -> Option<String> {
     hls_playlist_on(url, &hls_origins(), probe_nonce()).await
+}
+
+pub fn has_hls_copy(url: &str) -> bool {
+    if !may_have_hls_stream(url) {
+        return false;
+    }
+    let copies = hls_copies();
+    let mut known = copies.known.lock();
+    match known.get(url) {
+        Some(HlsCopy::Present) => return true,
+        Some(HlsCopy::Probing) => return false,
+        Some(HlsCopy::Missing(at)) if at.elapsed() < HLS_COPY_RECHECK_AFTER => return false,
+        Some(HlsCopy::Missing(_)) | None => {}
+    }
+    if known.len() >= HLS_COPY_CACHE_LIMIT {
+        known.clear();
+    }
+    known.insert(url.to_string(), HlsCopy::Probing);
+    drop(known);
+    let url = url.to_string();
+    crate::transport_runtime::handle().spawn(async move {
+        let present = transcoded_hls_playlist(&url).await.is_some();
+        remember_hls_copy(&url, present);
+    });
+    false
+}
+
+pub fn remember_hls_copy(url: &str, present: bool) {
+    let copies = hls_copies();
+    let copy = if present {
+        HlsCopy::Present
+    } else {
+        HlsCopy::Missing(Instant::now())
+    };
+    copies.known.lock().insert(url.to_string(), copy);
+    if present {
+        copies.changes.send_modify(|version| *version += 1);
+    }
+}
+
+pub fn hls_copy_changes() -> tokio::sync::watch::Receiver<u64> {
+    hls_copies().changes.subscribe()
 }
 
 pub async fn ingest_hls_playlist(url: &str) -> Option<String> {
@@ -412,13 +479,31 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        CDN_MEZON_MINIO, HLS_TRANSCODE_MIN_SIZE, TRANSCODING_ORIGINS, download_parts,
-        has_turned_video_track, hls_playlist_candidate, hls_playlist_on, index_playlist_candidate,
-        ingest_playlist_on, may_be_transcoded, safe_resume_point, segment_starts, sibling_url,
-        snapshot_playlist, wants_hls_transcode,
+        CDN_MEZON_MINIO, HLS_TRANSCODE_MIN_SIZE, TRANSCODING_ORIGINS, download_parts, has_hls_copy,
+        has_turned_video_track, hls_copy_changes, hls_playlist_candidate, hls_playlist_on,
+        index_playlist_candidate, ingest_playlist_on, may_be_transcoded, remember_hls_copy,
+        safe_resume_point, segment_starts, sibling_url, snapshot_playlist, wants_hls_transcode,
     };
 
     const VIDEO: &str = "1cf93b197d401000/2080000000000000001_clip.mp4";
+
+    #[test]
+    fn a_remembered_hls_copy_answers_without_a_new_probe_and_only_a_found_copy_is_announced() {
+        let kept = "https://cdn.mezon.ai/1cb164dbdac01001/2123035187276156931_kept.mp4";
+        let gone = "https://cdn.mezon.ai/1cb164dbdac01001/2123035187276156932_gone.mp4";
+        let changes = hls_copy_changes();
+
+        remember_hls_copy(gone, false);
+        assert!(!changes.has_changed().unwrap());
+        remember_hls_copy(kept, true);
+        assert!(changes.has_changed().unwrap());
+
+        assert!(has_hls_copy(kept));
+        assert!(!has_hls_copy(gone));
+        assert!(!has_hls_copy(
+            "https://example.com/1cb164dbdac01001/2123035187276156931_kept.mp4"
+        ));
+    }
     const MASTER: &str = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=3137344,RESOLUTION=1280x720\nstream_0/playlist.m3u8\n";
 
     async fn fake_minio(objects: Vec<(String, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
