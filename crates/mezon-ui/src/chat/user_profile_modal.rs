@@ -246,7 +246,7 @@ impl UserProfileModal {
 
     fn refresh_banner_source(&mut self, cx: &mut Context<Self>) {
         let raw = self.identity(cx).2;
-        let source = (crate::util::imgproxy::avatar_url(cx, &raw), raw);
+        let source = (crate::util::imgproxy::profile_url(cx, &raw), raw);
         let cover = mezon_store::resolve_profile_banner(self.user_id, cx)
             .map(|url| {
                 (!url.is_empty()).then(|| crate::util::imgproxy::profile_cover_url(cx, &url))
@@ -334,7 +334,7 @@ impl Render for UserProfileModal {
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
         let (display_name, username, raw_avatar, about_me, created_at) = self.identity(cx);
-        let avatar = crate::util::imgproxy::avatar_url(cx, &raw_avatar);
+        let avatar = crate::util::imgproxy::profile_url(cx, &raw_avatar);
         let is_self = self.is_self;
         let custom_status = self.live_custom_status.clone();
         let custom_status_bubble = self.custom_status_bubble.clone();

@@ -130,7 +130,7 @@ impl FooterProfilePopup {
         let avatar = if avatar_raw.is_empty() {
             SharedString::default()
         } else {
-            SharedString::from(crate::util::imgproxy::avatar_url(cx, &avatar_raw))
+            SharedString::from(crate::util::imgproxy::profile_url(cx, &avatar_raw))
         };
         let own = current_user_status(cx)
             .map(|(_, status)| status)
@@ -273,7 +273,7 @@ impl FooterProfilePopup {
         let proxied = if raw.is_empty() {
             SharedString::default()
         } else {
-            SharedString::from(crate::util::imgproxy::avatar_url(cx, &raw))
+            SharedString::from(crate::util::imgproxy::profile_url(cx, &raw))
         };
         let raw = SharedString::from(raw);
         if self.avatar == proxied && self.avatar_raw == raw {
