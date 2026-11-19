@@ -1266,6 +1266,8 @@ pub struct ApiAccount {
     /// When the account was created, in epoch seconds. Drives the "new here" onboarding prompt.
     #[serde(default)]
     pub create_time_seconds: u32,
+    #[serde(default)]
+    pub pro_plan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5209,6 +5211,7 @@ impl MezonTransport {
     }
 
     fn account_from_proto(account: api::Account) -> Result<ApiAccount> {
+        let pro_plan = account.pro_plan;
         let user = account
             .user
             .ok_or_else(|| anyhow::anyhow!("GetAccount response missing user"))?;
@@ -5219,6 +5222,7 @@ impl MezonTransport {
             (!account.logo.is_empty()).then_some(account.logo),
         );
         mapped.banner = (!account.banner.is_empty()).then_some(account.banner);
+        mapped.pro_plan = mapped.pro_plan || pro_plan;
         Ok(mapped)
     }
 
@@ -5243,6 +5247,7 @@ impl MezonTransport {
             user_status: user.user_status,
             dob_seconds: user.dob_seconds,
             create_time_seconds: user.create_time_seconds,
+            pro_plan: user.pro_plan,
         }
     }
 
@@ -11730,6 +11735,35 @@ mod tests {
     #[test]
     fn account_cover_decode_rejects_missing_identity() {
         assert!(super::MezonTransport::account_from_proto(super::api::Account::default()).is_err());
+    }
+
+    #[test]
+    fn account_from_proto_reads_pro_plan_from_account_or_user() {
+        for (account_pro, user_pro, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let response = super::api::Account {
+                pro_plan: account_pro,
+                user: Some(super::api::User {
+                    id: 7,
+                    pro_plan: user_pro,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let bytes = prost::Message::encode_to_vec(&response);
+            let decoded =
+                <super::api::Account as prost::Message>::decode(bytes.as_slice()).unwrap();
+            assert_eq!(
+                super::MezonTransport::account_from_proto(decoded)
+                    .unwrap()
+                    .pro_plan,
+                expected
+            );
+        }
     }
 
     use super::*;

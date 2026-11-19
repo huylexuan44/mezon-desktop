@@ -755,6 +755,7 @@ impl UsersByUserStore {
                 about_me: String::new(),
                 create_time_seconds: redis.create_time_second,
                 join_time_seconds: 0,
+                pro_plan: false,
             };
             if self.confirmed_profiles.contains(&user.id) {
                 return;
@@ -1270,6 +1271,7 @@ mod tests {
                         about_me: "bio".into(),
                         create_time_seconds: 42,
                         join_time_seconds: 43,
+                        pro_plan: false,
                     },
                 );
                 store.merge_users("token".into(), vec![hit(7, "token-bot", "Token Bot")], cx);

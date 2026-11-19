@@ -22,6 +22,7 @@ use crate::app::shell::{FriendRemovalKind, Shell};
 use crate::chat::friends_page::open_dm_with_user;
 use crate::chat::member_row_element::{MemberRowElement, RowDot};
 use crate::chat::message::{ShareContactModal, share_contact_subject};
+use crate::chat::profile_badges::{ProPalette, active_pro_palette, pro_avatar_frame};
 use crate::chat::role_style::{role_color_in, role_fallback_color};
 use crate::chat::user_profile_modal::UserProfileModal;
 use crate::chat::user_profile_popover::UserProfilePopover;
@@ -67,6 +68,7 @@ struct MemberRow {
     name: SharedString,
     avatar_src: SharedString,
     avatar_raw: SharedString,
+    pro: bool,
     online: bool,
     presence: DmAvatarPresence,
     user_status: SharedString,
@@ -80,6 +82,7 @@ struct RawMember {
     user_id: UserId,
     name: String,
     avatar_raw: String,
+    pro: bool,
     online: bool,
     presence: DmAvatarPresence,
     user_status: String,
@@ -753,25 +756,27 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
         online,
         own.as_ref().map(|(id, status)| (*id, status.online)),
     );
-    let raw_for = |user_id: UserId, name: String, avatar_raw: String, is_online: bool| {
-        let own_status = own
-            .as_ref()
-            .filter(|(id, _)| *id == user_id)
-            .map(|(_, status)| status);
-        RawMember {
-            user_id,
-            name,
-            avatar_raw,
-            online: is_online,
-            presence: presence.member_presence(user_id, own_presence),
-            user_status: own_status.map_or_else(
-                || presence.user_status(user_id).unwrap_or("").to_string(),
-                |status| status.custom_status.clone(),
-            ),
-            voice_badge: member_voice_badge(is_online, channels.in_voice_status(user_id)),
-            role_color: Some(role_color_in(roles, ctx.clan_id, user_id)),
-        }
-    };
+    let raw_for =
+        |user_id: UserId, name: String, avatar_raw: String, is_online: bool, pro: bool| {
+            let own_status = own
+                .as_ref()
+                .filter(|(id, _)| *id == user_id)
+                .map(|(_, status)| status);
+            RawMember {
+                user_id,
+                name,
+                avatar_raw,
+                online: is_online,
+                presence: presence.member_presence(user_id, own_presence),
+                user_status: own_status.map_or_else(
+                    || presence.user_status(user_id).unwrap_or("").to_string(),
+                    |status| status.custom_status.clone(),
+                ),
+                voice_badge: member_voice_badge(is_online, channels.in_voice_status(user_id)),
+                role_color: Some(role_color_in(roles, ctx.clan_id, user_id)),
+                pro,
+            }
+        };
     let to_raw = |ids: &[UserId], is_online: bool| -> Vec<RawMember> {
         ids.iter()
             .filter_map(|id| store.member(ctx.clan_id, *id))
@@ -781,6 +786,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     member.name().to_string(),
                     member.avatar().to_string(),
                     is_online,
+                    member.user.pro_plan,
                 )
             })
             .collect()
@@ -810,6 +816,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     fallback.name,
                     fallback.avatar_raw,
                     is_online,
+                    false,
                 );
                 if is_online {
                     online_raw.push(row);
@@ -1000,6 +1007,7 @@ fn group_raw_members(cx: &App, direct_id: ChannelId) -> Vec<RawMember> {
                 user_id: member.id(),
                 name: member.name().to_string(),
                 avatar_raw: member.avatar().to_string(),
+                pro: false,
                 online,
                 presence: if online {
                     presence.member_presence(member.id(), own_presence)
@@ -1243,6 +1251,7 @@ fn make_member_row(cx: &App, raw: RawMember, owner_id: Option<UserId>) -> Row {
         name: single_line(raw.name).into(),
         avatar_src,
         avatar_raw: raw.avatar_raw.into(),
+        pro: raw.pro,
         online: raw.online,
         presence: raw.presence,
         user_status: single_line(raw.user_status).into(),
@@ -1301,6 +1310,7 @@ fn render_member_skeleton(theme: &Theme, ix: usize) -> AnyElement {
 
 fn render_member(
     theme: &Theme,
+    pro_palette: ProPalette,
     member: &MemberRow,
     in_voice_label: &SharedString,
     share_screen_label: &SharedString,
@@ -1310,16 +1320,29 @@ fn render_member(
     settings: &Entity<Settings>,
     panel: WeakEntity<MemberListPanel>,
 ) -> AnyElement {
+    let avatar_size = if member.pro { px(26.) } else { px(32.) };
     let mut avatar = Avatar::new()
-        .size_px(px(32.))
+        .size_px(avatar_size)
         .image_cache(small_avatar_image_cache.clone());
     if !member.avatar_src.is_empty() {
         avatar = avatar
             .src(member.avatar_src.clone())
             .fallback_src(member.avatar_raw.clone());
     }
-    let avatar: AnyElement = if member.online {
+    let avatar: AnyElement = if member.pro {
+        pro_avatar_frame(
+            avatar,
+            px(2.),
+            px(1.),
+            theme.tokens.bg_theme_direct_message,
+            false,
+            pro_palette,
+        )
+    } else {
         avatar.into_any_element()
+    };
+    let avatar: AnyElement = if member.online {
+        avatar
     } else {
         div().opacity(0.5).child(avatar).into_any_element()
     };
@@ -1467,6 +1490,7 @@ impl Render for MemberListPanel {
             mezon_i18n::t(&locale, "memberPage.shareScreen").into();
         let list = uniform_list("member-list", count, move |range, _window, cx| {
             let theme = cx.theme().clone();
+            let pro_palette = active_pro_palette(cx);
             let locale = locale.clone();
             let rows = entity.read(cx).rows.get();
             range
@@ -1476,6 +1500,7 @@ impl Render for MemberListPanel {
                     }
                     Some(Row::Member(member)) => render_member(
                         &theme,
+                        pro_palette,
                         member,
                         &in_voice_label,
                         &share_screen_label,
@@ -2409,5 +2434,43 @@ mod fallback_tests {
                 avatar_raw: "a6.png".to_string(),
             }]
         );
+    }
+}
+
+#[cfg(test)]
+mod pro_row_tests {
+    use gpui::TestAppContext;
+    use mezon_store::{DmAvatarPresence, UserId};
+
+    use super::{RawMember, Row, make_member_row};
+
+    fn raw_member(id: i64, pro: bool) -> RawMember {
+        RawMember {
+            user_id: UserId(id),
+            name: format!("User {id}"),
+            avatar_raw: String::new(),
+            pro,
+            online: true,
+            presence: DmAvatarPresence::Online,
+            user_status: String::new(),
+            voice_badge: None,
+            role_color: None,
+        }
+    }
+
+    #[gpui::test]
+    fn make_member_row_carries_pro(cx: &mut TestAppContext) {
+        let pro_raw = raw_member(101, true);
+        let free_raw = raw_member(102, false);
+        cx.update(|cx| {
+            let Row::Member(pro_row) = make_member_row(cx, pro_raw, None) else {
+                panic!("expected member row");
+            };
+            let Row::Member(free_row) = make_member_row(cx, free_raw, None) else {
+                panic!("expected member row");
+            };
+            assert!(pro_row.pro);
+            assert!(!free_row.pro);
+        });
     }
 }

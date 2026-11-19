@@ -1,5 +1,8 @@
 use crate::app::shell::{FriendRemovalKind, Shell};
 use crate::chat::message::{SendTokenModal, ShareContactModal, share_contact_subject};
+use crate::chat::profile_badges::{
+    active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow, render_profile_badges,
+};
 use crate::chat::user_profile_popover::{
     accept_friend_icon, add_person_icon, banner_icon_shell, format_member_since, friend_icon,
     share_contact_icon,
@@ -17,8 +20,8 @@ use gpui::{
 };
 use mezon_store::{
     AccountStore, BadgeService, ChannelId, ClanId, ClanMembersStore, DirectChannel,
-    DirectMessageStore, FriendState, FriendStore, PresenceStore, ProfileContext, Settings, UserId,
-    UsersByUserStore,
+    DirectMessageStore, FriendState, FriendStore, PresenceStore, ProfileBadge, ProfileContext,
+    Settings, UserId, UsersByUserStore, resolve_profile_badges,
 };
 
 pub struct UserProfileModal {
@@ -357,9 +360,13 @@ impl Render for UserProfileModal {
             .friend(self.user_id)
             .map(|friend| friend.state);
 
+        let profile_badges = resolve_profile_badges(self.user_id, cx);
+        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let pro_palette = active_pro_palette(cx);
+
         let member_since = format_member_since(created_at);
         let mut avatar_view = Avatar::new()
-            .size_px(px(96.))
+            .size_px(if is_pro { px(82.) } else { px(96.) })
             .image_cache(self.avatar_image_cache.clone());
         if !avatar.is_empty() {
             avatar_view = avatar_view.src(avatar.clone());
@@ -399,6 +406,10 @@ impl Render for UserProfileModal {
                     .border_color(theme.border)
                     .bg(theme.bg_floating)
                     .shadow_lg()
+                    .when(is_pro, |el| {
+                        el.border_color(pro_card_border(pro_palette))
+                            .shadow(pro_card_glow(pro_palette))
+                    })
                     .child(
                         div()
                             .relative()
@@ -454,12 +465,26 @@ impl Render for UserProfileModal {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .w_full()
-                                            .truncate()
-                                            .text_size(px(24.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_secondary)
-                                            .child(display_name),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(24.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_secondary)
+                                                    .child(display_name),
+                                            )
+                                            .children(render_profile_badges(
+                                                "profile-modal-badge",
+                                                &profile_badges,
+                                                &locale,
+                                                cx,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -528,7 +553,18 @@ impl Render for UserProfileModal {
                             .rounded_full()
                             .bg(theme.bg_floating)
                             .p(px(6.))
-                            .child(avatar_view)
+                            .child(if is_pro {
+                                pro_avatar_frame(
+                                    avatar_view,
+                                    px(4.),
+                                    px(3.),
+                                    theme.bg_floating,
+                                    true,
+                                    pro_palette,
+                                )
+                            } else {
+                                avatar_view.into_any_element()
+                            })
                             .when(show_avatar_status, |avatar| {
                                 avatar.child(
                                     div()

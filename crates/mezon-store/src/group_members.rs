@@ -385,6 +385,7 @@ fn group_members_from_proto(resp: &api::AllUsersAddChannelResponse) -> Vec<Group
                     about_me: String::new(),
                     create_time_seconds: 0,
                     join_time_seconds: 0,
+                    pro_plan: false,
                 },
                 online: resp.onlines.get(i).copied().unwrap_or(false),
             })
@@ -406,6 +407,7 @@ fn group_member_from_redis(user: &realtime::UserProfileRedis) -> Option<GroupMem
             about_me: String::new(),
             create_time_seconds: user.create_time_second,
             join_time_seconds: 0,
+            pro_plan: false,
         },
         online: user.online,
     })

@@ -54,6 +54,13 @@ pub enum ProfileContext {
     Direct(ChannelId),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileBadge {
+    Pro,
+    Quest { name: String, description: String },
+    Clan { clan_name: String },
+}
+
 #[derive(Default)]
 pub struct CachedUserProfiles(HashMap<UserId, UserProfileView>);
 
@@ -294,6 +301,27 @@ pub fn resolve_profile_banner(user_id: UserId, cx: &App) -> Option<String> {
         })
 }
 
+pub fn resolve_profile_badges(user_id: UserId, cx: &App) -> Vec<ProfileBadge> {
+    if user_id.is_zero() {
+        return Vec::new();
+    }
+    let account_pro = AccountStore::try_global(cx).is_some_and(|store| {
+        store
+            .read(cx)
+            .account
+            .as_ref()
+            .is_some_and(|account| account.user_id == user_id.get() && account.pro_plan)
+    });
+    let member_pro = !account_pro
+        && ClanMembersStore::try_global(cx)
+            .is_some_and(|store| store.read(cx).user_has_pro_plan(user_id));
+    if account_pro || member_pro {
+        vec![ProfileBadge::Pro]
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn resolve_avatar_url(user_id: UserId, context: ProfileContext, cx: &App) -> Option<String> {
     match context {
         ProfileContext::Clan(clan_id) => ClanMembersStore::global(cx)
@@ -449,6 +477,7 @@ mod tests {
             about_me: "hi there".into(),
             create_time_seconds: 1_700_000_000,
             join_time_seconds: 1_700_000_100,
+            pro_plan: false,
         }
     }
 
@@ -502,6 +531,7 @@ mod tests {
             user_status: String::new(),
             dob_seconds: 0,
             create_time_seconds: 1_700_000_000,
+            pro_plan: false,
         };
         let view = UserProfileView::from_account(UserId(1), &account, true);
         assert_eq!(view.display_name, "Hello Me");
@@ -537,5 +567,81 @@ mod tests {
         assert_eq!(view.create_time_seconds, 0);
         assert_eq!(view.conversation_create_time_seconds, 1_777_574_400);
         assert!(view.online);
+    }
+
+    #[gpui::test]
+    fn resolve_profile_badges_checks_account_and_clan_members(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = std::sync::Arc::new(mezon_client::AppApi::new(
+                std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let account_store = crate::account::AccountStore::init(api.clone(), cx);
+            let members_store = crate::clan_members::ClanMembersStore::init(api, cx);
+
+            account_store.update(cx, |store, _| {
+                store.account = Some(crate::account::UserAccount {
+                    banner: None,
+                    user_id: 1,
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    email: None,
+                    avatar_url: None,
+                    phone_number: None,
+                    about_me: None,
+                    password_setted: false,
+                    logo: None,
+                    status: String::new(),
+                    user_status: String::new(),
+                    dob_seconds: 0,
+                    create_time_seconds: 0,
+                    pro_plan: true,
+                });
+            });
+
+            members_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    crate::ids::ClanId(10),
+                    vec![
+                        ClanMember {
+                            user: User {
+                                id: UserId(2),
+                                username: "pro".into(),
+                                pro_plan: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ClanMember {
+                            user: User {
+                                id: UserId(3),
+                                username: "regular".into(),
+                                pro_plan: false,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                );
+            });
+
+            assert_eq!(
+                super::resolve_profile_badges(UserId(1), cx),
+                vec![super::ProfileBadge::Pro]
+            );
+            assert_eq!(
+                super::resolve_profile_badges(UserId(2), cx),
+                vec![super::ProfileBadge::Pro]
+            );
+            assert!(super::resolve_profile_badges(UserId(3), cx).is_empty());
+            assert!(super::resolve_profile_badges(UserId(99), cx).is_empty());
+            assert!(super::resolve_profile_badges(UserId(0), cx).is_empty());
+
+            account_store.update(cx, |store, _| {
+                store.account.as_mut().unwrap().pro_plan = false;
+            });
+            assert!(super::resolve_profile_badges(UserId(1), cx).is_empty());
+        });
     }
 }

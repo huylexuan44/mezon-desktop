@@ -6,14 +6,17 @@ use gpui::{
     prelude::*, px,
 };
 use mezon_store::{
-    AccountStore, BadgeService, DirectMessageBody, DirectMessageStore, Settings, UserId,
-    UserPresence, WalletStore, current_user_status,
+    AccountStore, BadgeService, DirectMessageBody, DirectMessageStore, ProfileBadge, Settings,
+    UserId, UserPresence, WalletStore, current_user_status, resolve_profile_badges,
 };
 
 use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
 };
 use crate::chat::message::{CustomStatusModal, SendTokenModal, TransactionHistoryModal};
+use crate::chat::profile_badges::{
+    active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow, render_profile_badges,
+};
 use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
 use crate::image_cache::LruImageCache;
@@ -487,6 +490,27 @@ impl Render for FooterProfilePopup {
                 cx,
             );
         });
+        let signed_in_user_id = self
+            .user_id
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .map(UserId)
+            .or_else(|| {
+                AccountStore::try_global(cx).and_then(|store| {
+                    store
+                        .read(cx)
+                        .account
+                        .as_ref()
+                        .filter(|account| account.user_id != 0)
+                        .map(|account| UserId(account.user_id))
+                })
+            })
+            .unwrap_or_default();
+        let profile_badges = resolve_profile_badges(signed_in_user_id, cx);
+        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let pro_palette = active_pro_palette(cx);
+
         let avatar_row = div().relative().flex().flex_row().mt(px(-50.)).child(
             div()
                 .relative()
@@ -498,7 +522,7 @@ impl Render for FooterProfilePopup {
                 .bg(bg_card_surface)
                 .child({
                     let mut avatar = Avatar::new()
-                        .size_px(px(78.))
+                        .size_px(if is_pro { px(68.) } else { px(78.) })
                         .image_cache(self.avatar_image_cache.clone());
                     if !self.avatar.is_empty() {
                         avatar = avatar.src(self.avatar.clone());
@@ -508,7 +532,11 @@ impl Render for FooterProfilePopup {
                     } else if !self.avatar_raw.is_empty() {
                         avatar = avatar.src(self.avatar_raw.clone());
                     }
-                    avatar
+                    if is_pro {
+                        pro_avatar_frame(avatar, px(3.), px(2.), bg_card, true, pro_palette)
+                    } else {
+                        avatar.into_any_element()
+                    }
                 })
                 .children(match self.status {
                     UserPresence::Idle => Some(
@@ -634,11 +662,26 @@ impl Render for FooterProfilePopup {
             .flex_col()
             .child(
                 div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(text_primary)
-                    .truncate()
-                    .child(self.display_name.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_primary)
+                            .truncate()
+                            .child(self.display_name.clone()),
+                    )
+                    .children(render_profile_badges(
+                        "footer-profile-badge",
+                        &profile_badges,
+                        &locale,
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -904,6 +947,10 @@ impl Render for FooterProfilePopup {
             .border_color(border)
             .bg(bg_card_surface)
             .shadow_lg()
+            .when(is_pro, |el| {
+                el.border_color(pro_card_border(pro_palette))
+                    .shadow(pro_card_glow(pro_palette))
+            })
             .child(banner)
             .child(avatar_row)
             .child(

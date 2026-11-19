@@ -26,6 +26,7 @@ pub struct User {
     pub about_me: String,
     pub create_time_seconds: u32,
     pub join_time_seconds: u32,
+    pub pro_plan: bool,
 }
 
 impl User {
@@ -242,6 +243,15 @@ impl ClanMembersStore {
                 .get(&user_id)
                 .map(|member| &member.user)
                 .filter(|user| !user.username.is_empty())
+        })
+    }
+
+    pub fn user_has_pro_plan(&self, user_id: UserId) -> bool {
+        self.cache.iter().any(|(_, bucket)| {
+            bucket
+                .by_id
+                .get(&user_id)
+                .is_some_and(|member| member.user.pro_plan)
         })
     }
 
@@ -628,6 +638,7 @@ pub(crate) fn user_from_api(user: api::User) -> Option<User> {
         about_me: user.about_me,
         create_time_seconds: user.create_time_seconds,
         join_time_seconds: user.join_time_seconds,
+        pro_plan: user.pro_plan,
     })
 }
 
@@ -657,6 +668,7 @@ fn clan_member_from_redis(user: Option<&realtime::UserProfileRedis>) -> Option<C
             about_me: String::new(),
             create_time_seconds: user.create_time_second,
             join_time_seconds: 0,
+            pro_plan: false,
         },
         clan_nick: String::new(),
         clan_avatar: String::new(),
@@ -1266,5 +1278,77 @@ mod tests {
         refreshed.upsert(member(1, "a"));
         by_clan.insert(ClanId(1), refreshed, None);
         assert!(by_clan.is_fresh(&ClanId(1), crate::CACHE_TTL));
+    }
+
+    #[test]
+    fn user_from_api_maps_pro_plan() {
+        let pro = user_from_api(api::User {
+            id: 7,
+            pro_plan: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(pro.pro_plan);
+
+        let regular = user_from_api(api::User {
+            id: 8,
+            pro_plan: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!regular.pro_plan);
+    }
+
+    #[test]
+    fn update_profile_preserves_existing_pro_plan() {
+        let mut user = user_from_api(api::User {
+            id: 7,
+            username: "alice".into(),
+            display_name: "Old".into(),
+            pro_plan: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let incoming = User {
+            id: UserId(7),
+            username: "alice".into(),
+            display_name: "New".into(),
+            pro_plan: false,
+            ..Default::default()
+        };
+        assert!(user.update_profile(&incoming));
+        assert_eq!(user.display_name, "New");
+        assert!(user.pro_plan);
+    }
+
+    #[gpui::test]
+    fn user_has_pro_plan_checks_all_cached_clan_buckets(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let store = ClanMembersStore::init(api, cx);
+            store.update(cx, |store, _| {
+                let non_pro = ClanMember {
+                    user: User {
+                        id: UserId(7),
+                        username: "alice".into(),
+                        pro_plan: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut pro = non_pro.clone();
+                pro.user.pro_plan = true;
+                store.seed_members_for_test(ClanId(1), vec![non_pro]);
+                assert!(!store.user_has_pro_plan(UserId(7)));
+
+                store.seed_members_for_test(ClanId(2), vec![pro]);
+                assert!(store.user_has_pro_plan(UserId(7)));
+                assert!(!store.user_has_pro_plan(UserId(99)));
+            });
+        });
     }
 }
