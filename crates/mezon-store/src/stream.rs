@@ -169,6 +169,10 @@ pub fn variant_index(
     })
 }
 
+fn player_resumed_since(stalled_at: f64, failed: bool, now: f64) -> bool {
+    !failed && now > stalled_at
+}
+
 pub fn auto_step_down_target(
     quality: StreamQuality,
     failed: bool,
@@ -1258,6 +1262,15 @@ impl StreamStore {
         }));
     }
 
+    fn current_player_resumed_since(&self, resume_from: Option<f64>) -> bool {
+        match (resume_from, self.player.as_ref()) {
+            (Some(from), Some(player)) => {
+                player_resumed_since(from, player.failed(), player.current_time())
+            }
+            _ => false,
+        }
+    }
+
     fn reconnect_playback(
         &mut self,
         session_generation: u64,
@@ -1269,6 +1282,11 @@ impl StreamStore {
             return;
         }
         self.reconnecting = true;
+        let resume_from = self
+            .player
+            .as_ref()
+            .filter(|player| !player.failed())
+            .map(|player| player.current_time());
         let api = self.api.clone();
         self._playback_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -1278,6 +1296,10 @@ impl StreamStore {
                             || !this.is_session_channel(channel_id)
                             || (!this.is_joined() && !this.is_joining())
                         {
+                            return None;
+                        }
+                        if this.current_player_resumed_since(resume_from) {
+                            this.reconnecting = false;
                             return None;
                         }
                         if this.reconnects >= MAX_RECONNECTS {
@@ -1326,6 +1348,10 @@ impl StreamStore {
                             || !this.is_session_channel(channel_id)
                             || (!this.is_joined() && !this.is_joining())
                         {
+                            return true;
+                        }
+                        if this.current_player_resumed_since(resume_from) {
+                            this.reconnecting = false;
                             return true;
                         }
                         this.variants = variants;
@@ -1692,6 +1718,13 @@ mod tests {
         assert_eq!(variant_index(StreamQuality::Auto, 3, Some(0)), Some(0));
         assert_eq!(variant_index(StreamQuality::High, 3, Some(0)), Some(2));
         assert_eq!(variant_index(StreamQuality::Mid, 3, Some(0)), Some(1));
+    }
+
+    #[test]
+    fn a_reconnect_keeps_a_player_that_resumed_on_its_own() {
+        assert!(player_resumed_since(70.7, false, 70.9));
+        assert!(!player_resumed_since(70.7, false, 70.7));
+        assert!(!player_resumed_since(70.7, true, 75.0));
     }
 
     #[test]
