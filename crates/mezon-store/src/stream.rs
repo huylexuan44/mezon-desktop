@@ -23,6 +23,7 @@ const WATCH_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STALL_STEP_DOWN: Duration = Duration::from_secs(4);
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_RECONNECTS: u32 = 3;
 const STREAM_LIVE_OFFSET_SECS: f64 = 4.0;
 const STALE_PLAYLIST_RETRY: Duration = Duration::from_millis(1500);
@@ -167,6 +168,10 @@ pub fn variant_index(
         StreamQuality::High => count - 1,
         StreamQuality::Auto => (count - 1).min(auto_cap.unwrap_or(usize::MAX)),
     })
+}
+
+fn buffer_grew(previous: Option<f64>, now: Option<f64>) -> bool {
+    matches!((previous, now), (Some(previous), Some(now)) if now > previous)
 }
 
 fn player_resumed_since(stalled_at: f64, failed: bool, now: f64) -> bool {
@@ -1166,6 +1171,8 @@ impl StreamStore {
             let mut tracked_player_gen: Option<u64> = None;
             let mut last_time: Option<f64> = None;
             let mut last_advance_at = Instant::now();
+            let mut last_buffered: Option<f64> = None;
+            let mut last_progress_at = Instant::now();
             let mut started = false;
             let mut missing_plugin = false;
             loop {
@@ -1189,6 +1196,8 @@ impl StreamStore {
                             tracked_player_gen = Some(this.player_generation);
                             last_time = None;
                             last_advance_at = Instant::now();
+                            last_buffered = None;
+                            last_progress_at = Instant::now();
                             started = false;
                         }
                         let failed = player.failed();
@@ -1201,12 +1210,20 @@ impl StreamStore {
                             if current_time > prev {
                                 last_time = Some(current_time);
                                 last_advance_at = Instant::now();
+                                last_progress_at = Instant::now();
                                 started = true;
                                 this.reconnects = 0;
                             }
                         } else {
                             last_time = Some(current_time);
                             last_advance_at = Instant::now();
+                            last_progress_at = Instant::now();
+                        }
+                        if let Some(buffered) = player.buffered_end() {
+                            if buffer_grew(last_buffered, Some(buffered)) {
+                                last_progress_at = Instant::now();
+                            }
+                            last_buffered = Some(buffered);
                         }
                         let current_index =
                             variant_index(this.quality, this.variants.len(), this.auto_cap);
@@ -1221,6 +1238,8 @@ impl StreamStore {
                             this.auto_cap = Some(new_cap);
                             last_time = None;
                             last_advance_at = Instant::now();
+                            last_buffered = None;
+                            last_progress_at = Instant::now();
                             if !this.open_current_variant(cx) {
                                 this.reconnect_playback(
                                     session_generation,
@@ -1231,9 +1250,14 @@ impl StreamStore {
                             }
                             return true;
                         }
-                        if failed || last_advance_at.elapsed() >= STALL_TIMEOUT {
+                        if failed
+                            || last_progress_at.elapsed() >= STALL_TIMEOUT
+                            || last_advance_at.elapsed() >= MAX_STALL_TIMEOUT
+                        {
                             last_time = None;
                             last_advance_at = Instant::now();
+                            last_buffered = None;
+                            last_progress_at = Instant::now();
                             this.reconnect_playback(session_generation, clan_id, channel_id, cx);
                         }
                         true
@@ -1718,6 +1742,14 @@ mod tests {
         assert_eq!(variant_index(StreamQuality::Auto, 3, Some(0)), Some(0));
         assert_eq!(variant_index(StreamQuality::High, 3, Some(0)), Some(2));
         assert_eq!(variant_index(StreamQuality::Mid, 3, Some(0)), Some(1));
+    }
+
+    #[test]
+    fn a_player_that_is_still_downloading_counts_as_progress() {
+        assert!(buffer_grew(Some(70.7), Some(72.7)));
+        assert!(!buffer_grew(Some(72.7), Some(72.7)));
+        assert!(!buffer_grew(None, Some(72.7)));
+        assert!(!buffer_grew(Some(72.7), None));
     }
 
     #[test]

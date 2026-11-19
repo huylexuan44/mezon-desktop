@@ -281,6 +281,17 @@ impl VideoPlayer {
         }
     }
 
+    pub fn buffered_end(&self) -> Option<f64> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.buffered_end()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     pub fn seek(&self, to_seconds: f64) {
         self.inner.seek(to_seconds);
     }
