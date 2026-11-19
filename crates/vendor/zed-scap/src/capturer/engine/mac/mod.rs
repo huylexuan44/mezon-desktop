@@ -137,11 +137,16 @@ pub fn create_capturer(
     };
 
     let [width, height] = get_output_frame_size(options);
+    let follows_window_size = matches!(target, Target::Window(_)) && options.crop_area.is_none();
 
     let stream_config = SCStreamConfiguration {
         width,
         height,
-        source_rect,
+        source_rect: if follows_window_size {
+            CGRect::default()
+        } else {
+            source_rect
+        },
         pixel_format,
         shows_cursor: options.show_cursor,
         minimum_frame_interval: CMTime {
