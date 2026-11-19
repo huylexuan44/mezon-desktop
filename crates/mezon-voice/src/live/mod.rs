@@ -38,7 +38,7 @@ use crate::{PickedScreen, ScreenShareMode, runtime};
 pub const LIVE_PREVIEW_KEY: u64 = 0x4C49_5645_5F50_5256;
 
 const AUDIO_MAX_BITRATE_BPS: u64 = 128_000;
-const VIDEO_MAX_BITRATE_BPS: u64 = 4_000_000;
+const VIDEO_MAX_BITRATE_BPS: u64 = 2_500_000;
 const VIDEO_MAX_FRAMERATE: f64 = 30.0;
 #[cfg(target_os = "macos")]
 const LIVE_CONTENT_HINT: ContentHint = ContentHint::Detailed;
