@@ -293,6 +293,10 @@ pub enum MediaRefusal {
     ScreenShareUpdateFailed,
 }
 
+fn parse_room_message_user_id(user_id: Option<&str>) -> Option<i64> {
+    user_id.and_then(|id| id.parse::<i64>().ok())
+}
+
 pub enum SfuEvent {
     Connected {
         room: String,
@@ -325,7 +329,10 @@ pub enum SfuEvent {
     },
     MutedByModerator,
     MediaRefused(MediaRefusal),
-    RoomMessage(String),
+    RoomMessage {
+        message: String,
+        user_id: Option<i64>,
+    },
     RoomMessageSent,
     RoomMessageFailed,
     Error(String),
@@ -1733,8 +1740,11 @@ async fn session_loop(
                     ServerMessage::MuteChanged { is_mute } => {
                         mute_sync.acknowledge(is_mute);
                     }
-                    ServerMessage::RoomMessage { message } => {
-                        let _ = evt_tx.send(SfuEvent::RoomMessage(message));
+                    ServerMessage::RoomMessage { message, user_id } => {
+                        let _ = evt_tx.send(SfuEvent::RoomMessage {
+                            message,
+                            user_id: parse_room_message_user_id(user_id.as_deref()),
+                        });
                     }
                     ServerMessage::MessageSent => {
                         let _ = evt_tx.send(SfuEvent::RoomMessageSent);
@@ -3854,5 +3864,12 @@ mod tests {
         assert_eq!(repeat(text.capture_fps()), [15.0, 12.0, 8.0, 5.0]);
         let portal_started_in_video_mode = ScreenShareMode::Video.capture_fps();
         assert_eq!(repeat(portal_started_in_video_mode), [20.0, 12.0, 8.0, 5.0]);
+    }
+
+    #[test]
+    fn room_message_user_id_parses_decimal_or_returns_none() {
+        assert_eq!(parse_room_message_user_id(Some("1977")), Some(1977));
+        assert_eq!(parse_room_message_user_id(Some("abc")), None);
+        assert_eq!(parse_room_message_user_id(None), None);
     }
 }

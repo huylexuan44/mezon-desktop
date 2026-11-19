@@ -27,6 +27,7 @@ pub mod grouping;
 pub mod inbox;
 pub mod input_bar;
 pub mod layout;
+pub mod live_comments;
 pub mod media_channel;
 pub mod media_permission_prompt;
 pub mod member_list;

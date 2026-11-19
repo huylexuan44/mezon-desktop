@@ -28,6 +28,36 @@ const STREAM_LIVE_OFFSET_SECS: f64 = 4.0;
 const STALE_PLAYLIST_RETRY: Duration = Duration::from_millis(1500);
 const MAX_STALE_PLAYLIST_RETRIES: u32 = 3;
 const STALE_PLAYLIST_AGE_SECS: i64 = 30;
+pub const STREAM_COMMENT_TOKEN_PREFIX: &str = "comment:";
+pub const STREAM_COMMENT_MAX_CHARS: usize = 500;
+const STREAM_COMMENT_VISIBLE: Duration = Duration::from_secs(8);
+const STREAM_COMMENT_MAX: usize = 4;
+const STREAM_COMMENT_HISTORY_LIMIT: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamComment {
+    pub seq: u64,
+    pub name: String,
+    pub avatar: String,
+    pub content: String,
+    received_at: Instant,
+}
+
+fn normalize_stream_comment_text(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.char_indices().nth(STREAM_COMMENT_MAX_CHARS) {
+        Some((byte_idx, _)) => Some(&trimmed[..byte_idx]),
+        None => Some(trimmed),
+    }
+}
+
+fn build_stream_comment_token(text: &str) -> Option<String> {
+    let text = normalize_stream_comment_text(text)?;
+    Some(format!("{STREAM_COMMENT_TOKEN_PREFIX}{text}"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -262,6 +292,11 @@ pub struct StreamStore {
     session_generation: u64,
     session_channel_label: String,
     session_clan_name: String,
+    stream_comments: Vec<StreamComment>,
+    stream_comment_seq: u64,
+    stream_comments_hidden: bool,
+    stream_comments_channel: Option<ChannelId>,
+    _stream_comment_expiry: Option<Task<()>>,
     _fetch_task: Option<Task<()>>,
     _playback_task: Option<Task<()>>,
     _health_task: Option<Task<()>>,
@@ -363,6 +398,11 @@ impl StreamStore {
             session_generation: 0,
             session_channel_label: String::new(),
             session_clan_name: String::new(),
+            stream_comments: Vec::new(),
+            stream_comment_seq: 0,
+            stream_comments_hidden: false,
+            stream_comments_channel: None,
+            _stream_comment_expiry: None,
             _fetch_task: None,
             _playback_task: None,
             _health_task: None,
@@ -385,6 +425,9 @@ impl StreamStore {
             });
             dispatch.on(RealtimeKind::StreamingEnded, &entity, |this, event, cx| {
                 this.handle_streaming_ended(event, cx)
+            });
+            dispatch.on(RealtimeKind::VoiceReaction, &entity, |this, event, cx| {
+                this.handle_voice_reaction(event, cx)
             });
         });
     }
@@ -972,6 +1015,7 @@ impl StreamStore {
             channel_id,
             clan_id,
         };
+        self.stream_comments_channel = Some(channel_id);
         self.error_message = None;
         cx.notify();
 
@@ -1368,6 +1412,146 @@ impl StreamStore {
         cx.notify();
     }
 
+    fn comment_channel(&self, cx: &App) -> Option<(ClanId, ChannelId)> {
+        match self.phase {
+            StreamPhase::Joining {
+                channel_id,
+                clan_id,
+            }
+            | StreamPhase::Joined {
+                channel_id,
+                clan_id,
+            } => Some((clan_id, channel_id)),
+            _ => crate::live::LiveStore::try_global(cx)
+                .and_then(|live| live.read(cx).active_channel()),
+        }
+    }
+
+    fn clear_stream_comments(&mut self) {
+        self.stream_comments.clear();
+        self.stream_comments_hidden = false;
+        self._stream_comment_expiry = None;
+        self.stream_comments_channel = None;
+    }
+
+    pub fn sync_comment_channel(&mut self, cx: &mut Context<Self>) {
+        let active = self.comment_channel(cx).map(|(_, ch)| ch);
+        if active != self.stream_comments_channel
+            && (!self.stream_comments.is_empty()
+                || self.stream_comments_hidden
+                || self._stream_comment_expiry.is_some())
+        {
+            self.clear_stream_comments();
+            cx.notify();
+        }
+        self.stream_comments_channel = active;
+    }
+
+    fn arm_stream_comment_expiry(&mut self, cx: &mut Context<Self>) {
+        self._stream_comment_expiry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STREAM_COMMENT_VISIBLE).await;
+            let _ = this.update(cx, |this, cx| {
+                this._stream_comment_expiry = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn handle_voice_reaction(&mut self, event: &RealtimeEvent, cx: &mut Context<Self>) {
+        let RealtimeEvent::VoiceReaction(msg) = event else {
+            return;
+        };
+        let Some((clan_id, channel_id)) = self.comment_channel(cx) else {
+            return;
+        };
+        if msg.channel_id != channel_id.get() {
+            return;
+        }
+        let Some(raw) = msg
+            .emojis
+            .first()
+            .and_then(|token| token.strip_prefix(STREAM_COMMENT_TOKEN_PREFIX))
+        else {
+            return;
+        };
+        let Some(content) = normalize_stream_comment_text(raw) else {
+            return;
+        };
+        if msg.sender_id <= 0 {
+            return;
+        }
+        let Some((name, avatar)) =
+            crate::voice::resolve_clan_member_sender(clan_id, UserId(msg.sender_id), cx)
+        else {
+            return;
+        };
+        if self.stream_comments_channel != Some(channel_id) {
+            self.clear_stream_comments();
+            self.stream_comments_channel = Some(channel_id);
+        }
+        self.stream_comment_seq = self.stream_comment_seq.wrapping_add(1);
+        self.stream_comments.push(StreamComment {
+            seq: self.stream_comment_seq,
+            name,
+            avatar,
+            content: content.to_owned(),
+            received_at: Instant::now(),
+        });
+        if self.stream_comments.len() > STREAM_COMMENT_HISTORY_LIMIT {
+            let excess = self.stream_comments.len() - STREAM_COMMENT_HISTORY_LIMIT;
+            self.stream_comments.drain(..excess);
+        }
+        self.arm_stream_comment_expiry(cx);
+        cx.notify();
+    }
+
+    pub fn send_stream_comment(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some((_, channel_id)) = self.comment_channel(cx) else {
+            return false;
+        };
+        let Some(token) = build_stream_comment_token(text) else {
+            return false;
+        };
+        let api = self.api.clone();
+        let raw_channel_id = channel_id.get();
+        cx.spawn(async move |_, _| {
+            if let Err(err) = api.write_voice_reaction(vec![token], raw_channel_id).await {
+                tracing::warn!(
+                    channel_id = raw_channel_id,
+                    "write_voice_reaction for stream comment failed: {err:#}"
+                );
+            }
+        })
+        .detach();
+        true
+    }
+
+    pub fn stream_comments(&self) -> impl Iterator<Item = &StreamComment> {
+        let start = self
+            .stream_comments
+            .len()
+            .saturating_sub(STREAM_COMMENT_MAX);
+        let slice = &self.stream_comments[start..];
+        let now = (!slice.is_empty()).then(Instant::now);
+        slice.iter().filter(move |comment| {
+            now.is_some_and(|now| {
+                now.saturating_duration_since(comment.received_at) < STREAM_COMMENT_VISIBLE
+            })
+        })
+    }
+
+    pub fn stream_comments_hidden(&self) -> bool {
+        self.stream_comments_hidden
+    }
+
+    pub fn toggle_stream_comments_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.stream_comments_channel.is_none() {
+            self.stream_comments_channel = self.comment_channel(cx).map(|(_, ch)| ch);
+        }
+        self.stream_comments_hidden = !self.stream_comments_hidden;
+        cx.notify();
+    }
+
     fn disconnect_session(&mut self) {
         self.session_generation = self.session_generation.wrapping_add(1);
         self._playback_task = None;
@@ -1382,6 +1566,7 @@ impl StreamStore {
         self.auto_cap = None;
         self.reconnects = 0;
         self.reconnecting = false;
+        self.clear_stream_comments();
     }
 
     fn fail_stream(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1480,6 +1665,13 @@ impl StreamStore {
         let channel_id = ChannelId(e.channel_id);
         self.note_member_event(ClanId(e.clan_id), channel_id, None);
         self.clear_channel_members(channel_id);
+        if self
+            .comment_channel(cx)
+            .is_some_and(|(_, ch)| ch == channel_id)
+            || self.stream_comments_channel == Some(channel_id)
+        {
+            self.clear_stream_comments();
+        }
         cx.notify();
     }
 
@@ -1487,6 +1679,7 @@ impl StreamStore {
         self._fetch_task = None;
         self.fetch_guard = None;
         self.leave_stream(cx);
+        self.clear_stream_comments();
         self.reset_generation = self.reset_generation.wrapping_add(1);
         self.pending_unwatch.clear();
         self.members.clear();
@@ -2122,6 +2315,443 @@ mod tests {
             assert!(!store.controls_hovered);
             assert!(!store.controls_visible());
             assert_eq!(store.phase(), &StreamPhase::Error("Playback failed".into()));
+        });
+    }
+
+    fn seed_comment_members(api: Arc<mezon_client::AppApi>, cx: &mut gpui::App) {
+        let members = crate::clan_members::ClanMembersStore::init(api.clone(), cx);
+        members.update(cx, |store, _| {
+            store.seed_members_for_test(
+                ClanId(9),
+                vec![
+                    crate::clan_members::ClanMember {
+                        user: crate::clan_members::User {
+                            id: UserId(101),
+                            username: "alice".to_owned(),
+                            display_name: "Alice Display".to_owned(),
+                            avatar_url: "https://cdn/alice-user.png".to_owned(),
+                            ..Default::default()
+                        },
+                        clan_nick: "Alice Nick".to_owned(),
+                        clan_avatar: "https://cdn/alice-clan.png".to_owned(),
+                        ..Default::default()
+                    },
+                    crate::clan_members::ClanMember {
+                        user: crate::clan_members::User {
+                            id: UserId(102),
+                            username: "bob".to_owned(),
+                            display_name: "Bob Display".to_owned(),
+                            avatar_url: "https://cdn/bob-user.png".to_owned(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    crate::clan_members::ClanMember {
+                        user: crate::clan_members::User {
+                            id: UserId(103),
+                            username: "carol".to_owned(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ],
+            );
+            store.seed_members_for_test(
+                ClanId(99),
+                vec![crate::clan_members::ClanMember {
+                    user: crate::clan_members::User {
+                        id: UserId(201),
+                        username: "other_clan".to_owned(),
+                        display_name: "Other Clan".to_owned(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            );
+        });
+        let users = crate::users_by_user::UsersByUserStore::init(api, cx);
+        users.update(cx, |store, cx| {
+            store.apply_user_profile(
+                crate::clan_members::User {
+                    id: UserId(202),
+                    username: "outsider".to_owned(),
+                    display_name: "Outsider".to_owned(),
+                    avatar_url: "https://cdn/outsider.png".to_owned(),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+    }
+
+    fn reaction_event(
+        channel_id: ChannelId,
+        sender_id: UserId,
+        tokens: Vec<String>,
+    ) -> RealtimeEvent {
+        RealtimeEvent::VoiceReaction(mezon_proto::realtime::VoiceReactionSend {
+            emojis: tokens,
+            channel_id: channel_id.get(),
+            sender_id: sender_id.get(),
+            media_type: 0,
+        })
+    }
+
+    #[gpui::test]
+    fn comment_token_from_member_in_watched_channel_is_shown(cx: &mut gpui::TestAppContext) {
+        let store = init_store(cx);
+        let clan_id = ClanId(9);
+        let channel_id = ChannelId(1);
+        cx.update(|cx| {
+            let api = store.read(cx).api.clone();
+            seed_comment_members(api, cx);
+            store.update(cx, |store, cx| {
+                store.phase = StreamPhase::Joined {
+                    channel_id,
+                    clan_id,
+                };
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}  hello stream  ")],
+                    ),
+                    cx,
+                );
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(102),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}from bob")],
+                    ),
+                    cx,
+                );
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(103),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}from carol")],
+                    ),
+                    cx,
+                );
+                store.handle_voice_reaction(
+                    &reaction_event(channel_id, UserId(101), vec!["🔥".into()]),
+                    cx,
+                );
+
+                let comments: Vec<_> = store.stream_comments().collect();
+                assert_eq!(comments.len(), 3);
+                assert_eq!(comments[0].name, "Alice Nick");
+                assert_eq!(comments[0].avatar, "https://cdn/alice-clan.png");
+                assert_eq!(comments[0].content, "hello stream");
+                assert_eq!(comments[1].name, "Bob Display");
+                assert_eq!(comments[1].avatar, "https://cdn/bob-user.png");
+                assert_eq!(comments[2].name, "carol");
+                assert_eq!(comments[2].avatar, "");
+                assert!(store._stream_comment_expiry.is_some());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn comment_from_non_member_or_other_channel_is_ignored(cx: &mut gpui::TestAppContext) {
+        let store = init_store(cx);
+        let clan_id = ClanId(9);
+        let channel_id = ChannelId(1);
+        let other_channel = ChannelId(2);
+        cx.update(|cx| {
+            let api = store.read(cx).api.clone();
+            seed_comment_members(api, cx);
+            store.update(cx, |store, cx| {
+                store.phase = StreamPhase::Joined {
+                    channel_id,
+                    clan_id,
+                };
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(201),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}other clan")],
+                    ),
+                    cx,
+                );
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(202),
+                        vec![format!(
+                            "{STREAM_COMMENT_TOKEN_PREFIX}outsider in users store"
+                        )],
+                    ),
+                    cx,
+                );
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(999),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}unknown")],
+                    ),
+                    cx,
+                );
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(0),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}zero sender")],
+                    ),
+                    cx,
+                );
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        other_channel,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}wrong channel")],
+                    ),
+                    cx,
+                );
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}   ")],
+                    ),
+                    cx,
+                );
+                assert!(store.stream_comments().next().is_none());
+                assert!(store._stream_comment_expiry.is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn stream_comments_cap_and_expire(cx: &mut gpui::TestAppContext) {
+        let store = init_store(cx);
+        let clan_id = ClanId(9);
+        let channel_id = ChannelId(1);
+        cx.update(|cx| {
+            let api = store.read(cx).api.clone();
+            seed_comment_members(api, cx);
+            store.update(cx, |store, cx| {
+                store.phase = StreamPhase::Joined {
+                    channel_id,
+                    clan_id,
+                };
+                for idx in 0..25 {
+                    store.handle_voice_reaction(
+                        &reaction_event(
+                            channel_id,
+                            UserId(101),
+                            vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}msg {idx}")],
+                        ),
+                        cx,
+                    );
+                }
+                assert_eq!(store.stream_comments.len(), STREAM_COMMENT_HISTORY_LIMIT);
+                let visible: Vec<&str> = store
+                    .stream_comments()
+                    .map(|c| c.content.as_str())
+                    .collect();
+                assert_eq!(visible, ["msg 21", "msg 22", "msg 23", "msg 24"]);
+
+                let expired_at = Instant::now() - STREAM_COMMENT_VISIBLE - Duration::from_secs(1);
+                let len = store.stream_comments.len();
+                store.stream_comments[len - 4].received_at = expired_at;
+                store.stream_comments[len - 3].received_at = expired_at;
+                let visible: Vec<&str> = store
+                    .stream_comments()
+                    .map(|c| c.content.as_str())
+                    .collect();
+                assert_eq!(visible, ["msg 23", "msg 24"]);
+
+                store.stream_comments[len - 2].received_at = expired_at;
+                store.stream_comments[len - 1].received_at = expired_at;
+                assert!(store.stream_comments().next().is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn stream_comments_clear_when_session_ends(cx: &mut gpui::TestAppContext) {
+        let store = init_store(cx);
+        let clan_id = ClanId(9);
+        let channel_id = ChannelId(1);
+        let other_channel = ChannelId(2);
+        let auth = AuthState::Authenticated(mezon_client::Session::default());
+        cx.update(|cx| {
+            let api = store.read(cx).api.clone();
+            seed_comment_members(api, cx);
+            store.update(cx, |store, cx| {
+                store.phase = StreamPhase::Joined {
+                    channel_id,
+                    clan_id,
+                };
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}one")],
+                    ),
+                    cx,
+                );
+                store.toggle_stream_comments_hidden(cx);
+                assert_eq!(store.stream_comments().count(), 1);
+                assert!(store.stream_comments_hidden());
+                assert!(store._stream_comment_expiry.is_some());
+
+                store.leave_stream(cx);
+                assert!(store.stream_comments().next().is_none());
+                assert!(!store.stream_comments_hidden());
+                assert!(store._stream_comment_expiry.is_none());
+
+                store.phase = StreamPhase::Joined {
+                    channel_id,
+                    clan_id,
+                };
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}two")],
+                    ),
+                    cx,
+                );
+                store.handle_streaming_ended(
+                    &RealtimeEvent::StreamingEnded(mezon_proto::realtime::StreamingEndedEvent {
+                        clan_id: clan_id.get(),
+                        channel_id: channel_id.get(),
+                    }),
+                    cx,
+                );
+                assert!(store.stream_comments().next().is_none());
+                assert!(store._stream_comment_expiry.is_none());
+
+                store.phase = StreamPhase::Joined {
+                    channel_id,
+                    clan_id,
+                };
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}three")],
+                    ),
+                    cx,
+                );
+                store.join_stream(clan_id, other_channel, "Other", "Clan", &auth, cx);
+                assert!(store.stream_comments().next().is_none());
+                assert!(store._stream_comment_expiry.is_none());
+
+                store.phase = StreamPhase::Joined {
+                    channel_id: other_channel,
+                    clan_id,
+                };
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        other_channel,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}four")],
+                    ),
+                    cx,
+                );
+                store.toggle_stream_comments_hidden(cx);
+                store.on_logout(cx);
+                assert!(store.stream_comments().next().is_none());
+                assert!(!store.stream_comments_hidden());
+                assert!(store._stream_comment_expiry.is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_flag_toggles_and_resets(cx: &mut gpui::TestAppContext) {
+        let store = init_store(cx);
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observer = observed.clone();
+        let _sub = cx.update(|cx| cx.observe(&store, move |_, _| observer.set(true)));
+
+        store.update(cx, |store, cx| {
+            store.phase = StreamPhase::Joined {
+                channel_id: ChannelId(1),
+                clan_id: ClanId(9),
+            };
+            assert!(!store.stream_comments_hidden());
+            store.toggle_stream_comments_hidden(cx);
+            assert!(store.stream_comments_hidden());
+        });
+        cx.run_until_parked();
+        assert!(observed.replace(false));
+
+        store.update(cx, |store, cx| {
+            store.toggle_stream_comments_hidden(cx);
+            assert!(!store.stream_comments_hidden());
+            store.toggle_stream_comments_hidden(cx);
+            assert!(store.stream_comments_hidden());
+        });
+        cx.run_until_parked();
+        assert!(observed.replace(false));
+
+        store.update(cx, |store, cx| {
+            store.leave_stream(cx);
+            assert!(!store.stream_comments_hidden());
+        });
+    }
+
+    #[gpui::test]
+    fn send_rejects_empty_and_cuts_long_text(cx: &mut gpui::TestAppContext) {
+        let store = init_store(cx);
+        let clan_id = ClanId(9);
+        let channel_id = ChannelId(1);
+        cx.update(|cx| {
+            let api = store.read(cx).api.clone();
+            seed_comment_members(api, cx);
+            assert_eq!(build_stream_comment_token(""), None);
+            assert_eq!(build_stream_comment_token("   \n\t "), None);
+
+            let long_ascii = "a".repeat(STREAM_COMMENT_MAX_CHARS + 50);
+            let token_ascii = build_stream_comment_token(&long_ascii).unwrap();
+            assert_eq!(
+                token_ascii
+                    .strip_prefix(STREAM_COMMENT_TOKEN_PREFIX)
+                    .unwrap()
+                    .chars()
+                    .count(),
+                STREAM_COMMENT_MAX_CHARS
+            );
+
+            let long_utf8 = "á".repeat(STREAM_COMMENT_MAX_CHARS + 10);
+            let token_utf8 = build_stream_comment_token(&long_utf8).unwrap();
+            assert_eq!(
+                token_utf8
+                    .strip_prefix(STREAM_COMMENT_TOKEN_PREFIX)
+                    .unwrap()
+                    .chars()
+                    .count(),
+                STREAM_COMMENT_MAX_CHARS
+            );
+
+            store.update(cx, |store, cx| {
+                assert!(!store.send_stream_comment("hello while idle", cx));
+                store.phase = StreamPhase::Joined {
+                    channel_id,
+                    clan_id,
+                };
+                assert!(!store.send_stream_comment("", cx));
+                assert!(!store.send_stream_comment("   ", cx));
+                assert!(store.send_stream_comment("  hello world  ", cx));
+                assert!(store.stream_comments().next().is_none());
+
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_id,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}{long_utf8}")],
+                    ),
+                    cx,
+                );
+                let shown: Vec<_> = store.stream_comments().collect();
+                assert_eq!(shown.len(), 1);
+                assert_eq!(shown[0].content.chars().count(), STREAM_COMMENT_MAX_CHARS);
+            });
         });
     }
 }
