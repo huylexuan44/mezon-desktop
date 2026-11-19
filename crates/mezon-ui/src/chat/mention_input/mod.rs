@@ -474,7 +474,7 @@ fn highlight_range(
     Some(from..to)
 }
 
-fn highlight_word_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn highlight_word_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -565,6 +565,37 @@ pub(crate) fn filter_members_for_search<'a>(
         .filter(|member| member_matches(member, &needle))
         .take(limit)
         .collect()
+}
+
+pub(crate) fn rank_members_for_search_trigger<'a>(
+    members: &'a [MentionMemberRaw],
+    query_needle: &str,
+) -> Vec<&'a MentionMemberRaw> {
+    let needle = search_needle(query_needle);
+    if needle.trim().is_empty() {
+        return members.iter().collect();
+    }
+    let mut ranked: Vec<(bool, usize, &MentionMemberRaw)> = members
+        .iter()
+        .filter(|member| {
+            [
+                member.display_norm.as_str(),
+                member.username_norm.as_str(),
+                member.alt_norm.as_str(),
+            ]
+            .into_iter()
+            .any(|field| !field.is_empty() && field.contains(needle.as_str()))
+        })
+        .map(|member| {
+            let display_position = member
+                .display_norm
+                .find(needle.as_str())
+                .map_or(usize::MAX, |at| member.display_norm[..at].chars().count());
+            (member.display_norm != needle, display_position, member)
+        })
+        .collect();
+    ranked.sort_by_key(|(inexact, position, _)| (*inexact, *position));
+    ranked.into_iter().map(|(_, _, member)| member).collect()
 }
 
 fn member_matches(member: &MentionMemberRaw, needle: &str) -> bool {
@@ -5638,5 +5669,125 @@ mod autocomplete_enter_tests {
             assert_eq!(composer.committed.len(), 1);
             assert!(!composer.popup_visible());
         });
+    }
+}
+
+#[cfg(test)]
+mod search_trigger_ranking_tests {
+    use super::{MentionMemberRaw, filter_members_for_search, rank_members_for_search_trigger};
+    use crate::util::text_utils::normalize_search_string;
+
+    fn raw(display: &str, username: &str) -> MentionMemberRaw {
+        MentionMemberRaw {
+            user_id: username.to_string(),
+            display: display.to_string(),
+            username: username.to_string(),
+            avatar_raw: String::new(),
+            display_lc: display.to_lowercase(),
+            username_lc: username.to_lowercase(),
+            display_norm: normalize_search_string(display),
+            username_norm: normalize_search_string(username),
+            alt_norm: String::new(),
+            alt_lc: String::new(),
+        }
+    }
+
+    fn pool(members: &[(&str, &str)]) -> Vec<MentionMemberRaw> {
+        let mut pool: Vec<MentionMemberRaw> = members
+            .iter()
+            .map(|(display, username)| raw(display, username))
+            .collect();
+        pool.sort_by(|a, b| a.display_lc.cmp(&b.display_lc));
+        pool
+    }
+
+    fn displays(members: Vec<&MentionMemberRaw>) -> Vec<&str> {
+        members
+            .into_iter()
+            .map(|member| member.display.as_str())
+            .collect()
+    }
+
+    fn clan_pool() -> Vec<MentionMemberRaw> {
+        pool(&[
+            ("Dương Thanh Lịch", "lich.duongthanh"),
+            ("ha.lehong+1", "ha.lehong+1"),
+            ("ha.lehongg", "ha.lehongg"),
+            ("Hà Hà", "haha"),
+            ("lehongha638+1", "lehongha638+1"),
+            ("lehongha638+2", "lehongha638+2"),
+            ("long.mathanh", "long.mathanh"),
+            ("lich.duongthanh+9229", "lich.duongthanh+9229"),
+            ("test chiện tag tên", "hatest"),
+            ("Bình", "binh"),
+        ])
+    }
+
+    #[test]
+    fn from_trigger_lists_every_match_in_web_order() {
+        let pool = clan_pool();
+        assert_eq!(
+            displays(rank_members_for_search_trigger(&pool, "ha")),
+            vec![
+                "ha.lehong+1",
+                "ha.lehongg",
+                "Hà Hà",
+                "lehongha638+1",
+                "lehongha638+2",
+                "Dương Thanh Lịch",
+                "long.mathanh",
+                "lich.duongthanh+9229",
+                "test chiện tag tên",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exact_display_match_ranks_first() {
+        let pool = pool(&[("Hana", "hana"), ("Ha", "ha.user"), ("Aha", "aha")]);
+        assert_eq!(
+            displays(rank_members_for_search_trigger(&pool, "ha")),
+            vec!["Ha", "Hana", "Aha"]
+        );
+    }
+
+    #[test]
+    fn diacritics_and_case_do_not_change_the_match() {
+        let pool = clan_pool();
+        assert_eq!(
+            displays(rank_members_for_search_trigger(&pool, "HÀ")),
+            displays(rank_members_for_search_trigger(&pool, "ha")),
+        );
+    }
+
+    #[test]
+    fn an_empty_needle_keeps_the_whole_pool_in_order() {
+        let pool = clan_pool();
+        assert_eq!(rank_members_for_search_trigger(&pool, "").len(), pool.len());
+        assert_eq!(
+            displays(rank_members_for_search_trigger(&pool, "")),
+            displays(pool.iter().collect())
+        );
+    }
+
+    #[test]
+    fn a_needle_nobody_matches_lists_nobody() {
+        let pool = clan_pool();
+        assert!(rank_members_for_search_trigger(&pool, "zzz").is_empty());
+    }
+
+    #[test]
+    fn a_member_matched_only_by_username_follows_display_matches() {
+        let pool = pool(&[("Alpha", "alpha"), ("Zed", "hazed")]);
+        assert_eq!(
+            displays(rank_members_for_search_trigger(&pool, "ha")),
+            vec!["Alpha", "Zed"]
+        );
+    }
+
+    #[test]
+    fn plain_member_suggestions_keep_their_limit() {
+        let pool = clan_pool();
+        assert_eq!(filter_members_for_search(&pool, "ha", 3).len(), 3);
     }
 }

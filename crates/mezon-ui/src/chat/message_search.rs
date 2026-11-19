@@ -5,9 +5,9 @@ use std::rc::Rc;
 use chrono::Local;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Global, HighlightStyle, Hsla,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit, Render,
-    SharedString, Subscription, Transformation, UnderlineStyle, WeakEntity, Window, deferred, div,
-    img, list, prelude::*, px, radians,
+    ListAlignment, ListOffset, ListSizingBehavior, ListState, MouseButton, MouseDownEvent,
+    ObjectFit, Render, SharedString, StyledText, Subscription, Transformation, UnderlineStyle,
+    WeakEntity, Window, deferred, div, img, list, prelude::*, px, radians, uniform_list,
 };
 use mezon_store::{
     ChannelId, ChannelList, ChannelType, ClanId, MessageId, MessageSearchStore, MessageSpan,
@@ -22,8 +22,10 @@ use ui::WithScrollbar;
 
 use crate::chat::inbox::render_message_head;
 use crate::chat::layout::ChatLayout;
-use crate::chat::member_list::{MentionMemberRaw, mention_member_pool};
-use crate::chat::mention_input::filter_members_for_search;
+use crate::chat::member_list::mention_member_pool;
+use crate::chat::mention_input::{
+    filter_members_for_search, highlight_word_ranges, rank_members_for_search_trigger,
+};
 use crate::chat::message::{
     RichRunPalette, code_block_copy_overlay, format_message_time, hidden_hashtag_label,
     inline_code_chip, interactive_link_text, open_message_link, render_ogp_preview,
@@ -46,6 +48,9 @@ pub const SEARCH_BAR_WIDTH_COLLAPSED: f32 =
     crate::chat::member_list::MEMBER_LIST_WIDTH - 16. - 4. - 32. - 8. - 1.;
 pub const SEARCH_BAR_WIDTH_EXPANDED: f32 = 320.;
 pub const SEARCH_OPTIONS_WIDTH: f32 = 400.;
+const SEARCH_OPTIONS_MAX_HEIGHT: f32 = 500.;
+const PLAIN_MEMBER_SUGGESTION_LIMIT: usize = 3;
+const SEARCH_OPTIONS_DEBUG_SELECTOR: &str = "message-search-options";
 
 const SEARCH_PREFIX_OPTIONS: &[&str] = &[">", "~", "&"];
 
@@ -90,21 +95,24 @@ pub fn search_dropdown_items(query: &str, cx: &App) -> Vec<SearchDropdownItem> {
             .copied()
             .map(SearchDropdownItem::Prefix)
             .collect(),
-        SearchDropdownMode::FromUser | SearchDropdownMode::PlainMembers => {
-            filter_members_for_search(&mention_member_pool(cx), &needle, 3)
+        SearchDropdownMode::FromUser
+        | SearchDropdownMode::PlainMembers
+        | SearchDropdownMode::Mentions => {
+            let trigger = if mode == SearchDropdownMode::Mentions {
+                '~'
+            } else {
+                '>'
+            };
+            let pool = mention_member_pool(cx);
+            let members = if mode == SearchDropdownMode::PlainMembers {
+                filter_members_for_search(&pool, &needle, PLAIN_MEMBER_SUGGESTION_LIMIT)
+            } else {
+                rank_members_for_search_trigger(&pool, &needle)
+            };
+            members
                 .into_iter()
                 .map(|member| SearchDropdownItem::Member {
-                    trigger: '>',
-                    display: member.display.clone(),
-                    user_id: member.user_id.clone(),
-                })
-                .collect()
-        }
-        SearchDropdownMode::Mentions => {
-            filter_members_for_search(&mention_member_pool(cx), &needle, 3)
-                .into_iter()
-                .map(|member| SearchDropdownItem::Member {
-                    trigger: '~',
+                    trigger,
                     display: member.display.clone(),
                     user_id: member.user_id.clone(),
                 })
@@ -1809,6 +1817,7 @@ fn render_search_options(
 
     let search_for_row = has_query.then(|| {
         div()
+            .flex_shrink_0()
             .p_3()
             .border_b_1()
             .border_color(theme.tokens.border_primary)
@@ -1877,37 +1886,33 @@ fn render_search_options(
                 &mut item_index,
             ));
         }
-        SearchDropdownMode::FromUser | SearchDropdownMode::PlainMembers => {
-            let pool = mention_member_pool(cx);
-            let members = filter_members_for_search(&pool, &needle, 3);
-            if !members.is_empty() {
-                sections.push(render_member_suggestions(
-                    theme,
-                    locale,
-                    "searchMessageChannel.fromUser",
-                    "searchMessageChannel.prefixes.from",
-                    '>',
-                    members,
-                    layout.clone(),
-                    selected_index,
-                    &mut item_index,
-                ));
-            }
-        }
-        SearchDropdownMode::Mentions => {
-            let pool = mention_member_pool(cx);
-            let members = filter_members_for_search(&pool, &needle, 3);
-            if !members.is_empty() {
-                sections.push(render_member_suggestions(
-                    theme,
-                    locale,
+        SearchDropdownMode::FromUser
+        | SearchDropdownMode::PlainMembers
+        | SearchDropdownMode::Mentions => {
+            let (group_key, prefix_key) = if mode == SearchDropdownMode::Mentions {
+                (
                     "searchMessageChannel.mentionsUser",
                     "searchMessageChannel.prefixes.mentions",
-                    '~',
+                )
+            } else {
+                (
+                    "searchMessageChannel.fromUser",
+                    "searchMessageChannel.prefixes.from",
+                )
+            };
+            let highlight = (mode != SearchDropdownMode::PlainMembers).then(|| needle.clone());
+            let members = search_dropdown_items(query, cx);
+            if !members.is_empty() {
+                sections.push(render_member_suggestions(
+                    theme,
+                    locale,
+                    group_key,
+                    prefix_key,
                     members,
+                    highlight,
                     layout.clone(),
                     selected_index,
-                    &mut item_index,
+                    cx,
                 ));
             }
         }
@@ -1924,9 +1929,22 @@ fn render_search_options(
         SearchDropdownMode::Hidden => {}
     }
 
+    render_search_options_frame(theme, has_query, search_for_row, sections)
+}
+
+fn render_search_options_frame(
+    theme: &Theme,
+    has_query: bool,
+    search_for_row: Option<impl IntoElement>,
+    sections: Vec<gpui::AnyElement>,
+) -> gpui::AnyElement {
     div()
+        .debug_selector(|| SEARCH_OPTIONS_DEBUG_SELECTOR.into())
         .relative()
+        .flex()
+        .flex_col()
         .w_full()
+        .max_h(px(SEARCH_OPTIONS_MAX_HEIGHT))
         .rounded_md()
         .overflow_hidden()
         .shadow_lg()
@@ -1943,6 +1961,9 @@ fn render_search_options(
         .child(
             div()
                 .relative()
+                .flex()
+                .flex_col()
+                .min_h_0()
                 .when(has_query, |el| el.pt_0())
                 .when(!has_query, |el| el.pt_3())
                 .pb_3()
@@ -2069,83 +2090,158 @@ fn render_member_suggestions(
     locale: &str,
     group_key: &'static str,
     prefix_key: &'static str,
-    trigger: char,
-    members: Vec<&MentionMemberRaw>,
+    members: Vec<SearchDropdownItem>,
+    highlight: Option<String>,
     layout: WeakEntity<ChatLayout>,
     selected_index: Option<usize>,
-    item_index: &mut usize,
+    cx: &App,
 ) -> gpui::AnyElement {
     let group_name = mezon_i18n::t(locale, group_key).to_string();
-    let prefix_label = mezon_i18n::t(locale, prefix_key).to_string();
+    let prefix_label = SharedString::from(mezon_i18n::t(locale, prefix_key).to_string());
+    let scroll_handle = layout
+        .upgrade()
+        .map(|layout| layout.read(cx).search_dropdown_scroll())
+        .unwrap_or_default();
+    let members = Rc::new(members);
+    let row_count = members.len();
     div()
         .mx_3()
         .mt_3()
+        .min_h_0()
+        .flex()
+        .flex_col()
         .border_b_1()
         .border_color(theme.tokens.border_primary)
         .pb_3()
         .child(
-            div().flex().items_center().pb_2().px_2().child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.tokens.text_theme_primary)
-                    .child(group_name.to_uppercase()),
-            ),
-        )
-        .children(
-            members
-                .into_iter()
-                .map(|member| {
-                    let selected = selected_index == Some(*item_index);
-                    *item_index += 1;
-                    let layout = layout.clone();
-                    let user_id = member.user_id.clone();
-                    let display_for_insert = member.display.clone();
-                    let display_for_label = member.display.clone();
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .pb_2()
+                .px_2()
+                .child(
                     div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(selected, |el| el.bg(theme.tokens.bg_item_theme_hover))
-                        .when(!selected, |el| {
-                            el.hover(|s| s.bg(theme.tokens.bg_item_theme_hover))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.tokens.text_theme_primary)
+                        .child(group_name.to_uppercase()),
+                ),
+        )
+        .child(
+            uniform_list(
+                "message-search-member-suggestions",
+                row_count,
+                move |range, _window, cx| {
+                    let theme = cx.theme();
+                    range
+                        .filter_map(|ix| match members.get(ix) {
+                            Some(SearchDropdownItem::Member {
+                                trigger,
+                                display,
+                                user_id,
+                            }) => Some(render_member_suggestion_row(
+                                theme,
+                                ix,
+                                &prefix_label,
+                                *trigger,
+                                display,
+                                user_id,
+                                highlight.as_deref(),
+                                layout.clone(),
+                                selected_index == Some(ix),
+                            )),
+                            _ => None,
                         })
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            if let Some(layout) = layout.upgrade() {
-                                layout.update(cx, |layout, cx| {
-                                    layout.insert_search_filter_markup(
-                                        trigger,
-                                        &display_for_insert,
-                                        &user_id,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.interactive_active)
-                                        .child(format!("{prefix_label} ")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .text_color(theme.tokens.text_theme_primary)
-                                        .child(display_for_label),
-                                ),
-                        )
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>(),
+                        .collect::<Vec<_>>()
+                },
+            )
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .track_scroll(&scroll_handle)
+            .w_full()
+            .min_h_0(),
+        )
+        .into_any_element()
+}
+
+fn member_suggestion_debug_selector(ix: usize) -> String {
+    format!("message-search-member-suggestion-{ix}")
+}
+
+fn member_suggestion_label(
+    prefix_label: &str,
+    display: &str,
+    highlight: Option<&str>,
+    prefix_style: HighlightStyle,
+    match_style: HighlightStyle,
+) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let text = format!("{prefix_label}{display}");
+    let offset = prefix_label.len();
+    let mut highlights = vec![(0..offset, prefix_style)];
+    if let Some(needle) = highlight {
+        highlights.extend(
+            highlight_word_ranges(display, needle)
+                .into_iter()
+                .map(|range| (range.start + offset..range.end + offset, match_style)),
+        );
+    }
+    (text, highlights)
+}
+
+fn render_member_suggestion_row(
+    theme: &Theme,
+    ix: usize,
+    prefix_label: &str,
+    trigger: char,
+    display: &str,
+    user_id: &str,
+    highlight: Option<&str>,
+    layout: WeakEntity<ChatLayout>,
+    selected: bool,
+) -> gpui::AnyElement {
+    let prefix_style = HighlightStyle {
+        font_weight: Some(FontWeight::SEMIBOLD),
+        color: Some(theme.interactive_active.into()),
+        ..Default::default()
+    };
+    let match_style = HighlightStyle {
+        font_weight: Some(FontWeight::BOLD),
+        ..Default::default()
+    };
+    let (text, highlights) =
+        member_suggestion_label(prefix_label, display, highlight, prefix_style, match_style);
+    let display_for_insert = display.to_string();
+    let user_id = user_id.to_string();
+    div()
+        .debug_selector(|| member_suggestion_debug_selector(ix))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .when(selected, |el| el.bg(theme.tokens.bg_item_theme_hover))
+        .when(!selected, |el| {
+            el.hover(|s| s.bg(theme.tokens.bg_item_theme_hover))
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if let Some(layout) = layout.upgrade() {
+                layout.update(cx, |layout, cx| {
+                    layout.insert_search_filter_markup(
+                        trigger,
+                        &display_for_insert,
+                        &user_id,
+                        window,
+                        cx,
+                    );
+                });
+            }
+        })
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(14.))
+                .text_color(theme.tokens.text_theme_primary)
+                .child(StyledText::new(text).with_highlights(highlights)),
         )
         .into_any_element()
 }
@@ -2620,5 +2716,169 @@ mod header_search_bar_tests {
         );
         assert_eq!(name, "Chu Gia");
         assert_eq!(avatar, "https://cdn/account.png");
+    }
+}
+
+#[cfg(test)]
+mod member_suggestion_tests {
+    use gpui::prelude::*;
+    use gpui::{
+        Context, FontWeight, HighlightStyle, Render, VisualTestContext, WeakEntity, Window, div,
+        point, px, size,
+    };
+
+    use super::{
+        SEARCH_OPTIONS_DEBUG_SELECTOR, SEARCH_OPTIONS_MAX_HEIGHT, SearchDropdownItem,
+        member_suggestion_debug_selector, member_suggestion_label, render_member_suggestions,
+        render_search_options_frame,
+    };
+    use crate::chat::layout::ChatLayout;
+    use crate::theme::Theme;
+
+    fn prefix_style() -> HighlightStyle {
+        HighlightStyle {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        }
+    }
+
+    fn match_style() -> HighlightStyle {
+        HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        }
+    }
+
+    fn bold_slices(label: &(String, Vec<(std::ops::Range<usize>, HighlightStyle)>)) -> Vec<&str> {
+        label
+            .1
+            .iter()
+            .filter(|(_, style)| *style == match_style())
+            .map(|(range, _)| &label.0[range.clone()])
+            .collect()
+    }
+
+    #[test]
+    fn the_prefix_sits_flush_against_the_name() {
+        let label = member_suggestion_label(
+            "from:",
+            "ha.lehongg",
+            Some("ha"),
+            prefix_style(),
+            match_style(),
+        );
+        assert_eq!(label.0, "from:ha.lehongg");
+        assert_eq!(&label.0[label.1[0].0.clone()], "from:");
+        assert_eq!(bold_slices(&label), vec!["ha"]);
+    }
+
+    #[test]
+    fn the_match_inside_an_accented_name_is_bolded_on_char_boundaries() {
+        let label = member_suggestion_label(
+            "từ:",
+            "Dương Thanh Lịch",
+            Some("ha"),
+            prefix_style(),
+            match_style(),
+        );
+        assert_eq!(label.0, "từ:Dương Thanh Lịch");
+        assert_eq!(bold_slices(&label), vec!["ha"]);
+
+        let label =
+            member_suggestion_label("from:", "Hà Hà", Some("ha"), prefix_style(), match_style());
+        assert_eq!(bold_slices(&label), vec!["Hà"]);
+    }
+
+    #[test]
+    fn without_a_needle_only_the_prefix_is_styled() {
+        let label = member_suggestion_label("from:", "Hà Hà", None, prefix_style(), match_style());
+        assert_eq!(label.1.len(), 1);
+        let label =
+            member_suggestion_label("from:", "Bình", Some("zz"), prefix_style(), match_style());
+        assert_eq!(label.1.len(), 1);
+    }
+
+    struct DropdownHost {
+        member_count: usize,
+    }
+
+    impl Render for DropdownHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let members = (0..self.member_count)
+                .map(|ix| SearchDropdownItem::Member {
+                    trigger: '>',
+                    display: format!("ha.member{ix}"),
+                    user_id: ix.to_string(),
+                })
+                .collect();
+            let section = render_member_suggestions(
+                &Theme::dark(),
+                "en",
+                "searchMessageChannel.fromUser",
+                "searchMessageChannel.prefixes.from",
+                members,
+                Some("ha".to_string()),
+                WeakEntity::<ChatLayout>::new_invalid(),
+                None,
+                cx,
+            );
+            div().w(px(400.)).child(render_search_options_frame(
+                &Theme::dark(),
+                true,
+                Some(div().h(px(40.))),
+                vec![section],
+            ))
+        }
+    }
+
+    fn draw_dropdown(cx: &mut VisualTestContext, member_count: usize) {
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(400.), px(SEARCH_OPTIONS_MAX_HEIGHT * 2.)),
+            move |_, cx| cx.new(|_| DropdownHost { member_count }).into_any_element(),
+        );
+    }
+
+    #[gpui::test]
+    fn a_long_member_list_scrolls_inside_a_capped_dropdown(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::theme::set_theme(Theme::dark(), cx));
+        let cx = cx.add_empty_window();
+        draw_dropdown(cx, 200);
+
+        let frame = cx
+            .debug_bounds(SEARCH_OPTIONS_DEBUG_SELECTOR)
+            .expect("dropdown frame painted");
+        assert!(frame.size.height <= px(SEARCH_OPTIONS_MAX_HEIGHT));
+        let first = cx
+            .debug_bounds(Box::leak(
+                member_suggestion_debug_selector(0).into_boxed_str(),
+            ))
+            .expect("first member painted");
+        assert!(frame.contains(&first.origin));
+        assert!(
+            cx.debug_bounds(Box::leak(
+                member_suggestion_debug_selector(199).into_boxed_str()
+            ))
+            .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn a_short_member_list_leaves_no_empty_space(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::theme::set_theme(Theme::dark(), cx));
+        let cx = cx.add_empty_window();
+        draw_dropdown(cx, 3);
+
+        let frame = cx
+            .debug_bounds(SEARCH_OPTIONS_DEBUG_SELECTOR)
+            .expect("dropdown frame painted");
+        let last = cx
+            .debug_bounds(Box::leak(
+                member_suggestion_debug_selector(2).into_boxed_str(),
+            ))
+            .expect("every member painted");
+        assert!(frame.size.height < px(SEARCH_OPTIONS_MAX_HEIGHT));
+        assert!(last.bottom() <= frame.bottom());
+        assert!(frame.bottom() - last.bottom() < last.size.height * 2.);
     }
 }
