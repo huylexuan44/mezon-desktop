@@ -290,8 +290,10 @@ impl PdfViewer {
         let release = cx.on_release(|viewer, cx| {
             viewer.clear_pages(None, cx);
         });
-        let window_bounds = cx.observe_window_bounds(window, |this, window, cx| {
-            this.schedule_sync(true, window, cx);
+        let window_bounds = cx.observe_window_bounds(window, |_, window, cx| {
+            cx.on_next_frame(window, |this, window, cx| {
+                this.schedule_sync(true, window, cx);
+            });
         });
         let title_bar = cx.new(|cx| TitleBar::new(request.settings.clone(), cx));
         let mut this = Self {
