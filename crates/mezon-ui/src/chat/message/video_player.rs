@@ -207,6 +207,7 @@ pub struct VideoPlayerView {
     shared: Shared,
     track_bounds: Bounds<Pixels>,
     volume_track_bounds: Bounds<Pixels>,
+    scrubbing: Option<Track>,
     time_label: SharedString,
     last_label_seconds: (u64, u64),
     image_cache: Entity<LruImageCache>,
@@ -265,6 +266,7 @@ impl VideoPlayerView {
             shared,
             track_bounds: Bounds::default(),
             volume_track_bounds: Bounds::default(),
+            scrubbing: None,
             time_label: SharedString::new_static("00:00 / 00:00"),
             last_label_seconds: (0, 0),
             image_cache: cx.new(|cx| {
@@ -665,6 +667,7 @@ impl VideoPlayerView {
             shared,
             track_bounds: Bounds::default(),
             volume_track_bounds: Bounds::default(),
+            scrubbing: None,
             time_label: SharedString::new_static("00:00 / 00:00"),
             last_label_seconds: (0, 0),
             image_cache: cx.new(|cx| {
@@ -832,6 +835,7 @@ impl VideoPlayerView {
         self.resume_play = false;
         self.replace_growing(None, cx);
         self.pending_seek = None;
+        self.scrubbing = None;
         self.frame_refresh_until = None;
         self.load_state = VideoLoadState::Loading;
         self.autoplay_when_ready = false;
@@ -944,6 +948,12 @@ impl VideoPlayerView {
         match track {
             Track::Seek => self.seek_to_x(x, force, window, cx),
             Track::Volume => self.set_volume_at_x(x, cx),
+        }
+    }
+
+    fn stop_scrubbing(&mut self, cx: &mut Context<Self>) {
+        if self.scrubbing.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -1253,8 +1263,17 @@ impl VideoPlayerView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    view.scrubbing = Some(track);
                     view.scrub(track, event.position.x, true, window, cx);
                 }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _window, cx| view.stop_scrubbing(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _window, cx| view.stop_scrubbing(cx)),
             )
             .on_drag(TrackDrag { owner, track }, |drag, _, _, cx| {
                 cx.stop_propagation();
@@ -1476,6 +1495,7 @@ impl VideoPlayerView {
             volume_icon(audio.volume, audio.muted)
         });
         let volume_fraction = audio.map_or(0.0, AudioLevel::audible_fraction);
+        let pinned = controls_pinned(self.scrubbing, cx.has_active_drag());
         let last_icon = if theater {
             IconName::FullscreenExit
         } else {
@@ -1494,6 +1514,7 @@ impl VideoPlayerView {
             .bg(SCRIM)
             .opacity(0.0)
             .group_hover("video-player", |s| s.opacity(1.0))
+            .when(pinned, |controls| controls.opacity(1.0))
             .child(self.render_seek(cx))
             .child(
                 h_flex()
@@ -1505,17 +1526,24 @@ impl VideoPlayerView {
                         cx.listener(|view, _, _window, cx| view.toggle_play(cx)),
                     ))
                     .child(div().text_xs().text_color(gpui::white()).child(label))
-                    .child(div().flex_1())
-                    .child(control_button(
-                        "video-mute",
-                        mute_icon,
-                        cx.listener(|view, _, _window, cx| view.toggle_mute(cx)),
-                    ))
                     .child(
-                        div()
-                            .w(px(VOLUME_TRACK_WIDTH))
-                            .min_w_0()
-                            .child(self.render_track(Track::Volume, volume_fraction, cx)),
+                        h_flex()
+                            .flex_1()
+                            .justify_end()
+                            .items_center()
+                            .gap_2()
+                            .child(control_button(
+                                "video-mute",
+                                mute_icon,
+                                cx.listener(|view, _, _window, cx| view.toggle_mute(cx)),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .max_w(px(VOLUME_TRACK_WIDTH))
+                                    .min_w_0()
+                                    .child(self.render_track(Track::Volume, volume_fraction, cx)),
+                            ),
                     )
                     .child(control_button(
                         "video-fullscreen",
@@ -1677,6 +1705,10 @@ fn control_button(
         .child(Icon::new(icon).size(px(16.)).text_color(gpui::white()))
 }
 
+fn controls_pinned(scrubbing: Option<Track>, drag_active: bool) -> bool {
+    scrubbing.is_some() && drag_active
+}
+
 fn playback_span(player: &VideoPlayer) -> (f64, bool) {
     match player.live_end() {
         Some(end) => (end, true),
@@ -1723,8 +1755,8 @@ fn format_seconds(total: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioLevel, THEATER_FILL, UNMUTE_FROM_ZERO_VOLUME, display_playhead,
-        should_replay_from_start, theater_box,
+        AudioLevel, THEATER_FILL, Track, UNMUTE_FROM_ZERO_VOLUME, controls_pinned,
+        display_playhead, should_replay_from_start, theater_box,
     };
     use gpui::px;
 
@@ -1810,6 +1842,15 @@ mod tests {
         assert_eq!(level(false, 0.5).with_volume(1.7), level(false, 1.0));
         assert_eq!(level(false, 0.5).with_volume(-0.2), level(false, 0.0));
         assert_eq!(level(false, 0.25).audible_fraction(), 0.25);
+    }
+
+    #[test]
+    fn controls_stay_visible_only_while_this_player_is_scrubbing() {
+        assert!(controls_pinned(Some(Track::Seek), true));
+        assert!(controls_pinned(Some(Track::Volume), true));
+        assert!(!controls_pinned(None, true));
+        assert!(!controls_pinned(Some(Track::Volume), false));
+        assert!(!controls_pinned(None, false));
     }
 
     #[test]
