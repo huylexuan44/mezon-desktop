@@ -116,6 +116,36 @@ fn baked_value(var: &str, dotenv: &HashMap<String, String>) -> Option<String> {
     dotenv.get(var).cloned()
 }
 
+const DEV_API_HOST: &str = "dev-mezon.nccsoft.vn";
+
+const RELEASE_MEDIA_ENV_VARS: &[&str] = &[
+    "NX_MEZON_CDN_URL",
+    "NX_CLOUDFLARE_CDN_URL",
+    "NX_PROFILE_IMG_URL",
+    "NX_IMGPROXY_BASE_URL",
+];
+
+fn provided_value(var: &str, dotenv: &HashMap<String, String>) -> Option<String> {
+    baked_value(var, dotenv).filter(|value| !value.trim().is_empty())
+}
+
+fn missing_release_media_vars(dotenv: &HashMap<String, String>) -> Vec<&'static str> {
+    if env::var("PROFILE").as_deref() != Ok("release") {
+        return Vec::new();
+    }
+    let Some(api_host) = provided_value("NX_CHAT_APP_API_HOST", dotenv) else {
+        return Vec::new();
+    };
+    if api_host.trim() == DEV_API_HOST {
+        return Vec::new();
+    }
+    RELEASE_MEDIA_ENV_VARS
+        .iter()
+        .copied()
+        .filter(|var| provided_value(var, dotenv).is_none())
+        .collect()
+}
+
 fn main() {
     let dotenv = workspace_dotenv()
         .map(|path| {
@@ -142,6 +172,14 @@ fn main() {
             None => generated.push_str(&format!("pub const {var}: Option<&str> = None;\n")),
         }
     }
+    let missing_media = missing_release_media_vars(&dotenv);
+    assert!(
+        missing_media.is_empty(),
+        "release build points NX_CHAT_APP_API_HOST at a non-DEV server but leaves {} unset; \
+         they would fall back to the DEV media hosts of AppConfig::dev_defaults and uploads \
+         would get cdn-dev URLs. Set them in <repo>/.env or the build environment.",
+        missing_media.join(", ")
+    );
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR is always set for build scripts");
     let dest = PathBuf::from(out_dir).join("baked_env.rs");
     fs::write(&dest, generated).expect("failed to write the generated env constants");
