@@ -15,14 +15,8 @@ use super::LIVE_PREVIEW_KEY;
 use crate::runtime;
 use crate::video::VideoFrameStore;
 
-#[cfg(target_os = "windows")]
 pub(super) const CANVAS_WIDTH: u32 = 1280;
-#[cfg(target_os = "windows")]
 pub(super) const CANVAS_HEIGHT: u32 = 720;
-#[cfg(not(target_os = "windows"))]
-pub(super) const CANVAS_WIDTH: u32 = 1920;
-#[cfg(not(target_os = "windows"))]
-pub(super) const CANVAS_HEIGHT: u32 = 1080;
 const PREVIEW_WIDTH: u32 = 640;
 const PREVIEW_HEIGHT: u32 = 360;
 const PREVIEW_EVERY_N_TICKS: u64 = 3;
@@ -665,13 +659,8 @@ mod tests {
     }
 
     #[test]
-    fn live_canvas_is_720p_on_windows_and_1080p_elsewhere() {
-        let expected = if cfg!(target_os = "windows") {
-            (1280, 720)
-        } else {
-            (1920, 1080)
-        };
-        assert_eq!((CANVAS_WIDTH, CANVAS_HEIGHT), expected);
+    fn live_canvas_is_720p_on_every_platform_to_fit_h264_level_3_1() {
+        assert_eq!((CANVAS_WIDTH, CANVAS_HEIGHT), (1280, 720));
     }
 
     #[test]

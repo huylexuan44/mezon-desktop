@@ -234,6 +234,13 @@ impl PlayerImpl {
         }
     }
 
+    pub fn buffered_end(&self) -> Option<f64> {
+        match &self.inner {
+            PlayerBackend::AvFoundation(player) => player.buffered_end(),
+            PlayerBackend::Webm(_) => None,
+        }
+    }
+
     pub fn seek(&self, to_seconds: f64) {
         match &self.inner {
             PlayerBackend::AvFoundation(player) => player.seek(to_seconds),
@@ -485,6 +492,27 @@ impl AvFoundationPlayer {
             }
             let range: CmTimeRange = msg_send![last, CMTimeRangeValue];
             Some(cm_time_to_seconds(range.start) + cm_time_to_seconds(range.duration))
+        }
+    }
+
+    fn buffered_end(&self) -> Option<f64> {
+        let item = self.current_item();
+        if item.is_null() {
+            return None;
+        }
+        unsafe {
+            let ranges: *mut Object = msg_send![item, loadedTimeRanges];
+            if ranges.is_null() {
+                return None;
+            }
+            let count: usize = msg_send![ranges, count];
+            (0..count)
+                .map(|index| {
+                    let value: *mut Object = msg_send![ranges, objectAtIndex: index];
+                    let range: CmTimeRange = msg_send![value, CMTimeRangeValue];
+                    cm_time_to_seconds(range.start) + cm_time_to_seconds(range.duration)
+                })
+                .reduce(f64::max)
         }
     }
 
