@@ -35,8 +35,10 @@ mod confirm_leave_clan_modal;
 mod confirm_leave_thread_modal;
 mod confirm_remove_friend_modal;
 mod confirm_remove_group_member_modal;
+mod confirm_unlock_pro_plan_modal;
 mod disable_clan_community_modal;
 mod transfer_owner_modal;
+mod upgrade_pro_plan_modal;
 mod upload_limit_modal;
 mod wallet_not_available_modal;
 use confirm_archive_channel_modal::ConfirmArchiveChannelModal;
@@ -60,8 +62,10 @@ use confirm_leave_thread_modal::ConfirmLeaveThreadModal;
 pub use confirm_remove_friend_modal::FriendRemovalKind;
 use confirm_remove_friend_modal::{ConfirmRemoveFriendModal, interpolate_username};
 use confirm_remove_group_member_modal::ConfirmRemoveGroupMemberModal;
+use confirm_unlock_pro_plan_modal::{ConfirmUnlockProPlanModal, pro_plan_description};
 use disable_clan_community_modal::DisableClanCommunityModal;
 use transfer_owner_modal::{TransferOwnerModal, TransferOwnerParty};
+use upgrade_pro_plan_modal::UpgradeProPlanModal;
 use upload_limit_modal::UploadLimitModal;
 use wallet_not_available_modal::WalletNotAvailableModal;
 
@@ -1305,6 +1309,82 @@ impl Shell {
         self.modal_fullscreen = false;
         self.modal = Some(host.into());
         cx.notify();
+    }
+
+    pub fn begin_pro_plan_purchase(
+        &mut self,
+        target: mezon_store::ProPlanUnlockTarget,
+        locale: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| UpgradeProPlanModal::new(target, locale.to_string(), cx));
+        let focus_handle = view.read(cx).focus_handle.clone();
+        window.focus(&focus_handle, cx);
+        self.show_fullscreen_modal(view.into(), cx);
+    }
+
+    pub fn begin_pro_plan_checkout(
+        &mut self,
+        target: mezon_store::ProPlanUnlockTarget,
+        locale: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wallet_available = mezon_store::WalletStore::try_global(cx)
+            .map(|wallet| wallet.read(cx).is_available())
+            .unwrap_or(false);
+        if !wallet_available {
+            let message = mezon_i18n::t(locale, "message.wallet.notAvailable").to_string();
+            self.show_wallet_not_available(message, locale, window, cx);
+            return;
+        }
+        let Some(config) = mezon_store::AppConfig::try_global(cx) else {
+            self.error(
+                mezon_i18n::t(locale, "proPlan.notAvailable").to_string(),
+                cx,
+            );
+            return;
+        };
+        let Some(amount) = mezon_store::pro_plan_purchase_amount(target, &config.pro_plan) else {
+            self.error(
+                mezon_i18n::t(locale, "proPlan.notAvailable").to_string(),
+                cx,
+            );
+            return;
+        };
+        self.confirm_unlock_pro_plan(target, amount, locale, window, cx);
+    }
+
+    pub fn confirm_unlock_pro_plan(
+        &mut self,
+        target: mezon_store::ProPlanUnlockTarget,
+        amount: i64,
+        locale: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title: SharedString = mezon_i18n::t(locale, "common.upgradeProPlan")
+            .to_string()
+            .into();
+        let description = pro_plan_description(locale, amount);
+        let cancel_label: SharedString = mezon_i18n::t(locale, "common.cancel").to_string().into();
+        let confirm_label: SharedString =
+            mezon_i18n::t(locale, "common.confirm").to_string().into();
+        let view = cx.new(|cx| {
+            ConfirmUnlockProPlanModal::new(
+                target,
+                locale.to_string(),
+                title,
+                description,
+                cancel_label,
+                confirm_label,
+                cx,
+            )
+        });
+        let focus_handle = view.read(cx).focus_handle.clone();
+        window.focus(&focus_handle, cx);
+        self.show_stacked_modal(view.into(), window, cx);
     }
 
     pub fn show_wallet_not_available(

@@ -217,4 +217,41 @@ mod tests {
         assert_eq!(t("en", "clan.title"), "Customize Your Clan");
         assert_eq!(t("en", "channelCreator.monthsShort.0"), "JAN");
     }
+
+    #[test]
+    fn pro_plan_strings_resolved_in_every_locale() {
+        const KEYS: &[&str] = &[
+            "common.upgradeProPlan",
+            "proPlan.confirmDescription",
+            "proPlan.notAvailable",
+            "proPlan.purchaseFailed",
+            "proPlan.title",
+            "proPlan.user.cta",
+            "proPlan.clan.cta",
+            "proPlan.monthlyEquivalent",
+        ];
+        for locale in LOCALES {
+            for key in KEYS {
+                assert!(
+                    data(locale).contains_key(*key),
+                    "locale {locale} is missing {key}"
+                );
+                assert_ne!(
+                    t(locale, key),
+                    *key,
+                    "locale {locale} did not resolve {key}"
+                );
+                if *key == "proPlan.confirmDescription" || *key == "proPlan.monthlyEquivalent" {
+                    assert!(
+                        t(locale, key).contains("{{amount}}"),
+                        "{locale} {key} must keep {{amount}} placeholder"
+                    );
+                }
+            }
+        }
+        assert_eq!(t("en", "common.upgradeProPlan"), "Upgrade Pro Plan");
+        assert_eq!(t("vi", "common.upgradeProPlan"), "Nâng cấp Pro Plan");
+        assert!(t("en", "proPlan.confirmDescription").contains("1 year"));
+        assert!(t("vi", "proPlan.confirmDescription").contains("1 năm"));
+    }
 }

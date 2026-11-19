@@ -3,13 +3,14 @@ use std::time::Duration;
 use gpui::{
     App, ClickEvent, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, SharedString, Subscription, Task, Window, deferred, div, img,
-    prelude::*, px,
+    prelude::*, px, white,
 };
 use mezon_store::{
-    AccountStore, BadgeService, DirectMessageBody, DirectMessageStore, Settings, UserId,
-    UserPresence, WalletStore, current_user_status,
+    AccountStore, BadgeService, DirectMessageBody, DirectMessageStore, ProPlanUnlockTarget,
+    Settings, UserId, UserPresence, WalletStore, current_user_status, pro_plan_purchase_ready,
 };
 
+use crate::app::shell::Shell;
 use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
 };
@@ -18,7 +19,7 @@ use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
 use crate::image_cache::LruImageCache;
 use crate::router::Router;
-use crate::theme::ActiveTheme;
+use crate::theme::{ActiveTheme, update_banner_background};
 use crate::util::user_status::{status_color, status_glyph, status_label_key};
 
 use mezon_store::TOKEN_DECIMAL_FACTOR as DECIMAL_FACTOR;
@@ -418,6 +419,45 @@ impl FooterProfilePopup {
             }))
             .child(Icon::new(icon).size(px(16.)).text_color(icon_color))
             .child(div().text_sm().text_color(text_color).child(label))
+    }
+
+    fn pro_plan_action_row(
+        id: &'static str,
+        icon: IconName,
+        label: String,
+        enabled: bool,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mut row = div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .py(px(8.))
+            .rounded(px(8.))
+            .bg(update_banner_background(false))
+            .child(Icon::new(icon).size(px(16.)).text_color(white()))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(white())
+                    .child(label),
+            );
+        if enabled {
+            row = row
+                .cursor_pointer()
+                .hover(|s| s.bg(update_banner_background(true)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    on_click(this, window, cx);
+                }));
+        } else {
+            row = row.opacity(0.5);
+        }
+        row
     }
 }
 
@@ -875,6 +915,33 @@ impl Render for FooterProfilePopup {
                         .text_color(text_secondary),
                     )
                     .child(div().text_sm().text_color(text_primary).child(copy_label))
+            })
+            .child({
+                let enable_label = tk("common.upgradeProPlan");
+                let user_pro_plan = AccountStore::try_global(cx)
+                    .and_then(|a| a.read(cx).account.as_ref().map(|acct| acct.pro_plan))
+                    .unwrap_or(false);
+                let purchase_ready = pro_plan_purchase_ready(ProPlanUnlockTarget::User, cx);
+                let enabled = !user_pro_plan && purchase_ready;
+                Self::pro_plan_action_row(
+                    "footer-action-enable-pro-plan",
+                    IconName::Unlock,
+                    enable_label,
+                    enabled,
+                    |this, window, cx| {
+                        let locale = this.locale.clone();
+                        cx.emit(DismissEvent);
+                        Shell::global(cx).update(cx, |shell, cx| {
+                            shell.begin_pro_plan_purchase(
+                                ProPlanUnlockTarget::User,
+                                &locale,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                    cx,
+                )
             });
 
         div()

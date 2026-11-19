@@ -17,6 +17,7 @@ use crate::AuthState;
 use crate::Settings;
 use crate::cache::Freshness;
 use crate::config::{AppConfig, INDEXER_CHAIN_ID};
+use crate::pro_plan::{self, ProPlanUnlockTarget, build_unlock_pro_plan_request};
 use crate::realtime::{RealtimeDispatch, RealtimeKind};
 use crate::wallet_persist::{self, PersistedWalletState};
 
@@ -740,6 +741,31 @@ impl WalletStore {
         })
     }
 
+    pub fn unlock_pro_plan(
+        &mut self,
+        target: ProPlanUnlockTarget,
+        sender: String,
+        sender_username: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<AddTxResponse, String>> {
+        let Some(config) = AppConfig::try_global(cx) else {
+            return Task::ready(Err("Pro Plan is not configured".to_string()));
+        };
+        if !self.is_available() {
+            return Task::ready(Err("Wallet is not available".to_string()));
+        }
+        let request = match build_unlock_pro_plan_request(
+            target,
+            sender,
+            sender_username,
+            &config.pro_plan,
+        ) {
+            Ok(request) => request,
+            Err(message) => return Task::ready(Err(message.to_string())),
+        };
+        self.send_transaction(request, cx)
+    }
+
     pub fn send_token(
         &mut self,
         sender: String,
@@ -881,6 +907,14 @@ impl WalletStore {
         let Some(my_id) = self.auth_user.clone() else {
             return;
         };
+        if let Ok(my_user_id) = my_id.parse::<i64>() {
+            pro_plan::try_apply_pro_plan_token_extra(
+                &token.extra_attribute,
+                token.sender_id,
+                my_user_id,
+                cx,
+            );
+        }
         let amount = token.amount as i64;
         if amount == 0 {
             return;

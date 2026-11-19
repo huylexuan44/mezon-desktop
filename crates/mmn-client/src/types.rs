@@ -8,6 +8,11 @@ pub const TRANSFER_TYPE_GIVE_COFFEE: &str = "give_coffee";
 pub const TRANSFER_TYPE_TRANSFER_TOKEN: &str = "transfer_token";
 pub const TRANSFER_TYPE_UNLOCK_ITEM: &str = "unlock_item";
 
+pub const EMOJI_ITEM_TYPE: i32 = 0;
+pub const STICKER_ITEM_TYPE: i32 = 1;
+pub const USER_PRO_PLAN_ITEM_TYPE: i32 = 2;
+pub const CLAN_PRO_PLAN_ITEM_TYPE: i32 = 3;
+
 pub const TX_TYPE_TRANSFER_BY_ZK: u8 = 0;
 pub const TX_TYPE_TRANSFER_BY_KEY: u8 = 1;
 pub const TX_TYPE_USER_CONTENT: u8 = 2;

@@ -216,6 +216,7 @@ pub struct Clan {
     pub description: String,
     pub short_url: String,
     pub hashtags: Vec<String>,
+    pub pro_plan: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -584,6 +585,7 @@ impl From<ApiClanDesc> for Clan {
             description: c.description,
             short_url: c.short_url,
             hashtags: parse_community_hashtags(&c.hashtags),
+            pro_plan: c.pro_plan,
         }
     }
 }
@@ -1043,6 +1045,16 @@ impl ClanList {
             if was_badge != clan.badge_count {
                 cx.notify();
             }
+        }
+    }
+
+    pub fn set_pro_plan_enabled(&mut self, clan_id: ClanId, cx: &mut Context<Self>) {
+        if let Some(clan) = self.clans.iter_mut().find(|c| c.id == clan_id) {
+            if clan.pro_plan {
+                return;
+            }
+            clan.pro_plan = true;
+            cx.notify();
         }
     }
 
@@ -1848,6 +1860,7 @@ mod tests {
             description: String::new(),
             short_url: String::new(),
             hashtags: Vec::new(),
+            pro_plan: false,
         }
     }
 
@@ -2209,6 +2222,17 @@ mod tests {
             CommunityDraft::from_info(&CommunityInfo::from(&clan)).hashtags,
             clan.hashtags
         );
+    }
+
+    #[test]
+    fn clan_from_api_desc_maps_pro_plan() {
+        use mezon_client::transport::ApiClanDesc;
+        let desc = ApiClanDesc {
+            clan_id: 7,
+            pro_plan: true,
+            ..Default::default()
+        };
+        assert!(Clan::from(desc).pro_plan);
     }
 
     #[test]

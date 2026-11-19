@@ -502,6 +502,7 @@ mod tests {
             user_status: String::new(),
             dob_seconds: 0,
             create_time_seconds: 1_700_000_000,
+            pro_plan: false,
         };
         let view = UserProfileView::from_account(UserId(1), &account, true);
         assert_eq!(view.display_name, "Hello Me");

@@ -58,6 +58,7 @@ pub mod pinned;
 pub mod platform;
 pub mod presence;
 pub mod presign;
+pub mod pro_plan;
 pub mod quick_menu;
 pub mod realtime;
 pub mod realtime_server;
@@ -144,7 +145,9 @@ pub use clan_members::{
     ClanMember, ClanMembersEvent, ClanMembersStore, User, split_members_by_status,
 };
 pub use compose::{ComposeDraft, ComposeStore, ComposeToken, ComposeTokenKind, PendingAttachment};
-pub use config::{AppConfig, sticker_display_dimensions, sticker_search_display_dimensions};
+pub use config::{
+    AppConfig, ProPlanConfig, sticker_display_dimensions, sticker_search_display_dimensions,
+};
 pub use connection::{ConnectionStore, resolve_initial_auth_state};
 pub use ctrlk_search::{
     CtrlKChannel, CtrlKSearchEvent, CtrlKSearchState, CtrlKSearchStore, CtrlKSearchType, CtrlKUser,
@@ -260,6 +263,10 @@ pub use platform::{
     may_have_hls_stream, open_media_url_external, playable_hls_stream,
 };
 pub use presence::*;
+pub use pro_plan::{
+    ProPlanUnlockTarget, purchase_amount as pro_plan_purchase_amount,
+    purchase_ready as pro_plan_purchase_ready,
+};
 pub use quick_menu::{
     QUICK_MENU_ACTION_MSG_MAX_BYTES, QUICK_MENU_NAME_MAX_RUNES, QUICK_MENU_TYPE_FLASH,
     QUICK_MENU_TYPE_QUICK, QuickMenuItem, QuickMenuStore, is_valid_action_msg, name_exists,

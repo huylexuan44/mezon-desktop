@@ -32,6 +32,7 @@ pub struct UserAccount {
     pub dob_seconds: u32,
     /// Epoch seconds the account was created. Zero when the server did not send one.
     pub create_time_seconds: u32,
+    pub pro_plan: bool,
 }
 
 impl UserAccount {
@@ -313,6 +314,19 @@ impl AccountStore {
         cx.background_executor()
             .spawn(async move { save_cached_account(&account) })
             .detach();
+    }
+
+    pub fn set_pro_plan_enabled(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        if account.pro_plan {
+            return;
+        }
+        account.pro_plan = true;
+        Self::spawn_persist_cache(account, cx);
+        cx.emit(AccountEvent::AccountLoaded);
+        cx.notify();
     }
 
     pub fn account_fetched(&self) -> bool {
@@ -1132,6 +1146,8 @@ struct PersistedAccount {
     dob_seconds: u32,
     #[serde(default)]
     create_time_seconds: u32,
+    #[serde(default)]
+    pro_plan: bool,
 }
 
 impl PersistedAccount {
@@ -1147,6 +1163,7 @@ impl PersistedAccount {
             user_status: account.user_status.clone(),
             dob_seconds: account.dob_seconds,
             create_time_seconds: account.create_time_seconds,
+            pro_plan: account.pro_plan,
         }
     }
 
@@ -1166,6 +1183,7 @@ impl PersistedAccount {
             user_status: self.user_status,
             dob_seconds: self.dob_seconds,
             create_time_seconds: self.create_time_seconds,
+            pro_plan: self.pro_plan,
         }
     }
 }
@@ -1261,6 +1279,7 @@ fn user_account_from_api(acct: ApiAccount) -> UserAccount {
         user_status: acct.user_status,
         dob_seconds: acct.dob_seconds,
         create_time_seconds: acct.create_time_seconds,
+        pro_plan: acct.pro_plan,
     }
 }
 
@@ -1574,6 +1593,7 @@ mod tests {
             user_status: String::new(),
             dob_seconds: 0,
             create_time_seconds: 0,
+            pro_plan: true,
         };
         let json = serde_json::to_string(&PersistedAccount::from_account(&account)).unwrap();
         let restored = serde_json::from_str::<PersistedAccount>(&json)
@@ -1650,10 +1670,13 @@ mod tests {
             user_status: String::new(),
             dob_seconds: 946_684_800,
             create_time_seconds: 0,
+            pro_plan: true,
         });
         assert_eq!(acct.dob_seconds, 946_684_800);
+        assert!(acct.pro_plan);
         let restored = PersistedAccount::from_account(&acct).into_account();
         assert_eq!(restored.dob_seconds, 946_684_800);
+        assert!(restored.pro_plan);
     }
 
     #[test]
@@ -1673,6 +1696,7 @@ mod tests {
             user_status: String::new(),
             dob_seconds: 0,
             create_time_seconds: 0,
+            pro_plan: false,
         });
         assert_eq!(acct.user_id, 1);
         assert_eq!(acct.display_name, "alice");

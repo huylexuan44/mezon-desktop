@@ -65,6 +65,9 @@ const BAKED_ENV_VARS: &[&str] = &[
     "NX_CHAT_APP_ANNONYMOUS_USER_ID",
     "NX_MAX_LENGTH_NAME_ALLOWED",
     "NX_UPDATE_URL",
+    "NX_PRO_PLAN_RECIPIENT_ID",
+    "NX_PRO_PLAN_USER_PRICE",
+    "NX_PRO_PLAN_CLAN_PRICE",
 ];
 
 fn workspace_dotenv() -> Option<PathBuf> {
