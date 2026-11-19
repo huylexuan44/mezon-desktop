@@ -40,6 +40,10 @@ pub const LIVE_PREVIEW_KEY: u64 = 0x4C49_5645_5F50_5256;
 const AUDIO_MAX_BITRATE_BPS: u64 = 128_000;
 const VIDEO_MAX_BITRATE_BPS: u64 = 4_000_000;
 const VIDEO_MAX_FRAMERATE: f64 = 30.0;
+#[cfg(target_os = "macos")]
+const LIVE_CONTENT_HINT: ContentHint = ContentHint::Detailed;
+#[cfg(not(target_os = "macos"))]
+const LIVE_CONTENT_HINT: ContentHint = ContentHint::Fluid;
 const LIVE_STREAM_ID: &str = "mezon-live";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCONNECTED_GRACE: Duration = Duration::from_secs(5);
@@ -322,7 +326,7 @@ async fn session_main(
 
     let (compositor, compositor_source) = Compositor::start(preview_store.clone());
     let video_track = factory.create_video_track("mezon-live-video", compositor_source);
-    video_track.set_content_hint(ContentHint::Fluid);
+    video_track.set_content_hint(LIVE_CONTENT_HINT);
 
     let (mixer, audio_source) = Mixer::start(mic_enabled);
     let audio_track = factory.create_audio_track("mezon-live-audio", audio_source);
@@ -1360,6 +1364,16 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_video_keeps_the_detail_hint_on_macos_where_videotoolbox_failed_on_motion() {
+        let expected = if cfg!(target_os = "macos") {
+            ContentHint::Detailed
+        } else {
+            ContentHint::Fluid
+        };
+        assert_eq!(LIVE_CONTENT_HINT, expected);
+    }
 
     #[test]
     fn wall_clock_watch_tracks_suspensions_backward_jumps_and_reconnect_reset() {
