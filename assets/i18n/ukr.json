@@ -3445,6 +3445,7 @@
   "message.ephemeral.headerText": "Приватне повідомлення для {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Видно лише отримувачу",
   "message.ephemeral.selectUser": "Виберіть отримувача приватного повідомлення",
+  "message.failAttachment": "Не вдалося завантажити файл",
   "message.fileSelection.createPoll": "Створити опитування",
   "message.fileSelection.uploadFile": "Завантажити файл",
   "message.findThePerfectGif": "Знайдіть ідеальний GIF",

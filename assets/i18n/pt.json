@@ -3446,6 +3446,7 @@
   "message.ephemeral.headerText": "Mensagem privada enviada para {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Visível apenas para o destinatário",
   "message.ephemeral.selectUser": "Selecione o destinatário da mensagem privada",
+  "message.failAttachment": "Falha ao carregar o ficheiro",
   "message.fileSelection.createPoll": "Criar enquete",
   "message.fileSelection.uploadFile": "Carregar arquivo",
   "message.findThePerfectGif": "Encontre o GIF perfeito",

@@ -37,6 +37,7 @@ pub struct MessageAttachment {
     pub uploading: bool,
     pub upload_storing: bool,
     pub upload_failed: bool,
+    pub upload_expired: bool,
     pub source_denied: bool,
 }
 
@@ -134,6 +135,10 @@ impl MessageAttachment {
 
     pub fn is_video(&self) -> bool {
         Self::plays_as_video(&self.filetype, &self.filename, &self.url)
+    }
+
+    pub fn is_expired_upload(&self) -> bool {
+        self.upload_failed && self.upload_expired
     }
 
     pub fn is_unsupported_media(&self) -> bool {

@@ -3684,6 +3684,7 @@
   "message.ephemeral.headerText": "Временное сообщение для {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Видно только получателю",
   "message.ephemeral.selectUser": "Выберите пользователя для временного сообщения",
+  "message.failAttachment": "Не удалось загрузить файл",
   "message.fileSelection.createPoll": "Создать опрос",
   "message.fileSelection.uploadFile": "Загрузить файл",
   "message.findThePerfectGif": "Найдите идеальную гифку",

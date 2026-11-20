@@ -3443,6 +3443,7 @@
   "message.ephemeral.headerText": "Ephemeral message to {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Only visible to recipient",
   "message.ephemeral.selectUser": "Select user for ephemeral message",
+  "message.failAttachment": "File upload failed",
   "message.fileSelection.createPoll": "Create Poll",
   "message.fileSelection.uploadFile": "Upload a File",
   "message.findThePerfectGif": "Find the perfect GIF",
