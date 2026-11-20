@@ -1058,16 +1058,21 @@ fn render_stream_comment_overlays(
         .flatten()
         .map(|input| {
             let send_chat = chat.clone();
-            live_comment_input(
-                "stream",
-                input,
-                move |cx| {
-                    send_chat.update(cx, |layout, cx| layout.send_stream_comment(cx));
-                },
-                locale,
-                window,
-                cx,
-            )
+            div()
+                .absolute()
+                .bottom(px(76.))
+                .right(px(16.))
+                .child(live_comment_input(
+                    "stream",
+                    input,
+                    move |cx| {
+                        send_chat.update(cx, |layout, cx| layout.send_stream_comment(cx));
+                    },
+                    locale,
+                    window,
+                    cx,
+                ))
+                .into_any_element()
         });
     (comment_stack, comment_box)
 }

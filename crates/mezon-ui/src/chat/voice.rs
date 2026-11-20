@@ -2332,21 +2332,30 @@ fn render_in_call<H: CallLayoutHost>(
     let live_comments = (!fullscreen_active)
         .then(|| chat.and_then(|_| live_comments_overlay(voice, voice.read(cx), locale, cx)))
         .flatten();
-    let comment_input_box = (!fullscreen_active)
+    let comment_input_row = (!fullscreen_active)
         .then(|| chat.zip(comment_input))
         .flatten()
         .map(|(chat, input)| {
             let send_chat = chat.clone();
-            live_comment_input(
-                "voice",
-                input,
-                move |cx| {
-                    send_chat.update(cx, |layout, cx| layout.send_voice_comment(cx));
-                },
-                locale,
-                window,
-                cx,
-            )
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .px(px(16.))
+                .py(px(6.))
+                .bg(theme.bg_tertiary)
+                .child(live_comment_input(
+                    "voice",
+                    input,
+                    move |cx| {
+                        send_chat.update(cx, |layout, cx| layout.send_voice_comment(cx));
+                    },
+                    locale,
+                    window,
+                    cx,
+                ))
         });
 
     div()
@@ -2370,6 +2379,7 @@ fn render_in_call<H: CallLayoutHost>(
             cx,
         ))
         .children(body)
+        .children(comment_input_row)
         .when(!fullscreen_active, |this| {
             this.child(control_bar(
                 theme,
@@ -2400,7 +2410,6 @@ fn render_in_call<H: CallLayoutHost>(
             room.voice_members,
             voice.read(cx),
         ))
-        .children(comment_input_box)
         .children(participant_menu)
         .children(kick_modal)
         .into_any_element()

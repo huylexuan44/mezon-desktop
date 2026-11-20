@@ -14,6 +14,7 @@ const LIVE_COMMENT_SLIDE_PX: f32 = 16.;
 const LIVE_COMMENT_OVERLAY_BOTTOM_PX: f32 = 132.;
 const LIVE_COMMENT_MAX_WIDTH_PX: f32 = 280.;
 const LIVE_COMMENT_SURFACE_ALPHA: f32 = 0.96;
+const LIVE_COMMENT_BUBBLE_ALPHA: f32 = 0.85;
 const LIVE_COMMENT_FAILED_COLOR: u32 = 0xdc2626;
 const LIVE_COMMENT_SENDING_ALPHA: f32 = 0.6;
 const LIVE_COMMENT_HIDE_BUTTON_ALPHA: f32 = 0.85;
@@ -80,7 +81,7 @@ pub(crate) fn live_comment_bubble(
         .rounded(px(14.))
         .bg(with_alpha(
             tokens.theme_setting_primary,
-            LIVE_COMMENT_SURFACE_ALPHA,
+            LIVE_COMMENT_BUBBLE_ALPHA,
         ))
         .border_1()
         .border_color(tokens.theme_border_input)
@@ -198,9 +199,6 @@ pub(crate) fn live_comment_input(
     div()
         .id(prefixed_id(id_prefix, "comment-input"))
         .occlude()
-        .absolute()
-        .bottom(px(76.))
-        .right(px(16.))
         .w(px(LIVE_COMMENT_MAX_WIDTH_PX + 40.))
         .h(px(44.))
         .pl(px(14.))
