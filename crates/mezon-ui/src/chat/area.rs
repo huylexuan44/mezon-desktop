@@ -749,7 +749,11 @@ fn latest_activity_strip(
     let topic_media = topic_attachment.as_ref().map(|attachment| {
         if (attachment.is_image() || attachment.is_video())
             && (attachment.source_denied
-                || mezon_store::hides_media(&attachment.url, viewing_channel))
+                || mezon_store::hides_media(
+                    &attachment.url,
+                    attachment.is_video(),
+                    viewing_channel,
+                ))
         {
             return crate::chat::message::parts::render_private_media_tile(theme, 32., 32.);
         }
@@ -804,8 +808,7 @@ fn latest_activity_strip(
             .child(
                 Icon::new(file_icon)
                     .text_color(theme.tokens.text_secondary)
-                    .w(px(20.))
-                    .h(px(26.))
+                    .size(px(20.))
                     .flex_none(),
             )
             .child(
@@ -974,7 +977,11 @@ fn latest_activity_strip(
         .and_then(|pin| pin.message_id.parse::<MessageId>().ok());
     let pin_media = pin_attachment.as_ref().map(|attachment| {
         if attachment.source_denied
-            || mezon_store::hides_media(&attachment.url, context.channel_id.get())
+            || mezon_store::hides_media(
+                &attachment.url,
+                attachment.is_video(),
+                context.channel_id.get(),
+            )
         {
             return div()
                 .flex_none()
@@ -1031,8 +1038,7 @@ fn latest_activity_strip(
             .child(
                 Icon::new(file_icon)
                     .text_color(theme.tokens.text_secondary)
-                    .w(px(20.))
-                    .h(px(26.))
+                    .size(px(20.))
                     .flex_none(),
             )
             .child(

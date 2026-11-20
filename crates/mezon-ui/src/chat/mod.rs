@@ -37,6 +37,7 @@ pub mod message_search;
 pub mod notification_setting_modal;
 pub mod notification_setting_popover;
 pub mod pinned_popover;
+pub mod profile_badges;
 pub mod quick_replies;
 pub mod record_window;
 pub mod role_style;

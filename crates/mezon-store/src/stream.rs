@@ -23,8 +23,12 @@ const WATCH_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STALL_STEP_DOWN: Duration = Duration::from_secs(4);
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_RECONNECTS: u32 = 3;
 const STREAM_LIVE_OFFSET_SECS: f64 = 4.0;
+const STALE_PLAYLIST_RETRY: Duration = Duration::from_millis(1500);
+const MAX_STALE_PLAYLIST_RETRIES: u32 = 3;
+const STALE_PLAYLIST_AGE_SECS: i64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -132,6 +136,24 @@ pub fn parse_hls_variants(master_url: &str, text: &str) -> Vec<HlsVariant> {
     variants
 }
 
+fn is_stale_live_playlist(text: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    if text.contains("#EXT-X-ENDLIST") {
+        return true;
+    }
+    let last_pdt = text
+        .lines()
+        .rev()
+        .find_map(|raw| raw.trim().strip_prefix("#EXT-X-PROGRAM-DATE-TIME:"));
+    let Some(raw_pdt) = last_pdt else {
+        return false;
+    };
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw_pdt.trim()) else {
+        return false;
+    };
+    now.signed_duration_since(parsed.with_timezone(&chrono::Utc))
+        > chrono::TimeDelta::seconds(STALE_PLAYLIST_AGE_SECS)
+}
+
 pub fn variant_index(
     quality: StreamQuality,
     count: usize,
@@ -146,6 +168,14 @@ pub fn variant_index(
         StreamQuality::High => count - 1,
         StreamQuality::Auto => (count - 1).min(auto_cap.unwrap_or(usize::MAX)),
     })
+}
+
+fn buffer_grew(previous: Option<f64>, now: Option<f64>) -> bool {
+    matches!((previous, now), (Some(previous), Some(now)) if now > previous)
+}
+
+fn player_resumed_since(stalled_at: f64, failed: bool, now: f64) -> bool {
+    !failed && now > stalled_at
 }
 
 pub fn auto_step_down_target(
@@ -986,6 +1016,28 @@ impl StreamStore {
                 .as_deref()
                 .map(|text| parse_hls_variants(&hls_url, text))
                 .unwrap_or_default();
+            if !variants.is_empty() {
+                let probe_url = &variants[0].url;
+                for _ in 0..MAX_STALE_PLAYLIST_RETRIES {
+                    let still_joining = this
+                        .update(cx, |this, _| {
+                            this.session_generation == session_generation
+                                && this.is_session_channel(channel_id)
+                                && this.is_joining()
+                        })
+                        .unwrap_or(false);
+                    if !still_joining {
+                        return;
+                    }
+                    let Some(text) = api.fetch_stream_playlist(probe_url).await else {
+                        break;
+                    };
+                    if !is_stale_live_playlist(&text, chrono::Utc::now()) {
+                        break;
+                    }
+                    cx.background_executor().timer(STALE_PLAYLIST_RETRY).await;
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 if this.session_generation != session_generation
                     || !this.is_session_channel(channel_id)
@@ -1119,6 +1171,8 @@ impl StreamStore {
             let mut tracked_player_gen: Option<u64> = None;
             let mut last_time: Option<f64> = None;
             let mut last_advance_at = Instant::now();
+            let mut last_buffered: Option<f64> = None;
+            let mut last_progress_at = Instant::now();
             let mut started = false;
             let mut missing_plugin = false;
             loop {
@@ -1142,6 +1196,8 @@ impl StreamStore {
                             tracked_player_gen = Some(this.player_generation);
                             last_time = None;
                             last_advance_at = Instant::now();
+                            last_buffered = None;
+                            last_progress_at = Instant::now();
                             started = false;
                         }
                         let failed = player.failed();
@@ -1154,12 +1210,20 @@ impl StreamStore {
                             if current_time > prev {
                                 last_time = Some(current_time);
                                 last_advance_at = Instant::now();
+                                last_progress_at = Instant::now();
                                 started = true;
                                 this.reconnects = 0;
                             }
                         } else {
                             last_time = Some(current_time);
                             last_advance_at = Instant::now();
+                            last_progress_at = Instant::now();
+                        }
+                        if let Some(buffered) = player.buffered_end() {
+                            if buffer_grew(last_buffered, Some(buffered)) {
+                                last_progress_at = Instant::now();
+                            }
+                            last_buffered = Some(buffered);
                         }
                         let current_index =
                             variant_index(this.quality, this.variants.len(), this.auto_cap);
@@ -1174,6 +1238,8 @@ impl StreamStore {
                             this.auto_cap = Some(new_cap);
                             last_time = None;
                             last_advance_at = Instant::now();
+                            last_buffered = None;
+                            last_progress_at = Instant::now();
                             if !this.open_current_variant(cx) {
                                 this.reconnect_playback(
                                     session_generation,
@@ -1184,9 +1250,14 @@ impl StreamStore {
                             }
                             return true;
                         }
-                        if failed || last_advance_at.elapsed() >= STALL_TIMEOUT {
+                        if failed
+                            || last_progress_at.elapsed() >= STALL_TIMEOUT
+                            || last_advance_at.elapsed() >= MAX_STALL_TIMEOUT
+                        {
                             last_time = None;
                             last_advance_at = Instant::now();
+                            last_buffered = None;
+                            last_progress_at = Instant::now();
                             this.reconnect_playback(session_generation, clan_id, channel_id, cx);
                         }
                         true
@@ -1215,6 +1286,15 @@ impl StreamStore {
         }));
     }
 
+    fn current_player_resumed_since(&self, resume_from: Option<f64>) -> bool {
+        match (resume_from, self.player.as_ref()) {
+            (Some(from), Some(player)) => {
+                player_resumed_since(from, player.failed(), player.current_time())
+            }
+            _ => false,
+        }
+    }
+
     fn reconnect_playback(
         &mut self,
         session_generation: u64,
@@ -1226,6 +1306,11 @@ impl StreamStore {
             return;
         }
         self.reconnecting = true;
+        let resume_from = self
+            .player
+            .as_ref()
+            .filter(|player| !player.failed())
+            .map(|player| player.current_time());
         let api = self.api.clone();
         self._playback_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -1235,6 +1320,10 @@ impl StreamStore {
                             || !this.is_session_channel(channel_id)
                             || (!this.is_joined() && !this.is_joining())
                         {
+                            return None;
+                        }
+                        if this.current_player_resumed_since(resume_from) {
+                            this.reconnecting = false;
                             return None;
                         }
                         if this.reconnects >= MAX_RECONNECTS {
@@ -1283,6 +1372,10 @@ impl StreamStore {
                             || !this.is_session_channel(channel_id)
                             || (!this.is_joined() && !this.is_joining())
                         {
+                            return true;
+                        }
+                        if this.current_player_resumed_since(resume_from) {
+                            this.reconnecting = false;
                             return true;
                         }
                         this.variants = variants;
@@ -1577,6 +1670,59 @@ mod tests {
     }
 
     #[test]
+    fn is_stale_live_playlist_returns_true_for_ended_playlist() {
+        let now = chrono::Utc::now();
+        let ended_no_pdt =
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        assert!(is_stale_live_playlist(ended_no_pdt, now));
+
+        let fresh_ts = (now - chrono::TimeDelta::seconds(4)).to_rfc3339();
+        let ended_fresh_pdt = format!(
+            "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:{fresh_ts}\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+        );
+        assert!(is_stale_live_playlist(&ended_fresh_pdt, now));
+    }
+
+    #[test]
+    fn is_stale_live_playlist_returns_false_for_fresh_program_date_time() {
+        let now = chrono::Utc::now();
+        let fresh_ts = (now - chrono::TimeDelta::seconds(4)).to_rfc3339();
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PROGRAM-DATE-TIME:{fresh_ts}\n#EXTINF:2.0,\nseg0.ts\n"
+        );
+        assert!(!is_stale_live_playlist(&playlist, now));
+    }
+
+    #[test]
+    fn is_stale_live_playlist_returns_true_for_old_program_date_time() {
+        let now = chrono::Utc::now();
+        let old_ts = (now - chrono::TimeDelta::seconds(120)).to_rfc3339();
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PROGRAM-DATE-TIME:{old_ts}\n#EXTINF:2.0,\nseg0.ts\n"
+        );
+        assert!(is_stale_live_playlist(&playlist, now));
+    }
+
+    #[test]
+    fn is_stale_live_playlist_returns_false_for_live_playlist_without_program_date_time() {
+        let now = chrono::Utc::now();
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n";
+        assert!(!is_stale_live_playlist(playlist, now));
+    }
+
+    #[test]
+    fn is_stale_live_playlist_uses_last_program_date_time_line() {
+        let now = chrono::Utc::now();
+        let old_ts_1 = (now - chrono::TimeDelta::seconds(120)).to_rfc3339();
+        let old_ts_2 = (now - chrono::TimeDelta::seconds(60)).to_rfc3339();
+        let fresh_ts = (now - chrono::TimeDelta::seconds(4)).to_rfc3339();
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PROGRAM-DATE-TIME:{old_ts_1}\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-PROGRAM-DATE-TIME:{old_ts_2}\n#EXTINF:2.0,\nseg1.ts\n#EXT-X-PROGRAM-DATE-TIME:{fresh_ts}\n#EXTINF:2.0,\nseg2.ts\n"
+        );
+        assert!(!is_stale_live_playlist(&playlist, now));
+    }
+
+    #[test]
     fn variant_index_maps_all_qualities_and_counts() {
         for q in STREAM_QUALITIES {
             assert_eq!(variant_index(q, 0, None), None);
@@ -1596,6 +1742,21 @@ mod tests {
         assert_eq!(variant_index(StreamQuality::Auto, 3, Some(0)), Some(0));
         assert_eq!(variant_index(StreamQuality::High, 3, Some(0)), Some(2));
         assert_eq!(variant_index(StreamQuality::Mid, 3, Some(0)), Some(1));
+    }
+
+    #[test]
+    fn a_player_that_is_still_downloading_counts_as_progress() {
+        assert!(buffer_grew(Some(70.7), Some(72.7)));
+        assert!(!buffer_grew(Some(72.7), Some(72.7)));
+        assert!(!buffer_grew(None, Some(72.7)));
+        assert!(!buffer_grew(Some(72.7), None));
+    }
+
+    #[test]
+    fn a_reconnect_keeps_a_player_that_resumed_on_its_own() {
+        assert!(player_resumed_since(70.7, false, 70.9));
+        assert!(!player_resumed_since(70.7, false, 70.7));
+        assert!(!player_resumed_since(70.7, true, 75.0));
     }
 
     #[test]

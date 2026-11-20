@@ -1,10 +1,14 @@
 use crate::app::shell::{FriendRemovalKind, Shell};
 use crate::chat::message::{SendTokenModal, ShareContactModal, share_contact_subject};
+use crate::chat::profile_badges::{
+    active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow, render_profile_badges,
+};
 use crate::chat::user_profile_popover::{
     accept_friend_icon, add_person_icon, banner_icon_shell, format_member_since, friend_icon,
     share_contact_icon,
 };
 use crate::components::compositions::CustomStatusBubble;
+use crate::components::primitives::Tooltip;
 use crate::components::primitives::{Avatar, Icon, IconName};
 use crate::image_cache::LruImageCache;
 use crate::router::{Route, navigate};
@@ -16,10 +20,9 @@ use gpui::{
 };
 use mezon_store::{
     AccountStore, BadgeService, ChannelId, ClanId, ClanMembersStore, DirectChannel,
-    DirectMessageStore, FriendState, FriendStore, PresenceStore, ProfileContext, Settings, UserId,
-    UsersByUserStore,
+    DirectMessageStore, FriendState, FriendStore, PresenceStore, ProfileBadge, ProfileContext,
+    Settings, UserId, UsersByUserStore, resolve_profile_badges,
 };
-use ui::Tooltip;
 
 pub struct UserProfileModal {
     focus_handle: FocusHandle,
@@ -35,6 +38,7 @@ pub struct UserProfileModal {
     is_self: bool,
     edit_options_open: bool,
     friend_menu_open: bool,
+    pro_plan: bool,
     live_status: String,
     live_custom_status: String,
     custom_status_bubble: Entity<CustomStatusBubble>,
@@ -113,6 +117,7 @@ impl UserProfileModal {
         let members_sub = cx.observe(&ClanMembersStore::global(cx), |this, _, cx| {
             this.sync_identity(cx);
             this.refresh_banner_source(cx);
+            this.pro_plan = mezon_store::user_profile::is_pro_user(this.user_id, cx);
             cx.notify();
         });
         let presence_sub = cx.observe(&PresenceStore::global(cx), |this, _, cx| {
@@ -124,8 +129,9 @@ impl UserProfileModal {
         let account_sub = cx.observe(&AccountStore::global(cx), |this, _, cx| {
             let identity_changed = this.sync_identity(cx);
             let status_changed = this.sync_account_status(cx);
+            let pro_changed = this.sync_pro_plan(cx);
             this.refresh_banner_source(cx);
-            if identity_changed || status_changed {
+            if identity_changed || status_changed || pro_changed {
                 cx.notify();
             }
         });
@@ -157,6 +163,7 @@ impl UserProfileModal {
             is_self,
             edit_options_open: false,
             friend_menu_open: false,
+            pro_plan: mezon_store::user_profile::is_pro_user(user_id, cx),
             live_status,
             live_custom_status,
             custom_status_bubble: cx.new(|_| CustomStatusBubble::new()),
@@ -246,7 +253,7 @@ impl UserProfileModal {
 
     fn refresh_banner_source(&mut self, cx: &mut Context<Self>) {
         let raw = self.identity(cx).2;
-        let source = (crate::util::imgproxy::avatar_url(cx, &raw), raw);
+        let source = (crate::util::imgproxy::profile_url(cx, &raw), raw);
         let cover = mezon_store::resolve_profile_banner(self.user_id, cx)
             .map(|url| {
                 (!url.is_empty()).then(|| crate::util::imgproxy::profile_cover_url(cx, &url))
@@ -318,6 +325,15 @@ impl UserProfileModal {
         );
     }
 
+    fn sync_pro_plan(&mut self, cx: &App) -> bool {
+        let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
+        if self.pro_plan == is_pro {
+            return false;
+        }
+        self.pro_plan = is_pro;
+        true
+    }
+
     fn close(cx: &mut App) {
         Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
     }
@@ -334,7 +350,7 @@ impl Render for UserProfileModal {
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
         let (display_name, username, raw_avatar, about_me, created_at) = self.identity(cx);
-        let avatar = crate::util::imgproxy::avatar_url(cx, &raw_avatar);
+        let avatar = crate::util::imgproxy::profile_url(cx, &raw_avatar);
         let is_self = self.is_self;
         let custom_status = self.live_custom_status.clone();
         let custom_status_bubble = self.custom_status_bubble.clone();
@@ -357,9 +373,13 @@ impl Render for UserProfileModal {
             .friend(self.user_id)
             .map(|friend| friend.state);
 
+        let profile_badges = resolve_profile_badges(self.user_id, cx);
+        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let pro_palette = active_pro_palette(cx);
+
         let member_since = format_member_since(created_at);
         let mut avatar_view = Avatar::new()
-            .size_px(px(96.))
+            .size_px(if is_pro { px(82.) } else { px(96.) })
             .image_cache(self.avatar_image_cache.clone());
         if !avatar.is_empty() {
             avatar_view = avatar_view.src(avatar.clone());
@@ -399,6 +419,10 @@ impl Render for UserProfileModal {
                     .border_color(theme.border)
                     .bg(theme.bg_floating)
                     .shadow_lg()
+                    .when(is_pro, |el| {
+                        el.border_color(pro_card_border(pro_palette))
+                            .shadow(pro_card_glow(pro_palette))
+                    })
                     .child(
                         div()
                             .relative()
@@ -413,6 +437,7 @@ impl Render for UserProfileModal {
                                 header.child(
                                     img(url)
                                         .image_cache(&self.cover_image_cache)
+                                        .id("profile-modal-cover")
                                         .absolute()
                                         .inset_0()
                                         .size_full()
@@ -453,12 +478,26 @@ impl Render for UserProfileModal {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .w_full()
-                                            .truncate()
-                                            .text_size(px(24.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_secondary)
-                                            .child(display_name),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(24.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_secondary)
+                                                    .child(display_name),
+                                            )
+                                            .children(render_profile_badges(
+                                                "profile-modal-badge",
+                                                &profile_badges,
+                                                &locale,
+                                                cx,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -527,7 +566,18 @@ impl Render for UserProfileModal {
                             .rounded_full()
                             .bg(theme.bg_floating)
                             .p(px(6.))
-                            .child(avatar_view)
+                            .child(if is_pro {
+                                pro_avatar_frame(
+                                    avatar_view,
+                                    px(4.),
+                                    px(3.),
+                                    theme.bg_floating,
+                                    true,
+                                    pro_palette,
+                                )
+                            } else {
+                                avatar_view.into_any_element()
+                            })
                             .when(show_avatar_status, |avatar| {
                                 avatar.child(
                                     div()
@@ -941,4 +991,101 @@ fn profile_share_contact_button(
             share_contact_icon(icon_cache),
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod pro_observer_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use gpui::{AppContext, TestAppContext};
+    use mezon_store::{
+        AccountStore, AuthState, BadgeService, ChannelList, ClanId, ClanList, ClanMembersStore,
+        FriendStore, PresenceStore, RealtimeDispatch, Settings, UserAccount, UserId,
+        UsersByUserStore,
+    };
+
+    use super::UserProfileModal;
+
+    #[gpui::test]
+    fn profile_modal_notifies_when_account_pro_plan_flips(cx: &mut TestAppContext) {
+        let (account_store, modal, notifications, _sub) = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let auth = cx.new(|_| AuthState::NotAuthenticated);
+            BadgeService::init(auth, cx);
+            ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            let account_store = AccountStore::init(api.clone(), cx);
+            ClanMembersStore::init(api.clone(), cx);
+            PresenceStore::init(api.clone(), cx);
+            FriendStore::init(api.clone(), cx);
+            UsersByUserStore::init(api, cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    banner: None,
+                    user_id: 1,
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    email: None,
+                    avatar_url: None,
+                    phone_number: None,
+                    about_me: None,
+                    password_setted: false,
+                    logo: None,
+                    status: String::new(),
+                    user_status: String::new(),
+                    dob_seconds: 0,
+                    create_time_seconds: 0,
+                    pro_plan: false,
+                });
+            });
+            let settings = cx.new(|_| Settings::default());
+            let cache = crate::image_cache::shared_avatar_cache(cx);
+            let modal =
+                cx.new(|cx| UserProfileModal::new(UserId(1), ClanId(10), settings, cache, cx));
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let sink = notifications.clone();
+            let sub = cx.observe(&modal, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            (account_store, modal, notifications, sub)
+        });
+        cx.run_until_parked();
+        notifications.store(0, Ordering::SeqCst);
+
+        cx.update(|cx| {
+            assert!(!modal.read(cx).pro_plan);
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().pro_plan = true;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        cx.update(|cx| assert!(modal.read(cx).pro_plan));
+
+        cx.update(|cx| {
+            account_store.update(cx, |_, cx| {
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        cx.update(|cx| {
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().pro_plan = false;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        cx.update(|cx| assert!(!modal.read(cx).pro_plan));
+    }
 }

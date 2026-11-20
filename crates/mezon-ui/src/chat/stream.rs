@@ -335,14 +335,14 @@ pub fn render_stream_connected_bar(
                                     .items_center()
                                     .gap_1()
                                     .child(
-                                        Icon::new(IconName::Wifi)
+                                        Icon::new(IconName::Live)
                                             .size(px(16.))
                                             .text_color(theme.status_online),
                                     )
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.status_online)
                                             .child("Stream Connected"),
                                     ),
@@ -352,7 +352,6 @@ pub fn render_stream_connected_bar(
                                     .id("stream-connected-jump")
                                     .cursor_pointer()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_secondary)
                                     .hover(move |s| s.text_color(hover_color))
                                     .child(address)
@@ -470,8 +469,8 @@ pub fn render_live_connected_bar(
                                     )
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.status_online)
                                             .child(mezon_i18n::t(
                                                 locale,
@@ -484,7 +483,6 @@ pub fn render_live_connected_bar(
                                     .id("live-connected-jump")
                                     .cursor_pointer()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_secondary)
                                     .hover(move |s| s.text_color(hover_color))
                                     .child(address)
@@ -859,10 +857,8 @@ fn render_pre_join(
                     SharedString::from(mezon_i18n::t(locale, "channelStream.goLive"));
                 let elsewhere_tooltip =
                     SharedString::from(mezon_i18n::t(locale, "channelStream.liveElsewhere"));
-                let secondary_bg = theme.bg_secondary;
-                let secondary_hover = theme.tokens.bg_secondary_button_hover;
-                let secondary_text = theme.tokens.text_theme_primary;
-                let secondary_border = theme.border;
+                let primary_bg = theme.tokens.bg_button_primary;
+                let primary_hover = theme.tokens.bg_button_primary_hover;
 
                 let go_live_button = div()
                     .id("stream-go-live-button")
@@ -874,12 +870,10 @@ fn render_pre_join(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(secondary_bg)
-                    .border_1()
-                    .border_color(secondary_border)
+                    .bg(primary_bg)
                     .when(!live_elsewhere, |el| {
                         el.cursor_pointer()
-                            .hover(move |s| s.bg(secondary_hover))
+                            .hover(move |s| s.bg(primary_hover))
                             .on_click(move |_, window, cx| {
                                 if let Some(settings) = Settings::try_global(cx) {
                                     start_go_live_flow(clan_id, channel_id, settings, window, cx);
@@ -893,7 +887,7 @@ fn render_pre_join(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(secondary_text)
+                            .text_color(gpui::rgb(0xffffff))
                             .child(go_live_text),
                     );
 

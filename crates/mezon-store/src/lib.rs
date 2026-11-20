@@ -300,8 +300,9 @@ pub use topic_badges::{TopicBadgeEvent, TopicBadgeStore};
 pub use topics::{TopicsEvent, TopicsStore};
 pub use ui_state::UiState;
 pub use user_profile::{
-    ProfileContext, UserProfileView, active_clan_id, cached_username, current_user_clan_avatar,
-    resolve_avatar_url, resolve_profile_banner, resolve_user_profile,
+    ProfileBadge, ProfileContext, UserProfileView, active_clan_id, cached_username,
+    current_user_clan_avatar, resolve_avatar_url, resolve_profile_badges, resolve_profile_banner,
+    resolve_user_profile,
 };
 pub use users_by_user::{UsersByUserEvent, UsersByUserStore};
 #[cfg(debug_assertions)]
@@ -875,7 +876,10 @@ pub(crate) mod cdn_test_signer {
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
             mezon_client::cdn_signature::install(mezon_client::cdn_signature::CdnSigner::new(
-                vec!["https://cdn.example/".to_string()],
+                vec![
+                    "https://cdn.example/".to_string(),
+                    "https://cdn.mezon.vn/".to_string(),
+                ],
                 Vec::new(),
                 Arc::new(|channel_id| {
                     async move {

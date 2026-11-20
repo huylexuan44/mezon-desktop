@@ -1,6 +1,6 @@
+use crate::components::primitives::Tooltip;
 use gpui::{Entity, FontWeight, SharedString, div, prelude::*, px, relative, rgb};
 use mezon_store::{AppConfig, ChannelTimeline, TimelineCardSide, timeline_card_position};
-use ui::Tooltip;
 
 use crate::components::primitives::{Icon, IconName, h_flex};
 use crate::image_cache::LruImageCache;

@@ -1610,6 +1610,7 @@ mod tests {
         assert_eq!(restored.phone_number, None);
         assert_eq!(restored.about_me, None);
         assert!(!restored.password_setted);
+        assert!(restored.pro_plan);
     }
 
     #[test]
@@ -1700,6 +1701,33 @@ mod tests {
         });
         assert_eq!(acct.user_id, 1);
         assert_eq!(acct.display_name, "alice");
+    }
+
+    #[test]
+    fn user_account_from_api_carries_pro_plan() {
+        let make = |pro_plan| {
+            user_account_from_api(ApiAccount {
+                banner: None,
+                user_id: 1,
+                username: "alice".into(),
+                email: None,
+                display_name: Some("Alice".into()),
+                avatar_url: None,
+                about_me: None,
+                phone_number: None,
+                password_setted: false,
+                logo: None,
+                status: String::new(),
+                user_status: String::new(),
+                dob_seconds: 0,
+                create_time_seconds: 0,
+                pro_plan,
+            })
+        };
+        assert!(make(true).pro_plan);
+        assert!(!make(false).pro_plan);
+        let restored = PersistedAccount::from_account(&make(true)).into_account();
+        assert!(restored.pro_plan);
     }
 
     #[test]

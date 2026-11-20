@@ -6,8 +6,9 @@ use gpui::{
     prelude::*, px, white,
 };
 use mezon_store::{
-    AccountStore, BadgeService, DirectMessageBody, DirectMessageStore, ProPlanUnlockTarget,
-    Settings, UserId, UserPresence, WalletStore, current_user_status, pro_plan_purchase_ready,
+    AccountStore, BadgeService, ClanMembersStore, DirectMessageBody, DirectMessageStore,
+    ProPlanUnlockTarget, ProfileBadge, Settings, UserId, UserPresence, WalletStore,
+    current_user_status, pro_plan_purchase_ready, resolve_profile_badges,
 };
 
 use crate::app::shell::Shell;
@@ -15,6 +16,9 @@ use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
 };
 use crate::chat::message::{CustomStatusModal, SendTokenModal, TransactionHistoryModal};
+use crate::chat::profile_badges::{
+    active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow, render_profile_badges,
+};
 use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
 use crate::image_cache::LruImageCache;
@@ -86,8 +90,10 @@ pub struct FooterProfilePopup {
     message_input: Entity<InputState>,
     sending_message: bool,
     user_id_copied: bool,
+    pro_plan: bool,
     _copy_user_id_reset: Option<Task<()>>,
     _account_sub: Option<Subscription>,
+    _clan_members_sub: Option<Subscription>,
     _input_sub: Subscription,
 }
 
@@ -131,7 +137,7 @@ impl FooterProfilePopup {
         let avatar = if avatar_raw.is_empty() {
             SharedString::default()
         } else {
-            SharedString::from(crate::util::imgproxy::avatar_url(cx, &avatar_raw))
+            SharedString::from(crate::util::imgproxy::profile_url(cx, &avatar_raw))
         };
         let own = current_user_status(cx)
             .map(|(_, status)| status)
@@ -145,6 +151,12 @@ impl FooterProfilePopup {
                 this.sync_status(cx);
                 this.sync_avatar(cx);
                 this.sync_profile_banner(cx);
+                this.sync_pro_plan(cx);
+            })
+        });
+        let clan_members_sub = ClanMembersStore::try_global(cx).map(|store| {
+            cx.observe(&store, |this, _, cx| {
+                this.sync_pro_plan(cx);
             })
         });
         let message_ph = mezon_i18n::t(&locale, "userProfile.placeholders.messageUser")
@@ -187,12 +199,42 @@ impl FooterProfilePopup {
             message_input,
             sending_message: false,
             user_id_copied: false,
+            pro_plan: false,
             _copy_user_id_reset: None,
             _account_sub: account_sub,
+            _clan_members_sub: clan_members_sub,
             _input_sub: input_sub,
         };
+        this.pro_plan = mezon_store::user_profile::is_pro_user(this.signed_in_user_id(cx), cx);
         this.sync_profile_banner(cx);
         this
+    }
+
+    fn signed_in_user_id(&self, cx: &App) -> UserId {
+        self.user_id
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .map(UserId)
+            .or_else(|| {
+                AccountStore::try_global(cx).and_then(|store| {
+                    store
+                        .read(cx)
+                        .account
+                        .as_ref()
+                        .filter(|account| account.user_id != 0)
+                        .map(|account| UserId(account.user_id))
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn sync_pro_plan(&mut self, cx: &mut Context<Self>) {
+        let is_pro = mezon_store::user_profile::is_pro_user(self.signed_in_user_id(cx), cx);
+        if self.pro_plan != is_pro {
+            self.pro_plan = is_pro;
+            cx.notify();
+        }
     }
 
     fn sync_profile_banner(&mut self, cx: &mut Context<Self>) {
@@ -274,7 +316,7 @@ impl FooterProfilePopup {
         let proxied = if raw.is_empty() {
             SharedString::default()
         } else {
-            SharedString::from(crate::util::imgproxy::avatar_url(cx, &raw))
+            SharedString::from(crate::util::imgproxy::profile_url(cx, &raw))
         };
         let raw = SharedString::from(raw);
         if self.avatar == proxied && self.avatar_raw == raw {
@@ -506,6 +548,7 @@ impl Render for FooterProfilePopup {
             .children(self.banner_url.clone().map(|url| {
                 img(url)
                     .image_cache(&self.cover_image_cache)
+                    .id("footer-profile-cover")
                     .absolute()
                     .inset_0()
                     .size_full()
@@ -526,6 +569,11 @@ impl Render for FooterProfilePopup {
                 cx,
             );
         });
+        let signed_in_user_id = self.signed_in_user_id(cx);
+        let profile_badges = resolve_profile_badges(signed_in_user_id, cx);
+        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let pro_palette = active_pro_palette(cx);
+
         let avatar_row = div().relative().flex().flex_row().mt(px(-50.)).child(
             div()
                 .relative()
@@ -537,7 +585,7 @@ impl Render for FooterProfilePopup {
                 .bg(bg_card_surface)
                 .child({
                     let mut avatar = Avatar::new()
-                        .size_px(px(78.))
+                        .size_px(if is_pro { px(68.) } else { px(78.) })
                         .image_cache(self.avatar_image_cache.clone());
                     if !self.avatar.is_empty() {
                         avatar = avatar.src(self.avatar.clone());
@@ -547,7 +595,11 @@ impl Render for FooterProfilePopup {
                     } else if !self.avatar_raw.is_empty() {
                         avatar = avatar.src(self.avatar_raw.clone());
                     }
-                    avatar
+                    if is_pro {
+                        pro_avatar_frame(avatar, px(3.), px(2.), bg_card, true, pro_palette)
+                    } else {
+                        avatar.into_any_element()
+                    }
                 })
                 .children(match self.status {
                     UserPresence::Idle => Some(
@@ -673,11 +725,26 @@ impl Render for FooterProfilePopup {
             .flex_col()
             .child(
                 div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(text_primary)
-                    .truncate()
-                    .child(self.display_name.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_primary)
+                            .truncate()
+                            .child(self.display_name.clone()),
+                    )
+                    .children(render_profile_badges(
+                        "footer-profile-badge",
+                        &profile_badges,
+                        &locale,
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -969,6 +1036,10 @@ impl Render for FooterProfilePopup {
             .border_color(border)
             .bg(bg_card_surface)
             .shadow_lg()
+            .when(is_pro, |el| {
+                el.border_color(pro_card_border(pro_palette))
+                    .shadow(pro_card_glow(pro_palette))
+            })
             .child(banner)
             .child(avatar_row)
             .child(
@@ -1026,4 +1097,90 @@ fn format_thousands(n: i128) -> String {
         out.push(*byte as char);
     }
     if n < 0 { format!("-{out}") } else { out }
+}
+
+#[cfg(test)]
+mod pro_observer_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use gpui::TestAppContext;
+    use mezon_store::{AccountStore, ClanMembersStore, RealtimeDispatch, UserAccount};
+
+    use super::FooterProfilePopup;
+
+    #[gpui::test]
+    fn footer_popup_notifies_when_account_pro_plan_flips(cx: &mut TestAppContext) {
+        let account_store = cx.update(|cx| {
+            crate::theme::set_theme(crate::theme::resolve_theme("dark"), cx);
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let account_store = AccountStore::init(api.clone(), cx);
+            ClanMembersStore::init(api, cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    banner: None,
+                    user_id: 1,
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    email: None,
+                    avatar_url: None,
+                    phone_number: None,
+                    about_me: None,
+                    password_setted: false,
+                    logo: None,
+                    status: String::new(),
+                    user_status: String::new(),
+                    dob_seconds: 0,
+                    create_time_seconds: 0,
+                    pro_plan: false,
+                });
+            });
+            account_store
+        });
+        let (popup, window) = cx.add_window_view(FooterProfilePopup::new);
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let sink = notifications.clone();
+        let _sub = window.update(|_, cx| {
+            cx.observe(&popup, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        window.run_until_parked();
+        notifications.store(0, Ordering::SeqCst);
+
+        window.update(|_, cx| {
+            assert!(!popup.read(cx).pro_plan);
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().pro_plan = true;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        window.read(|cx| assert!(popup.read(cx).pro_plan));
+
+        window.update(|_, cx| {
+            account_store.update(cx, |_, cx| {
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        window.update(|_, cx| {
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().pro_plan = false;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        window.read(|cx| assert!(!popup.read(cx).pro_plan));
+    }
 }

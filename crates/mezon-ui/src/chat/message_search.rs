@@ -844,7 +844,7 @@ fn render_search_row(
         };
         let width = width.clamp(1., 280.);
         let height = height.clamp(1., 200.);
-        if mezon_store::hides_media(image.proxied_src.as_ref(), hit.channel_id.0) {
+        if mezon_store::hides_media(image.proxied_src.as_ref(), false, hit.channel_id.0) {
             return Some(
                 div()
                     .mt_1()

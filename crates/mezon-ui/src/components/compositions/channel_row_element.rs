@@ -45,6 +45,7 @@ const THREAD_ELBOW_SIZE: Pixels = px(10.);
 const THREAD_ELBOW_RADIUS: Pixels = px(2.);
 const THREAD_NAME_LEFT: Pixels = px(48.);
 const THREAD_NAME_VERTICAL_NUDGE: Pixels = px(2.);
+const ICON_VERTICAL_NUDGE: Pixels = px(1.);
 
 type ClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 type RightClickHandler = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
@@ -386,7 +387,10 @@ impl Element for ChannelRowElement {
                         self.muted,
                     );
                     let icon_bounds = Bounds {
-                        origin: point(left + ICON_LEFT_INSET, top + (row_height - ICON_SIZE) / 2.),
+                        origin: point(
+                            left + ICON_LEFT_INSET,
+                            top + (row_height - ICON_SIZE) / 2. + ICON_VERTICAL_NUDGE,
+                        ),
                         size: size(ICON_SIZE, ICON_SIZE),
                     };
                     state.icon_motion.paint(

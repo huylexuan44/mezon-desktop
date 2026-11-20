@@ -370,6 +370,7 @@ pub enum RealtimeEvent {
     TransferOwnership(realtime::TransferOwnershipEvent),
     ClanEmoji(realtime::EventEmoji),
     AddFriend(realtime::AddFriend),
+    FriendStateUpdated(realtime::FriendStateUpdated),
     RemoveFriend(realtime::RemoveFriend),
     BlockFriend(realtime::BlockFriend),
     UnblockFriend(realtime::UnblockFriend),
@@ -434,6 +435,7 @@ impl RealtimeEvent {
             Self::ClanDeleted(_) => "ClanDeleted",
             Self::ClanEmoji(_) => "ClanEmoji",
             Self::AddFriend(_) => "AddFriend",
+            Self::FriendStateUpdated(_) => "FriendStateUpdated",
             Self::RemoveFriend(_) => "RemoveFriend",
             Self::BlockFriend(_) => "BlockFriend",
             Self::UnblockFriend(_) => "UnblockFriend",
@@ -508,6 +510,7 @@ impl TryFrom<realtime::envelope::Message> for RealtimeEvent {
             realtime::envelope::Message::ClanDeletedEvent(m) => Ok(Self::ClanDeleted(m)),
             realtime::envelope::Message::EventEmoji(m) => Ok(Self::ClanEmoji(m)),
             realtime::envelope::Message::AddFriend(m) => Ok(Self::AddFriend(m)),
+            realtime::envelope::Message::FriendStateUpdated(m) => Ok(Self::FriendStateUpdated(m)),
             realtime::envelope::Message::RemoveFriend(m) => Ok(Self::RemoveFriend(m)),
             realtime::envelope::Message::BlockFriend(m) => Ok(Self::BlockFriend(m)),
             realtime::envelope::Message::UnBlockFriend(m) => Ok(Self::UnblockFriend(m)),
@@ -5210,6 +5213,7 @@ impl MezonTransport {
     }
 
     fn account_from_proto(account: api::Account) -> Result<ApiAccount> {
+        let pro_plan = account.pro_plan;
         let user = account
             .user
             .ok_or_else(|| anyhow::anyhow!("GetAccount response missing user"))?;
@@ -5220,7 +5224,7 @@ impl MezonTransport {
             (!account.logo.is_empty()).then_some(account.logo),
         );
         mapped.banner = (!account.banner.is_empty()).then_some(account.banner);
-        mapped.pro_plan = account.pro_plan || mapped.pro_plan;
+        mapped.pro_plan = mapped.pro_plan || pro_plan;
         Ok(mapped)
     }
 
@@ -11760,6 +11764,35 @@ mod tests {
     #[test]
     fn account_cover_decode_rejects_missing_identity() {
         assert!(super::MezonTransport::account_from_proto(super::api::Account::default()).is_err());
+    }
+
+    #[test]
+    fn account_from_proto_reads_pro_plan_from_account_or_user() {
+        for (account_pro, user_pro, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let response = super::api::Account {
+                pro_plan: account_pro,
+                user: Some(super::api::User {
+                    id: 7,
+                    pro_plan: user_pro,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let bytes = prost::Message::encode_to_vec(&response);
+            let decoded =
+                <super::api::Account as prost::Message>::decode(bytes.as_slice()).unwrap();
+            assert_eq!(
+                super::MezonTransport::account_from_proto(decoded)
+                    .unwrap()
+                    .pro_plan,
+                expected
+            );
+        }
     }
 
     use super::*;

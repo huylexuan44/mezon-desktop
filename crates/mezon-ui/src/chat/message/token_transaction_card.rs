@@ -8,8 +8,10 @@ use super::context::RowCtx;
 
 const GREEN_600: u32 = 0x16_a3_4a;
 const BLUE_500: u32 = 0x3b_82_f6;
-const CARD_WIDTH: f32 = 360.0;
-const DETAIL_MAX_WIDTH: f32 = 200.0;
+const CARD_WIDTH: f32 = 280.0;
+const DETAIL_MAX_WIDTH: f32 = 160.0;
+const ICON_SIZE: f32 = 40.0;
+const CARD_RADIUS: f32 = 12.0;
 
 pub fn render_token_transaction_card(
     msg: &Message,
@@ -22,8 +24,10 @@ pub fn render_token_transaction_card(
         Some(tx) => (tx.title.clone(), tx.detail.clone()),
         None => msg.token_transaction_parts(),
     };
+    let (label, amount) = split_title(&title);
     let mut cursor = SelectableSectionCursor::new(base);
-    let title_range = cursor.section(&title);
+    let label_range = cursor.inline(label);
+    let amount_range = cursor.inline(amount);
     let detail_range = cursor.section(&detail);
 
     let body = div()
@@ -32,10 +36,9 @@ pub fn render_token_transaction_card(
         .gap_2()
         .w_full()
         .child(
-            div().w(px(50.)).flex_shrink_0().child(
+            div().w(px(ICON_SIZE)).flex_shrink_0().child(
                 Icon::new(IconName::Transaction)
-                    .size(px(48.))
-                    .size(px(50.))
+                    .size(px(ICON_SIZE))
                     .text_color(rgb(GREEN_600)),
             ),
         )
@@ -51,10 +54,19 @@ pub fn render_token_transaction_card(
                         .cursor(gpui::CursorStyle::IBeam)
                         .w_full()
                         .min_w_0()
+                        .flex()
+                        .flex_wrap()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.tokens.text_theme_primary)
-                        .when_some(title_range, |div, range| {
-                            div.child(selection_context.text_node(&title, range))
+                        .when_some(label_range, |div, range| {
+                            div.child(selection_context.text_node(label, range))
+                        })
+                        .when_some(amount_range, |div, range| {
+                            div.child(
+                                gpui::div()
+                                    .whitespace_nowrap()
+                                    .child(selection_context.text_node(amount, range)),
+                            )
                         }),
                 )
                 .child(
@@ -87,7 +99,7 @@ pub fn render_token_transaction_card(
         .flex()
         .justify_center()
         .bg(theme.tokens.theme_setting_nav)
-        .rounded_b(px(6.))
+        .rounded_b(px(CARD_RADIUS - 1.))
         .child(
             div()
                 .id(("token-transfer-history", msg.id.0 as usize))
@@ -112,13 +124,20 @@ pub fn render_token_transaction_card(
                 .max_w_full()
                 .border_1()
                 .border_color(theme.tokens.border_primary)
-                .rounded(px(6.))
+                .rounded(px(CARD_RADIUS))
                 .bg(theme.tokens.theme_setting_primary)
                 .shadow_md()
                 .child(body)
                 .child(footer),
         )
         .into_any_element()
+}
+
+fn split_title(title: &str) -> (&str, &str) {
+    match title.rfind(": ") {
+        Some(idx) => title.split_at(idx + 2),
+        None => (title, ""),
+    }
 }
 
 pub(crate) fn selectable_token_transaction_text(msg: &Message) -> String {
