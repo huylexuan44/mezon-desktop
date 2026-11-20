@@ -111,18 +111,18 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProPlanConfig {
-    pub recipient_id: String,
+    pub recipient_wallet: String,
     pub user_price: i64,
     pub clan_price: i64,
 }
 
 impl ProPlanConfig {
     pub fn user_purchase_ready(&self) -> bool {
-        !self.recipient_id.is_empty() && self.user_price > 0
+        mmn_client::validate_address(&self.recipient_wallet) && self.user_price > 0
     }
 
     pub fn clan_purchase_ready(&self) -> bool {
-        !self.recipient_id.is_empty() && self.clan_price > 0
+        mmn_client::validate_address(&self.recipient_wallet) && self.clan_price > 0
     }
 }
 
@@ -208,7 +208,7 @@ impl AppConfig {
             update_url: "https://cdn.komu.vn/desktop/release/latest/".into(),
 
             pro_plan: ProPlanConfig {
-                recipient_id: String::new(),
+                recipient_wallet: String::new(),
                 user_price: 500_000,
                 clan_price: 2_000_000,
             },
@@ -395,9 +395,9 @@ impl AppConfig {
             update_url: opt_str(baked_env::NX_UPDATE_URL, &defaults.update_url),
 
             pro_plan: ProPlanConfig {
-                recipient_id: opt_str(
-                    baked_env::NX_PRO_PLAN_RECIPIENT_ID,
-                    &defaults.pro_plan.recipient_id,
+                recipient_wallet: opt_str(
+                    baked_env::NX_PRO_PLAN_RECIPIENT_WALLET,
+                    &defaults.pro_plan.recipient_wallet,
                 ),
                 user_price: opt_i64(
                     baked_env::NX_PRO_PLAN_USER_PRICE,
@@ -1109,7 +1109,7 @@ mod tests {
         assert_eq!(
             cfg.pro_plan,
             ProPlanConfig {
-                recipient_id: String::new(),
+                recipient_wallet: String::new(),
                 user_price: 500_000,
                 clan_price: 2_000_000,
             }
@@ -1118,12 +1118,19 @@ mod tests {
         assert!(!cfg.pro_plan.clan_purchase_ready());
 
         let ready = ProPlanConfig {
-            recipient_id: "99".into(),
+            recipient_wallet: mmn_client::address_from_user_id("treasury"),
             user_price: 500_000,
             clan_price: 2_000_000,
         };
         assert!(ready.user_purchase_ready());
         assert!(ready.clan_purchase_ready());
+        let user_id = ProPlanConfig {
+            recipient_wallet: "99".into(),
+            user_price: 500_000,
+            clan_price: 2_000_000,
+        };
+        assert!(!user_id.user_purchase_ready());
+        assert!(!user_id.clan_purchase_ready());
     }
 
     #[test]

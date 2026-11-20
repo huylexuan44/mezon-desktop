@@ -122,9 +122,16 @@ impl ConfirmUnlockProPlanModal {
             };
             let result = task.await;
 
+            let ok = matches!(&result, Ok(response) if response.ok);
+            if !ok {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_submitting(false, cx);
+                });
+            }
             cx.update(|cx| {
                 Shell::global(cx).update(cx, |shell, cx| match &result {
                     Ok(response) if response.ok => {
+                        shell.set_modal_backdrop_dismissible(true);
                         shell.close_modal(cx);
                         shell.success(
                             mezon_i18n::t(&locale, "common.transferredSuccessfully").to_string(),
@@ -141,10 +148,6 @@ impl ConfirmUnlockProPlanModal {
                     }
                     Err(message) => shell.error(message.clone(), cx),
                 });
-            });
-
-            let _ = this.update(cx, |this, cx| {
-                this.set_submitting(false, cx);
             });
         })
         .detach();

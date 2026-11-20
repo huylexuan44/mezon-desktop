@@ -71,26 +71,26 @@ pub fn build_unlock_pro_plan_request(
     if !ready {
         return Err("Pro Plan is not configured");
     }
-    let recipient = config.recipient_id.clone();
-    if recipient.is_empty() {
+    let recipient_wallet = config.recipient_wallet.clone();
+    if recipient_wallet.is_empty() {
         return Err("Pro Plan is not configured");
     }
     let extra_info = ExtraInfo {
         transfer_type: TRANSFER_TYPE_UNLOCK_ITEM.to_string(),
         item_id: Some(item_id),
         item_type: Some(item_type.to_string()),
-        user_receiver_id: Some(recipient.clone()),
+        user_receiver_id: Some(recipient_wallet.clone()),
         user_sender_id: Some(sender.clone()),
         user_sender_username: Some(sender_username),
         ..Default::default()
     };
     Ok(SendTokenRequest {
         sender,
-        recipient,
+        recipient: recipient_wallet,
         amount,
         note: Some("unlock item".to_string()),
         extra_info: Some(extra_info),
-        by_address: false,
+        by_address: true,
     })
 }
 
@@ -175,8 +175,9 @@ mod tests {
 
     #[test]
     fn build_request_uses_unlock_item_transfer() {
+        let wallet = mmn_client::address_from_user_id("treasury");
         let cfg = ProPlanConfig {
-            recipient_id: "1".into(),
+            recipient_wallet: wallet.clone(),
             user_price: 500,
             clan_price: 2_000_000,
         };
@@ -189,6 +190,8 @@ mod tests {
         .expect("request");
         assert_eq!(req.amount, 2_000_000);
         assert_eq!(req.note.as_deref(), Some("unlock item"));
+        assert!(req.by_address);
+        assert_eq!(req.recipient, wallet);
         let extra = req.extra_info.expect("extra");
         assert_eq!(extra.transfer_type, TRANSFER_TYPE_UNLOCK_ITEM);
         assert_eq!(extra.item_id.as_deref(), Some("88"));
@@ -196,13 +199,22 @@ mod tests {
             extra.item_type.as_deref(),
             Some(CLAN_PRO_PLAN_ITEM_TYPE.to_string().as_str())
         );
-        assert_eq!(extra.user_receiver_id.as_deref(), Some("1"));
+        assert_eq!(extra.user_receiver_id.as_deref(), Some(wallet.as_str()));
     }
 
     #[test]
-    fn build_request_rejects_unconfigured_recipient() {
+    fn build_request_rejects_unconfigured_recipient_wallet() {
         let cfg = ProPlanConfig {
-            recipient_id: String::new(),
+            recipient_wallet: String::new(),
+            user_price: 500,
+            clan_price: 500,
+        };
+        assert!(
+            build_unlock_pro_plan_request(ProPlanUnlockTarget::User, "1".into(), "a".into(), &cfg,)
+                .is_err()
+        );
+        let cfg = ProPlanConfig {
+            recipient_wallet: "1767478432163172999".into(),
             user_price: 500,
             clan_price: 500,
         };

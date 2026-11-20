@@ -390,6 +390,7 @@ impl Shell {
         window.focus(&focus_handle, cx);
         self.command_palette_open = false;
         self.modal_fullscreen = false;
+        self.modal_backdrop_dismissible = true;
         self.modal = Some(host.into());
         cx.notify();
     }
@@ -1639,6 +1640,7 @@ impl Shell {
 
     fn pop_modal(&mut self, cx: &mut Context<Self>) -> Option<gpui::FocusHandle> {
         self.modal.take()?;
+        self.modal_backdrop_dismissible = true;
         let focus = if let Some((underlay, fullscreen, command_palette_open, focus_handle)) =
             self.modal_underlay.take()
         {
@@ -1674,6 +1676,7 @@ impl Shell {
         self.modal.take();
         self.command_palette_open = false;
         self.modal_fullscreen = false;
+        self.modal_backdrop_dismissible = true;
         cx.notify();
     }
 
@@ -1891,6 +1894,21 @@ mod tests {
         cx.executor().advance_clock(TOAST_TTL);
         cx.run_until_parked();
         assert_eq!(keyed(cx), 0);
+    }
+
+    #[gpui::test]
+    fn closing_a_modal_restores_backdrop_dismiss(cx: &mut TestAppContext) {
+        let shell = open_shell_with_modal(cx);
+        cx.update(|cx| {
+            shell.update(cx, |shell, _| {
+                shell.set_modal_backdrop_dismissible(false);
+            });
+        });
+        assert!(!shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible));
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| shell.close_modal(cx));
+        });
+        assert!(shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible));
     }
 
     #[gpui::test]

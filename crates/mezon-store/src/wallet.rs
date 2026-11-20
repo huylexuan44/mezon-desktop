@@ -700,6 +700,8 @@ impl WalletStore {
             };
 
             let result = if by_address {
+                let mut tx_request = tx_request;
+                tx_request.sender = address_from_user_id(&tx_request.sender);
                 clients.mmn.send_transaction_by_address(tx_request).await
             } else {
                 clients.mmn.send_transaction(tx_request).await
