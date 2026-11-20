@@ -271,7 +271,7 @@ impl UserProfilePopover {
         let avatar_raw = resolve_user_profile(self.user_id, self.context, cx)
             .map(|profile| profile.avatar_url)
             .unwrap_or_default();
-        let avatar = crate::util::imgproxy::avatar_url(cx, &avatar_raw);
+        let avatar = crate::util::imgproxy::profile_url(cx, &avatar_raw);
         let cover = mezon_store::resolve_profile_banner(self.user_id, cx);
         let cover = cover
             .map(|url| {
@@ -490,7 +490,7 @@ impl UserProfilePopover {
                                     style.text_color(gpui::black())
                                 }),
                         )
-                        .tooltip(ui::Tooltip::text(mezon_i18n::t(
+                        .tooltip(crate::components::primitives::Tooltip::text(mezon_i18n::t(
                             locale,
                             "userProfile.labels.removeRole",
                         )))
@@ -821,16 +821,10 @@ impl Render for UserProfilePopover {
         let avatar_proxied = if avatar_raw.is_empty() {
             SharedString::default()
         } else {
-            SharedString::from(crate::util::imgproxy::avatar_url(cx, &avatar_raw))
+            SharedString::from(crate::util::imgproxy::profile_url(cx, &avatar_raw))
         };
         let mut avatar = Avatar::new()
             .size_px(px(AVATAR_SIZE))
-            .anonymous(match self.context {
-                ProfileContext::Clan(clan_id) => ClanMembersStore::global(cx)
-                    .read(cx)
-                    .is_known_non_member(clan_id, self.user_id),
-                ProfileContext::Direct(_) => false,
-            })
             .image_cache(self.avatar_image_cache.clone());
         if !avatar_proxied.is_empty() {
             avatar = avatar
@@ -919,6 +913,7 @@ impl Render for UserProfilePopover {
                     .children(self.banner_url.clone().map(|url| {
                         img(url)
                             .image_cache(&self.cover_image_cache)
+                            .id("profile-popover-cover")
                             .absolute()
                             .inset_0()
                             .size_full()

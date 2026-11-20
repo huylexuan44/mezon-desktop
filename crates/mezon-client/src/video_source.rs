@@ -1,4 +1,8 @@
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use crate::app_api::CDN_MEZON_MINIO;
 
@@ -22,6 +26,54 @@ const HLS_END_TAG: &str = "#EXT-X-ENDLIST";
 const HLS_VARIANT_TAG: &str = "#EXT-X-STREAM-INF";
 const PLAYLIST_MAX_BYTES: usize = 2 * 1024 * 1024;
 const GROWING_PLAYLIST_NEEDS_SNAPSHOT: bool = cfg!(target_os = "linux");
+const HLS_COPY_RETRY_DELAYS: [Duration; 8] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(32),
+    Duration::from_secs(64),
+    Duration::from_secs(128),
+    Duration::from_secs(256),
+];
+const HLS_COPY_CACHE_LIMIT: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsCopy {
+    Unknown,
+    Present,
+    Missing,
+}
+
+enum HlsProbe {
+    First,
+    Retrying,
+    Present,
+    Missing,
+}
+
+impl HlsProbe {
+    fn copy(&self) -> HlsCopy {
+        match self {
+            Self::First => HlsCopy::Unknown,
+            Self::Present => HlsCopy::Present,
+            Self::Retrying | Self::Missing => HlsCopy::Missing,
+        }
+    }
+}
+
+struct HlsCopies {
+    known: Mutex<HashMap<String, HlsProbe>>,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
+fn hls_copies() -> &'static HlsCopies {
+    static COPIES: OnceLock<HlsCopies> = OnceLock::new();
+    COPIES.get_or_init(|| HlsCopies {
+        known: Mutex::new(HashMap::new()),
+        changes: tokio::sync::watch::Sender::new(0),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HlsSnapshot {
@@ -71,6 +123,86 @@ pub fn may_have_hls_stream(url: &str) -> bool {
 
 pub async fn transcoded_hls_playlist(url: &str) -> Option<String> {
     hls_playlist_on(url, &hls_origins(), probe_nonce()).await
+}
+
+pub fn hls_copy(url: &str) -> HlsCopy {
+    if !may_have_hls_stream(url) {
+        return HlsCopy::Missing;
+    }
+    let mut known = hls_copies().known.lock();
+    if let Some(probe) = known.get(url) {
+        return probe.copy();
+    }
+    if known.len() >= HLS_COPY_CACHE_LIMIT {
+        known.retain(|_, probe| !matches!(probe, HlsProbe::Missing));
+        if known.len() >= HLS_COPY_CACHE_LIMIT {
+            known.clear();
+        }
+    }
+    known.insert(url.to_string(), HlsProbe::First);
+    drop(known);
+    let url = url.to_string();
+    crate::transport_runtime::handle().spawn(settle_hls_copy(url));
+    HlsCopy::Unknown
+}
+
+async fn settle_hls_copy(url: String) {
+    let probe = || {
+        let url = url.clone();
+        async move { transcoded_hls_playlist(&url).await.is_some() }
+    };
+    if probe().await {
+        record_hls_probe(&url, HlsProbe::Present);
+        return;
+    }
+    record_hls_probe(&url, HlsProbe::Retrying);
+    let found = probe_after_delays(&HLS_COPY_RETRY_DELAYS, probe).await;
+    record_hls_probe(
+        &url,
+        if found {
+            HlsProbe::Present
+        } else {
+            HlsProbe::Missing
+        },
+    );
+}
+
+async fn probe_after_delays<F, Fut>(delays: &[Duration], mut probe: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for delay in delays {
+        tokio::time::sleep(*delay).await;
+        if probe().await {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_hls_probe(url: &str, probe: HlsProbe) {
+    let changes_what_is_shown = !matches!(probe, HlsProbe::Missing);
+    let copies = hls_copies();
+    copies.known.lock().insert(url.to_string(), probe);
+    if changes_what_is_shown {
+        copies.changes.send_modify(|version| *version += 1);
+    }
+}
+
+pub fn remember_hls_copy(url: &str, present: bool) {
+    record_hls_probe(
+        url,
+        if present {
+            HlsProbe::Present
+        } else {
+            HlsProbe::Missing
+        },
+    );
+}
+
+pub fn hls_copy_changes() -> tokio::sync::watch::Receiver<u64> {
+    hls_copies().changes.subscribe()
 }
 
 pub async fn ingest_hls_playlist(url: &str) -> Option<String> {
@@ -412,13 +544,57 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        CDN_MEZON_MINIO, HLS_TRANSCODE_MIN_SIZE, TRANSCODING_ORIGINS, download_parts,
-        has_turned_video_track, hls_playlist_candidate, hls_playlist_on, index_playlist_candidate,
-        ingest_playlist_on, may_be_transcoded, safe_resume_point, segment_starts, sibling_url,
+        CDN_MEZON_MINIO, HLS_TRANSCODE_MIN_SIZE, HlsCopy, TRANSCODING_ORIGINS, download_parts,
+        has_turned_video_track, hls_copy, hls_copy_changes, hls_playlist_candidate,
+        hls_playlist_on, index_playlist_candidate, ingest_playlist_on, may_be_transcoded,
+        probe_after_delays, remember_hls_copy, safe_resume_point, segment_starts, sibling_url,
         snapshot_playlist, wants_hls_transcode,
     };
 
     const VIDEO: &str = "1cf93b197d401000/2080000000000000001_clip.mp4";
+
+    #[test]
+    fn a_settled_hls_copy_answers_from_memory_and_only_a_found_copy_is_announced() {
+        let kept = "https://cdn.mezon.ai/1cb164dbdac01001/2123035187276156931_kept.mp4";
+        let gone = "https://cdn.mezon.ai/1cb164dbdac01001/2123035187276156932_gone.mp4";
+        let changes = hls_copy_changes();
+
+        remember_hls_copy(gone, false);
+        assert!(!changes.has_changed().unwrap());
+        remember_hls_copy(kept, true);
+        assert!(changes.has_changed().unwrap());
+
+        assert_eq!(hls_copy(kept), HlsCopy::Present);
+        assert_eq!(hls_copy(gone), HlsCopy::Missing);
+        assert_eq!(
+            hls_copy("https://example.com/1cb164dbdac01001/2123035187276156931_kept.mp4"),
+            HlsCopy::Missing
+        );
+    }
+
+    #[tokio::test]
+    async fn an_hls_copy_still_being_packaged_is_found_by_a_later_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let found = probe_after_delays(&[std::time::Duration::ZERO; 3], || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move { call == 1 }
+        })
+        .await;
+        assert!(found);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = AtomicUsize::new(0);
+        let found = probe_after_delays(&[std::time::Duration::ZERO; 3], || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { false }
+        })
+        .await;
+        assert!(!found);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
     const MASTER: &str = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=3137344,RESOLUTION=1280x720\nstream_0/playlist.m3u8\n";
 
     async fn fake_minio(objects: Vec<(String, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {

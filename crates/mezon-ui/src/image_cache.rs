@@ -283,7 +283,7 @@ pub fn shared_sprite_sheet_cache(cx: &mut App) -> Entity<LruImageCache> {
 /// Read-only view of the shared role-icon cache for render paths that only hold
 /// `&App`. Returns `None` before the first `shared_role_icon_cache` call.
 /// One 64pt preview lives in the role-icon picker modal. It needs a 128px decode,
-/// so it uses the avatar loader (`AVATAR_DECODE_MAX_PX` = 160) rather than the
+/// so it uses the avatar loader (`AVATAR_DECODE_MAX_PX` = 192) rather than the
 /// 64px icon loader, with a budget sized for the single image it holds.
 pub fn shared_role_icon_preview_cache(cx: &mut App) -> Entity<LruImageCache> {
     if let Some(existing) = cx.try_global::<SharedRoleIconPreviewCache>() {
@@ -1497,9 +1497,9 @@ impl ImageCache for LruImageCache {
 }
 
 /// Largest dimension (device pixels) an avatar is ever drawn at: the biggest
-/// avatar is 80px logical, which is 160px on a 2x display. Decoding to this size
+/// avatar is 96px logical, which is 192px on a 2x display. Decoding to this size
 /// keeps a single avatar at ~100 KB regardless of the source file.
-const AVATAR_DECODE_MAX_PX: u32 = 160;
+const AVATAR_DECODE_MAX_PX: u32 = 192;
 const AVATAR_SMALL_DECODE_MAX_PX: u32 = 80;
 const ICON_DECODE_MAX_PX: u32 = 64;
 /// How an animated GIF/WebP is bounded while decoding.
@@ -3323,6 +3323,11 @@ mod tests {
     fn message_static_cap_covers_two_x_inline_display() {
         const MAX_INLINE_LOGICAL_PX: u32 = 480;
         const _: () = assert!(MESSAGE_STATIC_MAX_PX >= MAX_INLINE_LOGICAL_PX * 2);
+    }
+
+    #[test]
+    fn avatar_decode_cap_covers_largest_profile_avatar() {
+        const _: () = assert!(AVATAR_DECODE_MAX_PX >= 192);
     }
 
     #[test]

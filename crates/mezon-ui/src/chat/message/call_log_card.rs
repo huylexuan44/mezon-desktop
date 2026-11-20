@@ -77,7 +77,9 @@ pub fn render_call_log_card(
         .border_color(theme.tokens.border_primary)
         .bg(theme.tokens.bg_active_member_channel)
         .rounded(px(8.))
-        .shadow_lg()
+        .when(!crate::util::theme::theme_is_light(theme), |card| {
+            card.shadow_lg()
+        })
         .child(header);
 
     if call_log.show_call_back {
