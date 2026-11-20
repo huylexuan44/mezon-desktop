@@ -93,7 +93,11 @@ impl Render for StackedModalHost {
             .track_focus(&self.focus_handle)
             .key_context("menu")
             .on_action(cx.listener(|_, _: &::menu::Cancel, window, cx| {
-                Shell::global(cx).update(cx, |shell, cx| shell.dismiss_modal(window, cx));
+                Shell::global(cx).update(cx, |shell, cx| {
+                    if shell.modal_backdrop_dismissible {
+                        shell.dismiss_modal(window, cx);
+                    }
+                });
             }))
             .child(self.view.clone())
     }
@@ -342,6 +346,10 @@ impl Shell {
     pub fn show_modal_keyboard_dismiss_only(&mut self, view: AnyView, cx: &mut Context<Self>) {
         self.show_modal(view, cx);
         self.modal_backdrop_dismissible = false;
+    }
+
+    pub fn set_modal_backdrop_dismissible(&mut self, dismissible: bool) {
+        self.modal_backdrop_dismissible = dismissible;
     }
 
     pub fn modal_view_id(&self) -> Option<gpui::EntityId> {

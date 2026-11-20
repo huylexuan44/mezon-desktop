@@ -104,8 +104,7 @@ impl ConfirmUnlockProPlanModal {
         let target = self.target;
         let locale = self.locale.clone();
 
-        self.submitting = true;
-        cx.notify();
+        self.set_submitting(true, cx);
 
         cx.spawn(async move |this, cx| {
             let task = this
@@ -116,6 +115,9 @@ impl ConfirmUnlockProPlanModal {
                 })
                 .ok();
             let Some(task) = task else {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_submitting(false, cx);
+                });
                 return;
             };
             let result = task.await;
@@ -142,11 +144,18 @@ impl ConfirmUnlockProPlanModal {
             });
 
             let _ = this.update(cx, |this, cx| {
-                this.submitting = false;
-                cx.notify();
+                this.set_submitting(false, cx);
             });
         })
         .detach();
+    }
+
+    fn set_submitting(&mut self, submitting: bool, cx: &mut Context<Self>) {
+        self.submitting = submitting;
+        Shell::global(cx).update(cx, |shell, _| {
+            shell.set_modal_backdrop_dismissible(!submitting);
+        });
+        cx.notify();
     }
 }
 
