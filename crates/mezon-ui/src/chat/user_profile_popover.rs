@@ -7,8 +7,8 @@ use gpui::{
 use mezon_store::{
     AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DirectMessageBody,
     DirectMessageStore, FriendState, FriendStore, PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN,
-    PermissionStore, PresenceStore, ProfileContext, RoleId, RolesStore, Settings, UserId,
-    UsersByUserStore, current_user_status, resolve_user_profile,
+    PermissionStore, PresenceStore, ProfileBadge, ProfileContext, RoleId, RolesStore, Settings,
+    UserId, UsersByUserStore, current_user_status, resolve_profile_badges, resolve_user_profile,
 };
 use ui::{Clickable, PopoverMenu, Toggleable};
 
@@ -18,6 +18,10 @@ use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
 };
 use crate::chat::message::{SendTokenModal, ShareContactModal, share_contact_subject};
+use crate::chat::profile_badges::{
+    ProPalette, active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow,
+    render_profile_badges,
+};
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
 use crate::image_cache::LruImageCache;
 use crate::router::{Route, Router, navigate};
@@ -27,6 +31,10 @@ const BANNER_HEIGHT: f32 = 105.;
 const AVATAR_SIZE: f32 = 90.;
 const AVATAR_BORDER: f32 = 6.;
 const COLLAPSED_ROLE_CHIPS: usize = 6;
+
+fn popover_avatar_size(is_pro: bool) -> gpui::Pixels {
+    if is_pro { px(80.) } else { px(AVATAR_SIZE) }
+}
 
 pub(crate) fn role_is_assignable(
     current_level: Option<i32>,
@@ -818,13 +826,16 @@ impl Render for UserProfilePopover {
             None => mezon_store::UserPresence::Invisible,
         };
 
+        let profile_badges = resolve_profile_badges(self.user_id, cx);
+        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+
         let avatar_proxied = if avatar_raw.is_empty() {
             SharedString::default()
         } else {
             SharedString::from(crate::util::imgproxy::profile_url(cx, &avatar_raw))
         };
         let mut avatar = Avatar::new()
-            .size_px(px(AVATAR_SIZE))
+            .size_px(popover_avatar_size(is_pro))
             .image_cache(self.avatar_image_cache.clone());
         if !avatar_proxied.is_empty() {
             avatar = avatar
@@ -877,6 +888,7 @@ impl Render for UserProfilePopover {
             .banner_color
             .map(gpui::Hsla::from)
             .unwrap_or_else(|| theme.tokens.bg_secondary.into());
+        let pro_palette = active_pro_palette(cx);
 
         div()
             .occlude()
@@ -900,6 +912,11 @@ impl Render for UserProfilePopover {
                     .rounded_none()
                     .overflow_hidden()
                     .bg(theme.surfaces.direct_message.ramp())
+            })
+            .when(is_pro && !self.embedded, |el| {
+                el.border_1()
+                    .border_color(pro_card_border(pro_palette))
+                    .shadow(pro_card_glow(pro_palette))
             })
             .child(
                 div()
@@ -948,6 +965,8 @@ impl Render for UserProfilePopover {
                 } else {
                     theme.tokens.theme_setting_primary
                 },
+                is_pro,
+                pro_palette,
             ))
             .child(
                 div().px(px(16.)).child(
@@ -962,12 +981,31 @@ impl Render for UserProfilePopover {
                         .flex_col()
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_lg()
-                                .text_color(theme.tokens.text_theme_message)
-                                .overflow_hidden()
-                                .truncate()
-                                .child(display_name.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_lg()
+                                        .text_color(theme.tokens.text_theme_message)
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .child(display_name.clone()),
+                                )
+                                .children(render_profile_badges(
+                                    if self.embedded {
+                                        "profile-panel-badge"
+                                    } else {
+                                        "profile-popover-badge"
+                                    },
+                                    &profile_badges,
+                                    &locale,
+                                    cx,
+                                )),
                         )
                         .child(
                             div()
@@ -1543,6 +1581,8 @@ fn render_avatar_row(
     custom_status: String,
     theme: &Theme,
     avatar_ring_color: gpui::Rgba,
+    pro: bool,
+    pro_palette: ProPalette,
 ) -> AnyElement {
     div()
         .flex()
@@ -1560,7 +1600,18 @@ fn render_avatar_row(
                         .border(px(AVATAR_BORDER))
                         .border_color(avatar_ring_color)
                         .rounded_full()
-                        .child(avatar),
+                        .child(if pro {
+                            pro_avatar_frame(
+                                avatar,
+                                px(3.),
+                                px(2.),
+                                avatar_ring_color,
+                                true,
+                                pro_palette,
+                            )
+                        } else {
+                            avatar.into_any_element()
+                        }),
                 )
                 .when_some(status, |el, (presence, status_color)| {
                     el.child(div().absolute().bottom(px(4.)).right(px(8.)).child(
@@ -1750,4 +1801,21 @@ pub(crate) fn profile_popover_menu(
         })
         .anchor(Anchor::TopRight)
         .attach(Anchor::TopLeft)
+}
+
+#[cfg(test)]
+mod pro_avatar_tests {
+    use gpui::px;
+
+    use super::{AVATAR_SIZE, popover_avatar_size};
+
+    #[test]
+    fn popover_pro_avatar_matches_non_pro_outer_diameter() {
+        assert_eq!(popover_avatar_size(false), px(AVATAR_SIZE));
+        assert_eq!(popover_avatar_size(true), px(80.));
+        assert_eq!(
+            popover_avatar_size(true) + px(3.) * 2. + px(2.) * 2.,
+            px(AVATAR_SIZE)
+        );
+    }
 }

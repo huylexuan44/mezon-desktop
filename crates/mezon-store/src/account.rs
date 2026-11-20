@@ -32,6 +32,7 @@ pub struct UserAccount {
     pub dob_seconds: u32,
     /// Epoch seconds the account was created. Zero when the server did not send one.
     pub create_time_seconds: u32,
+    pub pro_plan: bool,
 }
 
 impl UserAccount {
@@ -1166,6 +1167,7 @@ impl PersistedAccount {
             user_status: self.user_status,
             dob_seconds: self.dob_seconds,
             create_time_seconds: self.create_time_seconds,
+            pro_plan: false,
         }
     }
 }
@@ -1261,6 +1263,7 @@ fn user_account_from_api(acct: ApiAccount) -> UserAccount {
         user_status: acct.user_status,
         dob_seconds: acct.dob_seconds,
         create_time_seconds: acct.create_time_seconds,
+        pro_plan: acct.pro_plan,
     }
 }
 
@@ -1574,6 +1577,7 @@ mod tests {
             user_status: String::new(),
             dob_seconds: 0,
             create_time_seconds: 0,
+            pro_plan: false,
         };
         let json = serde_json::to_string(&PersistedAccount::from_account(&account)).unwrap();
         let restored = serde_json::from_str::<PersistedAccount>(&json)
@@ -1650,6 +1654,7 @@ mod tests {
             user_status: String::new(),
             dob_seconds: 946_684_800,
             create_time_seconds: 0,
+            pro_plan: false,
         });
         assert_eq!(acct.dob_seconds, 946_684_800);
         let restored = PersistedAccount::from_account(&acct).into_account();
@@ -1673,9 +1678,37 @@ mod tests {
             user_status: String::new(),
             dob_seconds: 0,
             create_time_seconds: 0,
+            pro_plan: false,
         });
         assert_eq!(acct.user_id, 1);
         assert_eq!(acct.display_name, "alice");
+    }
+
+    #[test]
+    fn user_account_from_api_carries_pro_plan() {
+        let make = |pro_plan| {
+            user_account_from_api(ApiAccount {
+                banner: None,
+                user_id: 1,
+                username: "alice".into(),
+                email: None,
+                display_name: Some("Alice".into()),
+                avatar_url: None,
+                about_me: None,
+                phone_number: None,
+                password_setted: false,
+                logo: None,
+                status: String::new(),
+                user_status: String::new(),
+                dob_seconds: 0,
+                create_time_seconds: 0,
+                pro_plan,
+            })
+        };
+        assert!(make(true).pro_plan);
+        assert!(!make(false).pro_plan);
+        let restored = PersistedAccount::from_account(&make(true)).into_account();
+        assert!(!restored.pro_plan);
     }
 
     #[test]

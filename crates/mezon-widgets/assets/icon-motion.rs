@@ -170,6 +170,7 @@
     ("icons/plus-circle.svg", MotionSpec { anim: MotionKind::Hop, duration_ms: 350, turn_deg: None }),
     ("icons/plus.svg", MotionSpec { anim: MotionKind::Hop, duration_ms: 350, turn_deg: None }),
     ("icons/poll.svg", MotionSpec { anim: MotionKind::Hop, duration_ms: 350, turn_deg: None }),
+    ("icons/pro.svg", MotionSpec { anim: MotionKind::Zoom, duration_ms: 300, turn_deg: None }),
     ("icons/ptt.svg", MotionSpec { anim: MotionKind::Hop, duration_ms: 350, turn_deg: None }),
     ("icons/qr-scan.svg", MotionSpec { anim: MotionKind::Hop, duration_ms: 350, turn_deg: None }),
     ("icons/qr.svg", MotionSpec { anim: MotionKind::Hop, duration_ms: 350, turn_deg: None }),

@@ -18,6 +18,17 @@ mod icon_color_tests {
     }
 }
 
+#[cfg(test)]
+mod theme_name_tests {
+    use super::*;
+
+    #[test]
+    fn theme_name_getter_returns_the_canonical_name() {
+        assert_eq!(ThemeTokens::for_theme("sunset").theme_name(), "sunset");
+        assert_eq!(ThemeTokens::for_theme("unknown").theme_name(), "dark");
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
     theme_name: &'static str,
@@ -117,6 +128,10 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
+    pub fn theme_name(&self) -> &'static str {
+        self.theme_name
+    }
+
     pub fn icon_normal(&self) -> Rgba {
         gpui::rgb(self.icon_colors().0)
     }
