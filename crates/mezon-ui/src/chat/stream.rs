@@ -12,7 +12,9 @@ use mezon_store::{
 };
 
 use crate::chat::layout::ChatLayout;
-use crate::chat::live_comments::{LiveCommentView, live_comment_input, live_comment_stack};
+use crate::chat::live_comments::{
+    LiveCommentSide, LiveCommentView, live_comment_input, live_comment_stack,
+};
 use crate::chat::screen_share_modal::{start_go_live_flow, start_live_switch_flow};
 use crate::chat::stream_video::StreamVideoView;
 #[cfg(target_os = "macos")]
@@ -1037,6 +1039,7 @@ fn render_stream_comment_overlays(
             let hide_stream = stream.clone();
             live_comment_stack(
                 "stream",
+                LiveCommentSide::Left,
                 store.stream_comments(cx).map(|comment| LiveCommentView {
                     key: comment.seq,
                     name: comment.name.clone(),
@@ -1061,7 +1064,7 @@ fn render_stream_comment_overlays(
             div()
                 .absolute()
                 .bottom(px(76.))
-                .right(px(16.))
+                .left(px(16.))
                 .child(live_comment_input(
                     "stream",
                     input,

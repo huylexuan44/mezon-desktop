@@ -20,7 +20,9 @@ use crate::ChatLayout;
 use crate::Shell;
 use crate::chat::flower_celebration::FlowerCelebrationElement;
 use crate::chat::inbox::{InboxPopoverPanel, clan_has_inbox_badge};
-use crate::chat::live_comments::{LiveCommentView, live_comment_input, live_comment_stack};
+use crate::chat::live_comments::{
+    LiveCommentSide, LiveCommentView, live_comment_input, live_comment_stack,
+};
 use crate::chat::media_permission_prompt::{
     media_access_missing, media_access_needed_label, media_permission_badge,
 };
@@ -2028,6 +2030,7 @@ fn live_comments_overlay(
     let hide_voice = voice.clone();
     live_comment_stack(
         "voice",
+        LiveCommentSide::Right,
         store.live_comments(cx).map(|message| LiveCommentView {
             key: message.seq,
             name: message.name.clone(),

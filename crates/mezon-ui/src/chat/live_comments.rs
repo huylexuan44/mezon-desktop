@@ -20,6 +20,12 @@ const LIVE_COMMENT_SENDING_ALPHA: f32 = 0.6;
 const LIVE_COMMENT_HIDE_BUTTON_ALPHA: f32 = 0.85;
 const LIVE_COMMENT_HIDE_BUTTON_IDLE_OPACITY: f32 = 0.7;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveCommentSide {
+    Left,
+    Right,
+}
+
 pub(crate) struct LiveCommentView {
     pub(crate) key: u64,
     pub(crate) name: SharedString,
@@ -131,6 +137,7 @@ pub(crate) fn live_comment_bubble(
 
 pub(crate) fn live_comment_stack(
     id_prefix: &'static str,
+    side: LiveCommentSide,
     views: impl Iterator<Item = LiveCommentView>,
     on_hide: impl Fn(&mut App) + 'static,
     locale: &str,
@@ -167,16 +174,19 @@ pub(crate) fn live_comment_stack(
                 .size(px(14.))
                 .text_color(tokens.text_theme_message),
         );
+    let stack = div()
+        .absolute()
+        .bottom(px(LIVE_COMMENT_OVERLAY_BOTTOM_PX))
+        .max_w(px(LIVE_COMMENT_MAX_WIDTH_PX))
+        .flex()
+        .flex_col()
+        .gap_2();
+    let stack = match side {
+        LiveCommentSide::Left => stack.left(px(16.)).items_start(),
+        LiveCommentSide::Right => stack.right(px(16.)).items_end(),
+    };
     Some(
-        div()
-            .absolute()
-            .bottom(px(LIVE_COMMENT_OVERLAY_BOTTOM_PX))
-            .right(px(16.))
-            .max_w(px(LIVE_COMMENT_MAX_WIDTH_PX))
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap_2()
+        stack
             .child(hide_button)
             .children(comments.map(|view| live_comment_bubble(id_prefix, view, locale, cx)))
             .into_any_element(),
