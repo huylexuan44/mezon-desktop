@@ -887,7 +887,6 @@ impl Render for FooterProfilePopup {
                 cx,
             ))
             .child(status_section)
-            .child(div().w_full().my_1().h(px(1.)).bg(border).opacity(0.7))
             .child({
                 let user_id_copied = self.user_id_copied;
                 let copy_label = tk("userProfile.statusProfile.copyUserId");
