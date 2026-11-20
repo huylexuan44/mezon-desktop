@@ -6,7 +6,6 @@ use gpui::{
 };
 use ui::Tooltip;
 
-use crate::chat::voice::guest_avatar_url;
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputState};
 use crate::theme::ActiveTheme;
 
@@ -23,7 +22,7 @@ const LIVE_COMMENT_HIDE_BUTTON_IDLE_OPACITY: f32 = 0.7;
 pub(crate) struct LiveCommentView {
     pub(crate) key: u64,
     pub(crate) name: SharedString,
-    pub(crate) avatar: String,
+    pub(crate) avatar_url: SharedString,
     pub(crate) content: SharedString,
     pub(crate) sending: bool,
     pub(crate) failed: bool,
@@ -59,9 +58,8 @@ pub(crate) fn live_comment_bubble(
 ) -> AnyElement {
     let seq = view.key as usize;
     let mut avatar = Avatar::new().size_px(px(26.));
-    let avatar_url = guest_avatar_url(cx, &view.avatar, 64);
-    if !avatar_url.is_empty() {
-        avatar = avatar.src(avatar_url);
+    if !view.avatar_url.is_empty() {
+        avatar = avatar.src(view.avatar_url);
     }
     let tokens = &cx.theme().tokens;
     let content_color: Hsla = if view.sending {

@@ -288,6 +288,16 @@ impl ChatLayout {
 
         let voice_store = VoiceStore::global(cx);
         cx.observe(&voice_store, |this, voice, cx| {
+            let voice_channel = match voice.read(cx).connection() {
+                VoiceConnection::Connecting { channel_id, .. }
+                | VoiceConnection::Connected { channel_id, .. } => Some(channel_id.as_str()),
+                _ => None,
+            };
+            if voice_channel != this.voice_session_key.as_deref() {
+                this.voice_comment_input = None;
+                this.voice_comment_has_text = false;
+                this._voice_comment_sub = None;
+            }
             if let Some(err) = voice.update(cx, |store, _| store.take_moderation_error()) {
                 let locale = this.settings.read(cx).language.clone();
                 let key = match err {
@@ -2778,6 +2788,10 @@ impl ChatLayout {
             .update(cx, |store, cx| store.send_meeting_chat(&text, cx));
         if accepted {
             input.update(cx, |input, cx| input.clear(cx));
+            if self.voice_comment_has_text {
+                self.voice_comment_has_text = false;
+                cx.notify();
+            }
         }
     }
 
@@ -2804,7 +2818,7 @@ impl ChatLayout {
         let watching =
             stream.is_session_channel(ch.id) && stream.is_joined() && !stream.fullscreen();
         let publishing = self.live_store.read(cx).is_active_in(ch.id);
-        (watching || publishing).then_some(ch.id)
+        (stream.comment_channel_id(cx) == Some(ch.id) && (watching || publishing)).then_some(ch.id)
     }
 
     fn sync_stream_comment_input(&mut self, cx: &mut Context<Self>) {
@@ -2867,6 +2881,10 @@ impl ChatLayout {
             .update(cx, |store, cx| store.send_stream_comment(&text, cx));
         if accepted {
             input.update(cx, |input, cx| input.clear(cx));
+            if self.stream_comment_has_text {
+                self.stream_comment_has_text = false;
+                cx.notify();
+            }
         }
     }
 

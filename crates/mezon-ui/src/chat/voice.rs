@@ -105,15 +105,9 @@ impl<'a> VoiceRoom<'a> {
 }
 
 pub(crate) fn guest_avatar_url(cx: &App, avatar: &str, size: u32) -> String {
-    let avatar = avatar.trim();
-    match AppConfig::try_global(cx) {
-        Some(config)
-            if !avatar.is_empty() && config.is_own_media_origin(&config.read_media_url(avatar)) =>
-        {
-            config.imgproxy_url(avatar, size, size, "fit")
-        }
-        _ => String::new(),
-    }
+    AppConfig::try_global(cx)
+        .map(|config| config.own_media_avatar_url(avatar, size))
+        .unwrap_or_default()
 }
 
 pub(crate) trait CallLayoutHost: Sized + 'static {
@@ -2034,11 +2028,11 @@ fn live_comments_overlay(
     let hide_voice = voice.clone();
     live_comment_stack(
         "voice",
-        store.live_comments().map(|message| LiveCommentView {
+        store.live_comments(cx).map(|message| LiveCommentView {
             key: message.seq,
-            name: SharedString::from(message.name.clone()),
-            avatar: message.avatar.clone(),
-            content: SharedString::from(message.content.clone()),
+            name: message.name.clone(),
+            avatar_url: message.avatar_url.clone(),
+            content: message.content.clone(),
             sending: message.status == MeetingChatStatus::Sending,
             failed: message.is_me && message.status == MeetingChatStatus::Failed,
         }),
@@ -3718,7 +3712,8 @@ fn control_bar(
         store.has_active_interactive_apps() || store.has_opened_interactive_apps();
     let channel_tools = chat.is_some();
     let show_comment_toggle = comment.is_some() && store.connection().connected_channel().is_some();
-    let comment_has_hidden = store.live_comments_hidden() && store.live_comments().next().is_some();
+    let comment_has_hidden =
+        store.live_comments_hidden() && store.live_comments(cx).next().is_some();
 
     let neutral_bg = theme.bg_secondary;
     let neutral_hover = darken(theme.bg_secondary, 0.1);
@@ -3949,8 +3944,9 @@ fn control_bar(
         .connected_channel()
         .and_then(|(channel_id, _)| store.hosted_breakout(channel_id))
         .is_some();
-    let more_active =
-        has_active_interactive_apps || hosted_breakout || store.live_comments_hidden();
+    let more_active = has_active_interactive_apps
+        || hosted_breakout
+        || (show_comment_toggle && store.live_comments_hidden());
     let more_button = chat.map(|chat| {
         let button = VoiceMoreTrigger::new(
             neutral_bg.into(),

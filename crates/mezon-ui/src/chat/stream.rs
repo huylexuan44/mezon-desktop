@@ -72,10 +72,12 @@ pub fn render_stream_channel(
         LiveStore::try_global(cx).filter(|live| live.read(cx).is_active_in(channel_id));
     let live_here = live_here_entity.is_some();
     let shell_bg = stream_channel_bg(theme, joined || live_here);
-    let comment_input = comment_input.cloned();
+    let comments_here = store.comment_channel_id(cx) == Some(channel_id);
+    let can_comment = comments_here && ((joined && !store.fullscreen()) || live_here);
+    let comment_input = can_comment.then(|| comment_input.cloned()).flatten();
     let comments_hidden = store.stream_comments_hidden();
-    let comment_has_hidden = comments_hidden && store.stream_comments().next().is_some();
-    let can_comment = (joined && !store.fullscreen()) || live_here;
+    let comment_has_hidden =
+        can_comment && comments_hidden && store.stream_comments(cx).next().is_some();
 
     let body = if let Some(live_entity) = live_here_entity {
         render_live_publisher(
@@ -1020,6 +1022,7 @@ fn render_pre_join(
 }
 
 fn render_stream_comment_overlays(
+    channel_id: ChannelId,
     stream: &Entity<StreamStore>,
     store: &StreamStore,
     chat: &Entity<ChatLayout>,
@@ -1028,16 +1031,17 @@ fn render_stream_comment_overlays(
     window: &Window,
     cx: &App,
 ) -> (Option<AnyElement>, Option<AnyElement>) {
-    let comment_stack = (!store.stream_comments_hidden())
+    let comments_here = store.comment_channel_id(cx) == Some(channel_id);
+    let comment_stack = (comments_here && !store.stream_comments_hidden())
         .then(|| {
             let hide_stream = stream.clone();
             live_comment_stack(
                 "stream",
-                store.stream_comments().map(|comment| LiveCommentView {
+                store.stream_comments(cx).map(|comment| LiveCommentView {
                     key: comment.seq,
-                    name: SharedString::from(comment.name.clone()),
-                    avatar: comment.avatar.clone(),
-                    content: SharedString::from(comment.content.clone()),
+                    name: comment.name.clone(),
+                    avatar_url: comment.avatar_url.clone(),
+                    content: comment.content.clone(),
                     sending: false,
                     failed: false,
                 }),
@@ -1049,19 +1053,22 @@ fn render_stream_comment_overlays(
             )
         })
         .flatten();
-    let comment_box = comment_input.map(|input| {
-        let send_chat = chat.clone();
-        live_comment_input(
-            "stream",
-            input,
-            move |cx| {
-                send_chat.update(cx, |layout, cx| layout.send_stream_comment(cx));
-            },
-            locale,
-            window,
-            cx,
-        )
-    });
+    let comment_box = comments_here
+        .then_some(comment_input)
+        .flatten()
+        .map(|input| {
+            let send_chat = chat.clone();
+            live_comment_input(
+                "stream",
+                input,
+                move |cx| {
+                    send_chat.update(cx, |layout, cx| layout.send_stream_comment(cx));
+                },
+                locale,
+                window,
+                cx,
+            )
+        });
     (comment_stack, comment_box)
 }
 
@@ -1318,8 +1325,16 @@ fn render_live_publisher(
         "channelStream.showMembers"
     };
     let members_tooltip = SharedString::from(mezon_i18n::t(locale, members_tooltip_key));
-    let (comment_stack, comment_box) =
-        render_stream_comment_overlays(&stream, store, chat, comment_input, locale, window, cx);
+    let (comment_stack, comment_box) = render_stream_comment_overlays(
+        channel.id,
+        &stream,
+        store,
+        chat,
+        comment_input,
+        locale,
+        window,
+        cx,
+    );
 
     div()
         .relative()
@@ -1415,8 +1430,16 @@ fn render_joined(
     let show_members = store.show_members();
     let has_members = !members.is_empty();
 
-    let (comment_stack, comment_box) =
-        render_stream_comment_overlays(&stream, store, chat, comment_input, locale, window, cx);
+    let (comment_stack, comment_box) = render_stream_comment_overlays(
+        channel.id,
+        &stream,
+        store,
+        chat,
+        comment_input,
+        locale,
+        window,
+        cx,
+    );
     let stream_toggle_members = stream.clone();
     let player = render_stream_player(
         window,

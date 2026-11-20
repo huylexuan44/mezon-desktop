@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, AppContext, Context, Entity, Global, Subscription, Task};
+use gpui::{App, AppContext, Context, Entity, Global, SharedString, Subscription, Task};
 use mezon_client::{AppApi, ConnectionStatus, RealtimeEvent};
 use serde::{Deserialize, Serialize};
 
@@ -37,9 +37,10 @@ const STREAM_COMMENT_HISTORY_LIMIT: usize = 20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamComment {
     pub seq: u64,
-    pub name: String,
+    pub name: SharedString,
     pub avatar: String,
-    pub content: String,
+    pub avatar_url: SharedString,
+    pub content: SharedString,
     received_at: Instant,
 }
 
@@ -296,6 +297,7 @@ pub struct StreamStore {
     stream_comment_seq: u64,
     stream_comments_hidden: bool,
     stream_comments_channel: Option<ChannelId>,
+    stream_comment_expiry_at: Option<Instant>,
     _stream_comment_expiry: Option<Task<()>>,
     _fetch_task: Option<Task<()>>,
     _playback_task: Option<Task<()>>,
@@ -402,6 +404,7 @@ impl StreamStore {
             stream_comment_seq: 0,
             stream_comments_hidden: false,
             stream_comments_channel: None,
+            stream_comment_expiry_at: None,
             _stream_comment_expiry: None,
             _fetch_task: None,
             _playback_task: None,
@@ -1413,6 +1416,11 @@ impl StreamStore {
     }
 
     fn comment_channel(&self, cx: &App) -> Option<(ClanId, ChannelId)> {
+        if let Some(live_channel) =
+            crate::live::LiveStore::try_global(cx).and_then(|live| live.read(cx).active_channel())
+        {
+            return Some(live_channel);
+        }
         match self.phase {
             StreamPhase::Joining {
                 channel_id,
@@ -1422,15 +1430,19 @@ impl StreamStore {
                 channel_id,
                 clan_id,
             } => Some((clan_id, channel_id)),
-            _ => crate::live::LiveStore::try_global(cx)
-                .and_then(|live| live.read(cx).active_channel()),
+            _ => None,
         }
+    }
+
+    pub fn comment_channel_id(&self, cx: &App) -> Option<ChannelId> {
+        self.comment_channel(cx).map(|(_, channel_id)| channel_id)
     }
 
     fn clear_stream_comments(&mut self) {
         self.stream_comments.clear();
         self.stream_comments_hidden = false;
         self._stream_comment_expiry = None;
+        self.stream_comment_expiry_at = None;
         self.stream_comments_channel = None;
     }
 
@@ -1447,12 +1459,43 @@ impl StreamStore {
         self.stream_comments_channel = active;
     }
 
+    fn earliest_stream_comment_expiry(&self, now: Instant) -> Option<Instant> {
+        let start = self
+            .stream_comments
+            .len()
+            .saturating_sub(STREAM_COMMENT_MAX);
+        self.stream_comments[start..]
+            .iter()
+            .filter(|comment| {
+                now.saturating_duration_since(comment.received_at) < STREAM_COMMENT_VISIBLE
+            })
+            .map(|comment| comment.received_at + STREAM_COMMENT_VISIBLE)
+            .min()
+    }
+
     fn arm_stream_comment_expiry(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(deadline) = self.earliest_stream_comment_expiry(now) else {
+            self._stream_comment_expiry = None;
+            self.stream_comment_expiry_at = None;
+            return;
+        };
+        if self._stream_comment_expiry.is_some()
+            && self
+                .stream_comment_expiry_at
+                .is_some_and(|pending| pending <= deadline)
+        {
+            return;
+        }
+        let wait = deadline.saturating_duration_since(now);
+        self.stream_comment_expiry_at = Some(deadline);
         self._stream_comment_expiry = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(STREAM_COMMENT_VISIBLE).await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| {
                 this._stream_comment_expiry = None;
+                this.stream_comment_expiry_at = None;
                 cx.notify();
+                this.arm_stream_comment_expiry(cx);
             });
         }));
     }
@@ -1489,13 +1532,17 @@ impl StreamStore {
             self.clear_stream_comments();
             self.stream_comments_channel = Some(channel_id);
         }
+        let avatar_url = crate::AppConfig::try_global(cx)
+            .map(|config| config.own_media_avatar_url(&avatar, 64))
+            .unwrap_or_default();
         self.stream_comment_seq = self.stream_comment_seq.wrapping_add(1);
         self.stream_comments.push(StreamComment {
             seq: self.stream_comment_seq,
-            name,
+            name: name.into(),
             avatar,
-            content: content.to_owned(),
-            received_at: Instant::now(),
+            avatar_url: avatar_url.into(),
+            content: content.to_owned().into(),
+            received_at: cx.background_executor().now(),
         });
         if self.stream_comments.len() > STREAM_COMMENT_HISTORY_LIMIT {
             let excess = self.stream_comments.len() - STREAM_COMMENT_HISTORY_LIMIT;
@@ -1526,13 +1573,13 @@ impl StreamStore {
         true
     }
 
-    pub fn stream_comments(&self) -> impl Iterator<Item = &StreamComment> {
+    pub fn stream_comments(&self, cx: &App) -> impl Iterator<Item = &StreamComment> {
         let start = self
             .stream_comments
             .len()
             .saturating_sub(STREAM_COMMENT_MAX);
         let slice = &self.stream_comments[start..];
-        let now = (!slice.is_empty()).then(Instant::now);
+        let now = (!slice.is_empty()).then(|| cx.background_executor().now());
         slice.iter().filter(move |comment| {
             now.is_some_and(|now| {
                 now.saturating_duration_since(comment.received_at) < STREAM_COMMENT_VISIBLE
@@ -2439,7 +2486,7 @@ mod tests {
                     cx,
                 );
 
-                let comments: Vec<_> = store.stream_comments().collect();
+                let comments: Vec<_> = store.stream_comments(cx).collect();
                 assert_eq!(comments.len(), 3);
                 assert_eq!(comments[0].name, "Alice Nick");
                 assert_eq!(comments[0].avatar, "https://cdn/alice-clan.png");
@@ -2517,7 +2564,7 @@ mod tests {
                     ),
                     cx,
                 );
-                assert!(store.stream_comments().next().is_none());
+                assert!(store.stream_comments(cx).next().is_none());
                 assert!(store._stream_comment_expiry.is_none());
             });
         });
@@ -2548,24 +2595,26 @@ mod tests {
                 }
                 assert_eq!(store.stream_comments.len(), STREAM_COMMENT_HISTORY_LIMIT);
                 let visible: Vec<&str> = store
-                    .stream_comments()
+                    .stream_comments(cx)
                     .map(|c| c.content.as_str())
                     .collect();
                 assert_eq!(visible, ["msg 21", "msg 22", "msg 23", "msg 24"]);
 
-                let expired_at = Instant::now() - STREAM_COMMENT_VISIBLE - Duration::from_secs(1);
+                let expired_at = cx.background_executor().now()
+                    - STREAM_COMMENT_VISIBLE
+                    - Duration::from_secs(1);
                 let len = store.stream_comments.len();
                 store.stream_comments[len - 4].received_at = expired_at;
                 store.stream_comments[len - 3].received_at = expired_at;
                 let visible: Vec<&str> = store
-                    .stream_comments()
+                    .stream_comments(cx)
                     .map(|c| c.content.as_str())
                     .collect();
                 assert_eq!(visible, ["msg 23", "msg 24"]);
 
                 store.stream_comments[len - 2].received_at = expired_at;
                 store.stream_comments[len - 1].received_at = expired_at;
-                assert!(store.stream_comments().next().is_none());
+                assert!(store.stream_comments(cx).next().is_none());
             });
         });
     }
@@ -2594,12 +2643,12 @@ mod tests {
                     cx,
                 );
                 store.toggle_stream_comments_hidden(cx);
-                assert_eq!(store.stream_comments().count(), 1);
+                assert_eq!(store.stream_comments(cx).count(), 1);
                 assert!(store.stream_comments_hidden());
                 assert!(store._stream_comment_expiry.is_some());
 
                 store.leave_stream(cx);
-                assert!(store.stream_comments().next().is_none());
+                assert!(store.stream_comments(cx).next().is_none());
                 assert!(!store.stream_comments_hidden());
                 assert!(store._stream_comment_expiry.is_none());
 
@@ -2622,7 +2671,7 @@ mod tests {
                     }),
                     cx,
                 );
-                assert!(store.stream_comments().next().is_none());
+                assert!(store.stream_comments(cx).next().is_none());
                 assert!(store._stream_comment_expiry.is_none());
 
                 store.phase = StreamPhase::Joined {
@@ -2638,7 +2687,7 @@ mod tests {
                     cx,
                 );
                 store.join_stream(clan_id, other_channel, "Other", "Clan", &auth, cx);
-                assert!(store.stream_comments().next().is_none());
+                assert!(store.stream_comments(cx).next().is_none());
                 assert!(store._stream_comment_expiry.is_none());
 
                 store.phase = StreamPhase::Joined {
@@ -2655,7 +2704,7 @@ mod tests {
                 );
                 store.toggle_stream_comments_hidden(cx);
                 store.on_logout(cx);
-                assert!(store.stream_comments().next().is_none());
+                assert!(store.stream_comments(cx).next().is_none());
                 assert!(!store.stream_comments_hidden());
                 assert!(store._stream_comment_expiry.is_none());
             });
@@ -2738,7 +2787,7 @@ mod tests {
                 assert!(!store.send_stream_comment("", cx));
                 assert!(!store.send_stream_comment("   ", cx));
                 assert!(store.send_stream_comment("  hello world  ", cx));
-                assert!(store.stream_comments().next().is_none());
+                assert!(store.stream_comments(cx).next().is_none());
 
                 store.handle_voice_reaction(
                     &reaction_event(
@@ -2748,10 +2797,131 @@ mod tests {
                     ),
                     cx,
                 );
-                let shown: Vec<_> = store.stream_comments().collect();
+                let shown: Vec<_> = store.stream_comments(cx).collect();
                 assert_eq!(shown.len(), 1);
                 assert_eq!(shown[0].content.chars().count(), STREAM_COMMENT_MAX_CHARS);
             });
+        });
+    }
+
+    #[gpui::test]
+    fn stream_comment_expiry_notifies_for_earliest_comment_and_rearms(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = init_store(cx);
+        let clan_id = ClanId(9);
+        let channel_id = ChannelId(1);
+        let notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = notifies.clone();
+        let _sub = cx.update(|cx| {
+            let api = store.read(cx).api.clone();
+            seed_comment_members(api, cx);
+            cx.observe(&store, move |_, _| counter.set(counter.get() + 1))
+        });
+
+        store.update(cx, |store, cx| {
+            store.phase = StreamPhase::Joined {
+                channel_id,
+                clan_id,
+            };
+            store.handle_voice_reaction(
+                &reaction_event(
+                    channel_id,
+                    UserId(101),
+                    vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}first")],
+                ),
+                cx,
+            );
+            store.stream_comments[0].received_at =
+                cx.background_executor().now() - Duration::from_millis(7500);
+            store._stream_comment_expiry = None;
+            store.stream_comment_expiry_at = None;
+            store.arm_stream_comment_expiry(cx);
+            store.handle_voice_reaction(
+                &reaction_event(
+                    channel_id,
+                    UserId(101),
+                    vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}second")],
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        notifies.set(0);
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        assert_eq!(notifies.get(), 1);
+        store.read_with(cx, |store, cx| {
+            let visible: Vec<&str> = store
+                .stream_comments(cx)
+                .map(|c| c.content.as_str())
+                .collect();
+            assert_eq!(visible, ["second"]);
+            assert!(store._stream_comment_expiry.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn live_publisher_takes_comment_channel_precedence_over_watched_stream(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = init_store(cx);
+        let clan_id = ClanId(9);
+        let channel_a = ChannelId(1);
+        let channel_b = ChannelId(2);
+        cx.update(|cx| {
+            let api = store.read(cx).api.clone();
+            seed_comment_members(api.clone(), cx);
+            let live = crate::live::LiveStore::init(api, cx);
+            store.update(cx, |store, _| {
+                store.phase = StreamPhase::Joined {
+                    channel_id: channel_a,
+                    clan_id,
+                };
+            });
+            live.update(cx, |live, cx| {
+                live.start(
+                    clan_id,
+                    channel_b,
+                    crate::live::LiveRequest {
+                        screen: None,
+                        system_audio: false,
+                        mic: false,
+                        camera: false,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(store.read(cx).comment_channel_id(cx), Some(channel_b));
+
+            store.update(cx, |store, cx| {
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_a,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}watched stream")],
+                    ),
+                    cx,
+                );
+                assert!(store.stream_comments(cx).next().is_none());
+
+                store.handle_voice_reaction(
+                    &reaction_event(
+                        channel_b,
+                        UserId(101),
+                        vec![format!("{STREAM_COMMENT_TOKEN_PREFIX}live channel")],
+                    ),
+                    cx,
+                );
+                let visible: Vec<&str> = store
+                    .stream_comments(cx)
+                    .map(|c| c.content.as_str())
+                    .collect();
+                assert_eq!(visible, ["live channel"]);
+            });
+            live.update(cx, |live, cx| live.stop(cx));
         });
     }
 }

@@ -15,7 +15,7 @@ use crate::Freshness;
 use crate::name_validation::prepare_display_name_for_update;
 use crate::realtime::{RealtimeDispatch, RealtimeKind};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UserAccount {
     pub banner: Option<String>,
     pub user_id: i64,

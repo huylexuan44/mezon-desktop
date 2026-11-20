@@ -340,9 +340,10 @@ pub enum MeetingChatStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeetingChatMessage {
     pub seq: u64,
-    pub name: String,
+    pub name: SharedString,
     pub avatar: String,
-    pub content: String,
+    pub avatar_url: SharedString,
+    pub content: SharedString,
     pub timestamp_ms: i64,
     pub is_me: bool,
     pub status: MeetingChatStatus,
@@ -979,6 +980,7 @@ pub struct VoiceStore {
     meeting_chat: Vec<MeetingChatMessage>,
     meeting_chat_seq: u64,
     live_comments_hidden: bool,
+    live_comment_expiry_at: Option<Instant>,
     _live_comment_expiry: Option<Task<()>>,
     role: SfuRole,
     ptt_active: bool,
@@ -1417,6 +1419,7 @@ impl VoiceStore {
             meeting_chat: Vec::new(),
             meeting_chat_seq: 0,
             live_comments_hidden: false,
+            live_comment_expiry_at: None,
             _live_comment_expiry: None,
             role: SfuRole::Speaker,
             ptt_active: false,
@@ -1512,14 +1515,14 @@ impl VoiceStore {
         self.external_meeting.is_none() && self.connection.connected_channel().is_some()
     }
 
-    pub fn live_comments(&self) -> impl Iterator<Item = &MeetingChatMessage> {
+    pub fn live_comments(&self, cx: &App) -> impl Iterator<Item = &MeetingChatMessage> {
         let slice = if self.in_channel_call() {
             let start = self.meeting_chat.len().saturating_sub(LIVE_COMMENT_MAX);
             &self.meeting_chat[start..]
         } else {
             &[]
         };
-        let now = (!slice.is_empty()).then(Instant::now);
+        let now = (!slice.is_empty()).then(|| cx.background_executor().now());
         slice.iter().filter(move |message| {
             now.is_some_and(|now| {
                 now.saturating_duration_since(message.received_at) < LIVE_COMMENT_VISIBLE
@@ -1536,12 +1539,43 @@ impl VoiceStore {
         cx.notify();
     }
 
+    fn earliest_live_comment_expiry(&self, now: Instant) -> Option<Instant> {
+        if !self.in_channel_call() {
+            return None;
+        }
+        let start = self.meeting_chat.len().saturating_sub(LIVE_COMMENT_MAX);
+        self.meeting_chat[start..]
+            .iter()
+            .filter(|message| {
+                now.saturating_duration_since(message.received_at) < LIVE_COMMENT_VISIBLE
+            })
+            .map(|message| message.received_at + LIVE_COMMENT_VISIBLE)
+            .min()
+    }
+
     fn arm_live_comment_expiry(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(deadline) = self.earliest_live_comment_expiry(now) else {
+            self._live_comment_expiry = None;
+            self.live_comment_expiry_at = None;
+            return;
+        };
+        if self._live_comment_expiry.is_some()
+            && self
+                .live_comment_expiry_at
+                .is_some_and(|pending| pending <= deadline)
+        {
+            return;
+        }
+        let wait = deadline.saturating_duration_since(now);
+        self.live_comment_expiry_at = Some(deadline);
         self._live_comment_expiry = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(LIVE_COMMENT_VISIBLE).await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| {
                 this._live_comment_expiry = None;
+                this.live_comment_expiry_at = None;
                 cx.notify();
+                this.arm_live_comment_expiry(cx);
             });
         }));
     }
@@ -1608,7 +1642,7 @@ impl VoiceStore {
             return false;
         };
         if in_channel
-            && let Some(uid) = own_user_id.filter(|&id| id != 0)
+            && let Some(uid) = own_user_id.filter(|&id| id > 0)
             && let Some((name, avatar)) = self.resolve_live_comment_sender(uid, cx)
         {
             sent.name = name;
@@ -1619,7 +1653,7 @@ impl VoiceStore {
                 && self.call_status != VoiceCallStatus::Reconnecting
         });
         let Some(session) = session else {
-            self.push_meeting_chat(sent, true, MeetingChatStatus::Failed);
+            self.push_meeting_chat(sent, true, MeetingChatStatus::Failed, cx);
             if in_channel {
                 self.arm_live_comment_expiry(cx);
             }
@@ -1627,7 +1661,7 @@ impl VoiceStore {
             return true;
         };
         session.send_room_message(encoded);
-        let seq = self.push_meeting_chat(sent, true, MeetingChatStatus::Sending);
+        let seq = self.push_meeting_chat(sent, true, MeetingChatStatus::Sending, cx);
         if in_channel {
             self.arm_live_comment_expiry(cx);
         }
@@ -1651,20 +1685,25 @@ impl VoiceStore {
         payload: MeetingChatPayload,
         is_me: bool,
         status: MeetingChatStatus,
+        cx: &App,
     ) -> u64 {
+        let avatar_url = AppConfig::try_global(cx)
+            .map(|config| config.own_media_avatar_url(&payload.avatar, 64))
+            .unwrap_or_default();
         self.meeting_chat_seq += 1;
         self.meeting_chat.push(MeetingChatMessage {
             seq: self.meeting_chat_seq,
-            name: payload.name,
+            name: payload.name.into(),
             avatar: payload.avatar,
-            content: payload.content,
+            avatar_url: avatar_url.into(),
+            content: payload.content.into(),
             timestamp_ms: payload
                 .timestamp
                 .map(|ms| ms as i64)
                 .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
             is_me,
             status,
-            received_at: Instant::now(),
+            received_at: cx.background_executor().now(),
         });
         let overflow = self
             .meeting_chat
@@ -1677,10 +1716,11 @@ impl VoiceStore {
     fn mark_meeting_chat_failed(
         message: &mut MeetingChatMessage,
         refresh_live_comment: bool,
+        now: Instant,
     ) -> bool {
         message.status = MeetingChatStatus::Failed;
         if refresh_live_comment && message.is_me {
-            message.received_at = Instant::now();
+            message.received_at = now;
             true
         } else {
             false
@@ -1694,6 +1734,7 @@ impl VoiceStore {
         cx: &mut Context<Self>,
     ) -> bool {
         let refresh = status == MeetingChatStatus::Failed && self.in_channel_call();
+        let now = cx.background_executor().now();
         let pending = self.meeting_chat.iter_mut().find(|message| {
             message.status == MeetingChatStatus::Sending && seq.is_none_or(|seq| message.seq == seq)
         });
@@ -1701,7 +1742,7 @@ impl VoiceStore {
             return false;
         };
         let rearm = if status == MeetingChatStatus::Failed {
-            Self::mark_meeting_chat_failed(message, refresh)
+            Self::mark_meeting_chat_failed(message, refresh, now)
         } else {
             message.status = status;
             false
@@ -1714,10 +1755,11 @@ impl VoiceStore {
 
     fn fail_pending_meeting_chat(&mut self, cx: &mut Context<Self>) {
         let refresh = self.in_channel_call();
+        let now = cx.background_executor().now();
         let mut rearm = false;
         for message in &mut self.meeting_chat {
             if message.status == MeetingChatStatus::Sending {
-                rearm |= Self::mark_meeting_chat_failed(message, refresh);
+                rearm |= Self::mark_meeting_chat_failed(message, refresh, now);
             }
         }
         if rearm {
@@ -5243,15 +5285,16 @@ impl VoiceStore {
                     return;
                 };
                 if in_channel {
-                    let Some(uid) = user_id.filter(|&id| id != 0) else {
+                    let Some(uid) = user_id.filter(|&id| id > 0) else {
                         return;
                     };
-                    if let Some((name, avatar)) = self.resolve_live_comment_sender(uid, cx) {
-                        payload.name = name;
-                        payload.avatar = avatar;
-                    }
+                    let Some((name, avatar)) = self.resolve_live_comment_sender(uid, cx) else {
+                        return;
+                    };
+                    payload.name = name;
+                    payload.avatar = avatar;
                 }
-                self.push_meeting_chat(payload, false, MeetingChatStatus::Sent);
+                self.push_meeting_chat(payload, false, MeetingChatStatus::Sent, cx);
                 if in_channel {
                     self.arm_live_comment_expiry(cx);
                 }
@@ -6444,6 +6487,7 @@ impl VoiceStore {
         self.breakout_invite = None;
         self.meeting_chat.clear();
         self.live_comments_hidden = false;
+        self.live_comment_expiry_at = None;
         self._live_comment_expiry = None;
         self.call_status = VoiceCallStatus::Stable;
         self.channel_label.clear();
@@ -7145,9 +7189,9 @@ mod tests {
             voice.update(cx, |voice, cx| {
                 voice.external_meeting = Some(meeting(voice));
                 let payload = || super::parse_meeting_chat(&web_chat("hi")).unwrap();
-                voice.push_meeting_chat(payload(), true, Sending);
-                voice.push_meeting_chat(payload(), true, Sending);
-                voice.push_meeting_chat(payload(), false, Sent);
+                voice.push_meeting_chat(payload(), true, Sending, cx);
+                voice.push_meeting_chat(payload(), true, Sending, cx);
+                voice.push_meeting_chat(payload(), false, Sent, cx);
 
                 voice.handle_engine_event(VoiceEvent::RoomMessageSent, cx);
                 assert_eq!(statuses(voice), [Sent, Sending, Sent]);
@@ -7155,7 +7199,7 @@ mod tests {
                 voice.handle_engine_event(VoiceEvent::RoomMessageFailed, cx);
                 assert_eq!(statuses(voice), [Sent, Failed, Sent]);
 
-                voice.push_meeting_chat(payload(), true, Sending);
+                voice.push_meeting_chat(payload(), true, Sending, cx);
                 voice.fail_pending_meeting_chat(cx);
                 assert_eq!(statuses(voice), [Sent, Failed, Sent, Failed]);
             });
@@ -7290,7 +7334,7 @@ mod tests {
                 );
 
                 let chat = voice.meeting_chat();
-                assert_eq!(chat.len(), 3);
+                assert_eq!(chat.len(), 2);
                 assert_eq!(chat[0].name, "Real Alice");
                 assert_eq!(chat[0].avatar, "https://cdn/alice.png");
                 assert_eq!(chat[0].content, "hello");
@@ -7298,8 +7342,6 @@ mod tests {
                 assert_eq!(chat[0].status, super::MeetingChatStatus::Sent);
                 assert_eq!(chat[1].name, "Bob Display");
                 assert_eq!(chat[1].avatar, "https://cdn/bob.png");
-                assert_eq!(chat[2].name, "fallback");
-                assert_eq!(chat[2].avatar, "https://cdn/fb.png");
                 assert!(voice._live_comment_expiry.is_some());
             });
         });
@@ -7322,6 +7364,13 @@ mod tests {
                     VoiceEvent::RoomMessage {
                         message: web_chat_from("spoof", "", "zero id"),
                         user_id: Some(0),
+                    },
+                    cx,
+                );
+                voice.handle_engine_event(
+                    VoiceEvent::RoomMessage {
+                        message: web_chat_from("spoof", "", "negative id"),
+                        user_id: Some(-5),
                     },
                     cx,
                 );
@@ -7360,7 +7409,7 @@ mod tests {
                 assert_eq!(voice.meeting_chat().len(), 1);
                 assert_eq!(voice.meeting_chat()[0].name, "webtest");
                 assert_eq!(voice.meeting_chat()[0].avatar, "https://cdn/w.png");
-                assert!(voice.live_comments().next().is_none());
+                assert!(voice.live_comments(cx).next().is_none());
                 assert!(voice._live_comment_expiry.is_none());
             });
         });
@@ -7372,6 +7421,8 @@ mod tests {
     ) {
         cx.update(|cx| {
             let voice = init_voice_store(cx);
+            let api = voice.read(cx).api.clone();
+            seed_live_comment_stores(api, cx);
             voice.update(cx, |voice, cx| {
                 voice.connection = connected("5");
                 for index in 0..6 {
@@ -7384,35 +7435,36 @@ mod tests {
                     );
                 }
                 let contents: Vec<&str> = voice
-                    .live_comments()
+                    .live_comments(cx)
                     .map(|comment| comment.content.as_str())
                     .collect();
                 assert_eq!(contents, ["2", "3", "4", "5"]);
 
-                let expired_at =
-                    Instant::now() - super::LIVE_COMMENT_VISIBLE - Duration::from_secs(1);
+                let expired_at = cx.background_executor().now()
+                    - super::LIVE_COMMENT_VISIBLE
+                    - Duration::from_secs(1);
                 voice.meeting_chat[2].received_at = expired_at;
                 voice.meeting_chat[3].received_at = expired_at;
                 let contents: Vec<&str> = voice
-                    .live_comments()
+                    .live_comments(cx)
                     .map(|comment| comment.content.as_str())
                     .collect();
                 assert_eq!(contents, ["4", "5"]);
 
                 assert!(voice.send_meeting_chat("mine", cx));
                 let contents: Vec<&str> = voice
-                    .live_comments()
+                    .live_comments(cx)
                     .map(|comment| comment.content.as_str())
                     .collect();
                 assert_eq!(contents, ["4", "5", "mine"]);
                 assert!(voice._live_comment_expiry.is_some());
 
                 voice.external_meeting = Some(meeting(voice));
-                assert!(voice.live_comments().next().is_none());
+                assert!(voice.live_comments(cx).next().is_none());
 
                 voice.external_meeting = None;
                 voice.connection = VoiceConnection::Idle;
-                assert!(voice.live_comments().next().is_none());
+                assert!(voice.live_comments(cx).next().is_none());
             });
         });
     }
@@ -7421,6 +7473,8 @@ mod tests {
     fn teardown_clears_live_comments_and_expiry_task(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let voice = init_voice_store(cx);
+            let api = voice.read(cx).api.clone();
+            seed_live_comment_stores(api, cx);
             voice.update(cx, |voice, cx| {
                 voice.connection = connected("5");
                 voice.handle_engine_event(
@@ -7431,12 +7485,12 @@ mod tests {
                     cx,
                 );
                 assert!(!voice.meeting_chat().is_empty());
-                assert_eq!(voice.live_comments().count(), 1);
+                assert_eq!(voice.live_comments(cx).count(), 1);
                 assert!(voice._live_comment_expiry.is_some());
 
                 voice.teardown(None, cx);
                 assert!(voice.meeting_chat().is_empty());
-                assert!(voice.live_comments().next().is_none());
+                assert!(voice.live_comments(cx).next().is_none());
                 assert!(voice._live_comment_expiry.is_none());
             });
         });
@@ -7480,20 +7534,11 @@ mod tests {
             let account = crate::account::AccountStore::init(api.clone(), cx);
             account.update(cx, |account, _| {
                 account.account = Some(crate::account::UserAccount {
-                    banner: None,
                     user_id: 42,
                     username: "alice".to_owned(),
                     display_name: "Account Alice".to_owned(),
-                    email: None,
                     avatar_url: Some("https://cdn/account-alice.png".to_owned()),
-                    phone_number: None,
-                    about_me: None,
-                    password_setted: false,
-                    logo: None,
-                    status: String::new(),
-                    user_status: String::new(),
-                    dob_seconds: 0,
-                    create_time_seconds: 0,
+                    ..Default::default()
                 });
             });
             seed_live_comment_stores(api, cx);
@@ -7528,51 +7573,103 @@ mod tests {
             let voice = init_voice_store(cx);
             voice.update(cx, |voice, cx| {
                 voice.connection = connected("5");
-                let expired_at =
-                    Instant::now() - super::LIVE_COMMENT_VISIBLE - Duration::from_secs(1);
+                let expired_at = cx.background_executor().now()
+                    - super::LIVE_COMMENT_VISIBLE
+                    - Duration::from_secs(1);
                 let payload = |text: &str| super::parse_meeting_chat(&web_chat(text)).unwrap();
 
-                let seq = voice.push_meeting_chat(payload("timed out"), true, Sending);
+                let seq = voice.push_meeting_chat(payload("timed out"), true, Sending, cx);
                 voice.meeting_chat[0].received_at = expired_at;
                 voice._live_comment_expiry = None;
-                assert!(voice.live_comments().next().is_none());
+                assert!(voice.live_comments(cx).next().is_none());
 
                 assert!(voice.settle_meeting_chat(Some(seq), Failed, cx));
-                let live: Vec<_> = voice.live_comments().collect();
+                let live: Vec<_> = voice.live_comments(cx).collect();
                 assert_eq!(live.len(), 1);
                 assert_eq!(live[0].content, "timed out");
                 assert_eq!(live[0].status, Failed);
                 assert!(voice._live_comment_expiry.is_some());
 
-                voice.push_meeting_chat(payload("rejected"), true, Sending);
+                voice.push_meeting_chat(payload("rejected"), true, Sending, cx);
                 voice.meeting_chat[1].received_at = expired_at;
                 voice._live_comment_expiry = None;
                 voice.handle_engine_event(VoiceEvent::RoomMessageFailed, cx);
                 assert!(
                     voice
-                        .live_comments()
+                        .live_comments(cx)
                         .any(|comment| comment.content == "rejected" && comment.status == Failed)
                 );
                 assert!(voice._live_comment_expiry.is_some());
 
-                voice.push_meeting_chat(payload("reconnecting"), true, Sending);
+                voice.push_meeting_chat(payload("reconnecting"), true, Sending, cx);
                 voice.meeting_chat[2].received_at = expired_at;
                 voice._live_comment_expiry = None;
                 voice.fail_pending_meeting_chat(cx);
-                assert!(voice.live_comments().any(|comment| {
+                assert!(voice.live_comments(cx).any(|comment| {
                     comment.content == "reconnecting" && comment.status == Failed
                 }));
                 assert!(voice._live_comment_expiry.is_some());
 
                 voice.external_meeting = Some(meeting(voice));
                 voice._live_comment_expiry = None;
-                let meeting_seq = voice.push_meeting_chat(payload("meeting"), true, Sending);
+                let meeting_seq = voice.push_meeting_chat(payload("meeting"), true, Sending, cx);
                 voice.meeting_chat[3].received_at = expired_at;
                 assert!(voice.settle_meeting_chat(Some(meeting_seq), Failed, cx));
                 assert_eq!(voice.meeting_chat[3].status, Failed);
                 assert_eq!(voice.meeting_chat[3].received_at, expired_at);
                 assert!(voice._live_comment_expiry.is_none());
             });
+        });
+    }
+
+    #[gpui::test]
+    fn live_comment_expiry_notifies_for_earliest_comment_and_rearms(cx: &mut gpui::TestAppContext) {
+        let voice = cx.update(init_voice_store);
+        let notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = notifies.clone();
+        let _sub = cx.update(|cx| {
+            let api = voice.read(cx).api.clone();
+            seed_live_comment_stores(api, cx);
+            cx.observe(&voice, move |_, _| counter.set(counter.get() + 1))
+        });
+
+        voice.update(cx, |voice, cx| {
+            voice.connection = connected("5");
+            voice.handle_engine_event(
+                VoiceEvent::RoomMessage {
+                    message: web_chat("first"),
+                    user_id: Some(42),
+                },
+                cx,
+            );
+            voice.meeting_chat[0].received_at =
+                cx.background_executor().now() - Duration::from_millis(7500);
+            voice._live_comment_expiry = None;
+            voice.live_comment_expiry_at = None;
+            voice.arm_live_comment_expiry(cx);
+            voice.handle_engine_event(
+                VoiceEvent::RoomMessage {
+                    message: web_chat("second"),
+                    user_id: Some(42),
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        notifies.set(0);
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        assert_eq!(notifies.get(), 1);
+        voice.read_with(cx, |voice, cx| {
+            let contents: Vec<&str> = voice
+                .live_comments(cx)
+                .map(|comment| comment.content.as_str())
+                .collect();
+            assert_eq!(contents, ["second"]);
+            assert!(voice._live_comment_expiry.is_some());
         });
     }
 
