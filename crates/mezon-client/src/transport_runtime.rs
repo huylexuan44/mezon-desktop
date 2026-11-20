@@ -1183,6 +1183,7 @@ impl TransportClient {
         channel_id: &str,
         room_name: &str,
         metadata: &str,
+        avoiding_sfu_url: Option<&str>,
     ) -> Result<mezon_proto::api::GenerateMeetTokenResponse> {
         let transport = self.inner.clone();
         let channel_id = channel_id
@@ -1190,10 +1191,16 @@ impl TransportClient {
             .map_err(|e| anyhow::anyhow!("invalid channel_id: {e}"))?;
         let room_name = room_name.to_string();
         let metadata = metadata.to_string();
+        let avoiding_sfu_url = avoiding_sfu_url.map(str::to_owned);
         runtime()
             .spawn(async move {
                 transport
-                    .generate_meet_token(channel_id, &room_name, &metadata)
+                    .generate_meet_token(
+                        channel_id,
+                        &room_name,
+                        &metadata,
+                        avoiding_sfu_url.as_deref(),
+                    )
                     .await
             })
             .await

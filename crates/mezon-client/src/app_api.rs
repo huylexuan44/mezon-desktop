@@ -3538,9 +3538,10 @@ impl AppApi {
         channel_id: &str,
         room_name: &str,
         metadata: &str,
+        avoiding_sfu_url: Option<&str>,
     ) -> Result<mezon_proto::api::GenerateMeetTokenResponse> {
         self.transport
-            .generate_meet_token(channel_id, room_name, metadata)
+            .generate_meet_token(channel_id, room_name, metadata, avoiding_sfu_url)
             .await
     }
 
