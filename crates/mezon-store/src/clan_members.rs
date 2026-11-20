@@ -512,6 +512,7 @@ impl ClanMembersStore {
                 clan_member_from_redis(e.user.as_ref())
                     .map(|mut member| {
                         crate::user_profile::reconcile_user_profile(&mut member.user, cx);
+                        member.user.pro_plan = self.user_has_pro_plan(member.id());
                         member
                     })
                     .filter(|member| apply_add_member(&mut self.cache, clan_id, member.clone()))
@@ -1348,6 +1349,82 @@ mod tests {
                 store.seed_members_for_test(ClanId(2), vec![pro]);
                 assert!(store.user_has_pro_plan(UserId(7)));
                 assert!(!store.user_has_pro_plan(UserId(99)));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn add_clan_user_preserves_known_pro_plan(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let store = ClanMembersStore::init(api, cx);
+            store.update(cx, |store, cx| {
+                let alice = ClanMember {
+                    user: User {
+                        id: UserId(7),
+                        username: "alice".into(),
+                        pro_plan: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let bob = ClanMember {
+                    user: User {
+                        id: UserId(8),
+                        username: "bob".into(),
+                        pro_plan: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                store.seed_members_for_test(ClanId(1), vec![alice, bob]);
+                store.seed_members_for_test(ClanId(2), Vec::new());
+
+                store.handle_event(
+                    &RealtimeEvent::AddClanUser(realtime::AddClanUserEvent {
+                        clan_id: 1,
+                        user: Some(realtime::UserProfileRedis {
+                            user_id: 7,
+                            username: "alice".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert!(store.member(ClanId(1), UserId(7)).unwrap().user.pro_plan);
+
+                store.handle_event(
+                    &RealtimeEvent::AddClanUser(realtime::AddClanUserEvent {
+                        clan_id: 2,
+                        user: Some(realtime::UserProfileRedis {
+                            user_id: 8,
+                            username: "bob".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert!(store.member(ClanId(2), UserId(8)).unwrap().user.pro_plan);
+
+                store.handle_event(
+                    &RealtimeEvent::AddClanUser(realtime::AddClanUserEvent {
+                        clan_id: 2,
+                        user: Some(realtime::UserProfileRedis {
+                            user_id: 9,
+                            username: "carol".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert!(!store.member(ClanId(2), UserId(9)).unwrap().user.pro_plan);
             });
         });
     }

@@ -32,6 +32,10 @@ const AVATAR_SIZE: f32 = 90.;
 const AVATAR_BORDER: f32 = 6.;
 const COLLAPSED_ROLE_CHIPS: usize = 6;
 
+fn popover_avatar_size(is_pro: bool) -> gpui::Pixels {
+    if is_pro { px(80.) } else { px(AVATAR_SIZE) }
+}
+
 pub(crate) fn role_is_assignable(
     current_level: Option<i32>,
     role_max_level_permission: i32,
@@ -822,13 +826,16 @@ impl Render for UserProfilePopover {
             None => mezon_store::UserPresence::Invisible,
         };
 
+        let profile_badges = resolve_profile_badges(self.user_id, cx);
+        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+
         let avatar_proxied = if avatar_raw.is_empty() {
             SharedString::default()
         } else {
             SharedString::from(crate::util::imgproxy::profile_url(cx, &avatar_raw))
         };
         let mut avatar = Avatar::new()
-            .size_px(px(AVATAR_SIZE))
+            .size_px(popover_avatar_size(is_pro))
             .image_cache(self.avatar_image_cache.clone());
         if !avatar_proxied.is_empty() {
             avatar = avatar
@@ -881,8 +888,6 @@ impl Render for UserProfilePopover {
             .banner_color
             .map(gpui::Hsla::from)
             .unwrap_or_else(|| theme.tokens.bg_secondary.into());
-        let profile_badges = resolve_profile_badges(self.user_id, cx);
-        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
         let pro_palette = active_pro_palette(cx);
 
         div()
@@ -1796,4 +1801,21 @@ pub(crate) fn profile_popover_menu(
         })
         .anchor(Anchor::TopRight)
         .attach(Anchor::TopLeft)
+}
+
+#[cfg(test)]
+mod pro_avatar_tests {
+    use gpui::px;
+
+    use super::{AVATAR_SIZE, popover_avatar_size};
+
+    #[test]
+    fn popover_pro_avatar_matches_non_pro_outer_diameter() {
+        assert_eq!(popover_avatar_size(false), px(AVATAR_SIZE));
+        assert_eq!(popover_avatar_size(true), px(80.));
+        assert_eq!(
+            popover_avatar_size(true) + px(3.) * 2. + px(2.) * 2.,
+            px(AVATAR_SIZE)
+        );
+    }
 }

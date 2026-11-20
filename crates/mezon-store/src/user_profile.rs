@@ -301,21 +301,21 @@ pub fn resolve_profile_banner(user_id: UserId, cx: &App) -> Option<String> {
         })
 }
 
-pub fn resolve_profile_badges(user_id: UserId, cx: &App) -> Vec<ProfileBadge> {
+pub fn is_pro_user(user_id: UserId, cx: &App) -> bool {
     if user_id.is_zero() {
-        return Vec::new();
+        return false;
     }
-    let account_pro = AccountStore::try_global(cx).is_some_and(|store| {
-        store
-            .read(cx)
-            .account
-            .as_ref()
-            .is_some_and(|account| account.user_id == user_id.get() && account.pro_plan)
-    });
-    let member_pro = !account_pro
-        && ClanMembersStore::try_global(cx)
-            .is_some_and(|store| store.read(cx).user_has_pro_plan(user_id));
-    if account_pro || member_pro {
+    if let Some(store) = AccountStore::try_global(cx)
+        && let Some(account) = store.read(cx).account.as_ref()
+        && account.user_id == user_id.get()
+    {
+        return account.pro_plan;
+    }
+    ClanMembersStore::try_global(cx).is_some_and(|store| store.read(cx).user_has_pro_plan(user_id))
+}
+
+pub fn resolve_profile_badges(user_id: UserId, cx: &App) -> Vec<ProfileBadge> {
+    if is_pro_user(user_id, cx) {
         vec![ProfileBadge::Pro]
     } else {
         Vec::new()
@@ -642,6 +642,107 @@ mod tests {
                 store.account.as_mut().unwrap().pro_plan = false;
             });
             assert!(super::resolve_profile_badges(UserId(1), cx).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn is_pro_user_prefers_own_account_over_stale_clan_cache(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = std::sync::Arc::new(mezon_client::AppApi::new(
+                std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let account_store = crate::account::AccountStore::init(api.clone(), cx);
+            let members_store = crate::clan_members::ClanMembersStore::init(api, cx);
+
+            account_store.update(cx, |store, _| {
+                store.account = Some(crate::account::UserAccount {
+                    banner: None,
+                    user_id: 1,
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    email: None,
+                    avatar_url: None,
+                    phone_number: None,
+                    about_me: None,
+                    password_setted: false,
+                    logo: None,
+                    status: String::new(),
+                    user_status: String::new(),
+                    dob_seconds: 0,
+                    create_time_seconds: 0,
+                    pro_plan: false,
+                });
+            });
+
+            members_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    crate::ids::ClanId(10),
+                    vec![
+                        ClanMember {
+                            user: User {
+                                id: UserId(1),
+                                username: "me".into(),
+                                pro_plan: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ClanMember {
+                            user: User {
+                                id: UserId(2),
+                                username: "pro".into(),
+                                pro_plan: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ClanMember {
+                            user: User {
+                                id: UserId(3),
+                                username: "regular".into(),
+                                pro_plan: false,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                );
+            });
+
+            assert!(!super::is_pro_user(UserId(1), cx));
+            assert!(super::resolve_profile_badges(UserId(1), cx).is_empty());
+            assert!(super::is_pro_user(UserId(2), cx));
+            assert_eq!(
+                super::resolve_profile_badges(UserId(2), cx),
+                vec![super::ProfileBadge::Pro]
+            );
+            assert!(!super::is_pro_user(UserId(3), cx));
+            assert!(!super::is_pro_user(UserId(0), cx));
+
+            members_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    crate::ids::ClanId(10),
+                    vec![ClanMember {
+                        user: User {
+                            id: UserId(1),
+                            username: "me".into(),
+                            pro_plan: false,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                );
+            });
+            account_store.update(cx, |store, _| {
+                store.account.as_mut().unwrap().pro_plan = true;
+            });
+            assert!(super::is_pro_user(UserId(1), cx));
+            assert_eq!(
+                super::resolve_profile_badges(UserId(1), cx),
+                vec![super::ProfileBadge::Pro]
+            );
         });
     }
 }

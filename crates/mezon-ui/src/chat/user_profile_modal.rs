@@ -38,6 +38,7 @@ pub struct UserProfileModal {
     is_self: bool,
     edit_options_open: bool,
     friend_menu_open: bool,
+    pro_plan: bool,
     live_status: String,
     live_custom_status: String,
     custom_status_bubble: Entity<CustomStatusBubble>,
@@ -116,6 +117,7 @@ impl UserProfileModal {
         let members_sub = cx.observe(&ClanMembersStore::global(cx), |this, _, cx| {
             this.sync_identity(cx);
             this.refresh_banner_source(cx);
+            this.pro_plan = mezon_store::user_profile::is_pro_user(this.user_id, cx);
             cx.notify();
         });
         let presence_sub = cx.observe(&PresenceStore::global(cx), |this, _, cx| {
@@ -127,8 +129,9 @@ impl UserProfileModal {
         let account_sub = cx.observe(&AccountStore::global(cx), |this, _, cx| {
             let identity_changed = this.sync_identity(cx);
             let status_changed = this.sync_account_status(cx);
+            let pro_changed = this.sync_pro_plan(cx);
             this.refresh_banner_source(cx);
-            if identity_changed || status_changed {
+            if identity_changed || status_changed || pro_changed {
                 cx.notify();
             }
         });
@@ -160,6 +163,7 @@ impl UserProfileModal {
             is_self,
             edit_options_open: false,
             friend_menu_open: false,
+            pro_plan: mezon_store::user_profile::is_pro_user(user_id, cx),
             live_status,
             live_custom_status,
             custom_status_bubble: cx.new(|_| CustomStatusBubble::new()),
@@ -319,6 +323,15 @@ impl UserProfileModal {
                 cx.notify();
             },
         );
+    }
+
+    fn sync_pro_plan(&mut self, cx: &App) -> bool {
+        let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
+        if self.pro_plan == is_pro {
+            return false;
+        }
+        self.pro_plan = is_pro;
+        true
     }
 
     fn close(cx: &mut App) {
@@ -978,4 +991,101 @@ fn profile_share_contact_button(
             share_contact_icon(icon_cache),
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod pro_observer_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use gpui::{AppContext, TestAppContext};
+    use mezon_store::{
+        AccountStore, AuthState, BadgeService, ChannelList, ClanId, ClanList, ClanMembersStore,
+        FriendStore, PresenceStore, RealtimeDispatch, Settings, UserAccount, UserId,
+        UsersByUserStore,
+    };
+
+    use super::UserProfileModal;
+
+    #[gpui::test]
+    fn profile_modal_notifies_when_account_pro_plan_flips(cx: &mut TestAppContext) {
+        let (account_store, modal, notifications, _sub) = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let auth = cx.new(|_| AuthState::NotAuthenticated);
+            BadgeService::init(auth, cx);
+            ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            let account_store = AccountStore::init(api.clone(), cx);
+            ClanMembersStore::init(api.clone(), cx);
+            PresenceStore::init(api.clone(), cx);
+            FriendStore::init(api.clone(), cx);
+            UsersByUserStore::init(api, cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    banner: None,
+                    user_id: 1,
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    email: None,
+                    avatar_url: None,
+                    phone_number: None,
+                    about_me: None,
+                    password_setted: false,
+                    logo: None,
+                    status: String::new(),
+                    user_status: String::new(),
+                    dob_seconds: 0,
+                    create_time_seconds: 0,
+                    pro_plan: false,
+                });
+            });
+            let settings = cx.new(|_| Settings::default());
+            let cache = crate::image_cache::shared_avatar_cache(cx);
+            let modal =
+                cx.new(|cx| UserProfileModal::new(UserId(1), ClanId(10), settings, cache, cx));
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let sink = notifications.clone();
+            let sub = cx.observe(&modal, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            (account_store, modal, notifications, sub)
+        });
+        cx.run_until_parked();
+        notifications.store(0, Ordering::SeqCst);
+
+        cx.update(|cx| {
+            assert!(!modal.read(cx).pro_plan);
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().pro_plan = true;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        cx.update(|cx| assert!(modal.read(cx).pro_plan));
+
+        cx.update(|cx| {
+            account_store.update(cx, |_, cx| {
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        cx.update(|cx| {
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().pro_plan = false;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        cx.update(|cx| assert!(!modal.read(cx).pro_plan));
+    }
 }

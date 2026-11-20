@@ -732,6 +732,13 @@ fn fallback_channel_members<'a>(
     out
 }
 
+fn clan_row_pro(member: &ClanMember, own_account_pro: Option<(UserId, bool)>) -> bool {
+    match own_account_pro {
+        Some((own_id, pro_plan)) if own_id == member.id() => pro_plan,
+        _ => member.user.pro_plan,
+    }
+}
+
 fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<RawMember>) {
     let presence = PresenceStore::global(cx);
     let presence = presence.read(cx);
@@ -751,6 +758,14 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
     };
     let own = current_user_status(cx);
     let own_presence = current_user_presence(cx);
+    let own_account_pro = AccountStore::try_global(cx).and_then(|store| {
+        store
+            .read(cx)
+            .account
+            .as_ref()
+            .filter(|account| account.user_id != 0)
+            .map(|account| (UserId(account.user_id), account.pro_plan))
+    });
     let (online_ids, offline_ids) = split_members_by_status(
         &pool,
         online,
@@ -786,7 +801,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     member.name().to_string(),
                     member.avatar().to_string(),
                     is_online,
-                    member.user.pro_plan,
+                    clan_row_pro(member, own_account_pro),
                 )
             })
             .collect()
@@ -816,7 +831,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     fallback.name,
                     fallback.avatar_raw,
                     is_online,
-                    false,
+                    mezon_store::user_profile::is_pro_user(fallback.user_id, cx),
                 );
                 if is_online {
                     online_raw.push(row);
@@ -1007,7 +1022,7 @@ fn group_raw_members(cx: &App, direct_id: ChannelId) -> Vec<RawMember> {
                 user_id: member.id(),
                 name: member.name().to_string(),
                 avatar_raw: member.avatar().to_string(),
-                pro: false,
+                pro: mezon_store::user_profile::is_pro_user(member.id(), cx),
                 online,
                 presence: if online {
                     presence.member_presence(member.id(), own_presence)
@@ -2440,9 +2455,9 @@ mod fallback_tests {
 #[cfg(test)]
 mod pro_row_tests {
     use gpui::TestAppContext;
-    use mezon_store::{DmAvatarPresence, UserId};
+    use mezon_store::{ClanMember, DmAvatarPresence, User, UserId};
 
-    use super::{RawMember, Row, make_member_row};
+    use super::{RawMember, Row, clan_row_pro, make_member_row};
 
     fn raw_member(id: i64, pro: bool) -> RawMember {
         RawMember {
@@ -2472,5 +2487,23 @@ mod pro_row_tests {
             assert!(pro_row.pro);
             assert!(!free_row.pro);
         });
+    }
+
+    #[test]
+    fn clan_row_pro_uses_own_account_flag_for_self_only() {
+        let member = |id: i64, pro_plan: bool| ClanMember {
+            user: User {
+                id: UserId(id),
+                pro_plan,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(clan_row_pro(&member(1, false), Some((UserId(1), true))));
+        assert!(!clan_row_pro(&member(1, true), Some((UserId(1), false))));
+        assert!(clan_row_pro(&member(2, true), Some((UserId(1), false))));
+        assert!(!clan_row_pro(&member(2, false), Some((UserId(1), true))));
+        assert!(clan_row_pro(&member(2, true), None));
     }
 }
