@@ -96,6 +96,7 @@ pub struct ChatLayout {
     message_search_context: Option<(ChannelId, ClanId, bool)>,
     search_dropdown_index: Option<usize>,
     search_dropdown_scroll: UniformListScrollHandle,
+    search_suggestions: crate::chat::message_search::SearchSuggestions,
     search_picked_users: Vec<PickedSearchUser>,
     _message_search_input_sub: Option<Subscription>,
     inbox_handle: PopoverMenuHandle<InboxPopoverPanel>,
@@ -416,9 +417,51 @@ impl ChatLayout {
                 if this.visible_media_clan_id(cx) == Some(clan_id) {
                     cx.notify();
                 }
+                this.refresh_search_suggestions(cx);
             },
         )
         .detach();
+        cx.subscribe(
+            &mezon_store::ChannelMembersStore::global(cx),
+            |this, _, _: &mezon_store::ChannelMembersEvent, cx| {
+                this.refresh_search_suggestions(cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &GroupMembersStore::global(cx),
+            |this, _, _: &mezon_store::GroupMembersEvent, cx| {
+                this.refresh_search_suggestions(cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &DirectMessageStore::global(cx),
+            |this, _, event: &mezon_store::DirectEvent, cx| {
+                let active_dm = crate::chat::member_list::mention_direct_id(cx);
+                let touches_active_dm = match event {
+                    mezon_store::DirectEvent::Changed { channel_id } => {
+                        channel_id.is_none() || *channel_id == active_dm
+                    }
+                    mezon_store::DirectEvent::Removed { channel_id } => {
+                        Some(*channel_id) == active_dm
+                    }
+                };
+                if touches_active_dm {
+                    this.refresh_search_suggestions(cx);
+                }
+            },
+        )
+        .detach();
+        if let Some(store) = mezon_store::MentionSearchStore::try_global(cx) {
+            cx.subscribe(
+                &store,
+                |this, _, _: &mezon_store::MentionSearchEvent, cx| {
+                    this.refresh_search_suggestions(cx);
+                },
+            )
+            .detach();
+        }
 
         let chat_area = ChatArea::new(settings.clone(), cx);
         cx.observe(&channel_list, |this, _, cx| {
@@ -617,6 +660,7 @@ impl ChatLayout {
             message_search_context: None,
             search_dropdown_index: None,
             search_dropdown_scroll: UniformListScrollHandle::new(),
+            search_suggestions: Default::default(),
             search_picked_users: Vec::new(),
             _message_search_input_sub: None,
             inbox_handle: PopoverMenuHandle::default(),
@@ -669,6 +713,31 @@ impl ChatLayout {
         self.search_dropdown_scroll.clone()
     }
 
+    pub(crate) fn search_suggestion_items(
+        &self,
+    ) -> std::rc::Rc<Vec<crate::chat::message_search::SearchDropdownItem>> {
+        self.search_suggestions.items()
+    }
+
+    fn refresh_search_suggestions(&mut self, cx: &mut Context<Self>) {
+        let query = self
+            .message_search_input
+            .as_ref()
+            .filter(|_| self.show_search_options)
+            .map(|input| input.read(cx).value().to_string());
+        let owner = cx.entity_id().as_u64();
+        if self.search_suggestions.refresh(owner, query.as_deref(), cx) {
+            let count = self.search_suggestions.items().len();
+            if self
+                .search_dropdown_index
+                .is_some_and(|index| index >= count)
+            {
+                self.search_dropdown_index = None;
+            }
+            cx.notify();
+        }
+    }
+
     fn reset_search_dropdown_index(&mut self, cx: &mut Context<Self>) {
         self.search_dropdown_scroll
             .scroll_to_item(0, ScrollStrategy::Top);
@@ -687,7 +756,7 @@ impl ChatLayout {
         if matches!(mode, mezon_store::SearchDropdownMode::PlainMembers) {
             return;
         }
-        let count = crate::chat::message_search::search_dropdown_item_count(&query, cx);
+        let count = self.search_suggestions.items().len();
         if count == 0 {
             return;
         }
@@ -748,7 +817,7 @@ impl ChatLayout {
         {
             return false;
         }
-        let items = crate::chat::message_search::search_dropdown_items(&query, cx);
+        let items = self.search_suggestions.items();
         if items.is_empty() {
             return false;
         }
@@ -777,6 +846,7 @@ impl ChatLayout {
         self.show_search_options =
             crate::chat::message_search::should_show_message_search_dropdown(&next);
         self.reset_search_dropdown_index(cx);
+        self.refresh_search_suggestions(cx);
         self.sync_search_filter_highlights(cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -819,6 +889,7 @@ impl ChatLayout {
         self.show_search_options =
             crate::chat::message_search::should_show_message_search_dropdown(&query);
         self.reset_search_dropdown_index(cx);
+        self.refresh_search_suggestions(cx);
         if let Some(input) = self.message_search_input.clone() {
             input.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -839,6 +910,7 @@ impl ChatLayout {
             .map(|input| input.read(cx).value().to_string())
             .unwrap_or_default();
         self.show_search_options = false;
+        self.refresh_search_suggestions(cx);
         let collapsing = query.is_empty() && !self.show_results_panel;
         if collapsing {
             self.message_search_expanded = false;
@@ -864,6 +936,7 @@ impl ChatLayout {
             resolve_member_name_to_user_id(&members, name)
         });
         self.show_search_options = false;
+        self.refresh_search_suggestions(cx);
         self.show_results_panel = true;
         self.message_search_expanded = true;
         self.show_member_list = false;
@@ -906,6 +979,7 @@ impl ChatLayout {
         }
         self.message_search_expanded = false;
         self.show_search_options = false;
+        self.refresh_search_suggestions(cx);
         self.show_results_panel = false;
         if let Some(was) = self.member_list_before_search.take() {
             self.show_member_list = was;
@@ -945,6 +1019,7 @@ impl ChatLayout {
         self.show_search_options =
             crate::chat::message_search::should_show_message_search_dropdown(&next);
         self.reset_search_dropdown_index(cx);
+        self.refresh_search_suggestions(cx);
         self.sync_search_filter_highlights(cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -977,6 +1052,7 @@ impl ChatLayout {
         self.show_search_options =
             crate::chat::message_search::should_show_message_search_dropdown(&next);
         self.reset_search_dropdown_index(cx);
+        self.refresh_search_suggestions(cx);
         self.sync_search_filter_highlights(cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -995,6 +1071,7 @@ impl ChatLayout {
                 input.update(cx, |input, cx| input.focus(window, cx));
             }
         }
+        self.refresh_search_suggestions(cx);
         cx.notify();
     }
 
@@ -1033,6 +1110,7 @@ impl ChatLayout {
                     this.show_search_options = this.message_search_expanded
                         && crate::chat::message_search::should_show_message_search_dropdown(&query);
                     this.reset_search_dropdown_index(cx);
+                    this.refresh_search_suggestions(cx);
                     this.sync_search_filter_highlights(cx);
                     cx.notify();
                 }

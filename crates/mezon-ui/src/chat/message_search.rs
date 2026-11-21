@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -10,8 +10,8 @@ use gpui::{
     WeakEntity, Window, deferred, div, img, list, prelude::*, px, radians, uniform_list,
 };
 use mezon_store::{
-    ChannelId, ChannelList, ChannelType, ClanId, MessageId, MessageSearchStore, MessageSpan,
-    MessagesStore, RichClick, RichLayout, RichRunKind, SearchDropdownMode, SearchHit,
+    ChannelId, ChannelList, ChannelType, ClanId, MentionSearchStore, MessageId, MessageSearchStore,
+    MessageSpan, MessagesStore, RichClick, RichLayout, RichRunKind, SearchDropdownMode, SearchHit,
     SearchPageToken, autocomplete_needle, build_rich_layout, has_filter_options,
     resolve_search_hit_ogp, search_content_highlight_terms, search_dropdown_mode,
     search_page_count, search_page_numbers, should_show_search_dropdown,
@@ -22,7 +22,10 @@ use ui::WithScrollbar;
 
 use crate::chat::inbox::render_message_head;
 use crate::chat::layout::ChatLayout;
-use crate::chat::member_list::mention_member_pool;
+use crate::chat::member_list::{
+    MentionMemberRaw, mention_member_from_clan_member, mention_member_pool,
+    mention_remote_search_scope,
+};
 use crate::chat::mention_input::{
     filter_members_for_search, highlight_word_ranges, rank_members_for_search_trigger,
 };
@@ -82,13 +85,131 @@ pub enum SearchDropdownItem {
     },
 }
 
-pub fn search_dropdown_item_count(query: &str, cx: &App) -> usize {
-    search_dropdown_items(query, cx).len()
+type RemoteSearchRequest = (ClanId, Option<ChannelId>, String);
+
+#[derive(Default)]
+pub(crate) struct SearchSuggestions {
+    items: Rc<Vec<SearchDropdownItem>>,
+    remote_request: Option<RemoteSearchRequest>,
 }
 
-pub fn search_dropdown_items(query: &str, cx: &App) -> Vec<SearchDropdownItem> {
-    let mode = search_dropdown_mode(query);
-    let needle = autocomplete_needle(query);
+impl SearchSuggestions {
+    pub(crate) fn items(&self) -> Rc<Vec<SearchDropdownItem>> {
+        self.items.clone()
+    }
+
+    pub(crate) fn refresh(&mut self, owner: u64, query: Option<&str>, cx: &mut App) -> bool {
+        let Some(query) = query else {
+            self.end_remote_search(owner, cx);
+            return self.replace_items(Vec::new());
+        };
+        let mode = search_dropdown_mode(query);
+        let needle = autocomplete_needle(query);
+        let remote = match remote_search_request(mode, &needle, mention_remote_search_scope(cx)) {
+            Some(request) => self.remote_members(owner, request, cx),
+            None => {
+                self.end_remote_search(owner, cx);
+                Vec::new()
+            }
+        };
+        let pool = if search_mode_lists_members(mode) {
+            mention_member_pool(cx)
+        } else {
+            Vec::new()
+        };
+        self.replace_items(search_dropdown_items_from_pool(
+            mode, &needle, pool, &remote,
+        ))
+    }
+
+    fn replace_items(&mut self, items: Vec<SearchDropdownItem>) -> bool {
+        if *self.items == items {
+            return false;
+        }
+        self.items = Rc::new(items);
+        true
+    }
+
+    fn remote_members(
+        &mut self,
+        owner: u64,
+        request: RemoteSearchRequest,
+        cx: &mut App,
+    ) -> Vec<MentionMemberRaw> {
+        let Some(store) = MentionSearchStore::try_global(cx) else {
+            return Vec::new();
+        };
+        if self.remote_request.as_ref() != Some(&request) {
+            let (clan_id, channel_id, text) = request.clone();
+            store.update(cx, |store, cx| {
+                store.search(owner, clan_id, channel_id, &text, cx)
+            });
+            self.remote_request = Some(request);
+        }
+        let Some((clan_id, channel_id, text)) = self.remote_request.as_ref() else {
+            return Vec::new();
+        };
+        store
+            .read(cx)
+            .results(*clan_id, *channel_id, text)
+            .map(|(_, _, hits)| hits.iter().map(mention_member_from_clan_member).collect())
+            .unwrap_or_default()
+    }
+
+    fn end_remote_search(&mut self, owner: u64, cx: &mut App) {
+        if self.remote_request.take().is_some()
+            && let Some(store) = MentionSearchStore::try_global(cx)
+        {
+            store.update(cx, |store, cx| store.end_session(owner, cx));
+        }
+    }
+}
+
+fn search_mode_lists_members(mode: SearchDropdownMode) -> bool {
+    matches!(
+        mode,
+        SearchDropdownMode::FromUser
+            | SearchDropdownMode::Mentions
+            | SearchDropdownMode::PlainMembers
+    )
+}
+
+fn remote_search_request(
+    mode: SearchDropdownMode,
+    needle: &str,
+    scope: Option<(ClanId, Option<ChannelId>)>,
+) -> Option<RemoteSearchRequest> {
+    let trigger_mode = matches!(
+        mode,
+        SearchDropdownMode::FromUser | SearchDropdownMode::Mentions
+    );
+    let needle = needle.trim();
+    if !trigger_mode || needle.is_empty() {
+        return None;
+    }
+    scope.map(|(clan_id, channel_id)| (clan_id, channel_id, needle.to_string()))
+}
+
+fn merge_remote_members(
+    mut pool: Vec<MentionMemberRaw>,
+    remote: &[MentionMemberRaw],
+) -> Vec<MentionMemberRaw> {
+    let mut known: HashSet<String> = pool.iter().map(|member| member.user_id.clone()).collect();
+    pool.extend(
+        remote
+            .iter()
+            .filter(|member| known.insert(member.user_id.clone()))
+            .cloned(),
+    );
+    pool
+}
+
+fn search_dropdown_items_from_pool(
+    mode: SearchDropdownMode,
+    needle: &str,
+    pool: Vec<MentionMemberRaw>,
+    remote: &[MentionMemberRaw],
+) -> Vec<SearchDropdownItem> {
     match mode {
         SearchDropdownMode::Options => SEARCH_PREFIX_OPTIONS
             .iter()
@@ -103,11 +224,15 @@ pub fn search_dropdown_items(query: &str, cx: &App) -> Vec<SearchDropdownItem> {
             } else {
                 '>'
             };
-            let pool = mention_member_pool(cx);
-            let members = if mode == SearchDropdownMode::PlainMembers {
-                filter_members_for_search(&pool, &needle, PLAIN_MEMBER_SUGGESTION_LIMIT)
+            let pool = if mode == SearchDropdownMode::PlainMembers {
+                pool
             } else {
-                rank_members_for_search_trigger(&pool, &needle)
+                merge_remote_members(pool, remote)
+            };
+            let members = if mode == SearchDropdownMode::PlainMembers {
+                filter_members_for_search(&pool, needle, PLAIN_MEMBER_SUGGESTION_LIMIT)
+            } else {
+                rank_members_for_search_trigger(&pool, needle)
             };
             members
                 .into_iter()
@@ -118,7 +243,7 @@ pub fn search_dropdown_items(query: &str, cx: &App) -> Vec<SearchDropdownItem> {
                 })
                 .collect()
         }
-        SearchDropdownMode::Has => filtered_has_values(&needle)
+        SearchDropdownMode::Has => filtered_has_values(needle)
             .into_iter()
             .map(|value| SearchDropdownItem::Has { value })
             .collect(),
@@ -1674,12 +1799,27 @@ pub fn render_header_search_bar(
     let layout_for_close = layout.clone();
     let layout_for_dismiss = layout.clone();
     let search_input_for_close = search_input.cloned();
-    let selected_index = layout
+    let (selected_index, suggestions) = layout
         .upgrade()
-        .and_then(|layout| layout.read(cx).search_dropdown_index());
+        .map(|layout| {
+            let layout = layout.read(cx);
+            (
+                layout.search_dropdown_index(),
+                layout.search_suggestion_items(),
+            )
+        })
+        .unwrap_or_default();
 
     let options_dropdown = show_options.then(|| {
-        render_search_options(theme, locale, &query, layout_for_option, selected_index, cx)
+        render_search_options(
+            theme,
+            locale,
+            &query,
+            suggestions,
+            layout_for_option,
+            selected_index,
+            cx,
+        )
     });
 
     let input_or_placeholder: gpui::AnyElement = if expanded {
@@ -1804,6 +1944,7 @@ fn render_search_options(
     theme: &Theme,
     locale: &str,
     query: &str,
+    suggestions: Rc<Vec<SearchDropdownItem>>,
     layout: WeakEntity<ChatLayout>,
     selected_index: Option<usize>,
     cx: &App,
@@ -1901,14 +2042,13 @@ fn render_search_options(
                 )
             };
             let highlight = (mode != SearchDropdownMode::PlainMembers).then(|| needle.clone());
-            let members = search_dropdown_items(query, cx);
-            if !members.is_empty() {
+            if !suggestions.is_empty() {
                 sections.push(render_member_suggestions(
                     theme,
                     locale,
                     group_key,
                     prefix_key,
-                    members,
+                    suggestions,
                     highlight,
                     layout.clone(),
                     selected_index,
@@ -2090,7 +2230,7 @@ fn render_member_suggestions(
     locale: &str,
     group_key: &'static str,
     prefix_key: &'static str,
-    members: Vec<SearchDropdownItem>,
+    members: Rc<Vec<SearchDropdownItem>>,
     highlight: Option<String>,
     layout: WeakEntity<ChatLayout>,
     selected_index: Option<usize>,
@@ -2102,7 +2242,6 @@ fn render_member_suggestions(
         .upgrade()
         .map(|layout| layout.read(cx).search_dropdown_scroll())
         .unwrap_or_default();
-    let members = Rc::new(members);
     let row_count = members.len();
     div()
         .mx_3()
@@ -2727,10 +2866,11 @@ mod member_suggestion_tests {
         point, px, size,
     };
 
+    use std::rc::Rc;
+
     use super::{
         SEARCH_OPTIONS_DEBUG_SELECTOR, SEARCH_OPTIONS_MAX_HEIGHT, SearchDropdownItem,
-        member_suggestion_debug_selector, member_suggestion_label, render_member_suggestions,
-        render_search_options_frame,
+        member_suggestion_debug_selector, member_suggestion_label, render_search_options,
     };
     use crate::chat::layout::ChatLayout;
     use crate::theme::Theme;
@@ -2799,43 +2939,56 @@ mod member_suggestion_tests {
     }
 
     struct DropdownHost {
-        member_count: usize,
+        suggestions: Rc<Vec<SearchDropdownItem>>,
     }
 
     impl Render for DropdownHost {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let members = (0..self.member_count)
+            div().w(px(400.)).child(render_search_options(
+                &Theme::dark(),
+                "en",
+                ">ha",
+                self.suggestions.clone(),
+                WeakEntity::<ChatLayout>::new_invalid(),
+                None,
+                cx,
+            ))
+        }
+    }
+
+    fn member_items(member_count: usize) -> Rc<Vec<SearchDropdownItem>> {
+        Rc::new(
+            (0..member_count)
                 .map(|ix| SearchDropdownItem::Member {
                     trigger: '>',
                     display: format!("ha.member{ix}"),
                     user_id: ix.to_string(),
                 })
-                .collect();
-            let section = render_member_suggestions(
-                &Theme::dark(),
-                "en",
-                "searchMessageChannel.fromUser",
-                "searchMessageChannel.prefixes.from",
-                members,
-                Some("ha".to_string()),
-                WeakEntity::<ChatLayout>::new_invalid(),
-                None,
-                cx,
-            );
-            div().w(px(400.)).child(render_search_options_frame(
-                &Theme::dark(),
-                true,
-                Some(div().h(px(40.))),
-                vec![section],
-            ))
-        }
+                .collect(),
+        )
     }
 
     fn draw_dropdown(cx: &mut VisualTestContext, member_count: usize) {
+        let suggestions = member_items(member_count);
         cx.draw(
             point(px(0.), px(0.)),
             size(px(400.), px(SEARCH_OPTIONS_MAX_HEIGHT * 2.)),
-            move |_, cx| cx.new(|_| DropdownHost { member_count }).into_any_element(),
+            move |_, cx| cx.new(|_| DropdownHost { suggestions }).into_any_element(),
+        );
+    }
+
+    #[gpui::test]
+    fn redrawing_the_dropdown_reads_only_the_cached_suggestions(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::theme::set_theme(Theme::dark(), cx));
+        let cx = cx.add_empty_window();
+        for _ in 0..3 {
+            draw_dropdown(cx, 5);
+        }
+        assert!(
+            cx.debug_bounds(Box::leak(
+                member_suggestion_debug_selector(4).into_boxed_str()
+            ))
+            .is_some()
         );
     }
 
@@ -2880,5 +3033,145 @@ mod member_suggestion_tests {
         assert!(frame.size.height < px(SEARCH_OPTIONS_MAX_HEIGHT));
         assert!(last.bottom() <= frame.bottom());
         assert!(frame.bottom() - last.bottom() < last.size.height * 2.);
+    }
+}
+
+#[cfg(test)]
+mod search_suggestion_source_tests {
+    use mezon_store::{ChannelId, ClanId, SearchDropdownMode};
+
+    use super::{
+        SearchDropdownItem, merge_remote_members, remote_search_request,
+        search_dropdown_items_from_pool,
+    };
+    use crate::chat::member_list::MentionMemberRaw;
+    use crate::util::text_utils::normalize_search_string;
+
+    fn raw(user_id: &str, display: &str, username: &str) -> MentionMemberRaw {
+        MentionMemberRaw {
+            user_id: user_id.to_string(),
+            display: display.to_string(),
+            username: username.to_string(),
+            avatar_raw: String::new(),
+            display_lc: display.to_lowercase(),
+            username_lc: username.to_lowercase(),
+            display_norm: normalize_search_string(display),
+            username_norm: normalize_search_string(username),
+            alt_norm: String::new(),
+            alt_lc: String::new(),
+        }
+    }
+
+    fn local_pool() -> Vec<MentionMemberRaw> {
+        vec![
+            raw("1", "Dương Thanh Lịch", "lich.duongthanh"),
+            raw("2", "ha.lehong+1", "ha.lehong+1"),
+            raw("3", "ha.lehongg", "ha.lehongg"),
+            raw("4", "lehongha638+1", "lehongha638+1"),
+        ]
+    }
+
+    fn member_ids(items: &[SearchDropdownItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                SearchDropdownItem::Member { user_id, .. } => Some(user_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const CAPPED: Option<(ClanId, Option<ChannelId>)> = Some((ClanId(7), None));
+
+    #[test]
+    fn a_capped_clan_asks_the_server_for_trigger_searches() {
+        assert_eq!(
+            remote_search_request(SearchDropdownMode::FromUser, " ha ", CAPPED),
+            Some((ClanId(7), None, "ha".to_string()))
+        );
+        assert_eq!(
+            remote_search_request(
+                SearchDropdownMode::Mentions,
+                "ha",
+                Some((ClanId(7), Some(ChannelId(9))))
+            ),
+            Some((ClanId(7), Some(ChannelId(9)), "ha".to_string()))
+        );
+    }
+
+    #[test]
+    fn the_server_is_not_asked_without_a_capped_roster_or_a_needle() {
+        assert_eq!(
+            remote_search_request(SearchDropdownMode::FromUser, "ha", None),
+            None
+        );
+        assert_eq!(
+            remote_search_request(SearchDropdownMode::FromUser, "  ", CAPPED),
+            None
+        );
+        for mode in [
+            SearchDropdownMode::PlainMembers,
+            SearchDropdownMode::Has,
+            SearchDropdownMode::Options,
+            SearchDropdownMode::Hidden,
+        ] {
+            assert_eq!(remote_search_request(mode, "ha", CAPPED), None);
+        }
+    }
+
+    #[test]
+    fn server_hits_join_the_local_roster_without_duplicates() {
+        let merged = merge_remote_members(
+            local_pool(),
+            &[
+                raw("3", "ha.lehongg", "ha.lehongg"),
+                raw("99", "Hà Cũ", "ha.old"),
+            ],
+        );
+        let ids: Vec<&str> = merged
+            .iter()
+            .map(|member| member.user_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["1", "2", "3", "4", "99"]);
+    }
+
+    #[test]
+    fn a_member_beyond_the_local_cap_is_ranked_with_the_local_matches() {
+        let items = search_dropdown_items_from_pool(
+            SearchDropdownMode::FromUser,
+            "ha",
+            local_pool(),
+            &[raw("99", "Hà Cũ", "ha.old")],
+        );
+        assert_eq!(member_ids(&items), vec!["2", "3", "99", "4", "1"]);
+        assert!(
+            items
+                .iter()
+                .all(|item| matches!(item, SearchDropdownItem::Member { trigger: '>', .. }))
+        );
+    }
+
+    #[test]
+    fn mention_suggestions_use_their_own_trigger() {
+        let items =
+            search_dropdown_items_from_pool(SearchDropdownMode::Mentions, "ha", local_pool(), &[]);
+        assert_eq!(items.len(), 4);
+        assert!(
+            items
+                .iter()
+                .all(|item| matches!(item, SearchDropdownItem::Member { trigger: '~', .. }))
+        );
+    }
+
+    #[test]
+    fn plain_text_suggestions_ignore_server_hits_and_keep_their_limit() {
+        let items = search_dropdown_items_from_pool(
+            SearchDropdownMode::PlainMembers,
+            "ha",
+            local_pool(),
+            &[raw("99", "Hà Cũ", "ha.old")],
+        );
+        assert_eq!(items.len(), 3);
+        assert!(!member_ids(&items).contains(&"99"));
     }
 }
