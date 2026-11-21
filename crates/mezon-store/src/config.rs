@@ -464,6 +464,15 @@ impl AppConfig {
         self.imgproxy_sized(source_image_url, width, height, resize_type, true)
     }
 
+    pub fn own_media_avatar_url(&self, avatar: &str, size: u32) -> String {
+        let avatar = avatar.trim();
+        if !avatar.is_empty() && self.is_own_media_origin(&self.read_media_url(avatar)) {
+            self.imgproxy_url(avatar, size, size, "fit")
+        } else {
+            String::new()
+        }
+    }
+
     fn imgproxy_sized(
         &self,
         source_image_url: &str,

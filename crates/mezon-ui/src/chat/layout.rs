@@ -124,6 +124,13 @@ pub struct ChatLayout {
     voice_sound_picker: Option<Entity<VoiceSoundPicker>>,
     _voice_sound_picker_sub: Option<Subscription>,
     _voice_sound_picker_dismiss_sub: Option<Subscription>,
+    voice_comment_input: Option<Entity<InputState>>,
+    voice_comment_has_text: bool,
+    _voice_comment_sub: Option<Subscription>,
+    stream_comment_input: Option<Entity<InputState>>,
+    stream_comment_has_text: bool,
+    _stream_comment_sub: Option<Subscription>,
+    stream_comment_channel: Option<ChannelId>,
     stream_volume_slider: Entity<SliderState>,
     _stream_volume_slider_sub: Subscription,
     stream_video: Entity<StreamVideoView>,
@@ -281,6 +288,16 @@ impl ChatLayout {
 
         let voice_store = VoiceStore::global(cx);
         cx.observe(&voice_store, |this, voice, cx| {
+            let voice_channel = match voice.read(cx).connection() {
+                VoiceConnection::Connecting { channel_id, .. }
+                | VoiceConnection::Connected { channel_id, .. } => Some(channel_id.as_str()),
+                _ => None,
+            };
+            if voice_channel != this.voice_session_key.as_deref() {
+                this.voice_comment_input = None;
+                this.voice_comment_has_text = false;
+                this._voice_comment_sub = None;
+            }
             if let Some(err) = voice.update(cx, |store, _| store.take_moderation_error()) {
                 let locale = this.settings.read(cx).language.clone();
                 let key = match err {
@@ -323,6 +340,7 @@ impl ChatLayout {
             if !fullscreen {
                 this.stream_fullscreen_focused = false;
             }
+            this.sync_stream_comment_input(cx);
             cx.notify();
         })
         .detach();
@@ -375,6 +393,9 @@ impl ChatLayout {
                 }
             }
             this.sync_live_frame_pump(cx);
+            this.stream_store
+                .update(cx, |store, cx| store.sync_comment_channel(cx));
+            this.sync_stream_comment_input(cx);
             cx.notify();
         })
         .detach();
@@ -644,6 +665,13 @@ impl ChatLayout {
             voice_sound_picker: None,
             _voice_sound_picker_sub: None,
             _voice_sound_picker_dismiss_sub: None,
+            voice_comment_input: None,
+            voice_comment_has_text: false,
+            _voice_comment_sub: None,
+            stream_comment_input: None,
+            stream_comment_has_text: false,
+            _stream_comment_sub: None,
+            stream_comment_channel: None,
             stream_volume_slider,
             _stream_volume_slider_sub: stream_volume_slider_sub,
             stream_video,
@@ -1633,6 +1661,7 @@ impl ChatLayout {
             store.sync_chat_for_active_channel(active, cx);
             store.clear_error_on_active_channel_change(active, cx);
         });
+        self.sync_stream_comment_input(cx);
     }
 
     fn is_voice_frame_relevant(&self, cx: &Context<Self>) -> bool {
@@ -2691,6 +2720,9 @@ impl ChatLayout {
             if previous.is_some() {
                 self.voice_show_chat = false;
             }
+            self.voice_comment_input = None;
+            self.voice_comment_has_text = false;
+            self._voice_comment_sub = None;
             self.voice_grid_page = 0;
             self.voice_grid_wheel_accum = 0.;
             self.voice_visual = Default::default();
@@ -2707,6 +2739,153 @@ impl ChatLayout {
 
     pub(crate) fn voice_show_chat(&self) -> bool {
         self.voice_show_chat
+    }
+
+    pub(crate) fn toggle_voice_comment_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice_comment_input.is_some() {
+            self.voice_comment_input = None;
+            self.voice_comment_has_text = false;
+            self._voice_comment_sub = None;
+            cx.notify();
+            return;
+        }
+        let locale = self.settings.read(cx).language.clone();
+        let placeholder = mezon_i18n::t(&locale, "channelVoice.comment.placeholder");
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .embedded(true)
+                .height(px(36.))
+                .text_color(cx.theme().tokens.text_theme_message)
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let sub = cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter => this.send_voice_comment(cx),
+            InputEvent::Change => {
+                let has_text = !input.read(cx).value().trim().is_empty();
+                if has_text != this.voice_comment_has_text {
+                    this.voice_comment_has_text = has_text;
+                    cx.notify();
+                }
+            }
+        });
+        self._voice_comment_sub = Some(sub);
+        self.voice_comment_input = Some(input);
+        cx.notify();
+    }
+
+    pub(crate) fn send_voice_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.voice_comment_input.clone() else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        let accepted = self
+            .voice_store
+            .update(cx, |store, cx| store.send_meeting_chat(&text, cx));
+        if accepted {
+            input.update(cx, |input, cx| input.clear(cx));
+            if self.voice_comment_has_text {
+                self.voice_comment_has_text = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn voice_comment_input(&self) -> Option<&Entity<InputState>> {
+        self.voice_comment_input.as_ref()
+    }
+
+    fn clear_stream_comment_input(&mut self) {
+        self.stream_comment_input = None;
+        self.stream_comment_has_text = false;
+        self._stream_comment_sub = None;
+        self.stream_comment_channel = None;
+    }
+
+    fn active_commentable_stream_channel(&self, cx: &Context<Self>) -> Option<ChannelId> {
+        if self.is_dm_route(cx) {
+            return None;
+        }
+        let ch = self.channel_list.read(cx).active_channel()?;
+        if ch.channel_type != ChannelType::Stream {
+            return None;
+        }
+        let stream = self.stream_store.read(cx);
+        let watching =
+            stream.is_session_channel(ch.id) && stream.is_joined() && !stream.fullscreen();
+        let publishing = self.live_store.read(cx).is_active_in(ch.id);
+        (stream.comment_channel_id(cx) == Some(ch.id) && (watching || publishing)).then_some(ch.id)
+    }
+
+    fn sync_stream_comment_input(&mut self, cx: &mut Context<Self>) {
+        if self.stream_comment_input.is_none() {
+            return;
+        }
+        if self.active_commentable_stream_channel(cx) != self.stream_comment_channel
+            || self.stream_comment_channel.is_none()
+        {
+            self.clear_stream_comment_input();
+        }
+    }
+
+    pub(crate) fn toggle_stream_comment_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stream_comment_input.is_some() {
+            self.clear_stream_comment_input();
+            cx.notify();
+            return;
+        }
+        let Some(channel_id) = self.active_commentable_stream_channel(cx) else {
+            return;
+        };
+        let locale = self.settings.read(cx).language.clone();
+        let placeholder = mezon_i18n::t(&locale, "channelVoice.comment.placeholder");
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .embedded(true)
+                .height(px(36.))
+                .text_color(cx.theme().tokens.text_theme_message)
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let sub = cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter => this.send_stream_comment(cx),
+            InputEvent::Change => {
+                let has_text = !input.read(cx).value().trim().is_empty();
+                if has_text != this.stream_comment_has_text {
+                    this.stream_comment_has_text = has_text;
+                    cx.notify();
+                }
+            }
+        });
+        self._stream_comment_sub = Some(sub);
+        self.stream_comment_input = Some(input);
+        self.stream_comment_channel = Some(channel_id);
+        cx.notify();
+    }
+
+    pub(crate) fn send_stream_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.stream_comment_input.clone() else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        let accepted = self
+            .stream_store
+            .update(cx, |store, cx| store.send_stream_comment(&text, cx));
+        if accepted {
+            input.update(cx, |input, cx| input.clear(cx));
+            if self.stream_comment_has_text {
+                self.stream_comment_has_text = false;
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn toggle_voice_emoji_picker(
@@ -3095,6 +3274,7 @@ impl ChatLayout {
                     )
                 };
                 let show_chat = self.voice_show_chat;
+                let comment_input = self.voice_comment_input().cloned();
                 let voice_view = crate::chat::voice::render_voice_channel(
                     &locale,
                     &channel,
@@ -3109,6 +3289,7 @@ impl ChatLayout {
                     self.voice_grid_size,
                     self.voice_store.read(cx).member_strip_visible(),
                     show_chat,
+                    comment_input.as_ref(),
                     self.inbox_handle.clone(),
                     &mut self.voice_visual,
                     window_width,
@@ -3196,12 +3377,18 @@ impl ChatLayout {
                                     div()
                                         .absolute()
                                         .bottom(px(76.))
-                                        .left(px(72.))
-                                        .occlude()
-                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                            this.close_voice_sound_picker(cx)
-                                        }))
-                                        .child(picker),
+                                        .left_0()
+                                        .right_0()
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .occlude()
+                                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                                    this.close_voice_sound_picker(cx)
+                                                }))
+                                                .child(picker),
+                                        ),
                                 ))
                             }),
                     )
@@ -3242,6 +3429,7 @@ impl ChatLayout {
                     &self.stream_quality_menu,
                     &self.stream_output_menu,
                     f32::from(window_width),
+                    self.stream_comment_input.as_ref(),
                     cx,
                 );
                 let chat_panel = if show_chat {

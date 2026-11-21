@@ -202,7 +202,10 @@ pub enum VoiceEvent {
     },
     MutedByModerator,
     MediaRefused(MediaRefusal),
-    RoomMessage(String),
+    RoomMessage {
+        message: String,
+        user_id: Option<i64>,
+    },
     RoomMessageSent,
     RoomMessageFailed,
     NoiseSuppressionReady {
@@ -741,8 +744,8 @@ async fn session_main(
                     SfuEvent::MediaRefused(refusal) => {
                         let _ = evt_tx.send(VoiceEvent::MediaRefused(refusal));
                     }
-                    SfuEvent::RoomMessage(message) => {
-                        let _ = evt_tx.send(VoiceEvent::RoomMessage(message));
+                    SfuEvent::RoomMessage { message, user_id } => {
+                        let _ = evt_tx.send(VoiceEvent::RoomMessage { message, user_id });
                     }
                     SfuEvent::RoomMessageSent => {
                         let _ = evt_tx.send(VoiceEvent::RoomMessageSent);

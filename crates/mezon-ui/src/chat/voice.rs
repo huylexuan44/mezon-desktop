@@ -5,21 +5,24 @@ use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context,
     CursorStyle, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable, FontFeatures,
     FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Pixels, RenderOnce,
-    Rgba, ScrollHandle, SharedString, Stateful, StyledImage, Subscription, Window, canvas,
-    deferred, div, img, point, prelude::*, px, relative, rems, svg,
+    Rgba, ScrollHandle, SharedString, Stateful, StyledImage, Subscription, WeakEntity, Window,
+    canvas, deferred, div, img, point, prelude::*, px, relative, rems, svg,
 };
 use mezon_store::{
     AppConfig, AudioStore, Channel, ChannelId, ClanId, DeviceKind, DeviceMenuKind, DisplayedFlower,
-    DisplayedReaction, MediaDevice, NoiseSuppressionStatus, PERMISSION_MANAGE_CHANNEL,
-    PermissionStore, RecordingState, ScreenShareMode, Settings, SfuRole, UserId, VoiceCallStatus,
-    VoiceConnection, VoiceInteractiveApp, VoiceMember, VoiceParticipant, VoiceRenderFrame,
-    VoiceStore, WalletStore, flower_menu_blocked,
+    DisplayedReaction, MediaDevice, MeetingChatStatus, NoiseSuppressionStatus,
+    PERMISSION_MANAGE_CHANNEL, PermissionStore, RecordingState, ScreenShareMode, Settings, SfuRole,
+    UserId, VoiceCallStatus, VoiceConnection, VoiceInteractiveApp, VoiceMember, VoiceParticipant,
+    VoiceRenderFrame, VoiceStore, WalletStore, flower_menu_blocked,
 };
 
 use crate::ChatLayout;
 use crate::Shell;
 use crate::chat::flower_celebration::FlowerCelebrationElement;
 use crate::chat::inbox::{InboxPopoverPanel, clan_has_inbox_badge};
+use crate::chat::live_comments::{
+    LiveCommentSide, LiveCommentView, live_comment_input, live_comment_stack,
+};
 use crate::chat::media_permission_prompt::{
     media_access_missing, media_access_needed_label, media_permission_badge,
 };
@@ -27,8 +30,8 @@ use crate::chat::screen_annotation::{desktop_annotation_supported, toggle_deskto
 use crate::chat::screen_draw::{render_draw_toolbox, render_screen_draw_overlay};
 use crate::components::compositions::channel_row::channel_type_icon;
 use crate::components::primitives::{
-    Avatar, ContextMenu, Icon, IconName, Sizable, Size, Slider, SliderEvent, SliderState, Spinner,
-    context_menu_at, h_flex, v_flex,
+    Avatar, ContextMenu, Icon, IconName, InputState, Sizable, Size, Slider, SliderEvent,
+    SliderState, Spinner, context_menu_at, h_flex, v_flex,
 };
 use crate::theme::{ActiveTheme, Theme};
 use ui::{
@@ -104,15 +107,9 @@ impl<'a> VoiceRoom<'a> {
 }
 
 pub(crate) fn guest_avatar_url(cx: &App, avatar: &str, size: u32) -> String {
-    let avatar = avatar.trim();
-    match AppConfig::try_global(cx) {
-        Some(config)
-            if !avatar.is_empty() && config.is_own_media_origin(&config.read_media_url(avatar)) =>
-        {
-            config.imgproxy_url(avatar, size, size, "fit")
-        }
-        _ => String::new(),
-    }
+    AppConfig::try_global(cx)
+        .map(|config| config.own_media_avatar_url(avatar, size))
+        .unwrap_or_default()
 }
 
 pub(crate) trait CallLayoutHost: Sized + 'static {
@@ -199,6 +196,7 @@ pub fn render_voice_channel(
     grid_size: gpui::Size<Pixels>,
     show_members: bool,
     show_chat: bool,
+    comment_input: Option<&Entity<InputState>>,
     inbox_handle: PopoverMenuHandle<InboxPopoverPanel>,
     visual: &mut VoiceVisualState,
     window_width: Pixels,
@@ -230,6 +228,7 @@ pub fn render_voice_channel(
             grid_size,
             show_members,
             show_chat,
+            comment_input,
             0,
             inbox_handle,
             visual,
@@ -321,6 +320,7 @@ pub(crate) fn render_external_meeting<H: CallLayoutHost>(
             grid_size,
             show_members,
             show_chat,
+            None,
             chat_unread,
             PopoverMenuHandle::default(),
             visual,
@@ -2018,6 +2018,35 @@ fn reaction_float(r: &DisplayedReaction) -> AnyElement {
         .into_any_element()
 }
 
+fn live_comments_overlay(
+    voice: &Entity<VoiceStore>,
+    store: &VoiceStore,
+    locale: &str,
+    cx: &App,
+) -> Option<AnyElement> {
+    if store.live_comments_hidden() {
+        return None;
+    }
+    let hide_voice = voice.clone();
+    live_comment_stack(
+        "voice",
+        LiveCommentSide::Right,
+        store.live_comments(cx).map(|message| LiveCommentView {
+            key: message.seq,
+            name: message.name.clone(),
+            avatar_url: message.avatar_url.clone(),
+            content: message.content.clone(),
+            sending: message.status == MeetingChatStatus::Sending,
+            failed: message.is_me && message.status == MeetingChatStatus::Failed,
+        }),
+        move |cx| {
+            hide_voice.update(cx, |store, cx| store.toggle_live_comments_hidden(cx));
+        },
+        locale,
+        cx,
+    )
+}
+
 fn reactions_overlay(
     store: &VoiceStore,
     emoji_cache: Entity<crate::image_cache::LruImageCache>,
@@ -2095,6 +2124,7 @@ fn render_in_call<H: CallLayoutHost>(
     grid_size: gpui::Size<Pixels>,
     show_members: bool,
     show_chat: bool,
+    comment_input: Option<&Entity<InputState>>,
     chat_unread: usize,
     inbox_handle: PopoverMenuHandle<InboxPopoverPanel>,
     visual: &mut VoiceVisualState,
@@ -2302,6 +2332,34 @@ fn render_in_call<H: CallLayoutHost>(
         .read(cx)
         .pending_kick()
         .map(|(_, name)| kick_confirm_modal(theme, locale, voice, name));
+    let live_comments = (!fullscreen_active)
+        .then(|| chat.and_then(|_| live_comments_overlay(voice, voice.read(cx), locale, cx)))
+        .flatten();
+    let comment_input_row = (!fullscreen_active)
+        .then(|| chat.zip(comment_input))
+        .flatten()
+        .map(|(chat, input)| {
+            let send_chat = chat.clone();
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .px(px(16.))
+                .py(px(6.))
+                .bg(theme.bg_tertiary)
+                .child(live_comment_input(
+                    "voice",
+                    input,
+                    move |cx| {
+                        send_chat.update(cx, |layout, cx| layout.send_voice_comment(cx));
+                    },
+                    locale,
+                    window,
+                    cx,
+                ))
+        });
 
     div()
         .relative()
@@ -2324,6 +2382,7 @@ fn render_in_call<H: CallLayoutHost>(
             cx,
         ))
         .children(body)
+        .children(comment_input_row)
         .when(!fullscreen_active, |this| {
             this.child(control_bar(
                 theme,
@@ -2332,6 +2391,7 @@ fn render_in_call<H: CallLayoutHost>(
                 settings,
                 voice.read(cx),
                 chat,
+                Some(comment_input.is_some()),
                 cx,
             ))
         })
@@ -2345,6 +2405,7 @@ fn render_in_call<H: CallLayoutHost>(
             voice.read(cx),
         ))
         .children(reactions)
+        .children(live_comments)
         .children(flowers)
         .children(raised_hands_overlay(
             cx,
@@ -2446,7 +2507,9 @@ pub(crate) fn render_screen_fullscreen_overlay(
                     .items_center()
                     .justify_center()
                     .py_4()
-                    .child(control_bar(theme, locale, voice, settings, store, chat, cx)),
+                    .child(control_bar(
+                        theme, locale, voice, settings, store, chat, None, cx,
+                    )),
             )
             .into_any_element(),
     )
@@ -3638,6 +3701,7 @@ fn tile_sound_overlay(store: &VoiceStore, cell: &VideoCell) -> Option<AnyElement
 static TABULAR_FIGURES: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_string(), 1)])));
 
+#[allow(clippy::too_many_arguments)]
 fn control_bar(
     theme: &Theme,
     locale: &str,
@@ -3645,13 +3709,13 @@ fn control_bar(
     settings: &Entity<Settings>,
     store: &VoiceStore,
     chat: Option<&Entity<ChatLayout>>,
+    comment: Option<bool>,
     cx: &App,
 ) -> AnyElement {
     let mic_enabled = store.mic_enabled();
     let camera_enabled = store.camera_enabled();
     let screen_enabled = store.screen_share_enabled();
     let recording = store.recording_state();
-    let can_record = store.can_record();
     let is_audience = store.is_audience();
     let ptt_active = store.push_to_talk_active();
     let network_weak = matches!(store.call_status(), VoiceCallStatus::WeakNetwork);
@@ -3659,6 +3723,9 @@ fn control_bar(
     let has_active_interactive_apps =
         store.has_active_interactive_apps() || store.has_opened_interactive_apps();
     let channel_tools = chat.is_some();
+    let show_comment_toggle = comment.is_some() && store.connection().connected_channel().is_some();
+    let comment_has_hidden =
+        store.live_comments_hidden() && store.live_comments(cx).next().is_some();
 
     let neutral_bg = theme.bg_secondary;
     let neutral_hover = darken(theme.bg_secondary, 0.1);
@@ -3844,80 +3911,6 @@ fn control_bar(
             .children(callout)
     });
 
-    let interactive_app_button = Some({
-        let (bg, hover, color): (Hsla, Hsla, Hsla) = if has_active_interactive_apps {
-            (
-                with_alpha(theme.status_online, 0.18),
-                with_alpha(theme.status_online, 0.28),
-                theme.status_online.into(),
-            )
-        } else {
-            (neutral_bg.into(), neutral_hover, theme.text_muted.into())
-        };
-        let button = InteractiveAppTrigger::new(
-            bg,
-            hover,
-            color,
-            mezon_i18n::t(locale, "channelVoice.openInteractiveApp"),
-        );
-        let voice = voice.clone();
-        let locale = locale.to_string();
-        PopoverMenu::new("voice-interactive-app-popover")
-            .anchor(Anchor::BottomLeft)
-            .attach(Anchor::TopLeft)
-            .offset(point(px(0.), -px(4.)))
-            .menu(move |window, cx| {
-                Some(cx.new(|cx| {
-                    InteractiveAppPopoverPanel::new(voice.clone(), locale.clone(), window, cx)
-                }))
-            })
-            .trigger(button)
-    });
-
-    let record_button = can_record.then(|| {
-        let voice = voice.clone();
-        let active = matches!(recording, RecordingState::Recording);
-        let busy = matches!(
-            recording,
-            RecordingState::Starting | RecordingState::Stopping
-        );
-        let (bg, hover, color): (Hsla, Hsla, Hsla) = if active {
-            (
-                gpui::rgb(LEAVE_RED).into(),
-                gpui::rgb(LEAVE_RED_HOVER).into(),
-                gpui::rgb(0xffffff).into(),
-            )
-        } else {
-            (neutral_bg.into(), neutral_hover, theme.text_muted.into())
-        };
-        circle_button(
-            "voice-record-btn",
-            bg,
-            hover,
-            if active {
-                IconName::Stop
-            } else {
-                IconName::Record
-            },
-            color,
-        )
-        .tooltip(Tooltip::text(mezon_i18n::t(
-            locale,
-            if active {
-                "channelVoice.stopRecording"
-            } else {
-                "channelVoice.startRecording"
-            },
-        )))
-        .on_click(move |_, window, cx| {
-            if busy {
-                return;
-            }
-            let window_id = crate::chat::record_window::record_window_id(window);
-            voice.update(cx, |store, cx| store.toggle_recording(window_id, cx));
-        })
-    });
-
     let leave_button = {
         let voice = voice.clone();
         circle_button(
@@ -3963,32 +3956,38 @@ fn control_bar(
         .connected_channel()
         .and_then(|(channel_id, _)| store.hosted_breakout(channel_id))
         .is_some();
-    let breakout_button = (channel_tools
-        && crate::chat::voice_breakout::can_open_breakout_rooms(store, cx))
-    .then(|| {
-        let voice = voice.clone();
-        let (bg, hover, color): (Hsla, Hsla, Hsla) = if hosted_breakout {
-            (
-                gpui::rgb(ACCENT_BLUE).into(),
-                darken(gpui::rgb(ACCENT_BLUE), 0.1),
-                gpui::rgb(0xffffff).into(),
-            )
-        } else {
-            (neutral_bg.into(), neutral_hover, theme.text_primary.into())
-        };
-        let tooltip = mezon_i18n::t(
-            locale,
-            if hosted_breakout {
-                "channelVoice.breakout.close"
-            } else {
-                "channelVoice.breakout.title"
-            },
+    let more_active = has_active_interactive_apps
+        || hosted_breakout
+        || (show_comment_toggle && store.live_comments_hidden());
+    let more_button = chat.map(|chat| {
+        let button = VoiceMoreTrigger::new(
+            neutral_bg.into(),
+            neutral_hover,
+            theme.text_primary.into(),
+            mezon_i18n::t(locale, "channelVoice.moreOptions"),
+            more_active,
+            theme.tokens.bg_button_primary,
         );
-        circle_button("voice-breakout-btn", bg, hover, IconName::Breakout, color)
-            .tooltip(Tooltip::text(tooltip))
-            .on_click(move |_, window, cx| {
-                crate::chat::voice_breakout::BreakoutRoomsModal::show(voice.clone(), window, cx)
+        let voice = voice.clone();
+        let chat_weak = chat.downgrade();
+        let locale = locale.to_string();
+        PopoverMenu::new("voice-more-popover")
+            .anchor(Anchor::BottomLeft)
+            .attach(Anchor::TopLeft)
+            .offset(point(px(0.), -px(4.)))
+            .menu(move |window, cx| {
+                Some(cx.new(|cx| {
+                    VoiceMorePanel::new(
+                        voice.clone(),
+                        chat_weak.clone(),
+                        locale.clone(),
+                        show_comment_toggle,
+                        window,
+                        cx,
+                    )
+                }))
             })
+            .trigger(button)
     });
     let return_to_main_button = store.breakout_room_id().is_some().then(|| {
         let voice = voice.clone();
@@ -4172,19 +4171,34 @@ fn control_bar(
         })
     });
 
-    let sound_button = chat.cloned().map(|chat| {
-        circle_button(
-            "voice-sound-btn",
-            neutral_bg,
-            neutral_hover,
-            IconName::Soundboard,
-            theme.text_muted,
-        )
-        .on_click(move |_, window, cx| {
-            chat.update(cx, |layout, cx| {
-                layout.toggle_voice_sound_picker(window, cx)
-            });
-        })
+    let comment_button = comment.and_then(|comment_open| {
+        chat.filter(|_| store.connection().connected_channel().is_some())
+            .cloned()
+            .map(|chat| {
+                let (bg, hover, color): (Hsla, Hsla, Hsla) = if comment_open {
+                    (
+                        gpui::rgb(ACCENT_BLUE).into(),
+                        darken(gpui::rgb(ACCENT_BLUE), 0.1),
+                        gpui::rgb(0xffffff).into(),
+                    )
+                } else {
+                    (neutral_bg.into(), neutral_hover, theme.text_muted.into())
+                };
+                circle_button("voice-comment-btn", bg, hover, IconName::MessageIcon, color)
+                    .relative()
+                    .tooltip(Tooltip::text(mezon_i18n::t(
+                        locale,
+                        "channelVoice.comment.button",
+                    )))
+                    .when(comment_has_hidden, |el| {
+                        el.child(control_bar_dot(theme.tokens.bg_button_primary))
+                    })
+                    .on_click(move |_, window, cx| {
+                        chat.update(cx, |layout, cx| {
+                            layout.toggle_voice_comment_input(window, cx);
+                        });
+                    })
+            })
     });
 
     let record_badge = matches!(recording, RecordingState::Recording).then(|| {
@@ -4245,12 +4259,8 @@ fn control_bar(
         .items_center()
         .gap_3()
         .children(emoji_button)
-        .children(sound_button)
-        .when(channel_tools, |left| {
-            left.children(interactive_app_button)
-                .children(record_button)
-                .children(record_badge)
-        });
+        .children(comment_button)
+        .when(channel_tools, |left| left.children(record_badge));
 
     let center = div()
         .flex()
@@ -4263,9 +4273,10 @@ fn control_bar(
         .children((!is_audience).then_some(camera_button))
         .children((!is_audience).then_some(screen_button))
         .children(agent_button)
-        .children(breakout_button)
         .children(return_to_main_button)
-        .when(channel_tools, |center| center.child(raise_hand_button))
+        .when(channel_tools, |center| {
+            center.child(raise_hand_button).children(more_button)
+        })
         .child(leave_button);
 
     div()
@@ -4586,9 +4597,21 @@ fn circle_button(
         .child(Icon::new(icon).size(px(20.)).text_color(icon_color.into()))
 }
 
+fn control_bar_dot(color: Rgba) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(1.))
+        .right(px(1.))
+        .size(px(8.))
+        .rounded_full()
+        .bg(color)
+}
+
 #[derive(IntoElement)]
-struct InteractiveAppTrigger {
+struct VoiceMoreTrigger {
     open: bool,
+    active: bool,
+    dot_color: Rgba,
     bg: Hsla,
     bg_hover: Hsla,
     icon_color: Hsla,
@@ -4596,10 +4619,19 @@ struct InteractiveAppTrigger {
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
-impl InteractiveAppTrigger {
-    fn new(bg: Hsla, bg_hover: Hsla, icon_color: Hsla, label: impl Into<SharedString>) -> Self {
+impl VoiceMoreTrigger {
+    fn new(
+        bg: Hsla,
+        bg_hover: Hsla,
+        icon_color: Hsla,
+        label: impl Into<SharedString>,
+        active: bool,
+        dot_color: Rgba,
+    ) -> Self {
         Self {
             open: false,
+            active,
+            dot_color,
             bg,
             bg_hover,
             icon_color,
@@ -4609,14 +4641,14 @@ impl InteractiveAppTrigger {
     }
 }
 
-impl Toggleable for InteractiveAppTrigger {
+impl Toggleable for VoiceMoreTrigger {
     fn toggle_state(mut self, selected: bool) -> Self {
         self.open = selected;
         self
     }
 }
 
-impl Clickable for InteractiveAppTrigger {
+impl Clickable for VoiceMoreTrigger {
     fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(handler));
         self
@@ -4627,16 +4659,18 @@ impl Clickable for InteractiveAppTrigger {
     }
 }
 
-impl RenderOnce for InteractiveAppTrigger {
+impl RenderOnce for VoiceMoreTrigger {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let mut button = circle_button(
-            "voice-interactive-app-btn",
+            "voice-more-btn",
             if self.open { self.bg_hover } else { self.bg },
             self.bg_hover,
-            IconName::Gamepad,
+            IconName::More,
             self.icon_color,
         )
-        .tooltip(Tooltip::text(self.label));
+        .relative()
+        .tooltip(Tooltip::text(self.label))
+        .when(self.active, |el| el.child(control_bar_dot(self.dot_color)));
         if let Some(on_click) = self.on_click {
             button = button.on_click(on_click);
         }
@@ -4644,17 +4678,21 @@ impl RenderOnce for InteractiveAppTrigger {
     }
 }
 
-struct InteractiveAppPopoverPanel {
+struct VoiceMorePanel {
     voice: Entity<VoiceStore>,
+    chat: WeakEntity<ChatLayout>,
     locale: String,
+    show_comment_toggle: bool,
     focus_handle: FocusHandle,
     _voice_subscription: Subscription,
 }
 
-impl InteractiveAppPopoverPanel {
+impl VoiceMorePanel {
     fn new(
         voice: Entity<VoiceStore>,
+        chat: WeakEntity<ChatLayout>,
         locale: String,
+        show_comment_toggle: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -4664,24 +4702,47 @@ impl InteractiveAppPopoverPanel {
         let voice_subscription = cx.observe(&voice, |_, _, cx| cx.notify());
         Self {
             voice,
+            chat,
             locale,
+            show_comment_toggle,
             focus_handle,
             _voice_subscription: voice_subscription,
         }
     }
 }
 
-impl Focusable for InteractiveAppPopoverPanel {
+impl Focusable for VoiceMorePanel {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl EventEmitter<DismissEvent> for InteractiveAppPopoverPanel {}
+impl EventEmitter<DismissEvent> for VoiceMorePanel {}
 
-impl Render for InteractiveAppPopoverPanel {
+impl Render for VoiceMorePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = &cx.theme().tokens;
+        let border_primary = cx.theme().tokens.border_primary;
+        let panel_bg = cx.theme().tokens.theme_setting_primary;
+        let hover_bg = cx.theme().tokens.bg_item_hover;
+        let text_color = cx.theme().tokens.text_theme_message;
+        let text_muted = cx.theme().tokens.text_secondary;
+        let status_online = cx.theme().status_online;
+        let (can_record, recording, hosted_breakout, can_breakout, comments_hidden, connected) = {
+            let store = self.voice.read(cx);
+            let hosted = store
+                .connection()
+                .connected_channel()
+                .and_then(|(channel_id, _)| store.hosted_breakout(channel_id))
+                .is_some();
+            (
+                store.can_record(),
+                store.recording_state(),
+                hosted,
+                crate::chat::voice_breakout::can_open_breakout_rooms(store, cx),
+                store.live_comments_hidden(),
+                store.connection().connected_channel().is_some(),
+            )
+        };
         let mut menu = div()
             .key_context("menu")
             .track_focus(&self.focus_handle)
@@ -4690,13 +4751,58 @@ impl Render for InteractiveAppPopoverPanel {
             .occlude()
             .flex()
             .flex_col()
-            .w(px(190.))
+            .w(px(220.))
             .p(px(6.))
             .rounded_md()
             .border_1()
-            .border_color(tokens.border_primary)
-            .bg(tokens.theme_setting_primary)
+            .border_color(border_primary)
+            .bg(panel_bg)
             .shadow_lg();
+        let divider = || div().h(px(1.)).my(px(4.)).bg(border_primary);
+        let action_row = |id: &'static str, icon: IconName, label: &'static str, color: Hsla| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(4.))
+                .text_sm()
+                .text_color(color)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .child(Icon::new(icon).size(px(16.)).text_color(color))
+                .child(label)
+        };
+        let chat = self.chat.clone();
+        menu = menu
+            .child(
+                action_row(
+                    "voice-more-soundboard",
+                    IconName::Soundboard,
+                    mezon_i18n::t(&self.locale, "channelVoice.soundboard"),
+                    text_color.into(),
+                )
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    cx.emit(DismissEvent);
+                    let chat = chat.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = chat.update(cx, |layout, cx| {
+                            layout.toggle_voice_sound_picker(window, cx);
+                        });
+                    });
+                })),
+            )
+            .child(divider())
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .text_xs()
+                    .text_color(text_muted)
+                    .child(mezon_i18n::t(&self.locale, "channelVoice.activities")),
+            );
         for (key, app) in [
             (
                 "channelVoice.interactiveApp.quiz",
@@ -4727,7 +4833,7 @@ impl Render for InteractiveAppPopoverPanel {
                 .border_1()
                 .text_sm();
             if opened {
-                let green = cx.theme().status_online;
+                let green = status_online;
                 menu = menu.child(
                     row.border_color(green)
                         .bg(with_alpha(green, 0.08))
@@ -4741,14 +4847,14 @@ impl Render for InteractiveAppPopoverPanel {
                                 .child(mezon_i18n::t(&self.locale, key).to_string()),
                         )
                         .child(
-                            div().text_color(tokens.text_theme_message).child(
+                            div().text_color(text_color).child(
                                 mezon_i18n::t(&self.locale, "channelVoice.interactiveApp.opened")
                                     .to_string(),
                             ),
                         ),
                 );
             } else if active {
-                let green = cx.theme().status_online;
+                let green = status_online;
                 menu = menu.child(
                     row.border_color(green)
                         .bg(with_alpha(green, 0.08))
@@ -4793,8 +4899,8 @@ impl Render for InteractiveAppPopoverPanel {
                 menu = menu.child(
                     row.border_color(gpui::transparent_black())
                         .group(group.clone())
-                        .text_color(tokens.text_theme_message)
-                        .hover(|style| style.bg(tokens.bg_item_hover))
+                        .text_color(text_color)
+                        .hover(move |style| style.bg(hover_bg))
                         .child(mezon_i18n::t(&self.locale, key).to_string())
                         .child(
                             div()
@@ -4802,8 +4908,8 @@ impl Render for InteractiveAppPopoverPanel {
                                 .px_2()
                                 .py_1()
                                 .rounded_full()
-                                .bg(darken(tokens.bg_item_hover, 0.05))
-                                .text_color(tokens.text_theme_message)
+                                .bg(darken(hover_bg, 0.05))
+                                .text_color(text_color)
                                 .opacity(0.)
                                 .group_hover(group, |style| style.opacity(1.))
                                 .cursor_pointer()
@@ -4823,6 +4929,104 @@ impl Render for InteractiveAppPopoverPanel {
                         ),
                 );
             }
+        }
+        if can_record || can_breakout {
+            menu = menu.child(divider());
+            if can_record {
+                let recording_active = matches!(recording, RecordingState::Recording);
+                let recording_busy = matches!(
+                    recording,
+                    RecordingState::Starting | RecordingState::Stopping
+                );
+                let voice = self.voice.clone();
+                menu = menu.child(
+                    action_row(
+                        "voice-more-record",
+                        if recording_active {
+                            IconName::Stop
+                        } else {
+                            IconName::Record
+                        },
+                        mezon_i18n::t(
+                            &self.locale,
+                            if recording_active {
+                                "channelVoice.stopRecording"
+                            } else {
+                                "channelVoice.startRecording"
+                            },
+                        ),
+                        if recording_active {
+                            gpui::rgb(LEAVE_RED).into()
+                        } else {
+                            text_color.into()
+                        },
+                    )
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        if recording_busy {
+                            return;
+                        }
+                        let window_id = crate::chat::record_window::record_window_id(window);
+                        voice.update(cx, |store, cx| store.toggle_recording(window_id, cx));
+                        cx.emit(DismissEvent);
+                    })),
+                );
+            }
+            if can_breakout {
+                let voice = self.voice.clone();
+                menu = menu.child(
+                    action_row(
+                        "voice-more-breakout",
+                        IconName::Breakout,
+                        mezon_i18n::t(
+                            &self.locale,
+                            if hosted_breakout {
+                                "channelVoice.breakout.close"
+                            } else {
+                                "channelVoice.breakout.title"
+                            },
+                        ),
+                        if hosted_breakout {
+                            gpui::rgb(ACCENT_BLUE).into()
+                        } else {
+                            text_color.into()
+                        },
+                    )
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        crate::chat::voice_breakout::BreakoutRoomsModal::show(
+                            voice.clone(),
+                            window,
+                            cx,
+                        );
+                        cx.emit(DismissEvent);
+                    })),
+                );
+            }
+        }
+        if self.show_comment_toggle && connected {
+            let voice = self.voice.clone();
+            menu = menu.child(divider()).child(
+                action_row(
+                    "voice-more-comments",
+                    if comments_hidden {
+                        IconName::Eye
+                    } else {
+                        IconName::EyeOff
+                    },
+                    mezon_i18n::t(
+                        &self.locale,
+                        if comments_hidden {
+                            "channelVoice.comment.show"
+                        } else {
+                            "channelVoice.comment.hide"
+                        },
+                    ),
+                    text_color.into(),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    voice.update(cx, |store, cx| store.toggle_live_comments_hidden(cx));
+                    cx.emit(DismissEvent);
+                })),
+            );
         }
         menu
     }

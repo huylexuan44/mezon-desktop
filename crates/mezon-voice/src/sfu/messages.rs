@@ -126,6 +126,8 @@ pub enum ServerMessage {
     RoomMessage {
         #[serde(default)]
         message: String,
+        #[serde(default)]
+        user_id: Option<String>,
     },
     MessageSent,
     Ping,
@@ -606,7 +608,20 @@ mod tests {
         assert_eq!(
             msg,
             ServerMessage::RoomMessage {
-                message: r#"{"content":"hi"}"#.to_owned()
+                message: r#"{"content":"hi"}"#.to_owned(),
+                user_id: Some("1977".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_room_message_without_user_id_parses_as_none() {
+        let msg = parse(r#"{"type":"room_message","message":"{\"content\":\"hi\"}"}"#);
+        assert_eq!(
+            msg,
+            ServerMessage::RoomMessage {
+                message: r#"{"content":"hi"}"#.to_owned(),
+                user_id: None,
             }
         );
     }

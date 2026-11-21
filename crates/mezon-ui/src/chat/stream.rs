@@ -12,13 +12,16 @@ use mezon_store::{
 };
 
 use crate::chat::layout::ChatLayout;
+use crate::chat::live_comments::{
+    LiveCommentSide, LiveCommentView, live_comment_input, live_comment_stack,
+};
 use crate::chat::screen_share_modal::{start_go_live_flow, start_live_switch_flow};
 use crate::chat::stream_video::StreamVideoView;
 #[cfg(target_os = "macos")]
 use crate::chat::voice::{
     audio_device_entries, device_option_row, device_radio, selected_device_id,
 };
-use crate::components::primitives::{Avatar, Icon, IconName, Slider, SliderState};
+use crate::components::primitives::{Avatar, Icon, IconName, InputState, Slider, SliderState};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::theme::theme_is_light;
 use ui::{Clickable, PopoverMenu, PopoverMenuHandle, Toggleable, Tooltip};
@@ -43,12 +46,13 @@ pub fn render_stream_channel(
     channel: &Channel,
     stream: &Entity<StreamStore>,
     auth: &Entity<AuthState>,
-    _chat: &Entity<ChatLayout>,
+    chat: &Entity<ChatLayout>,
     volume_slider: &Entity<SliderState>,
     video_view: &Entity<StreamVideoView>,
     quality_menu: &PopoverMenuHandle<StreamQualityMenu>,
     output_menu: &PopoverMenuHandle<StreamOutputMenu>,
     window_width: f32,
+    comment_input: Option<&Entity<InputState>>,
     cx: &App,
 ) -> AnyElement {
     let store = stream.read(cx);
@@ -70,9 +74,16 @@ pub fn render_stream_channel(
         LiveStore::try_global(cx).filter(|live| live.read(cx).is_active_in(channel_id));
     let live_here = live_here_entity.is_some();
     let shell_bg = stream_channel_bg(theme, joined || live_here);
+    let comments_here = store.comment_channel_id(cx) == Some(channel_id);
+    let can_comment = comments_here && ((joined && !store.fullscreen()) || live_here);
+    let comment_input = can_comment.then(|| comment_input.cloned()).flatten();
+    let comments_hidden = store.stream_comments_hidden();
+    let comment_has_hidden =
+        can_comment && comments_hidden && store.stream_comments(cx).next().is_some();
 
     let body = if let Some(live_entity) = live_here_entity {
         render_live_publisher(
+            window,
             theme,
             locale,
             channel,
@@ -82,6 +93,8 @@ pub fn render_stream_channel(
             show_chat,
             stream_entity.clone(),
             live_entity,
+            chat,
+            comment_input.as_ref(),
             cx,
         )
     } else if let Some(message) = error_message {
@@ -120,6 +133,8 @@ pub fn render_stream_channel(
             &members,
             show_chat,
             stream_entity.clone(),
+            chat,
+            comment_input.as_ref(),
             volume_slider,
             video_view,
             quality_menu,
@@ -160,7 +175,12 @@ pub fn render_stream_channel(
             &channel.name,
             show_chat,
             joined || joining || live_here,
+            can_comment,
+            comment_input.is_some(),
+            comments_hidden,
+            comment_has_hidden,
             stream.clone(),
+            chat.clone(),
         ))
         .child(body)
         .into_any_element()
@@ -520,20 +540,27 @@ pub fn render_live_connected_bar(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_header(
     theme: &Theme,
     locale: &str,
     name: &str,
     show_chat: bool,
     streaming: bool,
+    can_comment: bool,
+    comment_open: bool,
+    comments_hidden: bool,
+    comment_has_hidden: bool,
     stream: Entity<StreamStore>,
+    chat: Entity<ChatLayout>,
 ) -> AnyElement {
     let chat_label = if show_chat {
         mezon_i18n::t(locale, "channelTopbar.tooltips.hideChat")
     } else {
         mezon_i18n::t(locale, "channelTopbar.tooltips.showChat")
     };
-    let stream_toggle = stream;
+    let stream_toggle = stream.clone();
+    let stream_visibility = stream;
     let stream_icon_color = if streaming {
         theme.text_primary
     } else {
@@ -573,31 +600,121 @@ fn stream_header(
         )
         .child(
             div()
-                .id("stream-chat-toggle")
-                .occlude()
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .size(px(32.))
-                .rounded_md()
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.bg_tertiary))
-                .when(show_chat, |el| el.bg(theme.bg_tertiary))
-                .tooltip(Tooltip::text(chat_label))
-                .child(Icon::motion_scope(
-                    crate::chat::voice::chat_toggle_icon(
-                        if show_chat {
-                            theme.tokens.bg_icon_theme_active
+                .gap_1()
+                .when(can_comment, |row| {
+                    let visibility_tooltip = SharedString::from(mezon_i18n::t(
+                        locale,
+                        if comments_hidden {
+                            "channelVoice.comment.show"
                         } else {
-                            theme.tokens.bg_icon_theme
+                            "channelVoice.comment.hide"
                         },
-                        px(20.),
-                    ),
-                    true,
-                ))
-                .on_click(move |_, _, cx| {
-                    stream_toggle.update(cx, |store, cx| store.toggle_chat(cx));
-                }),
+                    ));
+                    row.child(
+                        div()
+                            .id("stream-comment-toggle")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_tertiary))
+                            .when(comment_open, |el| el.bg(theme.bg_tertiary))
+                            .tooltip(Tooltip::text(mezon_i18n::t(
+                                locale,
+                                "channelVoice.comment.button",
+                            )))
+                            .child(Icon::new(IconName::MessageIcon).size(px(20.)).text_color(
+                                if comment_open {
+                                    theme.tokens.bg_icon_theme_active
+                                } else {
+                                    theme.tokens.bg_icon_theme
+                                },
+                            ))
+                            .on_click(move |_, window, cx| {
+                                chat.update(cx, |layout, cx| {
+                                    layout.toggle_stream_comment_input(window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("stream-comments-visibility-toggle")
+                            .relative()
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_tertiary))
+                            .when(comments_hidden, |el| el.bg(theme.bg_tertiary))
+                            .tooltip(Tooltip::text(visibility_tooltip))
+                            .child(
+                                Icon::new(if comments_hidden {
+                                    IconName::Eye
+                                } else {
+                                    IconName::EyeOff
+                                })
+                                .size(px(20.))
+                                .text_color(if comments_hidden {
+                                    theme.tokens.bg_icon_theme_active
+                                } else {
+                                    theme.tokens.bg_icon_theme
+                                }),
+                            )
+                            .when(comment_has_hidden, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(4.))
+                                        .right(px(4.))
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .bg(theme.tokens.bg_button_primary),
+                                )
+                            })
+                            .on_click(move |_, _, cx| {
+                                stream_visibility.update(cx, |store, cx| {
+                                    store.toggle_stream_comments_hidden(cx)
+                                });
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .id("stream-chat-toggle")
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(32.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.bg_tertiary))
+                        .when(show_chat, |el| el.bg(theme.bg_tertiary))
+                        .tooltip(Tooltip::text(chat_label))
+                        .child(Icon::motion_scope(
+                            crate::chat::voice::chat_toggle_icon(
+                                if show_chat {
+                                    theme.tokens.bg_icon_theme_active
+                                } else {
+                                    theme.tokens.bg_icon_theme
+                                },
+                                px(20.),
+                            ),
+                            true,
+                        ))
+                        .on_click(move |_, _, cx| {
+                            stream_toggle.update(cx, |store, cx| store.toggle_chat(cx));
+                        }),
+                ),
         )
         .into_any_element()
 }
@@ -906,8 +1023,66 @@ fn render_pre_join(
         .into_any_element()
 }
 
+fn render_stream_comment_overlays(
+    channel_id: ChannelId,
+    stream: &Entity<StreamStore>,
+    store: &StreamStore,
+    chat: &Entity<ChatLayout>,
+    comment_input: Option<&Entity<InputState>>,
+    locale: &str,
+    window: &Window,
+    cx: &App,
+) -> (Option<AnyElement>, Option<AnyElement>) {
+    let comments_here = store.comment_channel_id(cx) == Some(channel_id);
+    let comment_stack = (comments_here && !store.stream_comments_hidden())
+        .then(|| {
+            let hide_stream = stream.clone();
+            live_comment_stack(
+                "stream",
+                LiveCommentSide::Left,
+                store.stream_comments(cx).map(|comment| LiveCommentView {
+                    key: comment.seq,
+                    name: comment.name.clone(),
+                    avatar_url: comment.avatar_url.clone(),
+                    content: comment.content.clone(),
+                    sending: false,
+                    failed: false,
+                }),
+                move |cx| {
+                    hide_stream.update(cx, |store, cx| store.toggle_stream_comments_hidden(cx));
+                },
+                locale,
+                cx,
+            )
+        })
+        .flatten();
+    let comment_box = comments_here
+        .then_some(comment_input)
+        .flatten()
+        .map(|input| {
+            let send_chat = chat.clone();
+            div()
+                .absolute()
+                .bottom(px(76.))
+                .left(px(16.))
+                .child(live_comment_input(
+                    "stream",
+                    input,
+                    move |cx| {
+                        send_chat.update(cx, |layout, cx| layout.send_stream_comment(cx));
+                    },
+                    locale,
+                    window,
+                    cx,
+                ))
+                .into_any_element()
+        });
+    (comment_stack, comment_box)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_live_publisher(
+    window: &Window,
     theme: &Theme,
     locale: &str,
     channel: &Channel,
@@ -917,6 +1092,8 @@ fn render_live_publisher(
     show_chat: bool,
     stream: Entity<StreamStore>,
     live: Entity<LiveStore>,
+    chat: &Entity<ChatLayout>,
+    comment_input: Option<&Entity<InputState>>,
     cx: &App,
 ) -> AnyElement {
     let show_members = store.show_members();
@@ -1156,6 +1333,16 @@ fn render_live_publisher(
         "channelStream.showMembers"
     };
     let members_tooltip = SharedString::from(mezon_i18n::t(locale, members_tooltip_key));
+    let (comment_stack, comment_box) = render_stream_comment_overlays(
+        channel.id,
+        &stream,
+        store,
+        chat,
+        comment_input,
+        locale,
+        window,
+        cx,
+    );
 
     div()
         .relative()
@@ -1166,7 +1353,16 @@ fn render_live_publisher(
         .w_full()
         .bg(gpui::rgb(0x11111b))
         .p_4()
-        .child(div().flex_1().min_h_0().w_full().child(stage))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(stage)
+                .children(comment_stack)
+                .children(comment_box),
+        )
         .when(has_members, |el| {
             el.child(
                 div()
@@ -1231,6 +1427,8 @@ fn render_joined(
     members: &[StreamMember],
     show_chat: bool,
     stream: Entity<StreamStore>,
+    chat: &Entity<ChatLayout>,
+    comment_input: Option<&Entity<InputState>>,
     volume_slider: &Entity<SliderState>,
     video_view: &Entity<StreamVideoView>,
     quality_menu: &PopoverMenuHandle<StreamQualityMenu>,
@@ -1240,6 +1438,16 @@ fn render_joined(
     let show_members = store.show_members();
     let has_members = !members.is_empty();
 
+    let (comment_stack, comment_box) = render_stream_comment_overlays(
+        channel.id,
+        &stream,
+        store,
+        chat,
+        comment_input,
+        locale,
+        window,
+        cx,
+    );
     let stream_toggle_members = stream.clone();
     let player = render_stream_player(
         window,
@@ -1271,7 +1479,16 @@ fn render_joined(
         .w_full()
         .bg(gpui::rgb(0x11111b))
         .p_4()
-        .child(div().flex_1().min_h_0().w_full().child(player))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(player)
+                .children(comment_stack)
+                .children(comment_box),
+        )
         .when(has_members, |el| {
             el.child(
                 div()
