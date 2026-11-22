@@ -109,6 +109,15 @@ define_id!(UserId);
 define_id!(RoleId);
 define_id!(MessageId);
 
+impl ClanId {
+    /// Returns `true` when this ID represents a real clan (`> 0`).
+    /// `0` means no clan / legacy DM space, and negative values are synthetic
+    /// Citus distribution keys assigned to DM and Group channels.
+    pub const fn is_real_clan(self) -> bool {
+        self.0 > 0
+    }
+}
+
 impl MessageId {
     const OPTIMISTIC_BASE: i64 = i64::MAX - (1_i64 << 40);
 

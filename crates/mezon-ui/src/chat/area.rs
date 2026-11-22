@@ -519,7 +519,7 @@ fn active_activity_strip_context(cx: &App) -> Option<ActivityStripContext> {
     let user_id = BadgeService::try_global(cx)?.read(cx).current_user_id(cx)?;
     let clan_id = messages.active_clan_id()?;
     let channel_id = messages.active_channel_id()?;
-    if clan_id.is_zero() || channel_id.is_zero() {
+    if !clan_id.is_real_clan() || channel_id.is_zero() {
         return None;
     }
     Some(ActivityStripContext {
@@ -1775,7 +1775,7 @@ impl ChatArea {
                 (
                     messages
                         .active_clan_id()
-                        .filter(|clan_id| !clan_id.is_zero())
+                        .filter(|clan_id| clan_id.is_real_clan())
                         .zip(messages.active_channel_id()),
                     None,
                 )

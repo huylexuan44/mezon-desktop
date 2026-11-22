@@ -812,16 +812,19 @@ impl InboxNotification {
             })
     }
 
+    pub fn is_direct_conversation(&self) -> bool {
+        matches!(self.channel_type, 2 | 3)
+    }
+
     pub fn effective_clan_id(&self) -> Option<String> {
-        if !self.clan_id.is_empty() && self.clan_id != "0" {
+        if self.is_direct_conversation() {
+            return None;
+        }
+        if is_positive_clan_id(&self.clan_id) {
             return Some(self.clan_id.clone());
         }
         self.message.as_ref().and_then(|m| {
-            if !m.clan_id.is_empty() && m.clan_id != "0" {
-                Some(m.clan_id.clone())
-            } else {
-                None
-            }
+            is_positive_clan_id(&m.clan_id).then(|| m.clan_id.clone())
         })
     }
 
@@ -998,6 +1001,20 @@ pub fn inbox_notification_from_marked_message(
     }
 }
 
+fn is_positive_clan_id(raw: &str) -> bool {
+    raw.parse::<i64>().is_ok_and(|id| id > 0)
+}
+
+fn channel_type_from_stream_mode(mode: i32) -> i32 {
+    match mode {
+        2 => 1, // STREAM_MODE_CHANNEL -> CHANNEL_TYPE_CHANNEL
+        3 => 2, // STREAM_MODE_GROUP -> CHANNEL_TYPE_GROUP
+        4 => 3, // STREAM_MODE_DM -> CHANNEL_TYPE_DM
+        6 => 7, // STREAM_MODE_THREAD -> CHANNEL_TYPE_THREAD
+        other => other,
+    }
+}
+
 pub fn inbox_notification_from_channel_mention(message: &api::ChannelMessage) -> InboxNotification {
     let preview = preview_from_channel_message(message.clone());
     InboxNotification {
@@ -1008,7 +1025,7 @@ pub fn inbox_notification_from_channel_mention(message: &api::ChannelMessage) ->
         clan_id: id_str(message.clan_id),
         channel_id: id_str(message.channel_id),
         topic_id: optional_id_str(message.topic_id),
-        channel_type: message.mode,
+        channel_type: channel_type_from_stream_mode(message.mode),
         avatar_url: preview.avatar.clone(),
         create_time_seconds: message.create_time_seconds,
         code: INBOX_USER_MENTIONED_CODE,
@@ -1968,5 +1985,42 @@ mod tests {
         assert_eq!(second_n.effective_message_id().as_deref(), Some("12"));
         assert_eq!(first_n.effective_topic_id().as_deref(), Some("99"));
         assert_eq!(first_n.category, InboxCategory::Mentions);
+    }
+
+    #[test]
+    fn direct_conversation_notifications_ignore_negative_clan_id_and_map_stream_modes() {
+        let mut dm = InboxNotification {
+            id: "1".into(),
+            category: InboxCategory::Mentions,
+            subject: String::new(),
+            sender_id: "2".into(),
+            clan_id: "-999001".into(),
+            channel_id: "50".into(),
+            topic_id: None,
+            channel_type: 3,
+            avatar_url: String::new(),
+            create_time_seconds: 1,
+            code: INBOX_USER_MENTIONED_CODE,
+            message: None,
+        };
+        assert!(dm.is_direct_conversation());
+        assert_eq!(dm.effective_clan_id(), None);
+
+        dm.channel_type = 2;
+        dm.clan_id = "-50".into();
+        assert!(dm.is_direct_conversation());
+        assert_eq!(dm.effective_clan_id(), None);
+
+        let clan_channel_msg = api::ChannelMessage {
+            message_id: 21,
+            channel_id: 7,
+            clan_id: 100,
+            mode: 2, // STREAM_MODE_CHANNEL
+            ..Default::default()
+        };
+        let clan_notif = inbox_notification_from_channel_mention(&clan_channel_msg);
+        assert_eq!(clan_notif.channel_type, 1);
+        assert!(!clan_notif.is_direct_conversation());
+        assert_eq!(clan_notif.effective_clan_id().as_deref(), Some("100"));
     }
 }

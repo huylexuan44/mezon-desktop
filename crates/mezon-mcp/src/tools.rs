@@ -2127,7 +2127,7 @@ impl McpBackend {
         clan_id: i64,
         channel_id: i64,
     ) -> anyhow::Result<(i64, bool, i32)> {
-        if clan_id == 0 {
+        if clan_id <= 0 {
             let (channel_type, mode) = self.resolve_direct_join(channel_id).await?;
             self.api
                 .join_chat(0, channel_id, channel_type, false)

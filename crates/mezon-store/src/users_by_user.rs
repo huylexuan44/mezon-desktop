@@ -563,7 +563,7 @@ impl UsersByUserStore {
         {
             return;
         }
-        let source = (event.clan_id != 0)
+        let source = (event.clan_id > 0)
             .then_some(ProfileSource::Clan(event.clan_id))
             .or_else(|| {
                 crate::clan_members::ClanMembersStore::try_global(cx).and_then(|store| {

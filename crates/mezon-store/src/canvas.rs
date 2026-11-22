@@ -214,7 +214,7 @@ impl CanvasStore {
                     .read(cx)
                     .find_channel_in_active_clan(id)
                     .map(|c| c.clan_id)
-                    .filter(|clan_id| !clan_id.is_zero())
+                    .filter(|clan_id| clan_id.is_real_clan())
                     .unwrap_or(ClanId(0));
                 self.channel_id = Some(id.to_string());
                 self.clan_id = Some(clan_id.to_string());

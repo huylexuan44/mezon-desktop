@@ -149,7 +149,7 @@ impl WebhookStore {
             return;
         };
         let clan_id = ClanId(proto.clan_id);
-        if clan_id.is_zero() || !self.channel_cache.contains(&clan_id) {
+        if !clan_id.is_real_clan() || !self.channel_cache.contains(&clan_id) {
             return;
         }
         let Some(entry) = self.channel_cache.get_mut(&clan_id) else {

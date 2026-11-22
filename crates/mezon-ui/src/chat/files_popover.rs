@@ -43,7 +43,7 @@ enum FileMemberSource {
 }
 
 fn file_member_source(clan_id: ClanId, channel_id: ChannelId, cx: &App) -> FileMemberSource {
-    if !clan_id.is_zero() {
+    if clan_id.is_real_clan() {
         return FileMemberSource::Clan(clan_id);
     }
     let is_group = DirectMessageStore::try_global(cx).is_some_and(|store| {

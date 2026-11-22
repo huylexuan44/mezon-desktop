@@ -301,9 +301,13 @@ fn resolve_inbox_sender_color(clan_id: ClanId, sender_id: UserId, cx: &App) -> H
 }
 
 fn is_direct_message_mention(notification: &InboxNotification, cx: &App) -> bool {
+    if notification.is_direct_conversation() {
+        return true;
+    }
     match notification
         .effective_clan_id()
         .and_then(|id| id.parse::<ClanId>().ok())
+        .filter(|id| id.is_real_clan())
     {
         None => true,
         Some(clan_id) => clan_name(clan_id, cx).is_none(),
@@ -355,15 +359,21 @@ pub(crate) fn notification_jump_route(notification: &InboxNotification, cx: &App
         return None;
     }
     let channel_id = channel_id_str.parse::<ChannelId>().ok()?;
+    if notification.is_direct_conversation() {
+        return Some(Route::DirectMessage {
+            direct_id: channel_id,
+            message_type: notification.channel_type.to_string(),
+        });
+    }
     let clan_id = notification
         .effective_clan_id()
         .and_then(|id| id.parse::<ClanId>().ok())
-        .filter(|id| !id.is_zero())
+        .filter(|id| id.is_real_clan())
         .or_else(|| {
             ChannelList::global(cx)
                 .read(cx)
                 .clan_id_for_channel(channel_id)
-                .filter(|id| !id.is_zero())
+                .filter(|id| id.is_real_clan())
         });
     match clan_id {
         Some(clan_id) => Some(Route::Channel {
@@ -1390,7 +1400,7 @@ fn inbox_media_open(
     let clan_id = notification
         .effective_clan_id()
         .and_then(|id| id.parse().ok())
-        .filter(|id: &ClanId| !id.is_zero())
+        .filter(|id: &ClanId| id.is_real_clan())
         .unwrap_or(ClanId(0));
     let channel_id = notification
         .effective_channel_id()

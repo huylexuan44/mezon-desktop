@@ -57,6 +57,13 @@ fn retries_channel_detail(error: &anyhow::Error) -> bool {
     api_status_from_error(error).is_none()
 }
 
+pub const CHANNEL_TYPE_GROUP: u32 = 2;
+pub const CHANNEL_TYPE_DM: u32 = 3;
+
+pub const fn is_dm_or_group_channel_type(raw: i32) -> bool {
+    matches!(raw, 2 | 3)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelType {
     Text,
@@ -94,6 +101,13 @@ impl ChannelType {
             ChannelType::Voice => 10,
             ChannelType::Unknown(raw) => *raw,
         }
+    }
+
+    pub const fn is_dm_or_group(self) -> bool {
+        matches!(
+            self,
+            ChannelType::Unknown(CHANNEL_TYPE_GROUP) | ChannelType::Unknown(CHANNEL_TYPE_DM)
+        )
     }
 }
 
@@ -1199,7 +1213,7 @@ impl ChannelList {
         clan_id: ClanId,
         cx: &mut Context<Self>,
     ) -> Shared<Task<()>> {
-        if clan_id.is_zero() {
+        if !clan_id.is_real_clan() {
             return Task::ready(()).shared();
         }
         self.unforget_clan(clan_id, cx);
@@ -1980,7 +1994,11 @@ impl ChannelList {
         channel_ids
             .into_iter()
             .filter_map(|channel_id| self.linkable_channel(channel_id))
-            .filter(|channel| !channel.clan_id.is_zero() && !channel.name.is_empty())
+            .filter(|channel| {
+                !channel.channel_type.is_dm_or_group()
+                    && channel.clan_id.is_real_clan()
+                    && !channel.name.is_empty()
+            })
             .map(|channel| mezon_client::transport::ChannelLinkMeta {
                 channel_id: channel.id.get().to_string(),
                 channel_label: channel.name.clone(),
@@ -2062,7 +2080,8 @@ impl ChannelList {
     ) {
         let channel = channel_from_desc(desc, 0, Vec::new(), false);
         if channel.id != channel_id
-            || channel.clan_id.is_zero()
+            || channel.channel_type.is_dm_or_group()
+            || !channel.clan_id.is_real_clan()
             || self.is_locally_archived(channel_id)
             || self.is_locally_deleted(channel_id)
         {
@@ -2628,7 +2647,7 @@ impl ChannelList {
     }
 
     fn remember_notified(&mut self, clan_id: ClanId, channel_id: ChannelId, category_id: i64) {
-        if clan_id.is_zero() || channel_id.is_zero() {
+        if !clan_id.is_real_clan() || channel_id.is_zero() {
             return;
         }
         let entry = self
@@ -2644,7 +2663,7 @@ impl ChannelList {
 
     fn remember_seeded_toasts(&mut self, clan_id: ClanId, descs: &[ApiChannelDesc]) {
         for desc in descs {
-            if desc.channel_id == 0 {
+            if desc.channel_id == 0 || is_dm_or_group_channel_type(desc.channel_type as i32) {
                 continue;
             }
             let unread =
@@ -2652,7 +2671,7 @@ impl ChannelList {
             if !unread {
                 continue;
             }
-            let clan = if desc.clan_id == 0 {
+            let clan = if desc.clan_id <= 0 {
                 clan_id
             } else {
                 ClanId(desc.clan_id)
@@ -3119,7 +3138,7 @@ impl ChannelList {
         let Some(user_channel) = self.user_channels.get_mut(&channel_id) else {
             return;
         };
-        if !Self::is_user_channel_dm_type(user_channel.channel_type, user_channel.clan_id) {
+        if !Self::is_user_channel_dm_type(user_channel.channel_type) {
             return;
         }
         let was_unread = user_channel.is_unread();
@@ -3145,12 +3164,8 @@ impl ChannelList {
         }
     }
 
-    fn is_user_channel_dm_type(channel_type: ChannelType, clan_id: ClanId) -> bool {
-        clan_id.is_zero()
-            && matches!(
-                channel_type,
-                ChannelType::Unknown(2) | ChannelType::Unknown(3)
-            )
+    fn is_user_channel_dm_type(channel_type: ChannelType) -> bool {
+        channel_type.is_dm_or_group()
     }
 
     pub fn decrement_channel_on_delete(
@@ -4272,6 +4287,9 @@ impl ChannelList {
                 }
             }
             RealtimeEvent::ChannelCreated(e) => {
+                if is_dm_or_group_channel_type(e.channel_type) {
+                    return;
+                }
                 let clan_id = ClanId(e.clan_id);
                 let channel_id = ChannelId(e.channel_id);
                 if self.is_locally_archived(channel_id) {
@@ -4294,6 +4312,9 @@ impl ChannelList {
                 }
             }
             RealtimeEvent::ChannelUpdated(e) => {
+                if is_dm_or_group_channel_type(e.channel_type) {
+                    return;
+                }
                 let id = ChannelId(e.channel_id);
                 let clan_id = ClanId(e.clan_id);
                 let label = (!e.channel_label.is_empty()).then_some(e.channel_label.clone());
@@ -4577,7 +4598,7 @@ impl ChannelList {
                     return;
                 }
                 let channel_type = desc.r#type as u32;
-                if channel_type == 2 || channel_type == 3 {
+                if is_dm_or_group_channel_type(desc.r#type) {
                     return;
                 }
                 if !adds_me {
@@ -4658,8 +4679,7 @@ impl ChannelList {
             }
             RealtimeEvent::UserChannelRemoved(e) => {
                 let channel_id = ChannelId(e.channel_id);
-                let channel_type = e.channel_type as u32;
-                if channel_type == 2 || channel_type == 3 {
+                if is_dm_or_group_channel_type(e.channel_type) {
                     return;
                 }
                 let me = BadgeService::try_global(cx)
@@ -5716,7 +5736,7 @@ impl ChannelList {
         cx: &mut Context<Self>,
     ) {
         let clan_id = ClanId(e.clan_id);
-        if clan_id.is_zero() {
+        if !clan_id.is_real_clan() {
             return;
         }
         let channel_id = ChannelId(e.channel_id);
@@ -6407,7 +6427,7 @@ fn voice_members_from(user_ids: Vec<i64>, share_screen_ids: Vec<i64>) -> Vec<Voi
 }
 
 pub fn joins_through_clan_stream(clan_id: ClanId, is_public: bool) -> bool {
-    is_public && !clan_id.is_zero()
+    is_public && clan_id.is_real_clan()
 }
 
 fn channel_from_desc(
@@ -6797,8 +6817,7 @@ fn apply_in_voice_leaved(
 }
 
 fn should_sync_channel_to_user_list(channel: &Channel) -> bool {
-    let raw = channel.channel_type.as_raw();
-    raw != 2 && raw != 3
+    !channel.channel_type.is_dm_or_group()
 }
 
 fn upsert_user_channel(
@@ -8390,10 +8409,10 @@ mod tests {
         let mut stream = make_channel(6, "stream", "1");
         stream.channel_type = ChannelType::Stream;
         let mut dm = make_channel(7, "dm", "1");
-        dm.clan_id = ClanId(0);
+        dm.clan_id = ClanId(-999_001);
         dm.channel_type = ChannelType::Unknown(3);
         let mut group = make_channel(8, "group", "1");
-        group.clan_id = ClanId(0);
+        group.clan_id = ClanId(-8);
         group.channel_type = ChannelType::Unknown(2);
 
         assert!(should_sync_channel_to_user_list(&voice));
@@ -8404,6 +8423,12 @@ mod tests {
         )));
         assert!(!should_sync_channel_to_user_list(&dm));
         assert!(!should_sync_channel_to_user_list(&group));
+        assert!(ChannelList::is_user_channel_dm_type(dm.channel_type));
+        assert!(ChannelList::is_user_channel_dm_type(group.channel_type));
+        assert!(!ChannelList::is_user_channel_dm_type(ChannelType::Text));
+        assert!(!joins_through_clan_stream(ClanId(0), true));
+        assert!(!joins_through_clan_stream(ClanId(-8), true));
+        assert!(joins_through_clan_stream(ClanId(1), true));
     }
 
     #[test]

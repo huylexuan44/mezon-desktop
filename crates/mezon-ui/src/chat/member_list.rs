@@ -544,7 +544,7 @@ fn route_key(source: MemberSource, cx: &App) -> RouteKey {
                         .unwrap_or_default(),
                 ),
             };
-            if clan_id.is_zero() {
+            if !clan_id.is_real_clan() {
                 return RouteKey::None;
             }
             RouteKey::Channel {
@@ -673,7 +673,7 @@ fn active_channel_context(cx: &App) -> Option<ChannelContext> {
                 .unwrap_or_default(),
         ),
     };
-    if clan_id.is_zero() {
+    if !clan_id.is_real_clan() {
         return None;
     }
     let channel_id = channel_id.filter(|_| use_filter);
@@ -1099,7 +1099,7 @@ fn mention_channel_context(cx: &App) -> Option<MentionChannelContext> {
             .unwrap_or(active),
         None => active,
     };
-    if target.clan_id.is_zero() {
+    if target.channel_type.is_dm_or_group() || !target.clan_id.is_real_clan() {
         return None;
     }
     Some(MentionChannelContext {

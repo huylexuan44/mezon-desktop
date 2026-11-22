@@ -249,7 +249,7 @@ impl NotificationSettingStore {
     /// Mirrors React `changeCurrentClan`, which batches `fetchMutedChannels` and
     /// `getDefaultNotificationClan` so the bell icon is correct before it is opened.
     pub fn prefetch_clan(&mut self, clan_id: ClanId, cx: &mut Context<Self>) {
-        if clan_id.is_zero() || self.clan_prefetch.contains_key(&clan_id) {
+        if !clan_id.is_real_clan() || self.clan_prefetch.contains_key(&clan_id) {
             return;
         }
         let api = self.api.clone();
@@ -510,7 +510,7 @@ impl NotificationSettingStore {
     }
 
     pub fn set_clan_level(&mut self, clan_id: ClanId, level: i32, cx: &mut Context<Self>) {
-        if clan_id.is_zero() {
+        if !clan_id.is_real_clan() {
             return;
         }
         let previous = self.clan_defaults.get(&clan_id).copied();
@@ -653,7 +653,7 @@ impl NotificationSettingStore {
     }
 
     pub fn fetch_overrides(&mut self, clan_id: ClanId, cx: &mut Context<Self>) {
-        if clan_id.is_zero() || self.overrides_in_flight.contains_key(&clan_id) {
+        if !clan_id.is_real_clan() || self.overrides_in_flight.contains_key(&clan_id) {
             return;
         }
         let api = self.api.clone();

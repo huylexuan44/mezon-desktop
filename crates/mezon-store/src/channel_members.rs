@@ -255,7 +255,12 @@ impl ChannelMembersStore {
             .find_channel_in_active_clan(channel_id)
             .map(|c| (c.clan_id, c.channel_type.as_raw() as i32));
         match found {
-            Some((clan_id, channel_type)) if !clan_id.is_zero() => Some((clan_id, channel_type)),
+            Some((clan_id, channel_type))
+                if clan_id.is_real_clan()
+                    && !crate::channel::is_dm_or_group_channel_type(channel_type) =>
+            {
+                Some((clan_id, channel_type))
+            }
             Some((_, channel_type)) => ClanList::global(cx)
                 .read(cx)
                 .active_clan_id

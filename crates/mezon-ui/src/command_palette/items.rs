@@ -134,8 +134,9 @@ pub fn ensure_palette_sources_loaded(cx: &mut App) {
 pub(crate) fn ensure_palette_clans_loaded(store: &mut ChannelList, cx: &mut Context<ChannelList>) {
     let clan_ids: HashSet<ClanId> = store
         .user_channels()
+        .filter(|channel| !channel.channel_type.is_dm_or_group())
         .map(|channel| channel.clan_id)
-        .filter(|clan_id| !clan_id.is_zero())
+        .filter(|clan_id| clan_id.is_real_clan())
         .collect();
     for clan_id in clan_ids {
         store.load_structure_for_clan(clan_id, cx);
@@ -180,14 +181,12 @@ pub fn build_palette_items(cx: &App) -> Vec<PaletteItem> {
     let channels = channel_list.read(cx);
     let clans = clan_list.read(cx);
     for channel in channels.user_channels() {
-        let raw_type = channel.channel_type.as_raw();
-        if channel.clan_id.is_zero()
-            && (raw_type == 2 || raw_type == 3)
-            && !dm_channel_ids.contains(&channel.id)
-        {
-            let mut item = palette_item_from_dm_channel(channel, channels);
-            tag_self_direct(&mut item, self_identity.as_ref());
-            items.push(item);
+        if channel.channel_type.is_dm_or_group() {
+            if !dm_channel_ids.contains(&channel.id) {
+                let mut item = palette_item_from_dm_channel(channel, channels);
+                tag_self_direct(&mut item, self_identity.as_ref());
+                items.push(item);
+            }
             continue;
         }
         let subtext = palette_channel_subtext(channel, channels, clans);
@@ -303,9 +302,8 @@ pub fn build_palette_items_from_ctrlk(
     let active_clan_id = clan_list.read(cx).active_clan_id;
 
     for channel in &state.channels {
-        if channel.clan_id.is_zero()
-            || channel.channel_type == DM_GROUP_CHANNEL_TYPE
-            || channel.channel_type == DM_PEER_CHANNEL_TYPE
+        if mezon_store::is_dm_or_group_channel_type(channel.channel_type)
+            || !channel.clan_id.is_real_clan()
         {
             if let Some(item) =
                 ctrlk_channel_as_direct(channel, channels, dm_store.read(cx).channels(), cx)
@@ -445,11 +443,7 @@ fn append_matching_local_directs(items: &mut Vec<PaletteItem>, raw_query: &str, 
     let channel_list = ChannelList::global(cx);
     let channels = channel_list.read(cx);
     for channel in channels.user_channels() {
-        let raw_type = channel.channel_type.as_raw();
-        if !channel.clan_id.is_zero()
-            || (raw_type != 2 && raw_type != 3)
-            || !seen.insert(channel.id)
-        {
+        if !channel.channel_type.is_dm_or_group() || !seen.insert(channel.id) {
             continue;
         }
         let mut item = palette_item_from_dm_channel(channel, channels);
@@ -656,7 +650,7 @@ fn ctrlk_channel_as_direct(
     let kind = match channel.channel_type {
         DM_GROUP_CHANNEL_TYPE => DirectKind::Group,
         DM_PEER_CHANNEL_TYPE => DirectKind::Dm,
-        _ if channel.clan_id.is_zero() => DirectKind::Dm,
+        _ if !channel.clan_id.is_real_clan() => DirectKind::Dm,
         _ => return None,
     };
     let existing = dms.iter().find(|dm| dm.id == channel.channel_id);

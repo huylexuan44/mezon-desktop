@@ -53,7 +53,7 @@ fn mark_badge_processed(
 }
 
 fn is_dm_message(m: &ChannelMessage) -> bool {
-    m.mode == STREAM_MODE_GROUP || m.mode == STREAM_MODE_DM || m.clan_id == 0
+    m.mode == STREAM_MODE_GROUP || m.mode == STREAM_MODE_DM || m.clan_id <= 0
 }
 
 fn badge_channel_id(m: &ChannelMessage) -> ChannelId {
@@ -543,13 +543,18 @@ impl BadgeService {
             }
             RealtimeEvent::MarkAsRead(e) => {
                 let clan_id = ClanId(e.clan_id);
-                if clan_id.is_zero() {
-                    let channel_id = ChannelId(e.channel_id);
+                let channel_id = ChannelId(e.channel_id);
+                let is_direct = !clan_id.is_real_clan()
+                    || (!channel_id.is_zero()
+                        && DirectMessageStore::global(cx)
+                            .read(cx)
+                            .find(channel_id)
+                            .is_some());
+                if is_direct {
                     DirectMessageStore::global(cx).update(cx, |dm, cx| {
                         dm.note_read(channel_id, cx);
                     });
                 } else if e.channel_id != 0 {
-                    let channel_id = ChannelId(e.channel_id);
                     ChannelList::global(cx).update(cx, |cl, cx| {
                         cl.apply_mark_as_read_channel(clan_id, channel_id, cx);
                         cl.apply_topic_read(channel_id, cx);
@@ -571,7 +576,13 @@ impl BadgeService {
                 let new_badge = e.badge_count.max(0) as u32;
                 let seen_ts = i64::from(e.timestamp_seconds);
                 let seen_message_id = MessageId(e.message_id);
-                if clan_id.is_zero() {
+                let is_direct = !clan_id.is_real_clan()
+                    || (!channel_id.is_zero()
+                        && DirectMessageStore::global(cx)
+                            .read(cx)
+                            .find(channel_id)
+                            .is_some());
+                if is_direct {
                     DirectMessageStore::global(cx).update(cx, |dm, cx| {
                         dm.note_read(channel_id, cx);
                     });
@@ -624,15 +635,16 @@ impl BadgeService {
         if notif.channel_type == NOTIFICATION_CHANNEL_TYPE_APP
             || notif.channel_type == NOTIFICATION_CHANNEL_TYPE_VOICE
             || notif.channel_type == NOTIFICATION_CHANNEL_TYPE_STREAM
+            || crate::channel::is_dm_or_group_channel_type(notif.channel_type)
         {
             tracing::debug!(
                 channel_type = notif.channel_type,
-                "badge: skip notification, app/voice/stream channel"
+                "badge: skip notification, dm/group/app/voice/stream channel"
             );
             return;
         }
         let clan_id = ClanId(notif.clan_id);
-        if clan_id.is_zero() {
+        if !clan_id.is_real_clan() {
             tracing::debug!("badge: skip notification, no clan_id");
             return;
         }
@@ -976,6 +988,46 @@ mod tests {
                     .channel_badge_count(ClanId(1), ChannelId(1)),
                 1
             );
+
+            // DM (channel_type=3) and Group (channel_type=2) notifications must be skipped
+            // even when carrying a non-zero/negative Citus sharded clan_id.
+            let mut dm_notif = make_notif(1, 3, 13);
+            dm_notif.clan_id = -999_001;
+            let mut group_notif = make_notif(1, 2, 14);
+            group_notif.clan_id = -1;
+            badge.update(cx, |badge, cx| {
+                badge.handle_notification(&dm_notif, cx);
+                badge.handle_notification(&group_notif, cx);
+            });
+            assert_eq!(clan_badge(cx), 1);
+            assert_eq!(
+                channels
+                    .read(cx)
+                    .channel_badge_count(ClanId(1), ChannelId(1)),
+                1
+            );
         });
+    }
+
+    #[test]
+    fn is_dm_message_detects_direct_modes_with_negative_clan_id() {
+        let dm = ChannelMessage {
+            clan_id: -999_001,
+            mode: STREAM_MODE_DM,
+            ..Default::default()
+        };
+        let group = ChannelMessage {
+            clan_id: -42,
+            mode: STREAM_MODE_GROUP,
+            ..Default::default()
+        };
+        let clan_channel = ChannelMessage {
+            clan_id: 100,
+            mode: 2,
+            ..Default::default()
+        };
+        assert!(is_dm_message(&dm));
+        assert!(is_dm_message(&group));
+        assert!(!is_dm_message(&clan_channel));
     }
 }

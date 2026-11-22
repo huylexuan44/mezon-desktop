@@ -228,7 +228,7 @@ impl BuzzStore {
                 mark.clan_id == clan_id
                     && category_of(channels, clan_id, *id) == Some(read_category.as_str())
             } else {
-                !clan_id.is_zero() && mark.clan_id == clan_id
+                clan_id.is_real_clan() && mark.clan_id == clan_id
             };
             if !read_channel.is_zero() {
                 changed |= mark.topics.remove(&read_channel).is_some();

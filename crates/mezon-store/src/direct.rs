@@ -919,8 +919,7 @@ impl DirectMessageStore {
                 let Some(ref desc) = e.channel_desc else {
                     return;
                 };
-                let channel_type = desc.r#type as u32;
-                if channel_type != 2 && channel_type != 3 {
+                if !crate::channel::is_dm_or_group_channel_type(desc.r#type) {
                     return;
                 }
                 let mut api_ch = direct_from_channel_desc(desc);
@@ -1655,15 +1654,14 @@ fn group_desc_payload(
 }
 
 fn is_conversation_type(channel_type: i32) -> bool {
-    channel_type == DirectKind::Dm.channel_type()
-        || channel_type == DirectKind::Group.channel_type()
+    crate::channel::is_dm_or_group_channel_type(channel_type)
 }
 
 fn reopened_by_peer(
     event: &mezon_proto::realtime::ChannelCreatedEvent,
     me: Option<UserId>,
 ) -> Option<ChannelId> {
-    if event.clan_id != 0 || event.channel_id == 0 || !is_conversation_type(event.channel_type) {
+    if event.channel_id == 0 || !is_conversation_type(event.channel_type) {
         return None;
     }
     if me.is_some_and(|me| me.get() == event.creator_id) {
@@ -3589,6 +3587,14 @@ mod tests {
             Some(ChannelId(43))
         );
         assert_eq!(
+            reopened_by_peer(&created_event(-999_001, 45, 3, 0), me),
+            Some(ChannelId(45))
+        );
+        assert_eq!(
+            reopened_by_peer(&created_event(-46, 46, 2, 9), me),
+            Some(ChannelId(46))
+        );
+        assert_eq!(
             reopened_by_peer(&created_event(0, 44, 3, 0), None),
             Some(ChannelId(44))
         );
@@ -3598,8 +3604,9 @@ mod tests {
     fn channels_that_are_not_a_reopened_conversation_are_ignored() {
         let me = Some(UserId(7));
         assert_eq!(reopened_by_peer(&created_event(0, 42, 3, 7), me), None);
+        assert_eq!(reopened_by_peer(&created_event(-999, 42, 3, 7), me), None);
         assert_eq!(reopened_by_peer(&created_event(5, 42, 1, 0), me), None);
-        assert_eq!(reopened_by_peer(&created_event(5, 42, 3, 0), me), None);
+        assert_eq!(reopened_by_peer(&created_event(-42, 42, 1, 0), me), None);
         assert_eq!(reopened_by_peer(&created_event(0, 42, 1, 0), me), None);
         assert_eq!(reopened_by_peer(&created_event(0, 0, 3, 0), me), None);
     }
