@@ -8975,12 +8975,12 @@ impl MezonTransport {
         Ok(())
     }
 
-    /// Update username.
-    pub async fn update_username(&self, username: &str) -> Result<()> {
+    /// Update username and display name.
+    pub async fn update_username(&self, username: &str, display_name: &str) -> Result<()> {
         let cid = self.generate_cid();
         let body = api::UpdateUsernameRequest {
             username: username.to_string(),
-            ..Default::default()
+            display_name: display_name.to_string(),
         }
         .encode_to_vec();
         let (code, _) = self.send_api_request(cid, "UpdateUsername", body).await?;

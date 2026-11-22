@@ -563,7 +563,10 @@ impl MezonClient {
         let api: ApiSession = self
             .post_json("/v2/account/authenticate/confirmotp", &body)
             .await?;
-        Ok(self.parse_session(api))
+        let created = api.created;
+        let mut session = self.parse_session(api);
+        session.username_pending = created;
+        Ok(session)
     }
 
     pub async fn authenticate_mezon(&self, token: &str) -> Result<Session> {
@@ -590,23 +593,21 @@ impl MezonClient {
     }
 
     pub async fn confirm_otp_sms(&self, req_id: &str, otp_code: &str) -> Result<Session> {
-        let body = ConfirmOtpBody { otp_code, req_id };
-        let api: ApiSession = self
-            .post_json("/v2/account/authenticate/confirmotp", &body)
-            .await?;
-        let created = api.created;
-        let mut session = self.parse_session(api);
-        session.username_pending = created;
-        Ok(session)
+        self.confirm_otp(req_id, otp_code).await
     }
 
-    pub async fn update_username(&self, previous: &Session, username: &str) -> Result<Session> {
+    pub async fn update_username(
+        &self,
+        previous: &Session,
+        username: &str,
+        display_name: &str,
+    ) -> Result<Session> {
         use prost::Message;
 
         let session = self.session_for_authenticated_call(previous).await?;
         let body = mezon_proto::api::UpdateUsernameRequest {
             username: username.to_owned(),
-            ..Default::default()
+            display_name: display_name.to_owned(),
         }
         .encode_to_vec();
         let bytes = self
@@ -1134,5 +1135,20 @@ mod tests {
             "ngoc",
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn update_username_request_roundtrips_username_and_display_name() {
+        use prost::Message;
+
+        let req = mezon_proto::api::UpdateUsernameRequest {
+            username: "nguyenvana".to_owned(),
+            display_name: "Nguyễn Văn A".to_owned(),
+        };
+        let encoded = req.encode_to_vec();
+        let decoded = mezon_proto::api::UpdateUsernameRequest::decode(encoded.as_slice())
+            .expect("valid protobuf");
+        assert_eq!(decoded.username, "nguyenvana");
+        assert_eq!(decoded.display_name, "Nguyễn Văn A");
     }
 }

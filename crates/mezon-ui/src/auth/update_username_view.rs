@@ -79,16 +79,19 @@ impl UpdateUsernameView {
         }
     }
 
-    fn typed_username(&self, cx: &App) -> String {
-        self.username_input
+    fn typed_profile(&self, cx: &App) -> (String, String) {
+        let display_name = self
+            .username_input
             .as_ref()
-            .map(|input| sanitize_username(input.read(cx).value()))
-            .unwrap_or_default()
+            .map(|input| sanitize_display_name(input.read(cx).value()))
+            .unwrap_or_default();
+        let username = sanitize_username(&display_name);
+        (display_name, username)
     }
 
     fn submit(entity: &Entity<UpdateUsernameView>, cx: &mut App) {
-        let username = entity.read(cx).typed_username(cx);
-        if username.is_empty() || entity.read(cx).loading {
+        let (display_name, username) = entity.read(cx).typed_profile(cx);
+        if display_name.is_empty() || username.is_empty() || entity.read(cx).loading {
             return;
         }
         let auth_state = entity.read(cx).auth_state.clone();
@@ -106,7 +109,9 @@ impl UpdateUsernameView {
         let client = LoginStore::global(cx).read(cx).client();
         let entity_clone = entity.clone();
         cx.spawn(async move |cx| {
-            let result = client.update_username(&session, &username).await;
+            let result = client
+                .update_username(&session, &username, &display_name)
+                .await;
             entity_clone.update(cx, |this, cx| {
                 this.loading = false;
                 match result {
@@ -147,7 +152,8 @@ impl Render for UpdateUsernameView {
         let locale = self.settings.read(cx).language.clone();
         let blue = rgb(0x3b82f6);
         let gray400 = rgb(0x9ca3af);
-        let username = self.typed_username(cx);
+        let (display_name, username) = self.typed_profile(cx);
+        let can_submit = !display_name.is_empty() && !username.is_empty();
         let loading = self.loading;
 
         let mut form = div().flex().flex_col().gap_3();
@@ -174,7 +180,7 @@ impl Render for UpdateUsernameView {
                 "update-username-submit",
                 mezon_i18n::t(&locale, "common.updateUsername.update").to_string(),
                 loading,
-                username.is_empty(),
+                !can_submit,
                 {
                     let entity = cx.entity();
                     move |_window, cx| Self::submit(&entity, cx)
@@ -265,13 +271,44 @@ impl Render for UpdateUsernameView {
     }
 }
 
+const MAX_DISPLAY_NAME_LEN: usize = 64;
 const MAX_USERNAME_LEN: usize = 32;
 
+pub(crate) fn sanitize_display_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    let mut out = String::new();
+    for part in cleaned.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out.chars().take(MAX_DISPLAY_NAME_LEN).collect()
+}
+
+fn fold_special_latin(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            'đ' | 'Đ' | 'ð' | 'Ð' => out.push('d'),
+            'ø' | 'Ø' => out.push('o'),
+            'ł' | 'Ł' => out.push('l'),
+            'ß' => out.push_str("ss"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub(crate) fn sanitize_username(raw: &str) -> String {
-    raw.trim()
+    fold_special_latin(raw.trim())
         .nfd()
         .filter(|c| !is_combining_mark(*c))
-        .map(|c| if matches!(c, 'đ' | 'Đ') { 'd' } else { c })
         .flat_map(char::to_lowercase)
         .filter(|c| {
             c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '+' | '-')
@@ -282,26 +319,64 @@ pub(crate) fn sanitize_username(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_username;
+    use super::{sanitize_display_name, sanitize_username};
+
+    #[test]
+    fn sanitizes_display_name_whitespace_control_chars_and_length() {
+        assert_eq!(
+            sanitize_display_name("  Nguyễn   Đức   Ánh  "),
+            "Nguyễn Đức Ánh"
+        );
+        assert_eq!(sanitize_display_name("John\t\nDoe"), "John Doe");
+        assert_eq!(
+            sanitize_display_name("John\u{0000}\u{0007} Doe\u{001F}Test"),
+            "John DoeTest"
+        );
+        assert_eq!(sanitize_display_name("   \t\n  "), "");
+        assert_eq!(sanitize_display_name(&"á".repeat(70)).chars().count(), 64);
+    }
 
     #[test]
     fn folds_vietnamese_diacritics_and_drops_spaces() {
         assert_eq!(sanitize_username("Nguyễn Văn Đạt"), "nguyenvandat");
+        assert_eq!(
+            sanitize_username("ĂÂÊÔƠƯ ăâêôơư ỲÝỶỸỴ"),
+            "aaeoouaaeoouyyyyy"
+        );
+        assert_eq!(
+            sanitize_username("Nguye\u{0302}\u{0303}n Va\u{0306}n A"),
+            "nguyenvana"
+        );
+    }
+
+    #[test]
+    fn folds_special_latin_characters() {
+        assert_eq!(
+            sanitize_username("François Müller Søren Łódź"),
+            "francoismullersorenlodz"
+        );
+        assert_eq!(sanitize_username("ß Æ æ Œ œ ð Ð"), "ssaeaeoeoed d".replace(' ', ""));
     }
 
     #[test]
     fn keeps_server_allowed_symbols_and_drops_others() {
         assert_eq!(sanitize_username("  A.b-c_1+! "), "a.b-c_1+");
+        assert_eq!(sanitize_username("Lê Minh (Bé) 🎉!"), "leminhbe");
     }
 
     #[test]
     fn drops_non_latin_letters_and_caps_length() {
         assert_eq!(sanitize_username("日本abc"), "abc");
         assert_eq!(sanitize_username(&"a".repeat(40)).len(), 32);
+        assert_eq!(
+            sanitize_username("Nguyễn Hoàng Công Tằng Tôn Nữ Ngọc Diệp Phương"),
+            "nguyenhoangcongtangtonnungocdiep"
+        );
     }
 
     #[test]
     fn symbol_only_input_is_empty() {
         assert_eq!(sanitize_username(" !@# "), "");
+        assert_eq!(sanitize_username("🎉🔥✨"), "");
     }
 }

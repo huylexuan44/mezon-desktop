@@ -91,8 +91,15 @@ impl LoginStore {
         keychain::save_session(session)
     }
 
-    pub async fn update_username(&self, previous: &Session, username: &str) -> Result<Session> {
-        self.client.update_username(previous, username).await
+    pub async fn update_username(
+        &self,
+        previous: &Session,
+        username: &str,
+        display_name: &str,
+    ) -> Result<Session> {
+        self.client
+            .update_username(previous, username, display_name)
+            .await
     }
 
     pub fn discard_pending_signup(&self, cx: &mut Context<Self>) {
