@@ -45,7 +45,7 @@ use objc::{
     class,
     declare::ClassDecl,
     msg_send,
-    runtime::{BOOL, Class, NO, Object, Protocol, Sel, YES},
+    runtime::{BOOL, Class, NO, Object, Protocol, Sel, YES, object_getClass},
     sel, sel_impl,
 };
 use objc2_app_kit::NSBeep;
@@ -53,9 +53,9 @@ use parking_lot::Mutex;
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, c_void},
-    mem,
+    mem::{self, ManuallyDrop},
     ops::Range,
     path::PathBuf,
     ptr::{self, NonNull},
@@ -1082,6 +1082,31 @@ fn window_lifecycle_log_enabled() -> bool {
             .is_ok_and(|value| value == "true" || value == "1")
 }
 
+unsafe fn is_key_value_observed(view: id) -> bool {
+    if view.is_null() {
+        return false;
+    }
+    unsafe {
+        let reported_class: *const Class = msg_send![view, class];
+        let actual_class: *const Class = object_getClass(view.cast_const());
+        reported_class != actual_class
+    }
+}
+
+thread_local! {
+    static PARKED_ACCESSKIT_ADAPTERS: RefCell<ManuallyDrop<Vec<(id, accesskit_macos::SubclassingAdapter)>>> =
+        const { RefCell::new(ManuallyDrop::new(Vec::new())) };
+}
+
+fn release_unobserved_accesskit_adapters() {
+    let released: Vec<_> = PARKED_ACCESSKIT_ADAPTERS.with_borrow_mut(|parked| {
+        parked
+            .extract_if(.., |(view, _)| unsafe { !is_key_value_observed(*view) })
+            .collect()
+    });
+    drop(released);
+}
+
 impl Drop for MacWindow {
     fn drop(&mut self) {
         if window_lifecycle_log_enabled() {
@@ -1089,6 +1114,7 @@ impl Drop for MacWindow {
         }
         let mut this = self.0.lock();
         this.closed.store(true, Ordering::Release);
+        let content_view: id = unsafe { msg_send![this.native_window, contentView] };
         let accesskit_adapter = this.accesskit_adapter.take();
         let layer = this.renderer.layer_ptr() as *mut Object;
         if !layer.is_null() {
@@ -1118,10 +1144,19 @@ impl Drop for MacWindow {
                         let _: () = msg_send![layer, release];
                     }
                 }
+                release_unobserved_accesskit_adapters();
             })
             .detach();
         drop(this);
-        drop(accesskit_adapter);
+        if let Some(adapter) = accesskit_adapter {
+            if unsafe { is_key_value_observed(content_view) } {
+                PARKED_ACCESSKIT_ADAPTERS.with_borrow_mut(|parked| {
+                    parked.push((content_view, adapter));
+                });
+            } else {
+                drop(adapter);
+            }
+        }
     }
 }
 
