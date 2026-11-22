@@ -506,6 +506,10 @@ impl EmojiStore {
         suggest_in(&self.by_id, &self.order, query, clan_id, limit)
     }
 
+    pub fn quick_reaction(&self, preferred_id: Option<&str>) -> Option<&Emoji> {
+        quick_reaction_in(&self.by_id, &self.order, preferred_id)
+    }
+
     pub fn create_emoji(
         &self,
         clan_id: ClanId,
@@ -676,6 +680,30 @@ fn ordered_emojis<'a>(
     order: &'a [String],
 ) -> impl Iterator<Item = &'a Emoji> {
     order.iter().filter_map(move |id| by_id.get(id))
+}
+
+const DEFAULT_QUICK_REACTION_SHORTNAME: &str = "heart";
+const SYSTEM_EMOJI_CLAN_ID: &str = "0";
+
+fn quick_reaction_in<'a>(
+    by_id: &'a HashMap<String, Emoji>,
+    order: &'a [String],
+    preferred_id: Option<&str>,
+) -> Option<&'a Emoji> {
+    if let Some(emoji) = preferred_id.and_then(|id| by_id.get(id)) {
+        return Some(emoji);
+    }
+    let mut fallback = None;
+    for emoji in ordered_emojis(by_id, order) {
+        if strip_emoji_colons(&emoji.shortname) != DEFAULT_QUICK_REACTION_SHORTNAME {
+            continue;
+        }
+        if emoji.clan_id == SYSTEM_EMOJI_CLAN_ID {
+            return Some(emoji);
+        }
+        fallback.get_or_insert(emoji);
+    }
+    fallback
 }
 
 fn suggest_in<'a>(
@@ -1259,6 +1287,48 @@ mod tests {
         assert_eq!(mapped.shortname, "tada");
         assert_eq!(mapped.category, "Party");
         assert_eq!(mapped.clan_id, "42");
+    }
+
+    #[test]
+    fn quick_reaction_uses_the_preferred_emoji_when_it_is_known() {
+        let (by_id, order) = store_with(vec![
+            emoji("1", ":heart:", "Smileys", "0"),
+            emoji("2", "party", "Custom", "7"),
+        ]);
+        let picked = quick_reaction_in(&by_id, &order, Some("2")).map(|e| e.id.as_str());
+        assert_eq!(picked, Some("2"));
+    }
+
+    #[test]
+    fn quick_reaction_falls_back_to_heart_when_the_preference_is_missing_or_unknown() {
+        let (by_id, order) = store_with(vec![
+            emoji("5", "smile", "Smileys", "0"),
+            emoji("1", ":heart:", "Smileys", "0"),
+        ]);
+        for preferred in [None, Some(""), Some("0"), Some("404")] {
+            let picked = quick_reaction_in(&by_id, &order, preferred).map(|e| e.id.as_str());
+            assert_eq!(picked, Some("1"), "preferred = {preferred:?}");
+        }
+    }
+
+    #[test]
+    fn quick_reaction_prefers_the_system_heart_over_a_clan_one() {
+        let (by_id, order) = store_with(vec![
+            emoji("9", "heart", "Custom", "7"),
+            emoji("1", ":heart:", "Smileys", "0"),
+        ]);
+        let picked = quick_reaction_in(&by_id, &order, None).map(|e| e.id.as_str());
+        assert_eq!(picked, Some("1"));
+        let (by_id, order) = store_with(vec![emoji("9", "heart", "Custom", "7")]);
+        let picked = quick_reaction_in(&by_id, &order, None).map(|e| e.id.as_str());
+        assert_eq!(picked, Some("9"));
+    }
+
+    #[test]
+    fn quick_reaction_is_none_before_emojis_load() {
+        let (by_id, order) = store_with(Vec::new());
+        assert!(quick_reaction_in(&by_id, &order, None).is_none());
+        assert!(quick_reaction_in(&by_id, &order, Some("1")).is_none());
     }
 
     #[test]

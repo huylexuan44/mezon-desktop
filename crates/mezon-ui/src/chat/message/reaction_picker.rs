@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, div,
-    img, prelude::*, px, uniform_list,
+    AnyElement, App, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, ListAlignment, ListOffset, ListState, Pixels, ScrollStrategy, SharedString,
+    Stateful, Subscription, UniformListScrollHandle, Window, div, img, list, prelude::*, px,
+    uniform_list,
 };
 use mezon_store::{ClanList, EmojiEvent, EmojiStore};
 
@@ -29,6 +30,15 @@ const HOVER_BAR_PX: f32 = 36.;
 const HEADER_ICON_PX: f32 = 16.;
 const COLS: usize = 9;
 const SEARCH_PLACEHOLDER: &str = "Find the perfect reaction";
+const GRID_GAP: f32 = 4.;
+const GRID_CELL_PAD: f32 = 4.;
+const GRID_OVERDRAW: f32 = 400.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerSurface {
+    Popover,
+    Settings,
+}
 
 #[derive(Clone)]
 struct PickerEmoji {
@@ -94,6 +104,8 @@ pub struct ReactionPicker {
     hovered_cell: Option<SharedString>,
     embedded_search: bool,
     fill_container: bool,
+    surface: PickerSurface,
+    grid_list: Option<ListState>,
     scroll: UniformListScrollHandle,
     image_cache: Entity<LruImageCache>,
     /// Last row the warm-ahead reached. The list closure runs every frame while
@@ -115,15 +127,19 @@ impl Focusable for ReactionPicker {
 
 impl ReactionPicker {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(true, false, window, cx)
+        Self::build(true, false, PickerSurface::Popover, window, cx)
     }
 
     pub fn new_in_container(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(true, true, window, cx)
+        Self::build(true, true, PickerSurface::Popover, window, cx)
     }
 
     pub fn new_hosted(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(false, false, window, cx)
+        Self::build(false, false, PickerSurface::Popover, window, cx)
+    }
+
+    pub fn new_settings(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(true, true, PickerSurface::Settings, window, cx)
     }
 
     pub fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
@@ -137,6 +153,7 @@ impl ReactionPicker {
     fn build(
         embedded_search: bool,
         fill_container: bool,
+        surface: PickerSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -182,6 +199,9 @@ impl ReactionPicker {
             hovered_cell: None,
             embedded_search,
             fill_container,
+            surface,
+            grid_list: (surface == PickerSurface::Settings)
+                .then(|| ListState::new(0, ListAlignment::Top, px(GRID_OVERDRAW))),
             scroll: UniformListScrollHandle::new(),
             image_cache,
             warmed_through: std::cell::Cell::new(0),
@@ -350,6 +370,19 @@ impl ReactionPicker {
 
         self.rows = rows;
         self.nav = nav;
+        if let Some(grid_list) = &self.grid_list {
+            grid_list.reset(self.rows.len());
+        }
+    }
+
+    fn scroll_to_row(&self, ix: usize) {
+        match &self.grid_list {
+            Some(grid_list) => grid_list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: Pixels::ZERO,
+            }),
+            None => self.scroll.scroll_to_item_strict(ix, ScrollStrategy::Top),
+        }
     }
 
     fn toggle_collapse(&mut self, category: String, cx: &mut Context<Self>) {
@@ -378,11 +411,24 @@ impl Render for ReactionPicker {
             self.rebuild_snapshot(cx);
         }
         let theme = cx.theme();
-        let bg_tertiary = theme.bg_tertiary;
         let text_muted = theme.text_muted;
         let text_primary = theme.text_primary;
-        let border_color = theme.border;
-        let bg_contexify = theme.tokens.bg_theme_contexify;
+        let settings_surface = self.surface == PickerSurface::Settings;
+        let panel_bg = if settings_surface {
+            theme.tokens.theme_setting_primary
+        } else {
+            theme.tokens.bg_theme_contexify
+        };
+        let panel_border = if settings_surface {
+            theme.tokens.border_primary
+        } else {
+            theme.border
+        };
+        let hover_bar_bg = if settings_surface {
+            theme.tokens.bg_active_member_channel
+        } else {
+            theme.bg_tertiary
+        };
         let rail_bg = theme.tokens.bg_active_member_channel;
         let rail_item_hover = theme.tokens.bg_item_hover;
         let rail_icon_color = theme.tokens.text_theme_primary;
@@ -443,7 +489,7 @@ impl Render for ReactionPicker {
                     }
                     ent.update(cx, |this, cx| {
                         this.selected = Some(cat.clone());
-                        this.scroll.scroll_to_item_strict(idx, ScrollStrategy::Top);
+                        this.scroll_to_row(idx);
                         cx.notify();
                     });
                 });
@@ -452,40 +498,77 @@ impl Render for ReactionPicker {
             rail
         });
 
-        let count = self.rows.len();
-        let list_entity = entity.clone();
         let track_hover = self.embedded_search;
-        let list = uniform_list("reaction-picker-list", count, move |range, window, cx| {
-            let theme = cx.theme().clone();
-            let (rows, ahead, cache) = {
-                let this = list_entity.read(cx);
-                let rows = range
-                    .clone()
-                    .map(|ix| match this.rows.get(ix) {
+        let list = match &self.grid_list {
+            Some(grid_list) => {
+                let grid_entity = entity.clone();
+                list(grid_list.clone(), move |ix, _window, cx| {
+                    let theme = cx.theme().clone();
+                    let this = grid_entity.read(cx);
+                    match this.rows.get(ix) {
                         Some(PickerRow::Header {
                             name,
                             icon,
                             initial,
                             collapsed,
-                        }) => render_header(&theme, name, icon, initial, *collapsed, &list_entity),
-                        Some(PickerRow::Emojis(emojis)) => render_emoji_row(
+                        }) => render_header(&theme, name, icon, initial, *collapsed, &grid_entity),
+                        Some(PickerRow::Emojis(emojis)) => render_emoji_grid_row(
                             &theme,
                             emojis,
-                            &list_entity,
+                            &grid_entity,
                             track_hover,
                             this.hovered_cell.as_ref(),
                         ),
-                        None => div().h(px(ROW_PX)).into_any_element(),
-                    })
-                    .collect::<Vec<_>>();
-                let ahead = this.sources_below(range.end);
-                (rows, ahead, this.image_cache.clone())
-            };
-            warm_emoji_sources(&cache, ahead, window, cx);
-            rows
-        })
-        .track_scroll(&self.scroll)
-        .flex_1();
+                        None => div().into_any_element(),
+                    }
+                })
+                .flex_1()
+                .into_any_element()
+            }
+            None => {
+                let count = self.rows.len();
+                let list_entity = entity.clone();
+                uniform_list("reaction-picker-list", count, move |range, window, cx| {
+                    let theme = cx.theme().clone();
+                    let (rows, ahead, cache) = {
+                        let this = list_entity.read(cx);
+                        let rows = range
+                            .clone()
+                            .map(|ix| match this.rows.get(ix) {
+                                Some(PickerRow::Header {
+                                    name,
+                                    icon,
+                                    initial,
+                                    collapsed,
+                                }) => render_header(
+                                    &theme,
+                                    name,
+                                    icon,
+                                    initial,
+                                    *collapsed,
+                                    &list_entity,
+                                ),
+                                Some(PickerRow::Emojis(emojis)) => render_emoji_row(
+                                    &theme,
+                                    emojis,
+                                    &list_entity,
+                                    track_hover,
+                                    this.hovered_cell.as_ref(),
+                                ),
+                                None => div().h(px(ROW_PX)).into_any_element(),
+                            })
+                            .collect::<Vec<_>>();
+                        let ahead = this.sources_below(range.end);
+                        (rows, ahead, this.image_cache.clone())
+                    };
+                    warm_emoji_sources(&cache, ahead, window, cx);
+                    rows
+                })
+                .track_scroll(&self.scroll)
+                .flex_1()
+                .into_any_element()
+            }
+        };
 
         let body = div()
             .flex()
@@ -530,7 +613,7 @@ impl Render for ReactionPicker {
             .items_center()
             .gap_1()
             .pl_1()
-            .bg(bg_tertiary)
+            .bg(hover_bar_bg)
             .rounded_md()
             .when_some(self.hover_emoji.clone(), |el, (src, name)| {
                 el.when(!src.is_empty(), |el| {
@@ -566,11 +649,17 @@ impl Render for ReactionPicker {
             .flex_col()
             .rounded_lg()
             .border_1()
-            .border_color(border_color)
-            .bg(bg_contexify)
+            .border_color(panel_border)
+            .bg(panel_bg)
             .when(!self.fill_container, |el| el.shadow_lg())
             .p_2()
-            .child(div().w_full().pb_2().child(Input::new(&self.search)))
+            .child(div().w_full().pb_2().child(if settings_surface {
+                Input::new(&self.search)
+                    .bg(theme.tokens.bg_active_member_channel)
+                    .border_color(theme.tokens.border_primary)
+            } else {
+                Input::new(&self.search)
+            }))
             .child(body)
             .child(hover_bar)
             .into_any_element()
@@ -682,8 +771,6 @@ fn render_emoji_row(
     track_hover: bool,
     hovered_cell: Option<&SharedString>,
 ) -> AnyElement {
-    let hover_bg = theme.bg_hover;
-    let text_muted = theme.text_muted;
     let mut row = div()
         .h(px(ROW_PX))
         .flex()
@@ -691,56 +778,112 @@ fn render_emoji_row(
         .items_center()
         .gap(px(EMOJI_ROW_GAP));
     for emoji in emojis {
-        let emoji_id = emoji.emoji_id.clone();
-        let shortname = emoji.emoji.clone();
-        let ent = entity.clone();
-        let mut cell = div()
-            .id(emoji.cell_id.clone())
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(CELL_PX))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(|s| s.bg(hover_bg));
-        if !emoji.src.is_empty() {
-            let image = img(emoji.src.clone())
-                .size(px(EMOJI_PX))
-                .aspect_square()
-                .object_fit(gpui::ObjectFit::Contain)
-                .with_fallback(emoji_error_fallback(px(EMOJI_PX), text_muted));
-            cell = cell.child(if hovered_cell == Some(&emoji.emoji_id) {
-                image.id("picker-emoji-frames").into_any_element()
-            } else {
-                image.into_any_element()
-            });
-        }
-        let hover_ent = entity.clone();
-        let hover_name = emoji.emoji.clone();
-        let hover_src = emoji.src.clone();
-        let hover_id = emoji.emoji_id.clone();
-        cell = cell.on_hover(move |hovered, _window, cx| {
-            let entered = *hovered;
-            let id = entered.then(|| hover_id.clone());
-            let name = hover_name.clone();
-            let src = hover_src.clone();
-            hover_ent.update(cx, |this, cx| {
-                this.set_hovered_cell(id, cx);
-                if entered && track_hover {
-                    this.set_hover_emoji(src, name, cx);
-                }
-            });
-        });
-        let cell = cell.on_click(move |_event, _window, cx| {
-            let emoji_id = emoji_id.to_string();
-            let emoji = shortname.to_string();
-            ent.update(cx, |_this, cx| {
-                cx.emit(ReactionPickerEvent::Picked { emoji_id, emoji });
-            });
-        });
-        row = row.child(cell);
+        row = row.child(
+            emoji_cell(
+                theme,
+                emoji,
+                entity,
+                track_hover,
+                hovered_cell,
+                Some(px(EMOJI_PX)),
+            )
+            .size(px(CELL_PX)),
+        );
     }
     row.into_any_element()
+}
+
+fn render_emoji_grid_row(
+    theme: &Theme,
+    emojis: &[PickerEmoji],
+    entity: &Entity<ReactionPicker>,
+    track_hover: bool,
+    hovered_cell: Option<&SharedString>,
+) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .gap(px(GRID_GAP))
+        .pb(px(GRID_GAP));
+    for emoji in emojis {
+        row = row.child(
+            div().flex_1().min_w_0().child(
+                emoji_cell(theme, emoji, entity, track_hover, hovered_cell, None)
+                    .w_full()
+                    .aspect_square()
+                    .p(px(GRID_CELL_PAD)),
+            ),
+        );
+    }
+    for _ in emojis.len()..COLS {
+        row = row.child(div().flex_1().min_w_0());
+    }
+    row.into_any_element()
+}
+
+fn emoji_cell(
+    theme: &Theme,
+    emoji: &PickerEmoji,
+    entity: &Entity<ReactionPicker>,
+    track_hover: bool,
+    hovered_cell: Option<&SharedString>,
+    image_size: Option<Pixels>,
+) -> Stateful<Div> {
+    let hover_bg = theme.bg_hover;
+    let text_muted = theme.text_muted;
+    let emoji_id = emoji.emoji_id.clone();
+    let shortname = emoji.emoji.clone();
+    let ent = entity.clone();
+    let mut cell = div()
+        .id(emoji.cell_id.clone())
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|s| s.bg(hover_bg));
+    if !emoji.src.is_empty() {
+        let image = img(emoji.src.clone())
+            .aspect_square()
+            .object_fit(gpui::ObjectFit::Contain)
+            .with_fallback(emoji_error_fallback(
+                image_size.unwrap_or(px(EMOJI_PX)),
+                text_muted,
+            ));
+        let image = match image_size {
+            Some(size) => image.size(size),
+            None => image.size_full(),
+        };
+        cell = cell.child(if hovered_cell == Some(&emoji.emoji_id) {
+            image.id("picker-emoji-frames").into_any_element()
+        } else {
+            image.into_any_element()
+        });
+    }
+    let hover_ent = entity.clone();
+    let hover_name = emoji.emoji.clone();
+    let hover_src = emoji.src.clone();
+    let hover_id = emoji.emoji_id.clone();
+    cell = cell.on_hover(move |hovered, _window, cx| {
+        let entered = *hovered;
+        let id = entered.then(|| hover_id.clone());
+        let name = hover_name.clone();
+        let src = hover_src.clone();
+        hover_ent.update(cx, |this, cx| {
+            this.set_hovered_cell(id, cx);
+            if entered && track_hover {
+                this.set_hover_emoji(src, name, cx);
+            }
+        });
+    });
+    cell.on_click(move |_event, _window, cx| {
+        let emoji_id = emoji_id.to_string();
+        let emoji = shortname.to_string();
+        ent.update(cx, |_this, cx| {
+            cx.emit(ReactionPickerEvent::Picked { emoji_id, emoji });
+        });
+    })
 }
 
 /// Ask the picker's cache to decode sources that are not on screen yet. Visible
@@ -759,4 +902,91 @@ fn warm_emoji_sources(
             cache.prefetch(&gpui::Resource::Uri(src.to_string().into()), window, cx);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui::{Bounds, TestAppContext};
+
+    use super::super::selection::SelectableRegion;
+    use super::*;
+
+    const GRID_WIDTH: f32 = 900.;
+
+    fn emojis(count: usize) -> Vec<PickerEmoji> {
+        (0..count)
+            .map(|index| PickerEmoji {
+                emoji_id: index.to_string().into(),
+                emoji: format!(":e{index}:").into(),
+                src: SharedString::default(),
+                cell_id: format!("cell-{index}").into(),
+            })
+            .collect()
+    }
+
+    struct RowHost {
+        picker: Entity<ReactionPicker>,
+        grid: Rc<Cell<Option<Bounds<Pixels>>>>,
+        default_row: Rc<Cell<Option<Bounds<Pixels>>>>,
+    }
+
+    impl Render for RowHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = cx.theme().clone();
+            let row = emojis(3);
+            div()
+                .flex()
+                .flex_col()
+                .w(px(GRID_WIDTH))
+                .child(SelectableRegion::new(
+                    render_emoji_grid_row(&theme, &row, &self.picker, true, None),
+                    self.grid.clone(),
+                    None,
+                ))
+                .child(SelectableRegion::new(
+                    render_emoji_row(&theme, &row, &self.picker, true, None),
+                    self.default_row.clone(),
+                    None,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn settings_grid_fills_the_width_with_nine_square_cells_and_popover_rows_keep_their_size(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            mezon_theme::set_theme(mezon_theme::resolve_theme("dark"), cx);
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            mezon_store::RealtimeDispatch::init(api.clone(), cx);
+            mezon_store::ClanList::init(api, cx);
+        });
+        let grid = Rc::new(Cell::new(None));
+        let default_row = Rc::new(Cell::new(None));
+        let (grid_slot, default_slot) = (grid.clone(), default_row.clone());
+        let (_host, cx) = cx.add_window_view(move |window, cx| RowHost {
+            picker: cx.new(|cx| ReactionPicker::new_settings(window, cx)),
+            grid: grid_slot,
+            default_row: default_slot,
+        });
+        cx.run_until_parked();
+
+        let cell = (GRID_WIDTH - GRID_GAP * (COLS as f32 - 1.)) / COLS as f32;
+        let grid = grid.get().expect("grid row was laid out");
+        assert_eq!(grid.size.width, px(GRID_WIDTH));
+        assert!(
+            (f32::from(grid.size.height) - (cell + GRID_GAP)).abs() < 0.5,
+            "grid row height {:?}, expected a {cell}px square cell plus the gap",
+            grid.size.height
+        );
+        let default_row = default_row.get().expect("popover row was laid out");
+        assert_eq!(default_row.size.height, px(ROW_PX));
+    }
 }

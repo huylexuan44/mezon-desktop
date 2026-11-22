@@ -17,7 +17,7 @@ use gpui::{
 use ui::{ScrollAxes, Scrollbars, WithScrollbar};
 
 use mezon_store::{
-    BadgeService, ChannelEvent, ChannelId, ChannelList, ChannelPermissionsEvent,
+    BadgeService, BannedUsersStore, ChannelEvent, ChannelId, ChannelList, ChannelPermissionsEvent,
     ChannelPermissionsStore, ClanId, ClanList, ClanMembersStore, DirectMessageStore,
     EmbedDatePicker, EmbedInput, EmbedTextInput, Emoji, EmojiStore, GroupMembersStore, MessageCode,
     MessageId, MessageRef, MessagesEvent, MessagesStore, PERMISSION_DELETE_MESSAGE,
@@ -36,6 +36,7 @@ use super::dispatch::render_message_item;
 use super::gif_video::GifVideoView;
 use super::message_context_menu;
 use super::parts::recent_emoji_cells;
+use super::quick_reaction::{QuickReactionCell, ReactionMotion, motion_allowed};
 use super::reaction_picker::{ReactionPicker, ReactionPickerEvent};
 use super::selection::{MessageSelectionState, SelPoint, SharedSelection, TextSegment, word_range};
 use super::skeleton::message_skeleton;
@@ -1580,6 +1581,8 @@ pub struct ChannelMessages {
     reaction_submenu_open: bool,
     quick_menu_submenu_open: bool,
     emoji_recent: Rc<Vec<RecentEmojiCell>>,
+    quick_reaction: Option<Rc<QuickReactionCell>>,
+    reaction_motion: Rc<ReactionMotion>,
     emoji_sources_generation: u64,
     _emoji_observe: Subscription,
     _quick_menu_observe: Option<Subscription>,
@@ -1642,6 +1645,7 @@ impl ChannelMessages {
         let mut subs: Vec<Subscription> = Vec::new();
         subs.push(cx.observe(&settings, |this, settings, cx| {
             this.cached_locale = settings.read(cx).language.clone().into();
+            this.refresh_quick_reaction(cx);
             let mut memo = this.row_memo.borrow_mut();
             memo.time_labels.clear();
             memo.rich_text.clear();
@@ -1931,6 +1935,13 @@ impl ChannelMessages {
                 | MessagesEvent::SendPermissionDenied
                 | MessagesEvent::AttachmentUploadFailed { .. }
                 | MessagesEvent::OgpRemoveFailed => return,
+                MessagesEvent::OwnReactionAdded {
+                    message_id,
+                    reaction_key,
+                } => {
+                    this.start_reaction_pop(*message_id, reaction_key, cx);
+                    return;
+                }
                 MessagesEvent::TopicUpdated { .. } => {}
             }
             if structural {
@@ -2095,6 +2106,9 @@ impl ChannelMessages {
             .cloned()
             .collect();
         let emoji_recent: Rc<Vec<RecentEmojiCell>> = Rc::new(recent_emoji_cells(&recent, cx));
+        let quick_reaction =
+            QuickReactionCell::resolve(settings.read(cx).quick_reaction_emoji_id.as_deref(), cx)
+                .map(Rc::new);
         let emoji_observe = cx.observe(&emoji_store, |this, store, cx| {
             let next: Vec<Emoji> = store
                 .read(cx)
@@ -2113,6 +2127,9 @@ impl ChannelMessages {
             if changed {
                 this.emoji_sources_generation = emoji_sources_generation;
                 this.emoji_recent = Rc::new(recent_emoji_cells(&next, cx));
+                cx.notify();
+            }
+            if this.refresh_quick_reaction(cx) {
                 cx.notify();
             }
         });
@@ -2250,6 +2267,8 @@ impl ChannelMessages {
             reaction_submenu_open: false,
             quick_menu_submenu_open: false,
             emoji_recent,
+            quick_reaction,
+            reaction_motion: Rc::new(ReactionMotion::default()),
             emoji_sources_generation: mezon_store::emoji_sources_generation(),
             _emoji_observe: emoji_observe,
             _quick_menu_observe: quick_menu_observe,
@@ -2556,6 +2575,14 @@ impl ChannelMessages {
     }
 
     fn on_topic_store_event(&mut self, event: &MessagesEvent, cx: &mut Context<Self>) {
+        if let MessagesEvent::OwnReactionAdded {
+            message_id,
+            reaction_key,
+        } = event
+        {
+            self.start_reaction_pop(*message_id, reaction_key, cx);
+            return;
+        }
         if let MessagesEvent::JumpTo { message_id, .. } = event {
             if MessagesStore::global(cx).read(cx).pending_topic_jump() == Some(*message_id) {
                 self.refresh_topic_messages(cx);
@@ -2973,6 +3000,59 @@ impl ChannelMessages {
             self.raw_hover = None;
         }
         self.sync_hover_tasks(cx);
+    }
+
+    fn refresh_quick_reaction(&mut self, cx: &App) -> bool {
+        let next = QuickReactionCell::resolve(
+            self.settings.read(cx).quick_reaction_emoji_id.as_deref(),
+            cx,
+        );
+        if self.quick_reaction.as_deref() == next.as_ref() {
+            return false;
+        }
+        self.quick_reaction = next.map(Rc::new);
+        true
+    }
+
+    fn viewer_banned_here(cx: &App) -> bool {
+        let messages = MessagesStore::global(cx).read(cx);
+        if messages.is_dm() {
+            return false;
+        }
+        let Some(channel_id) = messages.active_channel_id() else {
+            return false;
+        };
+        BannedUsersStore::try_global(cx)
+            .is_some_and(|store| store.read(cx).self_ban_remaining(channel_id).is_some())
+    }
+
+    pub(crate) fn start_quick_reaction_burst(
+        &mut self,
+        message_id: MessageId,
+        cx: &mut Context<Self>,
+    ) {
+        if !motion_allowed(cx) {
+            return;
+        }
+        Rc::make_mut(&mut self.reaction_motion).start_burst(message_id, Instant::now());
+        cx.notify();
+    }
+
+    fn start_reaction_pop(
+        &mut self,
+        message_id: MessageId,
+        reaction_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !motion_allowed(cx) {
+            return;
+        }
+        Rc::make_mut(&mut self.reaction_motion).start_pop(
+            message_id,
+            SharedString::from(reaction_key.to_string()),
+            Instant::now(),
+        );
+        cx.notify();
     }
 
     pub(crate) fn set_overlay_hover(
@@ -3842,6 +3922,7 @@ impl ChannelMessages {
         Rc::make_mut(&mut self.embed_date_pickers).clear();
         self.embed_date_picker_subs.clear();
         Rc::make_mut(&mut self.animation_starts).clear();
+        Rc::make_mut(&mut self.reaction_motion).clear();
         self.animation_tick = None;
         self.embed_input_fingerprint = None;
         self.embed_field_specs.clear();
@@ -5182,6 +5263,12 @@ impl ChannelMessages {
         let embed_date_pickers = self.embed_date_pickers.clone();
         let sprite_atlases = self.sprite_atlases.clone();
         let animation_starts = self.animation_starts.clone();
+        let quick_reaction = self
+            .quick_reaction
+            .clone()
+            .filter(|_| !Self::viewer_banned_here(cx));
+        let reaction_motion = self.reaction_motion.clone();
+        let frame_instant = Instant::now();
         let video_host = cx.entity().downgrade();
         let current_user_id = self.cached_current_user_id.clone();
         let role_ids = self.cached_role_ids.clone();
@@ -5275,6 +5362,9 @@ impl ChannelMessages {
                         row_memo: row_memo.clone(),
                         content_width,
                         selection: selection.clone(),
+                        quick_reaction: quick_reaction.as_deref(),
+                        reaction_motion: &reaction_motion,
+                        frame_instant,
                     };
                     render_message_item(&entity.read(cx).topic_messages, row_ix, &ctx, cx)
                 })
@@ -5576,6 +5666,12 @@ impl Render for ChannelMessages {
         let embed_date_pickers = self.embed_date_pickers.clone();
         let sprite_atlases = self.sprite_atlases.clone();
         let animation_starts = self.animation_starts.clone();
+        let quick_reaction = self
+            .quick_reaction
+            .clone()
+            .filter(|_| !Self::viewer_banned_here(cx));
+        let reaction_motion = self.reaction_motion.clone();
+        let frame_instant = Instant::now();
         let video_host = cx.entity().downgrade();
         let current_user_id = self.cached_current_user_id.clone();
         let role_ids = self.cached_role_ids.clone();
@@ -5679,6 +5775,9 @@ impl Render for ChannelMessages {
                         row_memo: row_memo.clone(),
                         content_width,
                         selection: selection.clone(),
+                        quick_reaction: quick_reaction.as_deref(),
+                        reaction_motion: &reaction_motion,
+                        frame_instant,
                     };
                     render_message_item(store.read(cx).viewport_messages(), msg_ix, &ctx, cx)
                 })
