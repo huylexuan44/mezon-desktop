@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, anyhow, bail};
 
 pub const FILE_INGEST_MAX_SIZE: u64 = 1024 * 1024 * 1024;
+const DIRECT_PUT_ANY_NAME_MAX: u64 = 500 * 1024 * 1024;
 const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 const STATUS_POLL: Duration = Duration::from_secs(2);
 const SLOW_STATUS_POLL: Duration = Duration::from_secs(10);
@@ -18,6 +19,8 @@ const VIDEO_EXTENSIONS: [&str; 16] = [
     "3g2", "3gp", "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "mts", "ogv",
     "qt", "webm", "wmv",
 ];
+const LARGE_DIRECT_PUT_EXTENSIONS: [&str; 8] =
+    ["3gp", "avi", "flv", "m4v", "mkv", "mov", "mp4", "webm"];
 
 static INGEST_BASES: OnceLock<Vec<(String, String)>> = OnceLock::new();
 
@@ -51,6 +54,19 @@ fn is_video(filename: &str, filetype: &str) -> bool {
         || filename.rsplit_once('.').is_some_and(|(stem, ext)| {
             !stem.is_empty()
                 && VIDEO_EXTENSIONS
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
+pub fn fits_direct_put(filename: &str, size: u64) -> bool {
+    if size <= DIRECT_PUT_ANY_NAME_MAX {
+        return true;
+    }
+    size <= FILE_INGEST_MAX_SIZE
+        && filename.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && LARGE_DIRECT_PUT_EXTENSIONS
                     .iter()
                     .any(|known| ext.eq_ignore_ascii_case(known))
         })
@@ -491,6 +507,24 @@ mod tests {
             .is_none()
         );
         assert!(ingest_url_in(&[], presigned, "clip.mp4", "video/mp4", MIB).is_none());
+    }
+
+    #[test]
+    fn a_refused_video_takes_one_put_only_when_the_storage_proxy_accepts_its_size() {
+        assert!(fits_direct_put("clip.mts", 403 * MIB));
+        assert!(fits_direct_put("clip.mts", 500 * MIB));
+        assert!(fits_direct_put("recording", 500 * MIB));
+        assert!(fits_direct_put(".mp4", 500 * MIB));
+        assert!(!fits_direct_put("clip.mts", 500 * MIB + 1));
+        assert!(!fits_direct_put("recording", 500 * MIB + 1));
+        assert!(fits_direct_put("recording.mp4", 958 * MIB));
+        assert!(fits_direct_put("CLIP.MOV", 958 * MIB));
+        assert!(fits_direct_put("call.webm", FILE_INGEST_MAX_SIZE));
+        assert!(!fits_direct_put("recording.mp4", FILE_INGEST_MAX_SIZE + 1));
+        assert!(!fits_direct_put(".mp4", 600 * MIB));
+        for ext in ["3gp", "avi", "flv", "m4v", "mkv", "mov", "mp4", "webm"] {
+            assert!(fits_direct_put(&format!("video.{ext}"), 600 * MIB), "{ext}");
+        }
     }
 
     #[test]
