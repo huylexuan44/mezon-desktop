@@ -10758,14 +10758,20 @@ impl MezonTransport {
         channel_id: i64,
         room_name: &str,
         metadata: &str,
+        avoiding_sfu_url: Option<&str>,
     ) -> Result<api::GenerateMeetTokenResponse> {
         let cid = self.generate_cid();
-        let body = api::GenerateMeetTokenRequest {
+        let current_endpoint_id = avoiding_sfu_url.and_then(sfu_cluster_index);
+        let mut body = api::GenerateMeetTokenRequest {
             channel_id,
             room_name: room_name.to_string(),
             metadata: metadata.to_string(),
+            current_endpoint_id: current_endpoint_id.unwrap_or_default(),
         }
         .encode_to_vec();
+        if current_endpoint_id == Some(0) {
+            body.extend_from_slice(&EXPLICIT_ZERO_CURRENT_ENDPOINT_ID_FIELD);
+        }
         let has_http_session = self.http_fallback.read().is_some();
         let (code, response) = match self
             .send_api_request_with_http_fallback(cid, "GenerateMeetToken", body.clone())
@@ -11614,6 +11620,32 @@ fn api_response_or_realtime_error(code: u32, api_name: &str) -> Result<()> {
 }
 
 const MEET_TOKEN_PROTOBUF_TAG: u8 = 0x0A;
+
+const SFU_CLUSTER_HOST_PREFIX: &str = "sfu";
+const SFU_CLUSTER_HOST_SUFFIX: &str = ".mezon.vn";
+const EXPLICIT_ZERO_CURRENT_ENDPOINT_ID_FIELD: [u8; 2] = [0x20, 0x00];
+
+fn sfu_cluster_index(sfu_url: &str) -> Option<i32> {
+    let sfu_url = sfu_url.trim();
+    let with_scheme = if sfu_url.contains("://") {
+        sfu_url.to_owned()
+    } else {
+        format!("wss://{sfu_url}")
+    };
+    let url = url::Url::parse(&with_scheme).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let sfu_number = host
+        .strip_prefix(SFU_CLUSTER_HOST_PREFIX)?
+        .strip_suffix(SFU_CLUSTER_HOST_SUFFIX)?;
+    if sfu_number.is_empty() {
+        return Some(0);
+    }
+    if !sfu_number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: i32 = sfu_number.parse().ok()?;
+    (number >= 1).then_some(number - 1)
+}
 
 fn meet_token_from_raw_body(code: u32, body: &[u8]) -> Result<api::GenerateMeetTokenResponse> {
     if code != 0 {
