@@ -1159,6 +1159,35 @@ impl ChannelList {
         merge_pending_badges_into(&mut self.pending_channel_badges, categories);
     }
 
+    fn merge_pending_badge_for(
+        &mut self,
+        clan_id: ClanId,
+        channel_id: ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay) = self.pending_channel_badges.get(&channel_id).copied() else {
+            return;
+        };
+        let Some(categories) = self.cache.get_mut(&clan_id) else {
+            return;
+        };
+        let mut merged = None;
+        for ch in categories
+            .iter_mut()
+            .flat_map(|c| c.channels.iter_mut())
+            .filter(|ch| ch.id == channel_id)
+        {
+            apply_pending_badge_to(ch, overlay);
+            merged = Some(ch.clone());
+        }
+        let Some(channel) = merged else {
+            return;
+        };
+        self.pending_channel_badges.remove(&channel_id);
+        self.sync_user_channel_from(&channel, cx);
+        self.notify_channel_list(clan_id, cx);
+    }
+
     fn consume_badge_seed(&mut self, clan_id: ClanId, categories: &mut [Category]) {
         if let Some(seed) = self.pending_badge_seed.get(&clan_id) {
             let applied = apply_unread_seed_into(seed, categories);
@@ -2322,6 +2351,7 @@ impl ChannelList {
         };
         if insert_channel(categories, channel) {
             self.invalidate_channel_index(clan_id);
+            self.merge_pending_badge_for(clan_id, channel_id, cx);
             cx.emit(ChannelEvent::ClanChannelsLoaded(clan_id));
             cx.notify();
         }
@@ -3203,8 +3233,13 @@ impl ChannelList {
         }
         let overlaid = self.pending_channel_badges.remove(&channel_id);
         self.drop_seeded_badge(clan_id, channel_id);
-        if !found {
-            cleared_badge = overlaid.map(|o| o.count).unwrap_or(0);
+        if let Some(overlay) = overlaid {
+            if found {
+                cleared_badge = cleared_badge.saturating_add(overlay.count);
+                should_notify = should_notify || overlay.count > 0;
+            } else {
+                cleared_badge = overlay.count;
+            }
         }
         tracing::debug!(
             target: "badge_flow",
@@ -4648,6 +4683,7 @@ impl ChannelList {
                 );
                 if inserted {
                     self.invalidate_channel_index(clan_id);
+                    self.merge_pending_badge_for(clan_id, channel_id, cx);
                     if voice_room {
                         self.refresh_extras(clan_id, cx);
                     }
@@ -5021,6 +5057,7 @@ impl ChannelList {
         };
         if inserted {
             self.invalidate_channel_index(clan_id);
+            self.merge_pending_badge_for(clan_id, thread_id, cx);
             cx.notify();
         }
         Some(clan_id)
@@ -5105,6 +5142,7 @@ impl ChannelList {
         };
         if inserted {
             self.invalidate_channel_index(clan_id);
+            self.merge_pending_badge_for(clan_id, thread_id, cx);
             cx.notify();
         }
     }
@@ -7275,18 +7313,7 @@ fn merge_pending_badges_into(
     for category in categories.iter_mut() {
         for ch in category.channels.iter_mut() {
             if let Some(&overlay) = pending.get(&ch.id) {
-                if overlay.last_sent_timestamp == 0
-                    || overlay.last_sent_timestamp > ch.last_seen_timestamp
-                {
-                    ch.badge_count = ch.badge_count.max(overlay.count);
-                }
-                if overlay.last_sent_timestamp > ch.last_sent_timestamp {
-                    ch.last_sent_timestamp = overlay.last_sent_timestamp;
-                    if !overlay.last_sent_message_id.is_zero() {
-                        ch.last_sent_message_id = overlay.last_sent_message_id;
-                    }
-                }
-                suppress_read_badge(ch);
+                apply_pending_badge_to(ch, overlay);
                 applied.push(ch.id);
             }
         }
@@ -7294,6 +7321,19 @@ fn merge_pending_badges_into(
     for id in applied {
         pending.remove(&id);
     }
+}
+
+fn apply_pending_badge_to(ch: &mut Channel, overlay: PendingBadge) {
+    if overlay.last_sent_timestamp == 0 || overlay.last_sent_timestamp > ch.last_seen_timestamp {
+        ch.badge_count = ch.badge_count.max(overlay.count);
+    }
+    if overlay.last_sent_timestamp > ch.last_sent_timestamp {
+        ch.last_sent_timestamp = overlay.last_sent_timestamp;
+        if !overlay.last_sent_message_id.is_zero() {
+            ch.last_sent_message_id = overlay.last_sent_message_id;
+        }
+    }
+    suppress_read_badge(ch);
 }
 
 fn add_channel_badge(categories: &mut [Category], channel_id: ChannelId) -> bool {
@@ -17011,6 +17051,63 @@ mod tests {
                         .map(|b| b.count),
                     Some(1)
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn mention_in_archived_thread_shows_on_the_thread_once_it_reappears(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let channels = init_channel_list(cx);
+            channels.update(cx, |channels, cx| {
+                channels.apply_clan_structure(ClanId(1), structure_with_two_channels(), None, cx);
+
+                assert!(channels.note_channel_message(
+                    ClanId(1),
+                    ChannelId(77),
+                    true,
+                    false,
+                    130,
+                    MessageId(13),
+                    cx,
+                ));
+
+                channels.ensure_thread_with_parent_active(
+                    ChannelId(77),
+                    ChannelId(1),
+                    ClanId(1),
+                    "thread".into(),
+                    CHANNEL_ACTIVE_JOINED,
+                    true,
+                    Some(false),
+                    cx,
+                );
+                assert_eq!(channels.channel_badge_count(ClanId(1), ChannelId(77)), 1);
+                assert!(channels.pending_channel_badges.is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn reading_a_channel_clears_a_parked_overlay_left_beside_its_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let channels = init_channel_list(cx);
+            channels.update(cx, |channels, cx| {
+                channels.apply_clan_structure(ClanId(1), structure_with_two_channels(), None, cx);
+                channels
+                    .pending_channel_badges
+                    .entry(ChannelId(1))
+                    .or_default()
+                    .count = 1;
+
+                channels.apply_read(ClanId(1), ChannelId(1), cx);
+
+                assert!(channels.pending_channel_badges.is_empty());
+                assert_eq!(channels.channel_badge_count(ClanId(1), ChannelId(1)), 0);
             });
         });
     }
