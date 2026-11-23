@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, deferred, div, prelude::*, px, relative, rgb, uniform_list,
+    Anchor, AnyElement, App, ClickEvent, Context, CursorStyle, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels,
+    Point, SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
+    WeakEntity, Window, div, point, prelude::*, px, relative, rgb, uniform_list,
 };
 use mezon_store::activity::{ACTIVITY_TYPE_LIVE, ACTIVITY_TYPE_PLAY, ACTIVITY_TYPE_WORK};
 use mezon_store::{
@@ -11,6 +12,7 @@ use mezon_store::{
     DirectMessageStore, DmAvatarPresence, Friend, FriendEvent, FriendState, FriendStore,
     PresenceEvent, PresenceStore, Settings, UserActivity, UserId, current_user_presence,
 };
+use ui::{Clickable, PopoverMenu, Toggleable};
 
 use crate::app::shell::{FriendRemovalKind, Shell};
 use crate::app::window_controls::APP_HEADER_HEIGHT;
@@ -122,6 +124,165 @@ fn last_dm_times(channels: &[DirectChannel]) -> HashMap<UserId, i64> {
     times
 }
 
+#[derive(IntoElement)]
+struct FriendSortTrigger {
+    open: bool,
+    label: SharedString,
+    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+}
+
+impl FriendSortTrigger {
+    fn new(label: SharedString) -> Self {
+        Self {
+            open: false,
+            label,
+            on_click: None,
+        }
+    }
+}
+
+impl Toggleable for FriendSortTrigger {
+    fn toggle_state(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+}
+
+impl Clickable for FriendSortTrigger {
+    fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    fn cursor_style(self, _cursor_style: CursorStyle) -> Self {
+        self
+    }
+}
+
+impl RenderOnce for FriendSortTrigger {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let trigger = div()
+            .id("friend-sort")
+            .h(px(SEARCH_BAR_HEIGHT))
+            .px_4()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(if self.open {
+                theme.tokens.button_theme_primary
+            } else {
+                theme.tokens.border_primary
+            })
+            .bg(theme.surfaces.primary)
+            .whitespace_nowrap()
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.tokens.bg_tertiary))
+            .child(Icon::new(IconName::ChevronUpDown).size(px(16.)))
+            .child(self.label);
+        match self.on_click {
+            Some(on_click) => trigger.on_click(on_click),
+            None => trigger,
+        }
+    }
+}
+
+struct FriendSortMenu {
+    page: WeakEntity<FriendsPage>,
+    current: FriendSort,
+    locale: String,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl FriendSortMenu {
+    fn new(
+        page: WeakEntity<FriendsPage>,
+        current: FriendSort,
+        locale: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let subscriptions =
+            vec![cx.on_blur(&focus_handle, window, |_, _, cx| cx.emit(DismissEvent))];
+        Self {
+            page,
+            current,
+            locale,
+            focus_handle,
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
+impl Focusable for FriendSortMenu {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<DismissEvent> for FriendSortMenu {}
+
+impl Render for FriendSortMenu {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .id("friend-sort-menu")
+            .key_context("menu")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|_, _: &::menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _, cx| cx.emit(DismissEvent)))
+            .occlude()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.tokens.border_primary)
+            .bg(theme.tokens.bg_theme_contexify)
+            .text_color(theme.tokens.text_theme_primary)
+            .shadow_lg()
+            .children(FriendSort::ALL.into_iter().map(|sort| {
+                let selected = self.current == sort;
+                div()
+                    .id(sort.elem_id())
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .rounded_md()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(theme.tokens.bg_active_button))
+                    .hover(|s| s.bg(theme.tokens.bg_tertiary))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let _ = this.page.update(cx, |page, cx| page.select_sort(sort, cx));
+                        cx.emit(DismissEvent);
+                    }))
+                    .child(mezon_i18n::t(&self.locale, sort.title_key()))
+                    .child(Radio::new(sort.radio_id()).selected(selected))
+            }))
+    }
+}
+
+fn dm_resort_needed(
+    tab: FriendsTab,
+    add_friend_open: bool,
+    peer_listed: bool,
+    last_sent: i64,
+    known_last_sent: i64,
+) -> bool {
+    tab != FriendsTab::Pending && !add_friend_open && peer_listed && last_sent > known_last_sent
+}
+
 fn sort_by_interaction(
     friends: &mut [&Friend],
     sort: FriendSort,
@@ -193,7 +354,6 @@ pub struct FriendsPage {
     avatar_cache: Entity<LruImageCache>,
     open_menu: Option<(UserId, Point<Pixels>)>,
     sort: FriendSort,
-    sort_menu_open: bool,
     last_dm: HashMap<UserId, i64>,
     cached_locale: SharedString,
     _subs: Vec<Subscription>,
@@ -347,7 +507,6 @@ impl FriendsPage {
             avatar_cache,
             open_menu: None,
             sort: FriendSort::RecentInteraction,
-            sort_menu_open: false,
             last_dm: HashMap::new(),
             cached_locale: SharedString::from(initial_locale),
             _subs: subs,
@@ -530,12 +689,9 @@ impl FriendsPage {
     }
 
     fn clear_transient_state(&mut self, cx: &mut Context<Self>) {
-        let had_state = self.open_menu.is_some()
-            || self.add_friend_open
-            || self.add_error.is_some()
-            || self.sort_menu_open;
+        let had_state =
+            self.open_menu.is_some() || self.add_friend_open || self.add_error.is_some();
         self.open_menu = None;
-        self.sort_menu_open = false;
         self.add_friend_open = false;
         self.add_error = None;
         if let Some(search) = self.search.clone() {
@@ -547,9 +703,7 @@ impl FriendsPage {
     }
 
     fn select_sort(&mut self, sort: FriendSort, cx: &mut Context<Self>) {
-        self.sort_menu_open = false;
         if self.sort == sort {
-            cx.notify();
             return;
         }
         self.sort = sort;
@@ -567,13 +721,18 @@ impl FriendsPage {
         let Some(peer) = channel.peer_user_id else {
             return false;
         };
-        channel.last_sent_timestamp > self.last_dm.get(&peer).copied().unwrap_or(0)
+        dm_resort_needed(
+            self.selected_tab,
+            self.add_friend_open,
+            self.rows.iter().any(|row| row.id == peer),
+            channel.last_sent_timestamp,
+            self.last_dm.get(&peer).copied().unwrap_or(0),
+        )
     }
 
     fn select_tab(&mut self, tab: FriendsTab, cx: &mut Context<Self>) {
         self.selected_tab = tab;
         self.add_friend_open = false;
-        self.sort_menu_open = false;
         self.rebuild_friend_rows(cx);
     }
 
@@ -1030,7 +1189,6 @@ impl FriendsPage {
                     .hover(|s| s.bg(theme.tokens.bg_button_primary_hover))
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.add_friend_open = true;
-                        this.sort_menu_open = false;
                         cx.notify();
                     }))
             })
@@ -1090,90 +1248,22 @@ impl FriendsPage {
         }
     }
 
-    fn render_sort(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+    fn render_sort(&self, cx: &Context<Self>) -> impl IntoElement {
         let locale = self.settings.read(cx).language.clone();
-        let open = self.sort_menu_open;
-
-        let button = div()
-            .id("friend-sort")
-            .h(px(SEARCH_BAR_HEIGHT))
-            .px_4()
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(if open {
-                theme.tokens.button_theme_primary
-            } else {
-                theme.tokens.border_primary
+        let label =
+            SharedString::from(mezon_i18n::t(&locale, "friendsPage.sort.title").to_string());
+        let page = cx.entity().downgrade();
+        let current = self.sort;
+        PopoverMenu::new("friend-sort-popover")
+            .anchor(Anchor::TopRight)
+            .attach(Anchor::BottomRight)
+            .offset(point(px(0.), px(SORT_MENU_OFFSET_Y)))
+            .menu(move |window, cx| {
+                let page = page.clone();
+                let locale = locale.clone();
+                Some(cx.new(|cx| FriendSortMenu::new(page, current, locale, window, cx)))
             })
-            .bg(theme.surfaces.primary)
-            .whitespace_nowrap()
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.tokens.bg_tertiary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _window, cx| {
-                    cx.stop_propagation();
-                    this.sort_menu_open = !this.sort_menu_open;
-                    cx.notify();
-                }),
-            )
-            .child(Icon::new(IconName::ChevronUpDown).size(px(16.)))
-            .child(mezon_i18n::t(&locale, "friendsPage.sort.title"));
-
-        let menu = open.then(|| {
-            deferred(
-                div()
-                    .id("friend-sort-menu")
-                    .absolute()
-                    .top_full()
-                    .mt(px(SORT_MENU_OFFSET_Y))
-                    .right_0()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.tokens.border_primary)
-                    .bg(theme.tokens.bg_theme_contexify)
-                    .text_color(theme.tokens.text_theme_primary)
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.sort_menu_open {
-                            this.sort_menu_open = false;
-                            cx.notify();
-                        }
-                    }))
-                    .children(FriendSort::ALL.into_iter().map(|sort| {
-                        let selected = self.sort == sort;
-                        div()
-                            .id(sort.elem_id())
-                            .px_3()
-                            .py_2()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .rounded_md()
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .when(selected, |el| el.bg(theme.tokens.bg_active_button))
-                            .hover(|s| s.bg(theme.tokens.bg_tertiary))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.select_sort(sort, cx);
-                            }))
-                            .child(mezon_i18n::t(&locale, sort.title_key()))
-                            .child(Radio::new(sort.radio_id()).selected(selected))
-                    })),
-            )
-        });
-
-        div().relative().flex_none().child(button).children(menu)
+            .trigger(FriendSortTrigger::new(label))
     }
 
     fn render_search(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
@@ -1256,7 +1346,7 @@ impl FriendsPage {
                     .mb_6()
                     .child(search_field)
                     .when(self.selected_tab != FriendsTab::Pending, |el| {
-                        el.child(self.render_sort(theme, cx))
+                        el.child(self.render_sort(cx))
                     }),
             )
             .child(
@@ -2072,6 +2162,36 @@ mod tests {
             dm_at(12, DirectKind::Dm, Some(2), 0),
         ];
         assert!(last_dm_times(&dms).is_empty());
+    }
+
+    #[test]
+    fn newer_dm_from_a_listed_friend_resorts_the_list() {
+        assert!(dm_resort_needed(FriendsTab::All, false, true, 200, 100));
+        assert!(dm_resort_needed(FriendsTab::Online, false, true, 200, 0));
+        assert!(dm_resort_needed(FriendsTab::Block, false, true, 200, 100));
+    }
+
+    #[test]
+    fn dm_from_someone_not_listed_does_not_resort() {
+        assert!(!dm_resort_needed(FriendsTab::All, false, false, 200, 100));
+    }
+
+    #[test]
+    fn dm_on_the_pending_tab_or_add_friend_form_does_not_resort() {
+        assert!(!dm_resort_needed(
+            FriendsTab::Pending,
+            false,
+            true,
+            200,
+            100
+        ));
+        assert!(!dm_resort_needed(FriendsTab::All, true, true, 200, 100));
+    }
+
+    #[test]
+    fn dm_that_is_not_newer_does_not_resort() {
+        assert!(!dm_resort_needed(FriendsTab::All, false, true, 100, 100));
+        assert!(!dm_resort_needed(FriendsTab::All, false, true, 50, 100));
     }
 
     fn conversation(id: i64, kind: DirectKind, peer: Option<i64>, label: &str) -> DirectChannel {
