@@ -529,7 +529,7 @@ impl PlatformStore {
         let Some(dismiss) = platform.read(cx).dismiss_channel_notification.clone() else {
             return;
         };
-        let clan = clan_id.and_then(|id| (id != 0).then(|| id.to_string()));
+        let clan = clan_id.and_then(|id| (id > 0).then(|| id.to_string()));
         dismiss(clan, channel_id.to_string());
     }
 

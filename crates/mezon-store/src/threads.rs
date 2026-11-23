@@ -1305,7 +1305,7 @@ impl ThreadsStore {
         let Ok(clan_id_parsed) = clan_id.parse::<ClanId>() else {
             return;
         };
-        if clan_id_parsed.is_zero() {
+        if !clan_id_parsed.is_real_clan() {
             return;
         }
         let Ok(parent_channel_id) = parent_id.parse::<ChannelId>() else {

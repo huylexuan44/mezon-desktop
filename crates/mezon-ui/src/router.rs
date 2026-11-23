@@ -343,7 +343,7 @@ impl Router {
                 clan_id,
                 channel_id,
                 ..
-            } if !clan_id.is_zero() => Some((*clan_id, *channel_id)),
+            } if clan_id.is_real_clan() => Some((*clan_id, *channel_id)),
             Route::DirectMessage { direct_id, .. } => Some((ClanId(0), *direct_id)),
             _ => None,
         }

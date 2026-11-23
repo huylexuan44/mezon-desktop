@@ -837,11 +837,12 @@ pub fn build_onboarding_context(is_dm: bool, cx: &gpui::App) -> Option<Onboardin
     if matches!(
         channel.channel_type,
         ChannelType::Thread | ChannelType::App | ChannelType::Voice
-    ) {
+    ) || channel.channel_type.is_dm_or_group()
+    {
         return None;
     }
     let clan_id = channel.clan_id;
-    if clan_id.is_zero() {
+    if !clan_id.is_real_clan() {
         return None;
     }
 

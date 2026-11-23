@@ -424,7 +424,7 @@ fn route_ids(cx: &App, channel_id: &str) -> (Option<String>, Option<String>) {
         });
     (
         Some(channel_id.to_string()),
-        clan_id.filter(|c| !c.is_zero()).map(|c| c.to_string()),
+        clan_id.filter(|c| c.is_real_clan()).map(|c| c.to_string()),
     )
 }
 

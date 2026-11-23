@@ -1439,14 +1439,16 @@ fn notification_route(
         }
     }
     let channel_id = target.channel_id.parse::<mezon_store::ChannelId>().ok()?;
-    match target.clan_id.as_deref() {
-        Some(clan) => {
-            let clan_id = clan.parse::<mezon_store::ClanId>().ok()?;
-            Some(mezon_ui::Route::Channel {
-                clan_id,
-                channel_id,
-            })
-        }
+    match target
+        .clan_id
+        .as_deref()
+        .and_then(|clan| clan.parse::<mezon_store::ClanId>().ok())
+        .filter(|clan_id| clan_id.is_real_clan())
+    {
+        Some(clan_id) => Some(mezon_ui::Route::Channel {
+            clan_id,
+            channel_id,
+        }),
         None => Some(mezon_ui::Route::DirectMessage {
             direct_id: channel_id,
             message_type: "3".into(),

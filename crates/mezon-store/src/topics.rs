@@ -36,7 +36,7 @@ const UPDATED_NOTIFY_COALESCE: Duration = Duration::from_millis(100);
 
 fn topic_anonymous_send(existing_topic_id: Option<i64>, clan_id: i64, cx: &App) -> bool {
     existing_topic_id.is_some()
-        && clan_id != 0
+        && clan_id > 0
         && MessagesStore::try_global(cx).is_some_and(|store| store.read(cx).topic_anonymous_mode())
 }
 
@@ -692,7 +692,7 @@ impl TopicsStore {
         else {
             return;
         };
-        if clan_id.is_zero() {
+        if !clan_id.is_real_clan() {
             return;
         }
         ChannelPermissionsStore::global(cx).update(cx, |store, cx| {
@@ -714,7 +714,7 @@ impl TopicsStore {
         else {
             return false;
         };
-        if clan_id.is_zero() {
+        if !clan_id.is_real_clan() {
             return false;
         }
         let channel_lookup = ChannelList::global(cx)

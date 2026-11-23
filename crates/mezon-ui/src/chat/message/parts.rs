@@ -46,7 +46,7 @@ pub fn effective_clan_id(clan_id: Option<ClanId>, cx: &App) -> Option<ClanId> {
     clan_id
         .or_else(|| MessagesStore::global(cx).read(cx).active_clan_id())
         .or_else(|| ClanList::global(cx).read(cx).active_clan_id)
-        .filter(|id| !id.is_zero())
+        .filter(|id| id.is_real_clan())
 }
 
 pub fn resolve_pin_sender_label_with_message(
@@ -2334,7 +2334,7 @@ pub fn render_hover_actions(msg: &Message, is_different_day: bool, ctx: &RowCtx)
 
     let show_topic = !ctx.is_topic_box
         && ctx.can_send_message
-        && ctx.clan_id.is_some_and(|c| !c.is_zero())
+        && ctx.clan_id.is_some_and(|c| c.is_real_clan())
         && !is_topic_msg
         && !is_poll_msg
         && TopicsStore::can_create_topic(ctx.app)

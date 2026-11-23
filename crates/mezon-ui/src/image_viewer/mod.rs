@@ -1137,7 +1137,7 @@ pub fn resolve_channel_label(
     if !hint.is_empty() {
         return hint;
     }
-    if clan_id.0 != 0 {
+    if clan_id.is_real_clan() {
         ChannelList::try_global(cx)
             .and_then(|store| {
                 store

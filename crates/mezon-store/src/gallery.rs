@@ -347,7 +347,7 @@ pub fn resolve_attachment_uploader(
     cfg: Option<&AppConfig>,
     cx: &App,
 ) -> UploaderInfo {
-    let context = if clan_id.0 == 0 {
+    let context = if !clan_id.is_real_clan() {
         ProfileContext::Direct(channel_id)
     } else {
         ProfileContext::Clan(clan_id)
@@ -365,7 +365,7 @@ pub fn resolve_attachment_uploader(
     if let Some(info) = uploader_from_message(channel_id, message_id, cfg, cx) {
         return info;
     }
-    if clan_id.0 != 0
+    if clan_id.is_real_clan()
         && let Some(member) =
             ClanMembersStore::try_global(cx).and_then(|store| store.read(cx).member(clan_id, uid))
     {

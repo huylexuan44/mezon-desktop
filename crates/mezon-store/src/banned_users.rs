@@ -350,7 +350,7 @@ impl BannedUsersStore {
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) {
-        if clan_id.is_zero() || channel_id.get() == 0 {
+        if !clan_id.is_real_clan() || channel_id.get() == 0 {
             return;
         }
         self.cache.touch(&channel_id);
@@ -423,7 +423,7 @@ impl BannedUsersStore {
         ban_time: i32,
         cx: &mut Context<Self>,
     ) {
-        if clan_id.is_zero() || channel_id.get() == 0 {
+        if !clan_id.is_real_clan() || channel_id.get() == 0 {
             return;
         }
         let api = self.api.clone();
@@ -454,7 +454,7 @@ impl BannedUsersStore {
         user_id: UserId,
         cx: &mut Context<Self>,
     ) {
-        if clan_id.is_zero() || channel_id.get() == 0 {
+        if !clan_id.is_real_clan() || channel_id.get() == 0 {
             return;
         }
         let api = self.api.clone();

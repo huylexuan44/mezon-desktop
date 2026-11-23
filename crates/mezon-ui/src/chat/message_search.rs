@@ -1140,7 +1140,9 @@ fn resolve_search_channel_label(
 }
 
 fn resolve_search_sender_color(hit: &SearchHit, is_direct: bool, cx: &App) -> gpui::Hsla {
-    let clan_id = (!is_direct).then_some(hit.clan_id);
+    let clan_id = (!is_direct && !mezon_store::is_dm_or_group_channel_type(hit.channel_type))
+        .then_some(hit.clan_id)
+        .filter(|id| id.is_real_clan());
     message_sender_color(clan_id, hit.sender_id, cx)
 }
 
@@ -1165,7 +1167,10 @@ fn resolve_search_sender_identity(
     is_direct: bool,
     cx: &App,
 ) -> (SharedString, SharedString) {
-    if is_direct || clan_id.is_zero() {
+    if is_direct
+        || mezon_store::is_dm_or_group_channel_type(hit.channel_type)
+        || !clan_id.is_real_clan()
+    {
         return (hit.sender_name.clone(), hit.avatar_proxied.clone());
     }
     if hit
@@ -2502,7 +2507,7 @@ fn has_option_label(locale: &str, option: &str) -> String {
 }
 
 fn jump_route_for_hit(hit: &SearchHit) -> Route {
-    if hit.clan_id.is_zero() {
+    if mezon_store::is_dm_or_group_channel_type(hit.channel_type) || !hit.clan_id.is_real_clan() {
         Route::DirectMessage {
             direct_id: hit.channel_id,
             message_type: hit.channel_type.to_string(),
@@ -2542,7 +2547,7 @@ pub fn message_search_available(cx: &App) -> Option<(ChannelId, ClanId, bool)> {
             let channel = ChannelList::global(cx).read(cx).active_channel()?;
             if channel.channel_type == ChannelType::Voice {
                 None
-            } else if channel.clan_id.is_zero() {
+            } else if channel.channel_type.is_dm_or_group() || !channel.clan_id.is_real_clan() {
                 Some((channel.id, ClanId(0), true))
             } else {
                 Some((channel.id, channel.clan_id, false))
@@ -2855,6 +2860,57 @@ mod header_search_bar_tests {
         );
         assert_eq!(name, "Chu Gia");
         assert_eq!(avatar, "https://cdn/account.png");
+    }
+
+    #[test]
+    fn jump_route_for_hit_uses_channel_type_for_dm_and_group_with_negative_clan_id() {
+        use mezon_store::{ChannelId, ClanId, MessageId, SearchHit};
+
+        let make_hit = |clan_id: i64, channel_id: i64, channel_type: i32| SearchHit {
+            message_id: MessageId(1),
+            can_jump: true,
+            channel_id: ChannelId(channel_id),
+            clan_id: ClanId(clan_id),
+            channel_type,
+            sender_id: None,
+            sender_name: gpui::SharedString::default(),
+            sender_username: gpui::SharedString::default(),
+            avatar_url: gpui::SharedString::default(),
+            avatar_proxied: gpui::SharedString::default(),
+            content_preview: gpui::SharedString::default(),
+            spans: std::sync::Arc::from([]),
+            rich_layout: None,
+            ogp: None,
+            embeds: std::sync::Arc::from([]),
+            poll: None,
+            channel_label: gpui::SharedString::default(),
+            create_time_seconds: 0,
+            time_hhmm: gpui::SharedString::default(),
+            local_date: None,
+            image_attachment: None,
+        };
+
+        assert_eq!(
+            super::jump_route_for_hit(&make_hit(-999_001, 50, 3)),
+            crate::router::Route::DirectMessage {
+                direct_id: ChannelId(50),
+                message_type: "3".into(),
+            }
+        );
+        assert_eq!(
+            super::jump_route_for_hit(&make_hit(-51, 51, 2)),
+            crate::router::Route::DirectMessage {
+                direct_id: ChannelId(51),
+                message_type: "2".into(),
+            }
+        );
+        assert_eq!(
+            super::jump_route_for_hit(&make_hit(10, 52, 1)),
+            crate::router::Route::Channel {
+                clan_id: ClanId(10),
+                channel_id: ChannelId(52),
+            }
+        );
     }
 }
 

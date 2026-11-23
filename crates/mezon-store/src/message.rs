@@ -1530,7 +1530,7 @@ fn hashtag_meta(tok: &ContentToken) -> Option<Box<HashtagMeta>> {
         .parse::<i64>()
         .ok()
         .map(ClanId)
-        .filter(|clan_id| !clan_id.is_zero())?;
+        .filter(|clan_id| clan_id.is_real_clan())?;
     let channel_type = u32::try_from(tok.channel_type?)
         .ok()
         .map(ChannelType::from_raw)?;

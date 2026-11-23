@@ -1697,7 +1697,7 @@ impl MessagesStore {
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) {
-        if clan_id.is_zero() {
+        if !clan_id.is_real_clan() {
             return;
         }
         if let Some(store) = TopicBadgeStore::try_global(cx) {
@@ -2078,7 +2078,7 @@ impl MessagesStore {
             DirectMessageStore::global(cx).update(cx, |dm, cx| {
                 let _ = dm.note_read(pending.channel_id, cx);
             });
-        } else if !pending.clan_id.is_zero() {
+        } else if pending.clan_id.is_real_clan() {
             let clan_id = pending.clan_id;
             let channel_id = pending.channel_id;
             ChannelList::global(cx).update(cx, |cl, cx| {
@@ -5440,7 +5440,7 @@ impl MessagesStore {
         let reply_clan_id = (!self.is_dm)
             .then_some(self.active_clan_id)
             .flatten()
-            .filter(|clan_id| !clan_id.is_zero());
+            .filter(|clan_id| clan_id.is_real_clan());
 
         let OutgoingContent {
             mentions,
@@ -5597,7 +5597,7 @@ impl MessagesStore {
         let reply_clan_id = (!self.is_dm)
             .then_some(self.active_clan_id)
             .flatten()
-            .filter(|clan_id| !clan_id.is_zero());
+            .filter(|clan_id| clan_id.is_real_clan());
 
         let OutgoingContent {
             mentions,
@@ -6236,7 +6236,7 @@ impl MessagesStore {
         let reply_clan_id = (!self.is_dm)
             .then_some(self.active_clan_id)
             .flatten()
-            .filter(|clan_id| !clan_id.is_zero());
+            .filter(|clan_id| clan_id.is_real_clan());
         let mut optimistic = Message::new(
             temp_id,
             sent.text.clone(),
@@ -6696,7 +6696,7 @@ impl MessagesStore {
         let reply_clan_id = (!self.is_dm)
             .then_some(self.active_clan_id)
             .flatten()
-            .filter(|clan_id| !clan_id.is_zero());
+            .filter(|clan_id| clan_id.is_real_clan());
         self.clear_last_read_message(channel_id);
         let grouping_sender_id = if anonymous {
             AppConfig::try_global(cx)
@@ -10289,7 +10289,7 @@ fn reference_sender_fields(
     cx: &App,
 ) -> (String, String, String, String) {
     let live = clan_id
-        .filter(|clan_id| !clan_id.is_zero())
+        .filter(|clan_id| clan_id.is_real_clan())
         .zip(ClanMembersStore::try_global(cx))
         .and_then(|(clan_id, members)| {
             members.read(cx).member(clan_id, sender_id).map(|member| {

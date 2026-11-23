@@ -120,23 +120,15 @@ fn build_grouped_rows(
     rows
 }
 
-const DM_GROUP_CHANNEL_TYPE: u32 = 2;
-const DM_PEER_CHANNEL_TYPE: u32 = 3;
-
 fn is_dm_tab_conversation(item: &PaletteItem) -> bool {
     match item.kind {
         PaletteItemKind::Direct => matches!(
             item.dm_kind,
             Some(DirectKind::Dm | DirectKind::Group) | None
         ),
-        PaletteItemKind::Channel => {
-            item.clan_id.is_none_or(|id| id.is_zero())
-                && matches!(
-                    item.channel_type,
-                    Some(ChannelType::Unknown(DM_GROUP_CHANNEL_TYPE))
-                        | Some(ChannelType::Unknown(DM_PEER_CHANNEL_TYPE))
-                )
-        }
+        PaletteItemKind::Channel => item
+            .channel_type
+            .is_some_and(ChannelType::is_dm_or_group),
         PaletteItemKind::Member => false,
     }
 }
@@ -145,7 +137,9 @@ fn item_matches_browse_context(item: &PaletteItem, context: PaletteBrowseContext
     match context {
         PaletteBrowseContext::Direct => is_dm_tab_conversation(item),
         PaletteBrowseContext::Clan(clan_id) => {
-            item.kind == PaletteItemKind::Channel && item.clan_id == Some(clan_id)
+            item.kind == PaletteItemKind::Channel
+                && !item.channel_type.is_some_and(ChannelType::is_dm_or_group)
+                && item.clan_id == Some(clan_id)
         }
     }
 }
@@ -310,10 +304,16 @@ mod tests {
     fn grouped_view_includes_user_channel_group_on_dm_tab() {
         let mut group = channel_item(20, "group-unread", ChannelType::Unknown(2), 1, 60, 10);
         group.clan_id = Some(ClanId(0));
-        let items = vec![group];
+        let mut sharded_group =
+            channel_item(21, "sharded-group-unread", ChannelType::Unknown(2), 1, 65, 10);
+        sharded_group.clan_id = Some(ClanId(-21));
+        let mut sharded_dm =
+            channel_item(22, "sharded-dm-unread", ChannelType::Unknown(3), 1, 70, 10);
+        sharded_dm.clan_id = Some(ClanId(-999_001));
+        let items = vec![group, sharded_group, sharded_dm];
         let rows = build_display_rows(
             &items,
-            &[0],
+            &[0, 1, 2],
             "",
             &[],
             Some(PaletteBrowseContext::Direct),
@@ -326,7 +326,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(unread, vec![0]);
+        assert_eq!(unread, vec![0, 1, 2]);
     }
 
     #[test]
