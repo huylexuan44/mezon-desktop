@@ -623,6 +623,102 @@ impl MezonClient {
         session_after_username_update(&session, updated, username)
     }
 
+    pub async fn get_account_avatar(&self, previous: &Session) -> Result<Option<String>> {
+        use prost::Message;
+
+        let session = self.session_for_authenticated_call(previous).await?;
+        let bytes = self
+            .post_proto(
+                &session,
+                "GetAccount",
+                format!("Bearer {}", session.token),
+                Vec::new(),
+            )
+            .await?;
+        let account = mezon_proto::api::Account::decode(bytes.as_slice())
+            .context("Failed to decode get account response")?;
+        Ok(account
+            .user
+            .map(|u| u.avatar_url)
+            .filter(|url| !url.is_empty()))
+    }
+
+    pub async fn update_account_onboarding(
+        &self,
+        previous: &Session,
+        avatar_url: Option<&str>,
+        dob_seconds: Option<u32>,
+    ) -> Result<()> {
+        use prost::Message;
+
+        let session = self.session_for_authenticated_call(previous).await?;
+        let body = mezon_proto::api::UpdateAccountRequest {
+            avatar_url: avatar_url.map(str::to_owned),
+            dob_seconds: dob_seconds.unwrap_or_default(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let _ = self
+            .post_proto(
+                &session,
+                "UpdateAccount",
+                format!("Bearer {}", session.token),
+                body,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn upload_avatar_with_session(
+        &self,
+        previous: &Session,
+        path: &std::path::Path,
+    ) -> Result<String> {
+        use prost::Message;
+
+        let data = crate::transport_runtime::read_file(path.to_path_buf()).await?;
+        if data.len() > 10 * 1024 * 1024 {
+            bail!("image exceeds the 10 MB avatar limit");
+        }
+        let raw_filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("avatar")
+            .to_string();
+        let filename = crate::app_api::sanitize_upload_filename(&raw_filename);
+        let format =
+            image::guess_format(&data).map_err(|_| anyhow::anyhow!("unsupported image type"))?;
+        let filetype = match format {
+            image::ImageFormat::Jpeg => "image/jpeg",
+            image::ImageFormat::Png => "image/png",
+            image::ImageFormat::Gif => "image/gif",
+            image::ImageFormat::WebP => "image/webp",
+            _ => bail!("unsupported image type; use JPEG, PNG, GIF, or WEBP"),
+        };
+        let size = i32::try_from(data.len()).unwrap_or(i32::MAX);
+
+        let session = self.session_for_authenticated_call(previous).await?;
+        let body = mezon_proto::api::UploadAttachmentRequest {
+            filename,
+            filetype: filetype.to_owned(),
+            size,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let bytes = self
+            .post_proto(
+                &session,
+                "UploadOauthFile",
+                format!("Bearer {}", session.token),
+                body,
+            )
+            .await?;
+        let upload = mezon_proto::api::UploadAttachment::decode(bytes.as_slice())
+            .context("Failed to decode upload oauth file response")?;
+        crate::transport_runtime::put_bytes_to_content_type(&upload.url, data, filetype).await?;
+        crate::app_api::public_image_url(&upload.filename)
+    }
+
     async fn session_for_authenticated_call(&self, previous: &Session) -> Result<Session> {
         if !token_needs_refresh(previous.expires_at, unix_now_secs()) {
             return Ok(previous.clone());

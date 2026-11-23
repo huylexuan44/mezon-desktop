@@ -4964,8 +4964,8 @@
   "setting.profile.uploadingCover": "Banner wird hochgeladen…",
   "setting.profile.chooseCover": "Banner auswählen",
   "setting.profile.coverUploadFailed": "Banner konnte nicht hochgeladen werden. Verwende JPEG, PNG, GIF oder WebP bis 10 MB.",
-  "setting.profile.removeCover": "Banner entfernen"
-,  "setting.account.qrProfile.centerLogo": "QR-Zentrum-Logo",
+  "setting.profile.removeCover": "Banner entfernen",
+  "setting.account.qrProfile.centerLogo": "QR-Zentrum-Logo",
   "setting.account.qrProfile.chooseFromDevice": "Vom Gerät auswählen",
   "setting.account.qrProfile.resetDefaultLogo": "Mezon-Logo zurücksetzen",
   "setting.account.qrProfile.qrDownloaded": "QR-Code-Bild heruntergeladen",
@@ -4974,5 +4974,17 @@
   "setting.account.qrProfile.errorExport": "Profil-QR kann nicht exportiert werden",
   "setting.account.qrProfile.errorImage": "Bild kann nicht geladen werden",
   "setting.appearance.iconAnimations": "Symbolanimationen",
-  "setting.appearance.iconAnimationsDescription": "Symbole animieren, wenn der Mauszeiger über Schaltflächen und Zeilen bewegt wird."
+  "setting.appearance.iconAnimationsDescription": "Symbole animieren, wenn der Mauszeiger über Schaltflächen und Zeilen bewegt wird.",
+  "common.onboarding.continue": "Weiter",
+  "common.onboarding.skip": "Überspringen",
+  "common.onboarding.dobTitle": "Geburtsdatum",
+  "common.onboarding.dobSubtitle": "Füge dein Geburtsdatum hinzu, um dein Erlebnis zu personalisieren.",
+  "common.onboarding.dobPlaceholder": "Geburtsdatum auswählen",
+  "common.onboarding.dobInvalid": "Bitte wähle ein gültiges Geburtsdatum aus.",
+  "common.onboarding.dobError": "Dein Geburtsdatum konnte nicht gespeichert werden. Bitte versuche es erneut.",
+  "common.onboarding.avatarTitle": "Wähle deinen Avatar",
+  "common.onboarding.avatarSubtitle": "Lade ein Foto hoch, damit andere dich erkennen können.",
+  "common.onboarding.avatarChoosePhoto": "Foto auswählen",
+  "common.onboarding.avatarUploadError": "Dein Avatar konnte nicht hochgeladen werden. Bitte versuche es erneut.",
+  "common.onboarding.avatarSaveError": "Dein Avatar konnte nicht gespeichert werden. Bitte versuche es erneut."
 }

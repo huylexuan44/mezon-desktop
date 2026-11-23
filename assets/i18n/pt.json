@@ -4964,8 +4964,8 @@
   "setting.profile.uploadingCover": "Enviando capa…",
   "setting.profile.chooseCover": "Escolher capa",
   "setting.profile.coverUploadFailed": "Não foi possível enviar a capa. Use JPEG, PNG, GIF ou WebP de até 10 MB.",
-  "setting.profile.removeCover": "Remover capa"
-,  "setting.account.qrProfile.centerLogo": "Logotipo central do QR",
+  "setting.profile.removeCover": "Remover capa",
+  "setting.account.qrProfile.centerLogo": "Logotipo central do QR",
   "setting.account.qrProfile.chooseFromDevice": "Escolher do dispositivo",
   "setting.account.qrProfile.resetDefaultLogo": "Redefinir logotipo da Mezon",
   "setting.account.qrProfile.qrDownloaded": "Imagem do QR baixada",
@@ -4974,5 +4974,17 @@
   "setting.account.qrProfile.errorExport": "Não foi possível exportar o QR do perfil",
   "setting.account.qrProfile.errorImage": "Não foi possível carregar a imagem",
   "setting.appearance.iconAnimations": "Animações de ícones",
-  "setting.appearance.iconAnimationsDescription": "Animar os ícones ao passar o mouse sobre botões e linhas."
+  "setting.appearance.iconAnimationsDescription": "Animar os ícones ao passar o mouse sobre botões e linhas.",
+  "common.onboarding.continue": "Continuar",
+  "common.onboarding.skip": "Pular",
+  "common.onboarding.dobTitle": "Data de nascimento",
+  "common.onboarding.dobSubtitle": "Adicione sua data de nascimento para personalizar sua experiência.",
+  "common.onboarding.dobPlaceholder": "Selecionar data de nascimento",
+  "common.onboarding.dobInvalid": "Selecione uma data de nascimento válida.",
+  "common.onboarding.dobError": "Não foi possível salvar sua data de nascimento. Tente novamente.",
+  "common.onboarding.avatarTitle": "Escolha seu avatar",
+  "common.onboarding.avatarSubtitle": "Envie uma foto para que as pessoas possam reconhecer você.",
+  "common.onboarding.avatarChoosePhoto": "Escolher foto",
+  "common.onboarding.avatarUploadError": "Não foi possível enviar seu avatar. Tente novamente.",
+  "common.onboarding.avatarSaveError": "Não foi possível salvar seu avatar. Tente novamente."
 }

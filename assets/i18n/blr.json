@@ -4963,8 +4963,8 @@
   "setting.profile.uploadingCover": "Загрузка вокладкі…",
   "setting.profile.chooseCover": "Выбраць вокладку",
   "setting.profile.coverUploadFailed": "Не ўдалося загрузіць вокладку. Выкарыстоўвайце JPEG, PNG, GIF або WebP памерам да 10 МБ.",
-  "setting.profile.removeCover": "Выдаліць вокладку"
-,  "setting.account.qrProfile.centerLogo": "Лагатып у цэнтры QR",
+  "setting.profile.removeCover": "Выдаліць вокладку",
+  "setting.account.qrProfile.centerLogo": "Лагатып у цэнтры QR",
   "setting.account.qrProfile.chooseFromDevice": "Выбраць з прылады",
   "setting.account.qrProfile.resetDefaultLogo": "Скінуць лагатып Mezon",
   "setting.account.qrProfile.qrDownloaded": "Выява QR спампавана",
@@ -4973,5 +4973,17 @@
   "setting.account.qrProfile.errorExport": "Не ўдалося экспартаваць QR-код профілю",
   "setting.account.qrProfile.errorImage": "Не ўдалося загрузіць выяву",
   "setting.appearance.iconAnimations": "Анімацыя значкоў",
-  "setting.appearance.iconAnimationsDescription": "Аніміраваць значкі пры навядзенні ўказальніка на кнопкі і радкі."
+  "setting.appearance.iconAnimationsDescription": "Аніміраваць значкі пры навядзенні ўказальніка на кнопкі і радкі.",
+  "common.onboarding.continue": "Працягнуць",
+  "common.onboarding.skip": "Прапусціць",
+  "common.onboarding.dobTitle": "Дата нараджэння",
+  "common.onboarding.dobSubtitle": "Дадайце дату нараджэння, каб персаналізаваць свой досвед.",
+  "common.onboarding.dobPlaceholder": "Выберыце дату нараджэння",
+  "common.onboarding.dobInvalid": "Калі ласка, выберыце сапраўдную дату нараджэння.",
+  "common.onboarding.dobError": "Не ўдалося захаваць дату нараджэння. Паспрабуйце яшчэ раз.",
+  "common.onboarding.avatarTitle": "Выберыце аватар",
+  "common.onboarding.avatarSubtitle": "Загрузіце фота, каб вас было лягчэй пазнаць.",
+  "common.onboarding.avatarChoosePhoto": "Выбраць фота",
+  "common.onboarding.avatarUploadError": "Не ўдалося загрузіць аватар. Паспрабуйце яшчэ раз.",
+  "common.onboarding.avatarSaveError": "Не ўдалося захаваць аватар. Паспрабуйце яшчэ раз."
 }

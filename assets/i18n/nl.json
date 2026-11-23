@@ -4963,8 +4963,8 @@
   "setting.profile.uploadingCover": "Omslag uploaden…",
   "setting.profile.chooseCover": "Omslag kiezen",
   "setting.profile.coverUploadFailed": "De omslag kon niet worden geüpload. Gebruik JPEG, PNG, GIF of WebP tot 10 MB.",
-  "setting.profile.removeCover": "Omslag verwijderen"
-,  "setting.account.qrProfile.centerLogo": "QR-middenlogo",
+  "setting.profile.removeCover": "Omslag verwijderen",
+  "setting.account.qrProfile.centerLogo": "QR-middenlogo",
   "setting.account.qrProfile.chooseFromDevice": "Kies van apparaat",
   "setting.account.qrProfile.resetDefaultLogo": "Mezon-logo herstellen",
   "setting.account.qrProfile.qrDownloaded": "QR-afbeelding gedownload",
@@ -4973,5 +4973,17 @@
   "setting.account.qrProfile.errorExport": "De profiel-QR kan niet worden geëxporteerd",
   "setting.account.qrProfile.errorImage": "De afbeelding kan niet worden geladen",
   "setting.appearance.iconAnimations": "Pictogramanimaties",
-  "setting.appearance.iconAnimationsDescription": "Animeer pictogrammen wanneer de aanwijzer boven knoppen en rijen staat."
+  "setting.appearance.iconAnimationsDescription": "Animeer pictogrammen wanneer de aanwijzer boven knoppen en rijen staat.",
+  "common.onboarding.continue": "Doorgaan",
+  "common.onboarding.skip": "Overslaan",
+  "common.onboarding.dobTitle": "Geboortedatum",
+  "common.onboarding.dobSubtitle": "Voeg je geboortedatum toe om je ervaring te personaliseren.",
+  "common.onboarding.dobPlaceholder": "Selecteer geboortedatum",
+  "common.onboarding.dobInvalid": "Selecteer een geldige geboortedatum.",
+  "common.onboarding.dobError": "Je geboortedatum kon niet worden opgeslagen. Probeer het opnieuw.",
+  "common.onboarding.avatarTitle": "Kies je avatar",
+  "common.onboarding.avatarSubtitle": "Upload een foto zodat mensen je kunnen herkennen.",
+  "common.onboarding.avatarChoosePhoto": "Kies foto",
+  "common.onboarding.avatarUploadError": "Je avatar kon niet worden geüpload. Probeer het opnieuw.",
+  "common.onboarding.avatarSaveError": "Je avatar kon niet worden opgeslagen. Probeer het opnieuw."
 }

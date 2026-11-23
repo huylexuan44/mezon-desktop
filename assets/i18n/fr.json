@@ -4963,8 +4963,8 @@
   "setting.profile.uploadingCover": "Envoi de la bannière…",
   "setting.profile.chooseCover": "Choisir une bannière",
   "setting.profile.coverUploadFailed": "Impossible d’envoyer la bannière. Utilisez JPEG, PNG, GIF ou WebP, jusqu’à 10 Mo.",
-  "setting.profile.removeCover": "Supprimer la bannière"
-,  "setting.account.qrProfile.centerLogo": "Logo central du QR",
+  "setting.profile.removeCover": "Supprimer la bannière",
+  "setting.account.qrProfile.centerLogo": "Logo central du QR",
   "setting.account.qrProfile.chooseFromDevice": "Choisir depuis l'appareil",
   "setting.account.qrProfile.resetDefaultLogo": "Réinitialiser le logo Mezon",
   "setting.account.qrProfile.qrDownloaded": "Image QR téléchargée",
@@ -4973,5 +4973,17 @@
   "setting.account.qrProfile.errorExport": "Impossible d’exporter le QR du profil",
   "setting.account.qrProfile.errorImage": "Impossible de charger l’image",
   "setting.appearance.iconAnimations": "Animations des icônes",
-  "setting.appearance.iconAnimationsDescription": "Animer les icônes au survol des boutons et des lignes."
+  "setting.appearance.iconAnimationsDescription": "Animer les icônes au survol des boutons et des lignes.",
+  "common.onboarding.continue": "Continuer",
+  "common.onboarding.skip": "Passer",
+  "common.onboarding.dobTitle": "Date de naissance",
+  "common.onboarding.dobSubtitle": "Ajoutez votre date de naissance pour personnaliser votre expérience.",
+  "common.onboarding.dobPlaceholder": "Sélectionner la date de naissance",
+  "common.onboarding.dobInvalid": "Veuillez sélectionner une date de naissance valide.",
+  "common.onboarding.dobError": "Impossible d'enregistrer votre date de naissance. Veuillez réessayer.",
+  "common.onboarding.avatarTitle": "Choisissez votre avatar",
+  "common.onboarding.avatarSubtitle": "Téléchargez une photo pour que les autres puissent vous reconnaître.",
+  "common.onboarding.avatarChoosePhoto": "Choisir une photo",
+  "common.onboarding.avatarUploadError": "Impossible de télécharger votre avatar. Veuillez réessayer.",
+  "common.onboarding.avatarSaveError": "Impossible d'enregistrer votre avatar. Veuillez réessayer."
 }

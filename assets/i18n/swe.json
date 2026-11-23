@@ -4964,8 +4964,8 @@
   "setting.profile.uploadingCover": "Laddar upp omslag…",
   "setting.profile.chooseCover": "Välj omslagsbild",
   "setting.profile.coverUploadFailed": "Det gick inte att ladda upp omslaget. Använd JPEG, PNG, GIF eller WebP upp till 10 MB.",
-  "setting.profile.removeCover": "Ta bort omslag"
-,  "setting.account.qrProfile.centerLogo": "QR-centerlogotyp",
+  "setting.profile.removeCover": "Ta bort omslag",
+  "setting.account.qrProfile.centerLogo": "QR-centerlogotyp",
   "setting.account.qrProfile.chooseFromDevice": "Välj från enhet",
   "setting.account.qrProfile.resetDefaultLogo": "Återställ Mezon-logotyp",
   "setting.account.qrProfile.qrDownloaded": "QR-kodsbild nedladdad",
@@ -4974,5 +4974,17 @@
   "setting.account.qrProfile.errorExport": "Det gick inte att exportera profilens QR-kod",
   "setting.account.qrProfile.errorImage": "Det gick inte att läsa in bilden",
   "setting.appearance.iconAnimations": "Ikonanimationer",
-  "setting.appearance.iconAnimationsDescription": "Animera ikoner när pekaren förs över knappar och rader."
+  "setting.appearance.iconAnimationsDescription": "Animera ikoner när pekaren förs över knappar och rader.",
+  "common.onboarding.continue": "Fortsätt",
+  "common.onboarding.skip": "Hoppa över",
+  "common.onboarding.dobTitle": "Födelsedatum",
+  "common.onboarding.dobSubtitle": "Lägg till ditt födelsedatum för att anpassa din upplevelse.",
+  "common.onboarding.dobPlaceholder": "Välj födelsedatum",
+  "common.onboarding.dobInvalid": "Välj ett giltigt födelsedatum.",
+  "common.onboarding.dobError": "Det gick inte att spara ditt födelsedatum. Försök igen.",
+  "common.onboarding.avatarTitle": "Välj din avatar",
+  "common.onboarding.avatarSubtitle": "Ladda upp ett foto så att andra kan känna igen dig.",
+  "common.onboarding.avatarChoosePhoto": "Välj foto",
+  "common.onboarding.avatarUploadError": "Det gick inte att ladda upp din avatar. Försök igen.",
+  "common.onboarding.avatarSaveError": "Det gick inte att spara din avatar. Försök igen."
 }

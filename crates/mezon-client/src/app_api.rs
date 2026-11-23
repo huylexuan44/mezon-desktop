@@ -118,6 +118,10 @@ fn public_image_url_for_upload(bases: Option<&CdnReadBases>, filename: &str) -> 
     Ok(format!("{}/{filename}", profile_read_base(bases)))
 }
 
+pub(crate) fn public_image_url(filename: &str) -> Result<String> {
+    public_image_url_for_upload(CDN_READ_BASES.get(), filename)
+}
+
 fn mezon_cdn_base() -> &'static str {
     read_base_url(CDN_READ_BASES.get(), 1, "")
 }

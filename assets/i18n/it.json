@@ -4964,8 +4964,8 @@
   "setting.profile.uploadingCover": "Caricamento copertina…",
   "setting.profile.chooseCover": "Scegli copertina",
   "setting.profile.coverUploadFailed": "Impossibile caricare la copertina. Usa JPEG, PNG, GIF o WebP fino a 10 MB.",
-  "setting.profile.removeCover": "Rimuovi copertina"
-,  "setting.account.qrProfile.centerLogo": "Logo centrale QR",
+  "setting.profile.removeCover": "Rimuovi copertina",
+  "setting.account.qrProfile.centerLogo": "Logo centrale QR",
   "setting.account.qrProfile.chooseFromDevice": "Scegli dal dispositivo",
   "setting.account.qrProfile.resetDefaultLogo": "Reimposta logo Mezon",
   "setting.account.qrProfile.qrDownloaded": "Immagine QR scaricata",
@@ -4974,5 +4974,17 @@
   "setting.account.qrProfile.errorExport": "Impossibile esportare il QR del profilo",
   "setting.account.qrProfile.errorImage": "Impossibile caricare l’immagine",
   "setting.appearance.iconAnimations": "Animazioni delle icone",
-  "setting.appearance.iconAnimationsDescription": "Anima le icone quando passi il puntatore su pulsanti e righe."
+  "setting.appearance.iconAnimationsDescription": "Anima le icone quando passi il puntatore su pulsanti e righe.",
+  "common.onboarding.continue": "Continua",
+  "common.onboarding.skip": "Salta",
+  "common.onboarding.dobTitle": "Data di nascita",
+  "common.onboarding.dobSubtitle": "Aggiungi la tua data di nascita per personalizzare la tua esperienza.",
+  "common.onboarding.dobPlaceholder": "Seleziona data di nascita",
+  "common.onboarding.dobInvalid": "Seleziona una data di nascita valida.",
+  "common.onboarding.dobError": "Impossibile salvare la tua data di nascita. Riprova.",
+  "common.onboarding.avatarTitle": "Scegli il tuo avatar",
+  "common.onboarding.avatarSubtitle": "Carica una foto così le persone potranno riconoscerti.",
+  "common.onboarding.avatarChoosePhoto": "Scegli foto",
+  "common.onboarding.avatarUploadError": "Impossibile caricare il tuo avatar. Riprova.",
+  "common.onboarding.avatarSaveError": "Impossibile salvare il tuo avatar. Riprova."
 }

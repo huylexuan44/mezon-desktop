@@ -1,17 +1,40 @@
+use std::path::PathBuf;
+
+use chrono::{Local, NaiveDate};
 use gpui::{
-    App, Context, Entity, Focusable, FontWeight, MouseButton, Subscription, Window, div,
-    prelude::*, px, rgb, white,
+    App, Context, Entity, Focusable, FontWeight, MouseButton, ObjectFit, PathPromptOptions,
+    Subscription, Window, div, img, prelude::*, px, rgb, rgba, white,
 };
+use mezon_client::Session;
 use mezon_store::{AuthState, LoginStore, Settings};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use super::login_view::{LoginView, error_slot, login_background, login_button};
-use crate::components::primitives::{Input, InputEvent, InputState};
+use crate::components::primitives::{
+    DatePicker, DatePickerEvent, DatePickerPopupMode, Icon, IconName, Input, InputEvent,
+    InputState, Spinner,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnboardingStep {
+    DisplayName,
+    DateOfBirth,
+    Avatar,
+}
 
 pub struct UpdateUsernameView {
     auth_state: Entity<AuthState>,
     settings: Entity<Settings>,
+    step: OnboardingStep,
+    completed_session: Option<Session>,
+    display_name_saved: String,
     username_input: Option<Entity<InputState>>,
+    dob_picker: Option<Entity<DatePicker>>,
+    selected_dob: Option<NaiveDate>,
+    default_avatar_url: Option<String>,
+    uploaded_avatar_url: Option<String>,
+    avatar_local_preview: Option<PathBuf>,
+    uploading_avatar: bool,
     loading: bool,
     error: Option<String>,
     pending_reset: bool,
@@ -28,6 +51,14 @@ impl UpdateUsernameView {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         cx.observe(&auth_state, |this, auth, cx| {
             if matches!(auth.read(cx), AuthState::UsernameRequired(_)) {
+                this.step = OnboardingStep::DisplayName;
+                this.completed_session = None;
+                this.display_name_saved.clear();
+                this.selected_dob = None;
+                this.default_avatar_url = None;
+                this.uploaded_avatar_url = None;
+                this.avatar_local_preview = None;
+                this.uploading_avatar = false;
                 this.loading = false;
                 this.error = None;
                 this.pending_reset = true;
@@ -39,7 +70,16 @@ impl UpdateUsernameView {
         Self {
             auth_state,
             settings,
+            step: OnboardingStep::DisplayName,
+            completed_session: None,
+            display_name_saved: String::new(),
             username_input: None,
+            dob_picker: None,
+            selected_dob: None,
+            default_avatar_url: None,
+            uploaded_avatar_url: None,
+            avatar_local_preview: None,
+            uploading_avatar: false,
             loading: false,
             error: None,
             pending_reset: false,
@@ -60,6 +100,44 @@ impl UpdateUsernameView {
         self.username_input = Some(input);
     }
 
+    fn ensure_dob_picker(&mut self, cx: &mut Context<Self>) {
+        let locale = self.settings.read(cx).language.clone();
+        if let Some(picker) = &self.dob_picker {
+            let empty_label = mezon_i18n::t(&locale, "common.onboarding.dobPlaceholder");
+            let max_date = Local::now().date_naive();
+            picker.update(cx, |picker, cx| {
+                picker.set_locale(locale.clone());
+                picker.set_empty_label(empty_label, cx);
+                picker.set_max(Some(max_date), cx);
+            });
+            return;
+        }
+        let empty_label = mezon_i18n::t(&locale, "common.onboarding.dobPlaceholder");
+        let min_date = NaiveDate::from_ymd_opt(1970, 1, 1);
+        let max_date = Local::now().date_naive();
+        let picker = cx.new(|cx| {
+            let mut picker = DatePicker::new(cx);
+            picker.set_locale(locale.clone());
+            picker.set_empty_label(empty_label, cx);
+            picker.set_field_height(46.0, cx);
+            picker.set_popup_mode(DatePickerPopupMode::DeferredOverlay, cx);
+            picker.set_min(min_date, cx);
+            picker.set_max(Some(max_date), cx);
+            picker
+        });
+        self._subscriptions.push(cx.subscribe(
+            &picker,
+            |this, _, event: &DatePickerEvent, cx| {
+                if let DatePickerEvent::Change(date) = event {
+                    this.selected_dob = *date;
+                    this.error = None;
+                    cx.notify();
+                }
+            },
+        ));
+        self.dob_picker = Some(picker);
+    }
+
     fn on_input_event(
         &mut self,
         _input: &Entity<InputState>,
@@ -73,8 +151,10 @@ impl UpdateUsernameView {
                 cx.notify();
             }
             InputEvent::PressEnter => {
-                let entity = cx.entity();
-                window.defer(cx, move |_window, cx| Self::submit(&entity, cx));
+                if self.step == OnboardingStep::DisplayName {
+                    let entity = cx.entity();
+                    window.defer(cx, move |_window, cx| Self::submit_display_name(&entity, cx));
+                }
             }
         }
     }
@@ -89,7 +169,7 @@ impl UpdateUsernameView {
         (display_name, username)
     }
 
-    fn submit(entity: &Entity<UpdateUsernameView>, cx: &mut App) {
+    fn submit_display_name(entity: &Entity<UpdateUsernameView>, cx: &mut App) {
         let (display_name, username) = entity.read(cx).typed_profile(cx);
         if display_name.is_empty() || username.is_empty() || entity.read(cx).loading {
             return;
@@ -112,15 +192,168 @@ impl UpdateUsernameView {
             let result = client
                 .update_username(&session, &username, &display_name)
                 .await;
-            entity_clone.update(cx, |this, cx| {
-                this.loading = false;
-                match result {
-                    Ok(updated) => LoginView::on_auth_success(updated, &this.auth_state, cx),
-                    Err(e) => {
-                        tracing::warn!("Updating the username failed: {e}");
+            let next_session = match result {
+                Ok(updated) => {
+                    let session_for_keychain = updated.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(e) = LoginStore::persist_session(&session_for_keychain) {
+                                tracing::warn!("Failed to persist updated onboarding session: {e}");
+                            }
+                        })
+                        .detach();
+
+                    entity_clone.update(cx, |this, cx| {
+                        this.loading = false;
+                        this.error = None;
+                        this.display_name_saved = display_name.clone();
+                        this.completed_session = Some(updated.clone());
+                        this.step = OnboardingStep::DateOfBirth;
+                        cx.notify();
+                    });
+                    Some(updated)
+                }
+                Err(e) => {
+                    tracing::warn!("Updating the username failed: {e}");
+                    entity_clone.update(cx, |this, cx| {
+                        this.loading = false;
                         let locale = this.settings.read(cx).language.clone();
                         this.error = Some(
                             mezon_i18n::t(&locale, "common.updateUsername.errorDuplicate")
+                                .to_string(),
+                        );
+                        cx.notify();
+                    });
+                    None
+                }
+            };
+
+            if let Some(updated_session) = next_session
+                && let Ok(Some(avatar_url)) = client.get_account_avatar(&updated_session).await
+            {
+                let _ = entity_clone.update(cx, |this, cx| {
+                    this.default_avatar_url = Some(avatar_url);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn submit_dob(entity: &Entity<UpdateUsernameView>, cx: &mut App) {
+        let (date, session, loading) = {
+            let this = entity.read(cx);
+            (
+                this.selected_dob,
+                this.completed_session.clone(),
+                this.loading,
+            )
+        };
+        if loading {
+            return;
+        }
+        let Some(date) = date else {
+            return;
+        };
+        let Some(session) = session else {
+            return;
+        };
+        let Some(dob_seconds) = dob_date_to_seconds(date) else {
+            entity.update(cx, |this, cx| {
+                let locale = this.settings.read(cx).language.clone();
+                this.error =
+                    Some(mezon_i18n::t(&locale, "common.onboarding.dobInvalid").to_string());
+                cx.notify();
+            });
+            return;
+        };
+
+        entity.update(cx, |this, cx| {
+            this.loading = true;
+            this.error = None;
+            cx.notify();
+        });
+
+        let client = LoginStore::global(cx).read(cx).client();
+        let entity_clone = entity.clone();
+        cx.spawn(async move |cx| {
+            let result = client
+                .update_account_onboarding(&session, None, Some(dob_seconds))
+                .await;
+            entity_clone.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(()) => {
+                        this.error = None;
+                        this.step = OnboardingStep::Avatar;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Saving onboarding date of birth failed: {e}");
+                        let locale = this.settings.read(cx).language.clone();
+                        this.error =
+                            Some(mezon_i18n::t(&locale, "common.onboarding.dobError").to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn skip_dob(entity: &Entity<UpdateUsernameView>, cx: &mut App) {
+        entity.update(cx, |this, cx| {
+            if this.loading {
+                return;
+            }
+            if let Some(picker) = &this.dob_picker {
+                picker.update(cx, |picker, cx| picker.close(cx));
+            }
+            this.error = None;
+            this.step = OnboardingStep::Avatar;
+            cx.notify();
+        });
+    }
+
+    fn choose_avatar(&mut self, cx: &mut Context<Self>) {
+        if self.uploading_avatar || self.loading {
+            return;
+        }
+        let Some(session) = self.completed_session.clone() else {
+            return;
+        };
+        let locale = self.settings.read(cx).language.clone();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(mezon_i18n::t(&locale, "common.onboarding.avatarChoosePhoto").into()),
+        });
+        let client = LoginStore::global(cx).read(cx).client();
+        cx.spawn(async move |this, cx| {
+            let paths = crate::util::file_dialog::resolve(rx, cx).await;
+            let Some(path) = paths.and_then(|paths| paths.into_iter().next()) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.uploading_avatar = true;
+                this.error = None;
+                this.avatar_local_preview = Some(path.clone());
+                cx.notify();
+            });
+            let result = client.upload_avatar_with_session(&session, &path).await;
+            let _ = this.update(cx, |this, cx| {
+                this.uploading_avatar = false;
+                match result {
+                    Ok(url) => {
+                        this.uploaded_avatar_url = Some(url);
+                        this.error = None;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Uploading onboarding avatar failed: {e}");
+                        this.avatar_local_preview = None;
+                        let locale = this.settings.read(cx).language.clone();
+                        this.error = Some(
+                            mezon_i18n::t(&locale, "common.onboarding.avatarUploadError")
                                 .to_string(),
                         );
                     }
@@ -130,26 +363,74 @@ impl UpdateUsernameView {
         })
         .detach();
     }
-}
 
-impl Render for UpdateUsernameView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_input(window, cx);
-        if self.pending_reset {
-            self.pending_reset = false;
-            if let Some(input) = self.username_input.clone() {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
-            }
+    fn submit_avatar(entity: &Entity<UpdateUsernameView>, cx: &mut App) {
+        let (avatar_url, session, busy) = {
+            let this = entity.read(cx);
+            (
+                this.uploaded_avatar_url.clone(),
+                this.completed_session.clone(),
+                this.loading || this.uploading_avatar,
+            )
+        };
+        if busy {
+            return;
         }
-        if self.pending_focus {
-            self.pending_focus = false;
-            if let Some(input) = &self.username_input {
-                let handle = input.focus_handle(cx);
-                window.focus(&handle, cx);
-            }
-        }
+        let (Some(avatar_url), Some(session)) = (avatar_url, session) else {
+            return;
+        };
 
-        let locale = self.settings.read(cx).language.clone();
+        entity.update(cx, |this, cx| {
+            this.loading = true;
+            this.error = None;
+            cx.notify();
+        });
+
+        let client = LoginStore::global(cx).read(cx).client();
+        let entity_clone = entity.clone();
+        cx.spawn(async move |cx| {
+            let result = client
+                .update_account_onboarding(&session, Some(&avatar_url), None)
+                .await;
+            entity_clone.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(()) => {
+                        let auth_state = this.auth_state.clone();
+                        LoginView::on_auth_success(session, &auth_state, cx);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Saving onboarding avatar failed: {e}");
+                        let locale = this.settings.read(cx).language.clone();
+                        this.error = Some(
+                            mezon_i18n::t(&locale, "common.onboarding.avatarSaveError").to_string(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn skip_avatar(entity: &Entity<UpdateUsernameView>, cx: &mut App) {
+        let (session, auth_state, busy) = {
+            let this = entity.read(cx);
+            (
+                this.completed_session.clone(),
+                this.auth_state.clone(),
+                this.loading || this.uploading_avatar,
+            )
+        };
+        if busy {
+            return;
+        }
+        if let Some(session) = session {
+            LoginView::on_auth_success(session, &auth_state, cx);
+        }
+    }
+
+    fn render_display_name_card(&mut self, locale: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let blue = rgb(0x3b82f6);
         let gray400 = rgb(0x9ca3af);
         let (display_name, username) = self.typed_profile(cx);
@@ -163,7 +444,7 @@ impl Render for UpdateUsernameView {
         let preview = if username.is_empty() {
             String::new()
         } else {
-            mezon_i18n::t(&locale, "common.updateUsername.usernamePreview")
+            mezon_i18n::t(locale, "common.updateUsername.usernamePreview")
                 .replace("{{username}}", &username)
         };
         form = form
@@ -178,17 +459,17 @@ impl Render for UpdateUsernameView {
             )
             .child(login_button(
                 "update-username-submit",
-                mezon_i18n::t(&locale, "common.updateUsername.update").to_string(),
+                mezon_i18n::t(locale, "common.updateUsername.update").to_string(),
                 loading,
                 !can_submit,
                 {
                     let entity = cx.entity();
-                    move |_window, cx| Self::submit(&entity, cx)
+                    move |_window, cx| Self::submit_display_name(&entity, cx)
                 },
             ))
             .child(error_slot(self.error.as_deref()));
 
-        let skip = div()
+        let back = div()
             .mt_4()
             .flex()
             .flex_col()
@@ -200,7 +481,7 @@ impl Render for UpdateUsernameView {
                     .text_center()
                     .text_color(white())
                     .child(mezon_i18n::t(
-                        &locale,
+                        locale,
                         "common.updateUsername.skipUpdateQuestion",
                     )),
             )
@@ -217,12 +498,12 @@ impl Render for UpdateUsernameView {
                         })
                     })
                     .child(mezon_i18n::t(
-                        &locale,
+                        locale,
                         "common.updateUsername.skipUpdateBack",
                     )),
             );
 
-        let card = div()
+        div()
             .flex()
             .flex_col()
             .w(px(480.))
@@ -246,17 +527,324 @@ impl Render for UpdateUsernameView {
                             .mb_1()
                             .text_color(white())
                             .child(mezon_i18n::t(
-                                &locale,
+                                locale,
                                 "common.updateUsername.enterUsername",
                             )),
                     )
                     .child(div().text_center().text_color(gray400).child(mezon_i18n::t(
-                        &locale,
+                        locale,
                         "common.updateUsername.usernamePlaceholder",
                     ))),
             )
             .child(form)
-            .child(skip);
+            .child(back)
+    }
+
+    fn render_dob_card(&mut self, locale: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_dob_picker(cx);
+        let gray400 = rgb(0x9ca3af);
+        let can_submit = self.selected_dob.is_some();
+        let loading = self.loading;
+
+        let mut form = div().flex().flex_col().gap_4();
+        if let Some(picker) = &self.dob_picker {
+            form = form.child(picker.clone());
+        }
+        form = form
+            .child(login_button(
+                "onboarding-dob-submit",
+                mezon_i18n::t(locale, "common.onboarding.continue").to_string(),
+                loading,
+                !can_submit,
+                {
+                    let entity = cx.entity();
+                    move |_window, cx| Self::submit_dob(&entity, cx)
+                },
+            ))
+            .child(error_slot(self.error.as_deref()));
+
+        let skip_btn = div()
+            .id("onboarding-dob-skip")
+            .absolute()
+            .right(px(20.))
+            .bottom(px(16.))
+            .px(px(8.))
+            .py(px(4.))
+            .text_xs()
+            .text_color(gray400)
+            .cursor_pointer()
+            .hover(|s| s.text_color(white()))
+            .when(!loading, |el| {
+                let entity = cx.entity();
+                el.on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                    Self::skip_dob(&entity, cx);
+                })
+            })
+            .child(mezon_i18n::t(locale, "common.onboarding.skip"));
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(480.))
+            .max_w_full()
+            .px(px(56.))
+            .pt(px(56.))
+            .pb(px(64.))
+            .rounded(px(16.))
+            .shadow_lg()
+            .bg(rgb(0x0b0b0b))
+            .text_color(white())
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .mb_6()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .mb_1()
+                            .text_color(white())
+                            .child(mezon_i18n::t(locale, "common.onboarding.dobTitle")),
+                    )
+                    .child(div().text_center().text_color(gray400).child(mezon_i18n::t(
+                        locale,
+                        "common.onboarding.dobSubtitle",
+                    ))),
+            )
+            .child(form)
+            .child(skip_btn)
+    }
+
+    fn render_avatar_card(&mut self, locale: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let gray400 = rgb(0x9ca3af);
+        let busy = self.loading || self.uploading_avatar;
+        let can_submit = self.uploaded_avatar_url.is_some() && !busy;
+
+        let initial: String = self
+            .display_name_saved
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "M".to_string());
+
+        let mut avatar_circle = div()
+            .id("onboarding-avatar-preview")
+            .relative()
+            .size(px(120.))
+            .rounded_full()
+            .overflow_hidden()
+            .border_2()
+            .border_color(rgba(0xffffff55))
+            .bg(rgb(0x1f2430))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(!busy, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.choose_avatar(cx);
+                    }),
+                )
+            });
+
+        if let Some(local_path) = &self.avatar_local_preview {
+            avatar_circle = avatar_circle.child(
+                img(local_path.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+        } else if let Some(default_url) = &self.default_avatar_url {
+            avatar_circle = avatar_circle.child(
+                img(default_url.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+        } else {
+            avatar_circle = avatar_circle.child(
+                div()
+                    .text_3xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(white())
+                    .child(initial),
+            );
+        }
+
+        if self.uploading_avatar {
+            avatar_circle = avatar_circle.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000088))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new()),
+            );
+        }
+
+        let avatar_picker = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .mb_2()
+            .child(
+                div()
+                    .relative()
+                    .child(avatar_circle)
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(0.))
+                            .bottom(px(0.))
+                            .size(px(34.))
+                            .rounded_full()
+                            .bg(rgb(0x5865f2))
+                            .border_2()
+                            .border_color(rgb(0x0b0b0b))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Image).size(px(16.)).selected(true)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("onboarding-avatar-choose")
+                    .px(px(18.))
+                    .py(px(8.))
+                    .rounded(px(9999.))
+                    .border_1()
+                    .border_color(rgba(0xffffff44))
+                    .bg(rgba(0xffffff14))
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(white())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff24)))
+                    .when(!busy, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _window, cx| {
+                                this.choose_avatar(cx);
+                            }),
+                        )
+                    })
+                    .child(mezon_i18n::t(locale, "common.onboarding.avatarChoosePhoto")),
+            );
+
+        let form = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(avatar_picker)
+            .child(login_button(
+                "onboarding-avatar-submit",
+                mezon_i18n::t(locale, "common.onboarding.continue").to_string(),
+                self.loading,
+                !can_submit,
+                {
+                    let entity = cx.entity();
+                    move |_window, cx| Self::submit_avatar(&entity, cx)
+                },
+            ))
+            .child(error_slot(self.error.as_deref()));
+
+        let skip_btn = div()
+            .id("onboarding-avatar-skip")
+            .absolute()
+            .right(px(20.))
+            .bottom(px(16.))
+            .px(px(8.))
+            .py(px(4.))
+            .text_xs()
+            .text_color(gray400)
+            .cursor_pointer()
+            .hover(|s| s.text_color(white()))
+            .when(!busy, |el| {
+                let entity = cx.entity();
+                el.on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                    Self::skip_avatar(&entity, cx);
+                })
+            })
+            .child(mezon_i18n::t(locale, "common.onboarding.skip"));
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(480.))
+            .max_w_full()
+            .px(px(56.))
+            .pt(px(56.))
+            .pb(px(64.))
+            .rounded(px(16.))
+            .shadow_lg()
+            .bg(rgb(0x0b0b0b))
+            .text_color(white())
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .mb_6()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .mb_1()
+                            .text_color(white())
+                            .child(mezon_i18n::t(locale, "common.onboarding.avatarTitle")),
+                    )
+                    .child(div().text_center().text_color(gray400).child(mezon_i18n::t(
+                        locale,
+                        "common.onboarding.avatarSubtitle",
+                    ))),
+            )
+            .child(form)
+            .child(skip_btn)
+    }
+}
+
+impl Render for UpdateUsernameView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_input(window, cx);
+        if self.pending_reset {
+            self.pending_reset = false;
+            if let Some(input) = self.username_input.clone() {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            if let Some(picker) = self.dob_picker.clone() {
+                picker.update(cx, |picker, cx| {
+                    picker.set_selected_silent(None, cx);
+                    picker.close(cx);
+                });
+            }
+        }
+        if self.pending_focus && self.step == OnboardingStep::DisplayName {
+            self.pending_focus = false;
+            if let Some(input) = &self.username_input {
+                let handle = input.focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        }
+
+        let locale = self.settings.read(cx).language.clone();
+        let card = match self.step {
+            OnboardingStep::DisplayName => self
+                .render_display_name_card(&locale, cx)
+                .into_any_element(),
+            OnboardingStep::DateOfBirth => self.render_dob_card(&locale, cx).into_any_element(),
+            OnboardingStep::Avatar => self.render_avatar_card(&locale, cx).into_any_element(),
+        };
 
         div()
             .relative()
@@ -269,6 +857,20 @@ impl Render for UpdateUsernameView {
             .child(login_background())
             .child(card)
     }
+}
+
+fn dob_date_to_seconds(date: NaiveDate) -> Option<u32> {
+    let min_date = NaiveDate::from_ymd_opt(1970, 1, 1)?;
+    if date < min_date {
+        return None;
+    }
+    let now_sec = chrono::Utc::now().timestamp();
+    let noon_sec = date.and_hms_opt(12, 0, 0)?.and_utc().timestamp();
+    if noon_sec <= 0 || noon_sec > now_sec + 14 * 3600 {
+        return None;
+    }
+    let clamped = noon_sec.min(now_sec);
+    u32::try_from(clamped).ok().filter(|&v| v > 0)
 }
 
 const MAX_DISPLAY_NAME_LEN: usize = 64;
@@ -319,7 +921,9 @@ pub(crate) fn sanitize_username(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_display_name, sanitize_username};
+    use chrono::NaiveDate;
+
+    use super::{dob_date_to_seconds, sanitize_display_name, sanitize_username};
 
     #[test]
     fn sanitizes_display_name_whitespace_control_chars_and_length() {
@@ -355,7 +959,10 @@ mod tests {
             sanitize_username("François Müller Søren Łódź"),
             "francoismullersorenlodz"
         );
-        assert_eq!(sanitize_username("ß Æ æ Œ œ ð Ð"), "ssaeaeoeoed d".replace(' ', ""));
+        assert_eq!(
+            sanitize_username("ß Æ æ Œ œ ð Ð"),
+            "ssaeaeoeoed d".replace(' ', "")
+        );
     }
 
     #[test]
@@ -378,5 +985,22 @@ mod tests {
     fn symbol_only_input_is_empty() {
         assert_eq!(sanitize_username(" !@# "), "");
         assert_eq!(sanitize_username("🎉🔥✨"), "");
+    }
+
+    #[test]
+    fn validates_and_converts_dob_dates() {
+        assert_eq!(
+            dob_date_to_seconds(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
+            Some(43_200)
+        );
+        assert!(dob_date_to_seconds(NaiveDate::from_ymd_opt(1995, 6, 15).unwrap()).is_some());
+        assert_eq!(
+            dob_date_to_seconds(NaiveDate::from_ymd_opt(1969, 12, 31).unwrap()),
+            None
+        );
+        assert_eq!(
+            dob_date_to_seconds(NaiveDate::from_ymd_opt(2099, 1, 1).unwrap()),
+            None
+        );
     }
 }

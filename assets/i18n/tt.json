@@ -4976,8 +4976,8 @@
   "setting.profile.uploadingCover": "Тышлык йөкләнә…",
   "setting.profile.chooseCover": "Тышлык рәсемен сайлау",
   "setting.profile.coverUploadFailed": "Тышлыкны йөкләп булмады. 10 МБ кадәр JPEG, PNG, GIF яки WebP кулланыгыз.",
-  "setting.profile.removeCover": "Тышлыкны бетерү"
-,  "setting.account.qrProfile.centerLogo": "QR уртасындагы логотип",
+  "setting.profile.removeCover": "Тышлыкны бетерү",
+  "setting.account.qrProfile.centerLogo": "QR уртасындагы логотип",
   "setting.account.qrProfile.chooseFromDevice": "Җайланмадан сайлау",
   "setting.account.qrProfile.resetDefaultLogo": "Mezon логотибын кайтару",
   "setting.account.qrProfile.qrDownloaded": "QR рәсеме йөкләнде",
@@ -4986,5 +4986,17 @@
   "setting.account.qrProfile.errorExport": "Профиль QR-кодын экспортлап булмый",
   "setting.account.qrProfile.errorImage": "Рәсемне йөкләп булмый",
   "setting.appearance.iconAnimations": "Билгеләр анимациясе",
-  "setting.appearance.iconAnimationsDescription": "Тычкан күрсәткечен төймәләргә һәм юлларга китергәндә билгеләрне җанландыру."
+  "setting.appearance.iconAnimationsDescription": "Тычкан күрсәткечен төймәләргә һәм юлларга китергәндә билгеләрне җанландыру.",
+  "common.onboarding.continue": "Дәвам итү",
+  "common.onboarding.skip": "Үткәреп җибәрү",
+  "common.onboarding.dobTitle": "Туган көн",
+  "common.onboarding.dobSubtitle": "Тәҗрибәгезне шәхсиләштерү өчен туган көнегезне өстәгез.",
+  "common.onboarding.dobPlaceholder": "Туган көнне сайлагыз",
+  "common.onboarding.dobInvalid": "Зинһар, дөрес туган көнне сайлагыз.",
+  "common.onboarding.dobError": "Туган көнне саклап булмады. Кабат тырышып карагыз.",
+  "common.onboarding.avatarTitle": "Аватар сайлагыз",
+  "common.onboarding.avatarSubtitle": "Башкалар сезне таный алсын өчен фото йөкләгез.",
+  "common.onboarding.avatarChoosePhoto": "Фото сайлау",
+  "common.onboarding.avatarUploadError": "Аватарны йөкләп булмады. Кабат тырышып карагыз.",
+  "common.onboarding.avatarSaveError": "Аватарны саклап булмады. Кабат тырышып карагыз."
 }

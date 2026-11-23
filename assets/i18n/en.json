@@ -4964,8 +4964,8 @@
   "setting.profile.uploadingCover": "Uploading cover…",
   "setting.profile.chooseCover": "Choose cover image",
   "setting.profile.coverUploadFailed": "Unable to upload cover. Use JPEG, PNG, GIF or WebP up to 10 MB.",
-  "setting.profile.removeCover": "Remove Cover"
-,  "setting.account.qrProfile.centerLogo": "Center QR Logo",
+  "setting.profile.removeCover": "Remove Cover",
+  "setting.account.qrProfile.centerLogo": "Center QR Logo",
   "setting.account.qrProfile.chooseFromDevice": "Choose image from device",
   "setting.account.qrProfile.resetDefaultLogo": "Reset to Mezon logo",
   "setting.account.qrProfile.qrDownloaded": "QR image downloaded",
@@ -4974,5 +4974,17 @@
   "setting.account.qrProfile.errorExport": "Unable to export profile QR",
   "setting.account.qrProfile.errorImage": "Unable to load image",
   "setting.appearance.iconAnimations": "Icon animations",
-  "setting.appearance.iconAnimationsDescription": "Animate icons when hovering over buttons and rows."
+  "setting.appearance.iconAnimationsDescription": "Animate icons when hovering over buttons and rows.",
+  "common.onboarding.continue": "Continue",
+  "common.onboarding.skip": "Skip",
+  "common.onboarding.dobTitle": "Date of Birth",
+  "common.onboarding.dobSubtitle": "Add your date of birth to personalize your experience.",
+  "common.onboarding.dobPlaceholder": "Select date of birth",
+  "common.onboarding.dobInvalid": "Please select a valid date of birth.",
+  "common.onboarding.dobError": "Couldn't save your date of birth. Please try again.",
+  "common.onboarding.avatarTitle": "Choose Your Avatar",
+  "common.onboarding.avatarSubtitle": "Upload a photo so people can recognize you.",
+  "common.onboarding.avatarChoosePhoto": "Choose Photo",
+  "common.onboarding.avatarUploadError": "Couldn't upload your avatar. Please try again.",
+  "common.onboarding.avatarSaveError": "Couldn't save your avatar. Please try again."
 }

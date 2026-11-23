@@ -4964,8 +4964,8 @@
   "setting.profile.uploadingCover": "커버 업로드 중…",
   "setting.profile.chooseCover": "커버 이미지 선택",
   "setting.profile.coverUploadFailed": "커버를 업로드할 수 없습니다. 10 MB 이하의 JPEG, PNG, GIF 또는 WebP를 사용하세요.",
-  "setting.profile.removeCover": "커버 삭제"
-,  "setting.account.qrProfile.centerLogo": "QR 중앙 로고",
+  "setting.profile.removeCover": "커버 삭제",
+  "setting.account.qrProfile.centerLogo": "QR 중앙 로고",
   "setting.account.qrProfile.chooseFromDevice": "기기에서 선택",
   "setting.account.qrProfile.resetDefaultLogo": "Mezon 로고로 초기화",
   "setting.account.qrProfile.qrDownloaded": "QR 코드 이미지가 다운로드되었습니다",
@@ -4974,5 +4974,17 @@
   "setting.account.qrProfile.errorExport": "프로필 QR 코드를 내보낼 수 없습니다",
   "setting.account.qrProfile.errorImage": "이미지를 불러올 수 없습니다",
   "setting.appearance.iconAnimations": "아이콘 애니메이션",
-  "setting.appearance.iconAnimationsDescription": "버튼이나 행에 포인터를 올리면 아이콘에 애니메이션을 표시합니다."
+  "setting.appearance.iconAnimationsDescription": "버튼이나 행에 포인터를 올리면 아이콘에 애니메이션을 표시합니다.",
+  "common.onboarding.continue": "계속",
+  "common.onboarding.skip": "건너뛰기",
+  "common.onboarding.dobTitle": "생년월일",
+  "common.onboarding.dobSubtitle": "맞춤형 경험을 위해 생년월일을 추가하세요.",
+  "common.onboarding.dobPlaceholder": "생년월일 선택",
+  "common.onboarding.dobInvalid": "올바른 생년월일을 선택해 주세요.",
+  "common.onboarding.dobError": "생년월일을 저장하지 못했습니다. 다시 시도해 주세요.",
+  "common.onboarding.avatarTitle": "아바타 선택",
+  "common.onboarding.avatarSubtitle": "다른 사람들이 알아볼 수 있도록 사진을 업로드하세요.",
+  "common.onboarding.avatarChoosePhoto": "사진 선택",
+  "common.onboarding.avatarUploadError": "아바타를 업로드하지 못했습니다. 다시 시도해 주세요.",
+  "common.onboarding.avatarSaveError": "아바타를 저장하지 못했습니다. 다시 시도해 주세요."
 }

@@ -5002,8 +5002,8 @@
   "setting.profile.uploadingCover": "Subiendo portada…",
   "setting.profile.chooseCover": "Elegir portada",
   "setting.profile.coverUploadFailed": "No se pudo subir la portada. Usa JPEG, PNG, GIF o WebP de hasta 10 MB.",
-  "setting.profile.removeCover": "Eliminar portada"
-,  "setting.account.qrProfile.centerLogo": "Logo central del QR",
+  "setting.profile.removeCover": "Eliminar portada",
+  "setting.account.qrProfile.centerLogo": "Logo central del QR",
   "setting.account.qrProfile.chooseFromDevice": "Elegir del dispositivo",
   "setting.account.qrProfile.resetDefaultLogo": "Restablecer logo de Mezon",
   "setting.account.qrProfile.qrDownloaded": "Imagen QR descargada",
@@ -5012,5 +5012,17 @@
   "setting.account.qrProfile.errorExport": "No se pudo exportar el QR del perfil",
   "setting.account.qrProfile.errorImage": "No se pudo cargar la imagen",
   "setting.appearance.iconAnimations": "Animaciones de iconos",
-  "setting.appearance.iconAnimationsDescription": "Animar los iconos al pasar el cursor sobre botones y filas."
+  "setting.appearance.iconAnimationsDescription": "Animar los iconos al pasar el cursor sobre botones y filas.",
+  "common.onboarding.continue": "Continuar",
+  "common.onboarding.skip": "Omitir",
+  "common.onboarding.dobTitle": "Fecha de nacimiento",
+  "common.onboarding.dobSubtitle": "Agrega tu fecha de nacimiento para personalizar tu experiencia.",
+  "common.onboarding.dobPlaceholder": "Seleccionar fecha de nacimiento",
+  "common.onboarding.dobInvalid": "Por favor, selecciona una fecha de nacimiento válida.",
+  "common.onboarding.dobError": "No se pudo guardar tu fecha de nacimiento. Inténtalo de nuevo.",
+  "common.onboarding.avatarTitle": "Elige tu avatar",
+  "common.onboarding.avatarSubtitle": "Sube una foto para que las personas puedan reconocerte.",
+  "common.onboarding.avatarChoosePhoto": "Elegir foto",
+  "common.onboarding.avatarUploadError": "No se pudo subir tu avatar. Inténtalo de nuevo.",
+  "common.onboarding.avatarSaveError": "No se pudo guardar tu avatar. Inténtalo de nuevo."
 }
