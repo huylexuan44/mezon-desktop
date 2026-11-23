@@ -302,6 +302,13 @@ impl ReactionPicker {
     }
 
     fn rebuild(&mut self) {
+        self.rebuild_rows();
+        if let Some(grid_list) = &self.grid_list {
+            grid_list.reset(self.rows.len());
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
         self.warmed_through.set(0);
         let query = self.query.trim().to_lowercase();
         let mut rows = Vec::new();
@@ -370,9 +377,6 @@ impl ReactionPicker {
 
         self.rows = rows;
         self.nav = nav;
-        if let Some(grid_list) = &self.grid_list {
-            grid_list.reset(self.rows.len());
-        }
     }
 
     fn scroll_to_row(&self, ix: usize) {
@@ -387,9 +391,19 @@ impl ReactionPicker {
 
     fn toggle_collapse(&mut self, category: String, cx: &mut Context<Self>) {
         if !self.collapsed.remove(&category) {
-            self.collapsed.insert(category);
+            self.collapsed.insert(category.clone());
         }
-        self.rebuild();
+        let before = category_span(&self.rows, &category);
+        self.rebuild_rows();
+        let after = category_span(&self.rows, &category);
+        if let Some(grid_list) = &self.grid_list {
+            match (before, after) {
+                (Some((header, old_len)), Some((_, new_len))) => {
+                    grid_list.splice(header + 1..header + 1 + old_len, new_len)
+                }
+                _ => grid_list.reset(self.rows.len()),
+            }
+        }
         cx.notify();
     }
 
@@ -664,6 +678,17 @@ impl Render for ReactionPicker {
             .child(hover_bar)
             .into_any_element()
     }
+}
+
+fn category_span(rows: &[PickerRow], category: &str) -> Option<(usize, usize)> {
+    let header = rows.iter().position(
+        |row| matches!(row, PickerRow::Header { name, .. } if name.as_ref() == category),
+    )?;
+    let len = rows[header + 1..]
+        .iter()
+        .take_while(|row| matches!(row, PickerRow::Emojis(_)))
+        .count();
+    Some((header, len))
 }
 
 fn category_logo(
@@ -953,6 +978,136 @@ mod tests {
                     None,
                 ))
         }
+    }
+
+    fn category(name: &str, count: usize) -> CategorySnapshot {
+        CategorySnapshot {
+            name: name.into(),
+            rail_id: format!("rail-{name}").into(),
+            icon: SharedString::default(),
+            initial: name.to_uppercase().into(),
+            emojis: (0..count)
+                .map(|index| SnapshotEmoji {
+                    emoji: PickerEmoji {
+                        emoji_id: format!("{name}{index}").into(),
+                        emoji: format!(":{name}{index}:").into(),
+                        src: SharedString::default(),
+                        cell_id: format!("{name}-{index}").into(),
+                    },
+                    lower: format!(":{name}{index}:"),
+                })
+                .collect(),
+        }
+    }
+
+    struct PickerHost {
+        picker: Entity<ReactionPicker>,
+    }
+
+    impl Render for PickerHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn settings_picker(
+        cx: &mut TestAppContext,
+    ) -> (Entity<ReactionPicker>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            mezon_theme::set_theme(mezon_theme::resolve_theme("dark"), cx);
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            mezon_store::RealtimeDispatch::init(api.clone(), cx);
+            mezon_store::ClanList::init(api, cx);
+        });
+        let (host, cx) = cx.add_window_view(|window, cx| PickerHost {
+            picker: cx.new(|cx| ReactionPicker::new_settings(window, cx)),
+        });
+        let picker = host.read_with(cx, |host, _| host.picker.clone());
+        picker.update(cx, |picker, _| {
+            picker.snapshot = vec![category("a", 20), category("b", 20), category("c", 20)];
+            picker.rebuild();
+        });
+        (picker, cx)
+    }
+
+    fn scroll_top(picker: &Entity<ReactionPicker>, cx: &mut gpui::VisualTestContext) -> usize {
+        picker.read_with(cx, |picker, _| {
+            picker
+                .grid_list
+                .as_ref()
+                .expect("settings picker keeps a list state")
+                .logical_scroll_top()
+                .item_ix
+        })
+    }
+
+    fn scroll_to(picker: &Entity<ReactionPicker>, ix: usize, cx: &mut gpui::VisualTestContext) {
+        picker.update(cx, |picker, _| picker.scroll_to_row(ix));
+    }
+
+    fn toggle(picker: &Entity<ReactionPicker>, name: &str, cx: &mut gpui::VisualTestContext) {
+        picker.update(cx, |picker, cx| {
+            picker.toggle_collapse(name.to_string(), cx)
+        });
+    }
+
+    #[gpui::test]
+    fn collapsing_a_category_above_keeps_the_same_row_in_view(cx: &mut TestAppContext) {
+        let (picker, cx) = settings_picker(cx);
+        scroll_to(&picker, 9, cx);
+        toggle(&picker, "a", cx);
+        assert_eq!(scroll_top(&picker, cx), 6);
+        toggle(&picker, "a", cx);
+        assert_eq!(scroll_top(&picker, cx), 9);
+    }
+
+    #[gpui::test]
+    fn collapsing_a_category_below_does_not_move_the_list(cx: &mut TestAppContext) {
+        let (picker, cx) = settings_picker(cx);
+        scroll_to(&picker, 5, cx);
+        toggle(&picker, "c", cx);
+        assert_eq!(scroll_top(&picker, cx), 5);
+        assert_eq!(picker.read_with(cx, |picker, _| picker.rows.len()), 9);
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker
+                .grid_list
+                .as_ref()
+                .map(ListState::item_count)),
+            Some(9)
+        );
+    }
+
+    #[gpui::test]
+    fn a_new_search_still_starts_from_the_top(cx: &mut TestAppContext) {
+        let (picker, cx) = settings_picker(cx);
+        scroll_to(&picker, 9, cx);
+        picker.update(cx, |picker, cx| picker.set_query("a1".to_string(), cx));
+        assert_eq!(scroll_top(&picker, cx), 0);
+    }
+
+    #[test]
+    fn category_span_counts_only_the_rows_under_its_header() {
+        let header = |name: &str| PickerRow::Header {
+            name: name.into(),
+            icon: SharedString::default(),
+            initial: SharedString::default(),
+            collapsed: false,
+        };
+        let rows = vec![
+            header("a"),
+            PickerRow::Emojis(emojis(9)),
+            PickerRow::Emojis(emojis(2)),
+            header("b"),
+            header("c"),
+            PickerRow::Emojis(emojis(1)),
+        ];
+        assert_eq!(category_span(&rows, "a"), Some((0, 2)));
+        assert_eq!(category_span(&rows, "b"), Some((3, 0)));
+        assert_eq!(category_span(&rows, "c"), Some((4, 1)));
+        assert_eq!(category_span(&rows, "missing"), None);
     }
 
     #[gpui::test]
