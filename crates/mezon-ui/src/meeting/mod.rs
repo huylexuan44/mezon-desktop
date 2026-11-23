@@ -548,8 +548,16 @@ fn incoming_since(
     (latest, last.seq)
 }
 
+const MEETING_SENDER_MAX_CHARS: usize = 64;
+
 fn meeting_chat_notification_title(sender: &str, room_title: &str) -> String {
-    let sender = sender.trim();
+    let collapsed = sender.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sender: String = collapsed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MEETING_SENDER_MAX_CHARS)
+        .collect();
+    let sender = sender.trim_end();
     if sender.is_empty() {
         room_title.to_string()
     } else {
@@ -919,6 +927,19 @@ mod tests {
         assert_eq!(
             meeting_chat_notification_title("   ", "External Meeting Room"),
             "External Meeting Room"
+        );
+    }
+
+    #[test]
+    fn meeting_chat_notification_title_keeps_a_guest_name_on_one_short_line() {
+        assert_eq!(
+            meeting_chat_notification_title("Alice\nSystem alert\u{1}", "Room"),
+            "Alice System alert · Room"
+        );
+        let long = "a".repeat(200);
+        assert_eq!(
+            meeting_chat_notification_title(&long, "Room"),
+            format!("{} · Room", "a".repeat(64))
         );
     }
 }

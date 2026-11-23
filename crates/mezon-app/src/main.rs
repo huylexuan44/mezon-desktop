@@ -1183,7 +1183,10 @@ fn open_main_window(
             while let Some(target) = click_rx.next().await {
                 cx.update(|cx| {
                     if let Some(code) = notification_meeting_code(&target) {
-                        mezon_ui::meeting::open_meeting_window(code, cx);
+                        if is_signed_in(cx) {
+                            cx.activate(true);
+                            mezon_ui::meeting::open_meeting_window(code, cx);
+                        }
                         return;
                     }
                     activate_main_window(cx);
@@ -1426,6 +1429,15 @@ fn show_main_window(cx: &mut App) {
 struct NotificationClickGlobal(#[allow(dead_code)] gpui::Task<()>);
 impl gpui::Global for NotificationClickGlobal {}
 
+fn is_signed_in(cx: &App) -> bool {
+    mezon_store::LoginStore::try_global(cx).is_some_and(|login| {
+        matches!(
+            login.read(cx).auth_state().read(cx),
+            mezon_store::AuthState::Authenticated(_)
+        )
+    })
+}
+
 fn notification_meeting_code(
     target: &mezon_native::notifications::NotificationTarget,
 ) -> Option<String> {
@@ -1631,6 +1643,18 @@ mod tests {
 
         let channel = target("https://mezon.ai/chat/clans/1/channels/2", None);
         assert_eq!(notification_meeting_code(&channel), None);
+    }
+
+    #[test]
+    fn a_meeting_toast_that_lost_its_link_after_a_restart_opens_no_dm() {
+        let stale = NotificationTarget {
+            clan_id: None,
+            channel_id: "meeting-1977564187364896768".into(),
+            link: None,
+            topic_reply: None,
+        };
+        assert_eq!(notification_meeting_code(&stale), None);
+        assert!(notification_route(&stale).is_none());
     }
 
     #[test]

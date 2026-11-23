@@ -107,7 +107,7 @@ impl NotificationPushStore {
         platform.read(cx).show_notification(DesktopNotification {
             title,
             body: notification_body(body, hide_content),
-            channel_id: Some(room_id),
+            channel_id: Some(meeting_notification_key(&room_id)),
             clan_id: None,
             link: Some(format!("mezonapp://meeting/{code}")),
             topic_reply: None,
@@ -351,11 +351,7 @@ fn prepare(cx: &App, user_id: &str, n: &GotifyNotification) -> Option<PreparedNo
     let clan_id = clan_id.or_else(|| clan_id_from_link(&n.extras.link));
     Some(PreparedNotification {
         title: n.title.clone(),
-        body: if hide_content {
-            String::new()
-        } else {
-            n.message.clone()
-        },
+        body: notification_body(n.message.clone(), hide_content),
         channel_id,
         clan_id,
         link: Some(n.extras.link.clone()).filter(|l| !l.is_empty()),
@@ -391,6 +387,10 @@ fn show_prepared(cx: &App, p: PreparedNotification, icon_path: Option<String>) {
 
 fn notification_body(body: String, hide: bool) -> String {
     if hide { String::new() } else { body }
+}
+
+fn meeting_notification_key(room_id: &str) -> String {
+    format!("meeting-{room_id}")
 }
 
 fn is_do_not_disturb(cx: &App, user_id: &str) -> bool {
@@ -467,9 +467,30 @@ fn route_ids(cx: &App, channel_id: &str) -> (Option<String>, Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{clan_id_from_link, notification_body, own_presence_is_do_not_disturb};
+    use std::sync::{Arc, Mutex};
+
+    use gpui::AppContext as _;
+    use mezon_client::{AppApi, Session, TransportClient};
+
+    use super::{
+        MeetingChatNotification, NotificationPushStore, clan_id_from_link, notification_body,
+        own_presence_is_do_not_disturb,
+    };
+    use crate::account::{AccountStore, UserAccount};
     use crate::ids::UserId;
+    use crate::platform::{DesktopNotification, PlatformStore};
     use crate::presence::UserPresence;
+    use crate::realtime::RealtimeDispatch;
+    use crate::{AuthState, Settings};
+
+    fn meeting_chat(body: &str) -> MeetingChatNotification {
+        MeetingChatNotification {
+            room_id: "1977564187364896768".into(),
+            code: "abc".into(),
+            title: "Alice · External Meeting Room".into(),
+            body: body.into(),
+        }
+    }
 
     #[test]
     fn clan_id_from_link_reads_the_clan_out_of_a_chat_link() {
@@ -508,5 +529,74 @@ mod tests {
         ));
         assert!(!own_presence_is_do_not_disturb(None, "7"));
         assert!(!own_presence_is_do_not_disturb(me, "not-a-number"));
+    }
+
+    #[gpui::test]
+    fn a_meeting_chat_toast_opens_its_meeting_and_never_looks_like_a_dm(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let shown: Arc<Mutex<Vec<DesktopNotification>>> = Arc::default();
+            let platform = PlatformStore::init(cx);
+            let sink = shown.clone();
+            PlatformStore::set_notifier(
+                &platform,
+                Arc::new(move |n| sink.lock().unwrap().push(n)),
+                cx,
+            );
+            let settings = cx.new(|_| Settings::default());
+            Settings::init_global(&settings, cx);
+            let api = Arc::new(AppApi::new(
+                Arc::new(TransportClient::new(String::new())),
+                String::new(),
+            ));
+            let auth_state = cx.new(|_| {
+                AuthState::Authenticated(Session {
+                    user_id: "7".to_string(),
+                    ..Default::default()
+                })
+            });
+            RealtimeDispatch::init(api.clone(), cx);
+            let account = AccountStore::init(api.clone(), cx);
+            let set_status = |status: &str, cx: &mut gpui::App| {
+                account.update(cx, |store, _| {
+                    store.account = Some(UserAccount {
+                        user_id: 7,
+                        status: status.to_string(),
+                        ..Default::default()
+                    });
+                });
+            };
+            let push = NotificationPushStore::init(api, auth_state.clone(), cx);
+
+            set_status("online", cx);
+            push.read(cx).show_meeting_chat(meeting_chat("hello"), cx);
+            set_status("Do Not Disturb", cx);
+            push.read(cx).show_meeting_chat(meeting_chat("muted"), cx);
+            set_status("online", cx);
+            settings.update(cx, |s, _| s.notifications_hide_content = true);
+            push.read(cx).show_meeting_chat(meeting_chat("secret"), cx);
+            auth_state.update(cx, |state, _| *state = AuthState::NotAuthenticated);
+            push.read(cx)
+                .show_meeting_chat(meeting_chat("signed out"), cx);
+
+            let shown = shown.lock().unwrap();
+            assert_eq!(shown.len(), 2);
+            assert_eq!(shown[0].title, "Alice · External Meeting Room");
+            assert_eq!(shown[0].body, "hello");
+            assert_eq!(
+                shown[0].channel_id.as_deref(),
+                Some("meeting-1977564187364896768")
+            );
+            assert!(
+                shown[0]
+                    .channel_id
+                    .as_deref()
+                    .is_some_and(|key| key.parse::<i64>().is_err())
+            );
+            assert_eq!(shown[0].clan_id, None);
+            assert_eq!(shown[0].link.as_deref(), Some("mezonapp://meeting/abc"));
+            assert_eq!(shown[1].body, "");
+        });
     }
 }
