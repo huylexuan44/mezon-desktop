@@ -13058,6 +13058,26 @@ mod tests {
     }
 
     #[test]
+    fn strip_markdown_parses_rich_paste_touching_run_outputs() {
+        let cases = [
+            ("**unbelievable**", "unbelievable", vec![md("b", 0, 12)]),
+            ("**Note:** text", "Note: text", vec![md("b", 0, 5)]),
+            ("**Note:**text", "Note:text", vec![md("b", 0, 5)]),
+            ("x**!**", "x!", vec![md("b", 1, 2)]),
+            ("*(a)(b)*", "(a)(b)", vec![md("i", 0, 6)]),
+            ("**(a)(b)**", "(a)(b)", vec![md("b", 0, 6)]),
+            ("~~a*b~~ x", "a*b x", vec![md("st", 0, 3)]),
+            ("c*d **e**", "c*d e", vec![md("b", 4, 5)]),
+            ("# Title Sub Old", "# Title Sub Old", vec![]),
+        ];
+        for (input, text, markdowns) in cases {
+            let out = strip_markdown(input);
+            assert_eq!(out.text, text, "{input}");
+            assert_eq!(out.markdowns, markdowns, "{input}");
+        }
+    }
+
+    #[test]
     fn strip_markdown_keeps_utf16_offsets_for_new_styles_after_astral_chars() {
         let out = strip_markdown("😀 *i* ~~s~~ ***bi***");
         assert_eq!(out.text, "😀 i s bi");

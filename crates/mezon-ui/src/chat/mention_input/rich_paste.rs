@@ -510,11 +510,9 @@ fn style_font_style(style: Option<&str>) -> Option<bool> {
     result
 }
 
-fn style_has_line_through(style: Option<&str>) -> bool {
-    let Some(style) = style else {
-        return false;
-    };
-    let mut result = false;
+fn style_line_through(style: Option<&str>) -> Option<bool> {
+    let style = style?;
+    let mut result = None;
     for decl in style.split(';') {
         let Some((prop, val)) = decl.split_once(':') else {
             continue;
@@ -526,9 +524,10 @@ fn style_has_line_through(style: Option<&str>) -> bool {
             continue;
         }
         let val = strip_important(val.trim()).trim();
-        result = val
-            .split_ascii_whitespace()
-            .any(|token| token.eq_ignore_ascii_case("line-through"));
+        result = Some(
+            val.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("line-through")),
+        );
     }
     result
 }
@@ -730,13 +729,16 @@ impl Builder {
     }
 
     fn current_heading(&self) -> Option<u8> {
+        if self.stack.last().is_some_and(|e| e.code) {
+            return None;
+        }
         self.stack.iter().rev().find_map(|e| e.heading)
     }
 
-    fn in_list_or_quote(&self) -> bool {
+    fn in_list_quote_or_cell(&self) -> bool {
         self.stack
             .iter()
-            .any(|e| !e.dropped && (e.tag == "li" || e.tag == "blockquote"))
+            .any(|e| !e.dropped && matches!(e.tag.as_str(), "li" | "blockquote" | "td" | "th"))
     }
 
     fn current_dropped(&self) -> bool {
@@ -982,26 +984,28 @@ impl Builder {
         let code = self.stack.last().is_some_and(|e| e.code)
             || is_code_tag(&tag.name)
             || style_is_monospace(tag.style.as_deref());
-        let in_list_or_quote = self.in_list_or_quote();
+        let in_list_quote_or_cell = self.in_list_quote_or_cell();
         let tag_heading = heading_level(&tag.name);
-        let heading = if !dropped && !code && !in_list_or_quote {
+        let heading = if !dropped && !code && !in_list_quote_or_cell {
             tag_heading
         } else {
             None
         };
-        let bold_heading = tag_heading.is_some() && in_list_or_quote;
+        let bold_heading = tag_heading.is_some() && in_list_quote_or_cell;
         let in_top_heading = heading.is_some() || self.current_heading().is_some();
         let bold = !code
             && !in_top_heading
             && style_font_weight(tag.style.as_deref())
                 .unwrap_or_else(|| is_bold_tag(&tag.name) || bold_heading || parent_style.bold);
         let italic = !code
+            && !in_top_heading
             && style_font_style(tag.style.as_deref())
                 .unwrap_or_else(|| is_italic_tag(&tag.name) || parent_style.italic);
         let strike = !code
+            && !in_top_heading
             && (parent_style.strike
-                || is_strike_tag(&tag.name)
-                || style_has_line_through(tag.style.as_deref()));
+                || style_line_through(tag.style.as_deref())
+                    .unwrap_or_else(|| is_strike_tag(&tag.name)));
         let style = RunStyle {
             bold,
             italic,
@@ -1158,8 +1162,23 @@ impl Builder {
             }
         }
 
+        let styles = marker_styles(&merged);
+        let mut runs: Vec<Run> = Vec::with_capacity(merged.len());
+        for (run, style) in merged.into_iter().zip(styles) {
+            if let Some(prev) = runs.last_mut()
+                && prev.style == style
+            {
+                prev.text.push_str(&run.text);
+            } else {
+                runs.push(Run {
+                    text: run.text,
+                    style,
+                });
+            }
+        }
+
         let mut body = String::new();
-        for (idx, run) in merged.iter().enumerate() {
+        for run in &runs {
             if run.style.is_empty() {
                 body.push_str(&run.text);
                 continue;
@@ -1172,23 +1191,11 @@ impl Builder {
             let leading = run.text.len() - trimmed_start.len();
             let core = trimmed_start.trim_end_matches(char::is_whitespace);
             let trailing = &trimmed_start[core.len()..];
-            let prev_char = if leading > 0 {
-                run.text[..leading].chars().next_back()
-            } else if idx > 0 {
-                merged[idx - 1].text.chars().next_back()
-            } else {
-                None
-            };
-            let next_char = if !trailing.is_empty() {
-                trailing.chars().next()
-            } else {
-                merged.get(idx + 1).and_then(|r| r.text.chars().next())
-            };
-            let intraword = prev_char.is_some_and(char::is_alphanumeric)
-                || next_char.is_some_and(char::is_alphanumeric);
-            let bold = run.style.bold;
-            let italic = run.style.italic && !intraword;
-            let strike = run.style.strike && !intraword;
+            let RunStyle {
+                bold,
+                italic,
+                strike,
+            } = run.style;
             body.push_str(&run.text[..leading]);
             if bold {
                 body.push_str("**");
@@ -1233,6 +1240,7 @@ impl Builder {
         }
         if quote_depth == 0
             && full.is_empty()
+            && !body.trim().is_empty()
             && let Some(level) = heading_level
         {
             for _ in 0..level {
@@ -1270,6 +1278,81 @@ impl Builder {
             Some(collapsed)
         }
     }
+}
+
+fn marker_styles(runs: &[Run]) -> Vec<RunStyle> {
+    let blocks_marker =
+        |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '*' || ch == '~');
+    let mut styles: Vec<RunStyle> = runs
+        .iter()
+        .enumerate()
+        .map(|(idx, run)| {
+            let mut style = run.style;
+            let core = run.text.trim_matches(char::is_whitespace);
+            if style.is_empty() || core.is_empty() {
+                return style;
+            }
+            let prev_char = if run.text.starts_with(char::is_whitespace) {
+                None
+            } else {
+                idx.checked_sub(1)
+                    .and_then(|prev| runs[prev].text.chars().next_back())
+            };
+            let next_char = if run.text.ends_with(char::is_whitespace) {
+                None
+            } else {
+                runs.get(idx + 1).and_then(|next| next.text.chars().next())
+            };
+            if blocks_marker(prev_char)
+                || blocks_marker(next_char)
+                || core.starts_with(['*', '~'])
+                || core.ends_with(['*', '~'])
+            {
+                style.italic = false;
+                style.strike = false;
+            }
+            if core.contains('*') {
+                style.italic = false;
+            }
+            if core.contains('~') {
+                style.strike = false;
+            }
+            style
+        })
+        .collect();
+
+    let touching: Vec<bool> = runs
+        .windows(2)
+        .zip(styles.windows(2))
+        .map(|(pair, pair_styles)| {
+            !pair_styles[0].is_empty()
+                && !pair_styles[1].is_empty()
+                && !pair[0].text.trim().is_empty()
+                && !pair[1].text.trim().is_empty()
+                && !pair[0].text.ends_with(char::is_whitespace)
+                && !pair[1].text.starts_with(char::is_whitespace)
+        })
+        .collect();
+    let mut start = 0;
+    while start < styles.len() {
+        let mut end = start;
+        while touching.get(end).copied().unwrap_or(false) {
+            end += 1;
+        }
+        let chain = &mut styles[start..=end];
+        let first = chain[0];
+        if chain.iter().any(|style| *style != first) {
+            let same_bold = chain.iter().all(|style| style.bold == first.bold);
+            let italic = same_bold && chain.iter().all(|style| style.italic);
+            let strike = same_bold && chain.iter().all(|style| style.strike);
+            for style in chain.iter_mut() {
+                style.italic = italic;
+                style.strike = strike;
+            }
+        }
+        start = end + 1;
+    }
+    styles
 }
 
 fn collapse_newlines(input: String) -> String {
@@ -1725,10 +1808,27 @@ mod tests {
     }
 
     #[test]
-    fn headings_keep_levels_only_at_top_level_and_strip_inner_bold() {
+    fn headings_keep_levels_only_at_top_level_and_strip_inner_styles() {
         assert_eq!(
             clipboard_html_to_markdown("<h1><b>Title</b> <i>Sub</i> <s>Old</s></h1>").as_deref(),
-            Some("# Title *Sub* ~~Old~~")
+            Some("# Title Sub Old")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<h2><i>Overview</i></h2><p><i>body</i></p>").as_deref(),
+            Some("## Overview\n*body*")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<table><tr><td>A</td><td><h2>Title</h2></td></tr></table>")
+                .as_deref(),
+            Some("A\t\n**Title**")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<h1><pre>code\nline2</pre></h1><p><b>x</b></p>").as_deref(),
+            Some("code\nline2\n**x**")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<h1><pre>   </pre></h1><p><b>x</b></p>").as_deref(),
+            Some("**x**")
         );
         assert_eq!(
             clipboard_html_to_markdown("<h4>H4</h4><h5>H5</h5><h6>H6</h6>").as_deref(),
@@ -1741,6 +1841,70 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown("<blockquote><h3>In quote</h3></blockquote>").as_deref(),
             Some("> **In quote**")
+        );
+    }
+
+    #[test]
+    fn touching_runs_with_different_styles_never_stack_markers() {
+        let cases = [
+            ("<b>un<i>believ</i>able</b>", "**unbelievable**"),
+            ("<b><i>Note</i>:</b> text", "**Note:** text"),
+            (
+                r#"<p><span style="font-weight:700;font-style:italic">Bold</span><span style="font-weight:700">ly</span> ok</p>"#,
+                "**Boldly** ok",
+            ),
+            ("<b>Note:</b><i>text</i>", "**Note:**text"),
+            ("<i>x</i><b>!</b>", "x**!**"),
+            ("<i>(a)</i><i><s>(b)</s></i>", "*(a)(b)*"),
+            ("<b>(a)</b><b><i>(b)</i></b>", "**(a)(b)**"),
+            (
+                "<b>Hello <i>world</i> again</b>",
+                "**Hello** ***world*** **again**",
+            ),
+        ];
+        for (html, expected) in cases {
+            assert_eq!(
+                clipboard_html_to_markdown(html).as_deref(),
+                Some(expected),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_stars_and_tildes_turn_off_the_marker_they_would_break() {
+        let cases = [
+            ("<p><i>*note*</i> <b>b</b></p>", Some("*note* **b**")),
+            ("<p><s>~100ms</s> <b>b</b></p>", Some("~100ms **b**")),
+            ("<p><i>a *b</i> <b>c</b></p>", Some("a *b **c**")),
+            ("<p><i>c</i>*d <b>e</b></p>", Some("c*d **e**")),
+            ("<p><s>a*b</s> x</p>", Some("~~a*b~~ x")),
+            ("<p><s>a~b</s> x</p>", None),
+        ];
+        for (html, expected) in cases {
+            assert_eq!(
+                clipboard_html_to_markdown(html).as_deref(),
+                expected,
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn strike_tag_follows_its_own_text_decoration_override() {
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<p><del style="text-decoration: none">removed</del> <b>x</b></p>"#
+            )
+            .as_deref(),
+            Some("removed **x**")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<p><s style="text-decoration: underline line-through">old</s> x</p>"#
+            )
+            .as_deref(),
+            Some("~~old~~ x")
         );
     }
 
