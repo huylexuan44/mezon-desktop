@@ -236,7 +236,7 @@ pub use name_validation::{
     is_valid_clan_name, is_valid_menu_name, is_valid_name_content,
     prepare_clan_nickname_for_update, prepare_display_name_for_update,
 };
-pub use notification_push::NotificationPushStore;
+pub use notification_push::{MeetingChatNotification, NotificationPushStore};
 pub use notification_setting::{NotificationSettingEvent, NotificationSettingStore};
 pub use ogp::{
     OgpResult, OutgoingOgp, fetch_invite_preview, fetch_ogp, first_previewable_url,

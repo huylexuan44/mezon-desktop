@@ -1182,6 +1182,10 @@ fn open_main_window(
         let task = cx.spawn(async move |cx: &mut AsyncApp| {
             while let Some(target) = click_rx.next().await {
                 cx.update(|cx| {
+                    if let Some(code) = notification_meeting_code(&target) {
+                        mezon_ui::meeting::open_meeting_window(code, cx);
+                        return;
+                    }
                     activate_main_window(cx);
                     tracing::debug!(
                         clan_id = ?target.clan_id,
@@ -1422,6 +1426,15 @@ fn show_main_window(cx: &mut App) {
 struct NotificationClickGlobal(#[allow(dead_code)] gpui::Task<()>);
 impl gpui::Global for NotificationClickGlobal {}
 
+fn notification_meeting_code(
+    target: &mezon_native::notifications::NotificationTarget,
+) -> Option<String> {
+    target
+        .link
+        .as_deref()
+        .and_then(mezon_ui::meeting::deep_link_meeting_code)
+}
+
 fn notification_route(
     target: &mezon_native::notifications::NotificationTarget,
 ) -> Option<mezon_ui::Route> {
@@ -1563,7 +1576,9 @@ fn save_attachment(url: &str, filename: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{badge_total, notification_route, notification_topic_reply};
+    use super::{
+        badge_total, notification_meeting_code, notification_route, notification_topic_reply,
+    };
     use mezon_native::notifications::{NotificationTarget, TopicReply};
 
     fn target(link: &str, topic_reply: Option<(&str, &str)>) -> NotificationTarget {
@@ -1606,6 +1621,16 @@ mod tests {
         );
         let route = notification_route(&target).unwrap();
         assert_eq!(notification_topic_reply(&target, &route), None);
+    }
+
+    #[test]
+    fn a_meeting_notification_returns_its_code_and_channel_links_do_not() {
+        let code = "MTc2MDQzMjcxOTAwMDAwMDAwMDoxOTc3NTY0MTg3MzY0ODk2NzY4.c2ln";
+        let meeting = target(&format!("mezonapp://meeting/{code}"), None);
+        assert_eq!(notification_meeting_code(&meeting).as_deref(), Some(code));
+
+        let channel = target("https://mezon.ai/chat/clans/1/channels/2", None);
+        assert_eq!(notification_meeting_code(&channel), None);
     }
 
     #[test]

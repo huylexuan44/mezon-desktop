@@ -8,7 +8,8 @@ use gpui::{
     deferred, div, hsla, list, prelude::FluentBuilder, px, size,
 };
 use mezon_store::{
-    AuthState, LoginStore, MeetingChatMessage, MeetingChatStatus, Settings, VoiceStore,
+    AuthState, LoginStore, MeetingChatMessage, MeetingChatNotification, MeetingChatStatus,
+    NotificationPushStore, Settings, VoiceStore,
 };
 
 use crate::app::title_bar::TitleBar;
@@ -151,6 +152,7 @@ pub struct MeetingView {
     visual: VoiceVisualState,
     chat_open: bool,
     chat_read_seq: u64,
+    chat_notified_seq: u64,
     chat_focus_pending: bool,
     chat_list: ListState,
     chat_first_seq: Option<u64>,
@@ -193,10 +195,11 @@ impl MeetingView {
                 .placeholder(mezon_i18n::t(&locale, "meeting.chat.placeholder"))
         });
         let subscriptions = vec![
-            cx.observe(&voice, |this, _, cx| {
+            cx.observe_in(&voice, window, |this, _, window, cx| {
                 this.sync_frame_pump(cx);
                 this.sync_chat_list(cx);
                 cx.notify();
+                this.notify_new_chat(window, cx);
             }),
             cx.subscribe(&chat_input, |this, input, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::PressEnter) {
@@ -247,6 +250,7 @@ impl MeetingView {
             visual: VoiceVisualState::default(),
             chat_open: false,
             chat_read_seq: 0,
+            chat_notified_seq: 0,
             chat_focus_pending: false,
             chat_list: ListState::new(0, ListAlignment::Bottom, px(200.)),
             chat_first_seq: None,
@@ -264,6 +268,7 @@ impl MeetingView {
             .meeting_chat()
             .last()
             .map_or(0, |message| message.seq);
+        this.chat_notified_seq = this.chat_read_seq;
         this
     }
 
@@ -288,6 +293,38 @@ impl MeetingView {
         }
         self.chat_first_seq = first;
         self.chat_count = count;
+    }
+
+    fn notify_new_chat(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (sender, body) = {
+            let voice = self.voice.read(cx);
+            let (latest, last_seq) = incoming_since(voice.meeting_chat(), self.chat_notified_seq);
+            self.chat_notified_seq = last_seq;
+            let Some(message) = latest else {
+                return;
+            };
+            if window.is_window_active() || !self.in_meeting(cx) {
+                return;
+            }
+            (message.name.clone(), message.content.clone())
+        };
+        let Some(push) = NotificationPushStore::try_global(cx) else {
+            return;
+        };
+        let room_title = mezon_i18n::t(
+            &self.settings.read(cx).language,
+            "eventCreator.eventDetail.privateRoom",
+        );
+        let title = meeting_chat_notification_title(sender.as_ref(), room_title);
+        push.read(cx).show_meeting_chat(
+            MeetingChatNotification {
+                room_id: self.room_id.clone(),
+                code: self.code.clone(),
+                title,
+                body: body.to_string(),
+            },
+            cx,
+        );
     }
 
     fn render_chat_panel(&self, theme: &Theme, locale: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -490,6 +527,33 @@ fn chat_list_change(
             appended,
         },
         None => ChatListChange::Reset,
+    }
+}
+
+fn incoming_since(
+    messages: &[MeetingChatMessage],
+    after: u64,
+) -> (Option<&MeetingChatMessage>, u64) {
+    let Some(last) = messages.last() else {
+        return (None, after);
+    };
+    if last.seq <= after {
+        return (None, last.seq);
+    }
+    let latest = messages
+        .iter()
+        .rev()
+        .take_while(|message| message.seq > after)
+        .find(|message| !message.is_me);
+    (latest, last.seq)
+}
+
+fn meeting_chat_notification_title(sender: &str, room_title: &str) -> String {
+    let sender = sender.trim();
+    if sender.is_empty() {
+        room_title.to_string()
+    } else {
+        format!("{sender} · {room_title}")
     }
 }
 
@@ -710,7 +774,26 @@ impl Render for MeetingView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatListChange, chat_list_change, deep_link_meeting_code};
+    use std::time::Instant;
+
+    use super::{
+        ChatListChange, MeetingChatMessage, MeetingChatStatus, chat_list_change,
+        deep_link_meeting_code, incoming_since, meeting_chat_notification_title,
+    };
+
+    fn chat_message(seq: u64, is_me: bool, content: &str) -> MeetingChatMessage {
+        MeetingChatMessage {
+            seq,
+            name: "Alice".into(),
+            avatar: String::new(),
+            avatar_url: "".into(),
+            content: content.to_string().into(),
+            timestamp_ms: 0,
+            is_me,
+            status: MeetingChatStatus::Sent,
+            received_at: Instant::now(),
+        }
+    }
 
     #[test]
     fn appended_chat_rows_splice_in_at_the_end() {
@@ -781,5 +864,61 @@ mod tests {
         ] {
             assert_eq!(deep_link_meeting_code(&url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn incoming_since_returns_after_when_empty() {
+        let (latest, last_seq) = incoming_since(&[], 5);
+        assert!(latest.is_none());
+        assert_eq!(last_seq, 5);
+    }
+
+    #[test]
+    fn incoming_since_ignores_messages_up_to_after() {
+        let messages = [
+            chat_message(1, false, "old"),
+            chat_message(3, false, "seen"),
+        ];
+        let (latest, last_seq) = incoming_since(&messages, 3);
+        assert!(latest.is_none());
+        assert_eq!(last_seq, 3);
+    }
+
+    #[test]
+    fn incoming_since_ignores_own_messages_but_advances_seq() {
+        let messages = [chat_message(4, true, "mine")];
+        let (latest, last_seq) = incoming_since(&messages, 3);
+        assert!(latest.is_none());
+        assert_eq!(last_seq, 4);
+    }
+
+    #[test]
+    fn incoming_since_picks_newest_incoming_and_final_seq() {
+        let messages = [
+            chat_message(2, false, "old"),
+            chat_message(3, false, "first"),
+            chat_message(4, false, "second"),
+            chat_message(5, true, "mine"),
+        ];
+        let (latest, last_seq) = incoming_since(&messages, 2);
+        assert_eq!(latest.map(|m| m.seq), Some(4));
+        assert_eq!(latest.map(|m| m.content.as_ref()), Some("second"));
+        assert_eq!(last_seq, 5);
+    }
+
+    #[test]
+    fn meeting_chat_notification_title_formats_sender_and_room() {
+        assert_eq!(
+            meeting_chat_notification_title("Alice", "External Meeting Room"),
+            "Alice · External Meeting Room"
+        );
+        assert_eq!(
+            meeting_chat_notification_title("", "External Meeting Room"),
+            "External Meeting Room"
+        );
+        assert_eq!(
+            meeting_chat_notification_title("   ", "External Meeting Room"),
+            "External Meeting Room"
+        );
     }
 }

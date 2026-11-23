@@ -8,15 +8,21 @@ use crate::channel::ChannelList;
 use crate::clan::ClanList;
 use crate::config::AppConfig;
 use crate::connection::ConnectionStore;
-use crate::ids::{ChannelId, ClanId};
+use crate::ids::{ChannelId, ClanId, UserId};
 use crate::messages::MessagesStore;
 use crate::platform::{DesktopNotification, NotificationTopicReply, PlatformStore};
-use crate::presence::PresenceStore;
+use crate::presence::{UserPresence, current_user_presence};
 use crate::{AuthState, Settings};
 
-const USER_STATUS_DO_NOT_DISTURB: &str = "Do Not Disturb";
 const DEVICE_PLATFORM: &str = "desktop";
 const SHOW_SENDER_AVATAR: bool = false;
+
+pub struct MeetingChatNotification {
+    pub room_id: String,
+    pub code: String,
+    pub title: String,
+    pub body: String,
+}
 
 /// Consumes the server-rendered Gotify notification stream (React `MezonNotificationService`)
 /// and raises OS notifications through [`PlatformStore`]. This is the source of channel
@@ -77,6 +83,36 @@ impl NotificationPushStore {
     pub fn try_global(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<GlobalNotificationPushStore>()
             .map(|g| g.0.clone())
+    }
+
+    pub fn show_meeting_chat(&self, n: MeetingChatNotification, cx: &App) {
+        let Some(user_id) = self.authenticated_user(cx) else {
+            return;
+        };
+        if is_do_not_disturb(cx, &user_id) {
+            return;
+        }
+        let Some(platform) = PlatformStore::try_global(cx) else {
+            return;
+        };
+        let hide_content = Settings::try_global(cx)
+            .map(|s| s.read(cx).notifications_hide_content)
+            .unwrap_or(false);
+        let MeetingChatNotification {
+            room_id,
+            code,
+            title,
+            body,
+        } = n;
+        platform.read(cx).show_notification(DesktopNotification {
+            title,
+            body: notification_body(body, hide_content),
+            channel_id: Some(room_id),
+            clan_id: None,
+            link: Some(format!("mezonapp://meeting/{code}")),
+            topic_reply: None,
+            icon_path: None,
+        });
     }
 
     fn on_auth_changed(this: &mut Self, _auth: Entity<AuthState>, cx: &mut Context<Self>) {
@@ -353,18 +389,19 @@ fn show_prepared(cx: &App, p: PreparedNotification, icon_path: Option<String>) {
     });
 }
 
+fn notification_body(body: String, hide: bool) -> String {
+    if hide { String::new() } else { body }
+}
+
 fn is_do_not_disturb(cx: &App, user_id: &str) -> bool {
+    own_presence_is_do_not_disturb(current_user_presence(cx), user_id)
+}
+
+fn own_presence_is_do_not_disturb(own: Option<(UserId, UserPresence)>, user_id: &str) -> bool {
     let Ok(uid) = user_id.parse::<i64>() else {
         return false;
     };
-    PresenceStore::try_global(cx)
-        .and_then(|p| {
-            p.read(cx)
-                .user_status(crate::ids::UserId(uid))
-                .map(str::to_owned)
-        })
-        .as_deref()
-        == Some(USER_STATUS_DO_NOT_DISTURB)
+    own.is_some_and(|(id, presence)| id == UserId(uid) && presence == UserPresence::Dnd)
 }
 
 fn is_viewing_while_focused(cx: &App, channel_id: &str) -> bool {
@@ -430,7 +467,9 @@ fn route_ids(cx: &App, channel_id: &str) -> (Option<String>, Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::clan_id_from_link;
+    use super::{clan_id_from_link, notification_body, own_presence_is_do_not_disturb};
+    use crate::ids::UserId;
+    use crate::presence::UserPresence;
 
     #[test]
     fn clan_id_from_link_reads_the_clan_out_of_a_chat_link() {
@@ -450,5 +489,24 @@ mod tests {
             clan_id_from_link("https://mezon.ai/chat/clans/0/channels/7"),
             None
         );
+    }
+
+    #[test]
+    fn notification_body_blanks_when_content_is_hidden() {
+        assert_eq!(notification_body("hello".into(), false), "hello");
+        assert_eq!(notification_body("hello".into(), true), "");
+    }
+
+    #[test]
+    fn do_not_disturb_reads_the_signed_in_account_presence() {
+        let me = Some((UserId(7), UserPresence::Dnd));
+        assert!(own_presence_is_do_not_disturb(me, "7"));
+        assert!(!own_presence_is_do_not_disturb(me, "8"));
+        assert!(!own_presence_is_do_not_disturb(
+            Some((UserId(7), UserPresence::Online)),
+            "7"
+        ));
+        assert!(!own_presence_is_do_not_disturb(None, "7"));
+        assert!(!own_presence_is_do_not_disturb(me, "not-a-number"));
     }
 }
