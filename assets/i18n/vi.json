@@ -3452,6 +3452,7 @@
   "message.ephemeral.headerText": "Tin nhắn riêng tư gửi {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Chỉ người nhận mới thấy được",
   "message.ephemeral.selectUser": "Chọn người nhận tin nhắn riêng tư",
+  "message.failAttachment": "Tải tệp lên thất bại",
   "message.fileSelection.createPoll": "Tạo bình chọn",
   "message.fileSelection.uploadFile": "Tải tệp lên",
   "message.findThePerfectGif": "Tìm ảnh động hoàn hảo",

@@ -3452,6 +3452,7 @@
   "message.ephemeral.headerText": "Privé bericht verzonden naar {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Alleen zichtbaar voor de ontvanger",
   "message.ephemeral.selectUser": "Kies de ontvanger van het privé bericht",
+  "message.failAttachment": "Bestand uploaden mislukt",
   "message.fileSelection.createPoll": "Enquête aanmaken",
   "message.fileSelection.uploadFile": "Bestand uploaden",
   "message.findThePerfectGif": "Vind de perfecte GIF",

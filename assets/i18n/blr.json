@@ -3452,6 +3452,7 @@
   "message.ephemeral.headerText": "Прыватнае паведамленне для {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Бачна толькі атрымальніку",
   "message.ephemeral.selectUser": "Выберыце атрымальніка прыватнага паведамлення",
+  "message.failAttachment": "Не ўдалося загрузіць файл",
   "message.fileSelection.createPoll": "Стварыць апытанне",
   "message.fileSelection.uploadFile": "Загрузіць файл",
   "message.findThePerfectGif": "Знайдзіце ідэальны GIF",

@@ -857,7 +857,7 @@ pub fn render_attachments(
     for (idx, att) in msg.attachments.iter().enumerate() {
         if att.source_denied {
             private_source_hidden = true;
-        } else if att.is_unsupported_media() {
+        } else if att.is_expired_upload() || att.is_unsupported_media() {
             documents.push(att);
         } else if att.is_video() {
             videos.push((idx, att));
@@ -1871,6 +1871,7 @@ fn render_file_box(
     // only `presign_pending`, and every button in this box (download, open PDF)
     // hits the object URL directly. React filters pending documents out of the
     // list; the spinner state already disables all of them.
+    let expired = att.is_expired_upload();
     let failed = att.upload_failed;
     let sending = !failed && (att.uploading || att.presign_pending);
     let filename = if att.filename.is_empty() {
@@ -1883,7 +1884,9 @@ fn render_file_box(
     // While the object is not on the CDN yet the size we have is the sender's
     // claim about a file nobody can fetch, so say what is actually happening
     // instead — the spinner alone reads as a stuck row.
-    let size_line = if failed {
+    let size_line = if expired {
+        SharedString::from(mezon_i18n::t(ctx.locale, "message.failAttachment"))
+    } else if failed {
         SharedString::from(mezon_i18n::t(ctx.locale, "message.attachment.uploadFailed"))
     } else if sending {
         SharedString::from(mezon_i18n::t(ctx.locale, "message.attachment.uploading"))
@@ -1932,6 +1935,13 @@ fn render_file_box(
                 .justify_center()
                 .w(px(32.))
                 .h(px(40.))
+                .when(expired, |d| {
+                    d.child(
+                        Icon::new(IconName::File)
+                            .size(px(30.))
+                            .text_color(theme.tokens.text_theme_primary),
+                    )
+                })
                 .when(!sending && !failed, |d| {
                     d.child(
                         Icon::new(file_icon_for(&att.filetype))
@@ -1946,7 +1956,7 @@ fn render_file_box(
                             .color(theme.tokens.text_theme_primary.into()),
                     )
                 })
-                .when(failed, |d| {
+                .when(failed && !expired, |d| {
                     d.child(
                         Icon::new(IconName::Warning)
                             .size(px(32.))
@@ -1990,14 +2000,18 @@ fn render_file_box(
                     div()
                         .truncate()
                         .text_size(px(16.))
-                        .text_color(gpui::rgb(FILE_NAME_COLOR))
+                        .text_color(if expired {
+                            theme.danger_text
+                        } else {
+                            gpui::rgb(FILE_NAME_COLOR)
+                        })
                         .when(!sending && !failed, |d| d.hover(|s| s.underline()))
                         .child(filename),
                 )
                 .child(
                     div()
                         .text_size(px(14.))
-                        .text_color(if failed {
+                        .text_color(if failed && !expired {
                             theme.danger_text
                         } else {
                             theme.tokens.text_theme_primary

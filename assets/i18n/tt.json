@@ -3461,6 +3461,7 @@
   "message.ephemeral.headerText": "{{username}} өчен вакытлыча хәбәр",
   "message.ephemeral.onlyVisibleToRecipient": "Бары тик алучыга гына күренә",
   "message.ephemeral.selectUser": "Вакытлыча хәбәр өчен кулланучы сайлагыз",
+  "message.failAttachment": "Файлны йөкләп булмады",
   "message.fileSelection.createPoll": "Сораштыру булдыру",
   "message.fileSelection.uploadFile": "Файл йөкләү",
   "message.findThePerfectGif": "Идеаль гифканы табыгыз",

@@ -3453,6 +3453,7 @@
   "message.ephemeral.headerText": "Private Nachricht an {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Nur für den Empfänger sichtbar",
   "message.ephemeral.selectUser": "Empfänger der privaten Nachricht wählen",
+  "message.failAttachment": "Datei-Upload fehlgeschlagen",
   "message.fileSelection.createPoll": "Umfrage erstellen",
   "message.fileSelection.uploadFile": "Datei hochladen",
   "message.findThePerfectGif": "Finde das perfekte GIF",

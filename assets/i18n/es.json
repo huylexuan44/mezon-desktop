@@ -3486,6 +3486,7 @@
   "message.ephemeral.headerText": "Mensaje efímero para {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Solo visible para el destinatario",
   "message.ephemeral.selectUser": "Seleccionar usuario para mensaje efímero",
+  "message.failAttachment": "Error al subir el archivo",
   "message.fileSelection.createPoll": "Crear encuesta",
   "message.fileSelection.uploadFile": "Subir archivo",
   "message.findThePerfectGif": "Encuentra el GIF perfecto",

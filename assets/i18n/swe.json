@@ -3453,6 +3453,7 @@
   "message.ephemeral.headerText": "Privat meddelande till {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Bara mottagaren kan se",
   "message.ephemeral.selectUser": "Välj mottagare för privat meddelande",
+  "message.failAttachment": "Det gick inte att ladda upp filen",
   "message.fileSelection.createPoll": "Skapa röstning",
   "message.fileSelection.uploadFile": "Ladda upp fil",
   "message.findThePerfectGif": "Hitta perfekt GIF",

@@ -3453,6 +3453,7 @@
   "message.ephemeral.headerText": "{{username}}に送信されたプライベートメッセージ",
   "message.ephemeral.onlyVisibleToRecipient": "受信者のみが表示",
   "message.ephemeral.selectUser": "プライベートメッセージの受信者を選択",
+  "message.failAttachment": "ファイルのアップロードに失敗しました",
   "message.fileSelection.createPoll": "投票を作成",
   "message.fileSelection.uploadFile": "ファイルをアップロード",
   "message.findThePerfectGif": "完璧なGIFを見つける",

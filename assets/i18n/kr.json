@@ -3453,6 +3453,7 @@
   "message.ephemeral.headerText": "{{username}}에게 보내는 비공개 메시지",
   "message.ephemeral.onlyVisibleToRecipient": "수신자만 보임",
   "message.ephemeral.selectUser": "비공개 메시지 수신자 선택",
+  "message.failAttachment": "파일 업로드에 실패했습니다",
   "message.fileSelection.createPoll": "설문 만들기",
   "message.fileSelection.uploadFile": "파일 업로드",
   "message.findThePerfectGif": "완벽한 GIF 찾기",

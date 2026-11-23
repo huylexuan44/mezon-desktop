@@ -3452,6 +3452,7 @@
   "message.ephemeral.headerText": "Tymczasowa wiadomość dla {{username}}",
   "message.ephemeral.onlyVisibleToRecipient": "Tylko odbiorca może zobaczyć",
   "message.ephemeral.selectUser": "Wybierz odbiorcę prywatnej wiadomości",
+  "message.failAttachment": "Nie udało się przesłać pliku",
   "message.fileSelection.createPoll": "Utwórz sondę",
   "message.fileSelection.uploadFile": "Prześlij plik",
   "message.findThePerfectGif": "Znajdź idealnego GIF-a",

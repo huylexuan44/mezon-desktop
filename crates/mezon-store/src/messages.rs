@@ -4688,11 +4688,7 @@ impl MessagesStore {
                 for att in message.attachments.iter_mut() {
                     changed |= apply_upload_registry(att);
                 }
-                let before = message.attachments.len();
-                message
-                    .attachments
-                    .retain(|a| !expired(a) || a.uploading || a.upload_failed);
-                if message.attachments.len() != before {
+                if drop_expired_presign_attachments(&mut message.attachments, expired) {
                     // The album layout and the viewer list are built from the
                     // attachments, so dropping one leaves them describing tiles
                     // that are no longer there.
@@ -8588,6 +8584,7 @@ impl MessagesStore {
                 att.uploading = false;
                 att.upload_storing = false;
                 att.upload_failed = failed;
+                att.upload_expired = false;
                 if !failed {
                     att.presign_pending = false;
                 }
@@ -9281,6 +9278,7 @@ fn merge_message_update(existing: &mut Message, incoming: &Message) {
                 att.uploading = prior_att.uploading;
                 att.upload_storing = prior_att.upload_storing;
                 att.upload_failed = prior_att.upload_failed;
+                att.upload_expired = prior_att.upload_expired;
                 if att.url == prior_att.url {
                     att.presign_ingest |= prior_att.presign_ingest;
                     att.stream_ready |= prior_att.stream_ready;
@@ -9635,6 +9633,7 @@ fn carry_local_previews(prior: &Message, confirmed: &mut Message) {
         }
         att.uploading = prior_att.uploading;
         att.upload_failed = prior_att.upload_failed;
+        att.upload_expired = prior_att.upload_expired;
     }
 }
 
@@ -10093,6 +10092,22 @@ fn awaits_presign_expiry(att: &MessageAttachment) -> bool {
         && presign::upload_state(&presign::normalize_presign_key(&att.url)).is_none()
 }
 
+fn drop_expired_presign_attachments(
+    attachments: &mut Vec<MessageAttachment>,
+    expired: impl Fn(&MessageAttachment) -> bool,
+) -> bool {
+    let shown = |a: &MessageAttachment| a.uploading || a.upload_failed || !expired(a);
+    if attachments.is_empty() || attachments.iter().any(shown) {
+        let before = attachments.len();
+        attachments.retain(shown);
+        return attachments.len() != before;
+    }
+    attachments.truncate(1);
+    attachments[0].upload_failed = true;
+    attachments[0].upload_expired = true;
+    true
+}
+
 fn apply_upload_registry(att: &mut MessageAttachment) -> bool {
     if !att.presign_pending {
         return false;
@@ -10110,11 +10125,13 @@ fn apply_upload_registry(att: &mut MessageAttachment) -> bool {
             att.uploading = false;
             att.upload_storing = false;
             att.upload_failed = false;
+            att.upload_expired = false;
         }
         Some(state @ (presign::UploadState::Uploading | presign::UploadState::Storing)) => {
             att.uploading = true;
             att.upload_storing = state == presign::UploadState::Storing;
             att.upload_failed = false;
+            att.upload_expired = false;
         }
         Some(presign::UploadState::Failed) => {
             att.uploading = false;
@@ -10169,27 +10186,27 @@ fn apply_presign_gate_at(
         for a in attachments.iter_mut() {
             a.presign_pending = false;
             a.upload_failed = false;
+            a.upload_expired = false;
         }
     } else {
         for a in attachments.iter_mut() {
             a.presign_pending = presign::presign_pending(&a.url, Some(keys), base_img);
             if !a.presign_pending {
                 a.upload_failed = false;
+                a.upload_expired = false;
                 continue;
             }
             apply_upload_registry(a);
         }
-        attachments.retain(|a| {
-            a.uploading
-                || a.upload_failed
-                || !presign::is_expired_presign_attachment(
-                    &a.url,
-                    Some(keys),
-                    base_img,
-                    create_time,
-                    now,
-                    a.presign_ingest,
-                )
+        drop_expired_presign_attachments(attachments, |a| {
+            presign::is_expired_presign_attachment(
+                &a.url,
+                Some(keys),
+                base_img,
+                create_time,
+                now,
+                a.presign_ingest,
+            )
         });
     }
 
@@ -11622,6 +11639,7 @@ impl MessageAttachment {
             uploading: false,
             upload_storing: false,
             upload_failed: false,
+            upload_expired: false,
             source_denied: false,
         }
     }
@@ -11658,6 +11676,7 @@ impl MessageAttachment {
             uploading: true,
             upload_storing: false,
             upload_failed: false,
+            upload_expired: false,
             source_denied: false,
         }
     }
@@ -16764,7 +16783,7 @@ mod tests {
     }
 
     #[test]
-    fn presign_gate_drops_a_pending_attachment_that_never_finished_uploading() {
+    fn presign_gate_shows_a_never_uploaded_attachment_as_failed_instead_of_an_empty_row() {
         let mut attachments = vec![cdn_attachment("https://cdn.example/uploads/photo.png")];
         apply_presign_gate_at(
             &mut attachments,
@@ -16773,10 +16792,143 @@ mod tests {
             1000,
             1000 + presign::PRESIGN_PENDING_MAX_AGE_SEC,
         );
-        assert!(
-            attachments.is_empty(),
-            "a stale never-uploaded attachment is dropped instead of rendering broken forever"
+        assert_eq!(attachments.len(), 1);
+        assert!(attachments[0].presign_pending);
+        assert!(attachments[0].is_expired_upload());
+        assert!(!attachments[0].uploading);
+        assert!(!awaits_presign_expiry(&attachments[0]));
+    }
+
+    #[test]
+    fn presign_gate_keeps_only_the_first_attachment_when_every_upload_expired() {
+        let mut attachments = vec![
+            cdn_attachment("https://cdn.example/uploads/first.mp4"),
+            cdn_attachment("https://cdn.example/uploads/second.png"),
+        ];
+        apply_presign_gate_at(
+            &mut attachments,
+            &[],
+            TEST_CDN,
+            1000,
+            1000 + presign::PRESIGN_PENDING_MAX_AGE_SEC,
         );
+        assert_eq!(attachments.len(), 1);
+        assert!(attachments[0].url.contains("first"));
+        assert!(attachments[0].is_expired_upload());
+    }
+
+    #[test]
+    fn presign_gate_still_drops_an_expired_attachment_beside_a_visible_one() {
+        let mut attachments = vec![
+            cdn_attachment("https://cdn.example/uploads/landed.png"),
+            cdn_attachment("https://cdn.example/uploads/lost.png"),
+        ];
+        apply_presign_gate_at(
+            &mut attachments,
+            &["landed".to_string()],
+            TEST_CDN,
+            1000,
+            1000 + presign::PRESIGN_PENDING_MAX_AGE_SEC,
+        );
+        assert_eq!(attachments.len(), 1);
+        assert!(attachments[0].url.contains("landed"));
+        assert!(!attachments[0].presign_pending);
+        assert!(!attachments[0].upload_failed);
+        assert!(!attachments[0].upload_expired);
+    }
+
+    #[test]
+    fn presign_gate_leaves_a_pending_attachment_alone_before_it_expires() {
+        let mut attachments = vec![cdn_attachment("https://cdn.example/uploads/photo.png")];
+        apply_presign_gate_at(
+            &mut attachments,
+            &[],
+            TEST_CDN,
+            1000,
+            1000 + presign::PRESIGN_PENDING_MAX_AGE_SEC - 1,
+        );
+        assert_eq!(attachments.len(), 1);
+        assert!(attachments[0].presign_pending);
+        assert!(!attachments[0].upload_failed);
+        assert!(!attachments[0].upload_expired);
+    }
+
+    #[test]
+    fn presign_gate_is_stable_when_reapplied_to_an_expired_failure() {
+        let mut attachments = vec![
+            cdn_attachment("https://cdn.example/uploads/a.png"),
+            cdn_attachment("https://cdn.example/uploads/b.png"),
+        ];
+        let now = 1000 + presign::PRESIGN_PENDING_MAX_AGE_SEC;
+        apply_presign_gate_at(&mut attachments, &[], TEST_CDN, 1000, now);
+        let first = attachments.clone();
+        apply_presign_gate_at(&mut attachments, &[], TEST_CDN, 1000, now + 60);
+        assert_eq!(attachments.len(), first.len());
+        assert_eq!(attachments[0].url, first[0].url);
+        assert!(attachments[0].is_expired_upload());
+    }
+
+    #[test]
+    fn presign_gate_clears_the_expired_card_once_the_upload_finishes_late() {
+        let mut attachments = vec![cdn_attachment("https://cdn.example/uploads/late-clip.mp4")];
+        let now = 1000 + presign::PRESIGN_PENDING_MAX_AGE_SEC;
+        apply_presign_gate_at(&mut attachments, &[], TEST_CDN, 1000, now);
+        assert!(attachments[0].is_expired_upload());
+        apply_presign_gate_at(
+            &mut attachments,
+            &["late-clip".to_string()],
+            TEST_CDN,
+            1000,
+            now + 60,
+        );
+        assert!(!attachments[0].presign_pending);
+        assert!(!attachments[0].upload_failed);
+        assert!(!attachments[0].upload_expired);
+    }
+
+    #[test]
+    fn a_reloaded_message_whose_upload_never_finished_keeps_a_failed_attachment() {
+        let cfg = AppConfig {
+            base_img_url: TEST_CDN.into(),
+            ..AppConfig::dev_defaults()
+        };
+        let created = 1_000;
+        let api = ApiMessage {
+            message_id: 9,
+            content: String::new(),
+            content_raw: String::new(),
+            content_tokens: mezon_client::transport::ApiMessageContent {
+                presign_finish: Some(vec![]),
+                presign_ingest: Some(vec!["2080000000000000009_clip".into()]),
+                ..Default::default()
+            },
+            code: 0,
+            sender_id: 1,
+            sender_name: "Alice".into(),
+            avatar: String::new(),
+            create_time: created,
+            update_time: 0,
+            hide_editted: false,
+            attachments: vec![mezon_client::transport::ApiAttachment {
+                url: format!("{TEST_CDN}/1cf9/2080000000000000009_clip.mp4"),
+                filename: "clip.mp4".into(),
+                filetype: "video/mp4".into(),
+                width: 0,
+                height: 0,
+                thumbnail: String::new(),
+                duration: 0,
+                size: 4096,
+            }],
+            references: vec![],
+            reactions: vec![],
+            entity_mentions: vec![],
+            topic_id: 0,
+        };
+        let msg = message_from_api(api, Some(&cfg), None);
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(msg.attachments[0].filename, "clip.mp4");
+        assert!(msg.attachments[0].is_expired_upload());
+        assert_eq!(presign_expiry_deadline(&msg), None);
     }
 
     #[test]
@@ -16802,6 +16954,7 @@ mod tests {
         );
         assert!(attachments[0].url.contains("gate-known-failed"));
         assert!(attachments[0].upload_failed);
+        assert!(!attachments[0].upload_expired);
         assert!(!awaits_presign_expiry(&attachments[0]));
     }
 
@@ -16966,7 +17119,9 @@ mod tests {
         assert!(attachments[0].presign_ingest);
         assert!(attachments[0].presign_pending);
         apply_presign_gate_at(&mut attachments, &[], TEST_CDN, 1000, 1000 + 86_400);
-        assert!(attachments.is_empty());
+        assert_eq!(attachments.len(), 1);
+        assert!(attachments[0].presign_ingest);
+        assert!(attachments[0].is_expired_upload());
     }
 
     #[test]
@@ -18011,10 +18166,38 @@ mod tests {
                 presign::mark_failed(key);
                 store.sweep_expired_presign(cx);
                 assert!(first_attachment(store, channel).upload_failed);
+                assert!(!first_attachment(store, channel).upload_expired);
                 presign::settle(key);
             });
         });
         assert!(updated.borrow().contains(&Some(MessageId(72))));
+    }
+
+    #[gpui::test]
+    fn the_sweep_shows_an_upload_from_another_client_as_failed_once(cx: &mut gpui::TestAppContext) {
+        let updated = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = updated.clone();
+        cx.update(|cx| {
+            let store = test_store(cx);
+            cx.subscribe(&store, move |_, event: &MessagesEvent, _| {
+                if let MessagesEvent::Updated { message_id } = event {
+                    sink.borrow_mut().push(*message_id);
+                }
+            })
+            .detach();
+            store.update(cx, |store, cx| {
+                let (channel, id) = (ChannelId(730), MessageId(73));
+                channel_with_pending_clip(store, channel, id, "swept-elsewhere");
+                store.sweep_expired_presign(cx);
+                let row = &store.cache.get(&channel).expect("channel").messages.items[0];
+                assert_eq!(row.attachments.len(), 1);
+                assert!(row.attachments[0].is_expired_upload());
+                assert_eq!(presign_expiry_deadline(row), None);
+                store.sweep_expired_presign(cx);
+                assert!(first_attachment(store, channel).upload_failed);
+            });
+        });
+        assert_eq!(updated.borrow().as_slice(), &[Some(MessageId(73))]);
     }
 
     const OGP_RAW: &str = r#"{"t":"**hi** https://x.com","mk":[{"type":"b","s":0,"e":2},{"type":"lk_ogp","s":17,"e":18,"url":"https://x.com","title":"X"}]}"#;
