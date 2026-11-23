@@ -1,11 +1,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, Entity, MouseDownEvent, Pixels, SharedString, WeakEntity, Window, deferred,
-    div, prelude::*, px,
+    App, ClickEvent, Entity, FontWeight, MouseDownEvent, Pixels, SharedString, WeakEntity, Window,
+    deferred, div, prelude::*, px, white,
 };
 
-use mezon_store::{ChannelList, ClanId, PERMISSION_CLAN_OWNER, PermissionStore};
+use mezon_store::{
+    ChannelList, ClanId, PERMISSION_CLAN_OWNER, PermissionStore, ProPlanUnlockTarget,
+};
 
 use crate::app::shell::Shell;
 use crate::clan::create_category_modal::CreateCategoryModal;
@@ -23,6 +25,7 @@ enum ClanMenuItem {
         icon: Option<IconName>,
         danger: bool,
         disabled: bool,
+        promo: bool,
         on_click: MenuHandler,
     },
     Toggle {
@@ -61,6 +64,7 @@ impl ClanMenuDropdown {
             icon: None,
             danger: false,
             disabled: false,
+            promo: false,
             on_click: Rc::new(on_click),
         });
         self
@@ -77,6 +81,7 @@ impl ClanMenuDropdown {
             icon: Some(icon),
             danger: false,
             disabled: false,
+            promo: false,
             on_click: Rc::new(on_click),
         });
         self
@@ -93,6 +98,7 @@ impl ClanMenuDropdown {
             icon: Some(icon),
             danger: true,
             disabled: false,
+            promo: false,
             on_click: Rc::new(on_click),
         });
         self
@@ -108,6 +114,25 @@ impl ClanMenuDropdown {
             icon: None,
             danger: false,
             disabled: true,
+            promo: false,
+            on_click: Rc::new(on_click),
+        });
+        self
+    }
+
+    pub fn promo_item_icon(
+        mut self,
+        label: impl Into<SharedString>,
+        icon: IconName,
+        disabled: bool,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.items.push(ClanMenuItem::Action {
+            label: label.into(),
+            icon: Some(icon),
+            danger: false,
+            disabled,
+            promo: true,
             on_click: Rc::new(on_click),
         });
         self
@@ -163,12 +188,11 @@ impl RenderOnce for ClanMenuDropdown {
                     icon,
                     danger: is_danger,
                     disabled,
+                    promo,
                     on_click,
                 } => {
                     let dismiss = dismiss.clone();
-                    let label_color = if is_danger { danger } else { text };
-                    let icon_color = if is_danger { danger } else { muted };
-                    let row = h_flex()
+                    let mut row = h_flex()
                         .id(("clan-menu-item", index))
                         .w_full()
                         .items_center()
@@ -177,12 +201,41 @@ impl RenderOnce for ClanMenuDropdown {
                         .py(px(6.))
                         .rounded(px(4.))
                         .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(label_color)
-                        .when(!disabled, |el| el.cursor_pointer().hover(|s| s.bg(hover)))
+                        .font_weight(if promo {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        });
+                    row = if promo {
+                        row.text_color(white())
+                    } else if is_danger {
+                        row.text_color(danger)
+                    } else {
+                        row.text_color(text)
+                    };
+                    let row = row
+                        .when(promo, |el| {
+                            el.bg(crate::theme::update_banner_background(false)).when(
+                                !disabled,
+                                |el| {
+                                    el.hover(|s| s.bg(crate::theme::update_banner_background(true)))
+                                },
+                            )
+                        })
+                        .when(!promo && !disabled, |el| {
+                            el.cursor_pointer().hover(|s| s.bg(hover))
+                        })
+                        .when(disabled && promo, |el| el.opacity(0.5))
+                        .when(!disabled, |el| el.cursor_pointer())
                         .child(label)
                         .when_some(icon, |row, icon| {
-                            row.child(Icon::new(icon).size(px(18.)).text_color(icon_color))
+                            if promo {
+                                row.child(Icon::new(icon).size(px(18.)).text_color(white()))
+                            } else if is_danger {
+                                row.child(Icon::new(icon).size(px(18.)).text_color(danger))
+                            } else {
+                                row.child(Icon::new(icon).size(px(18.)).text_color(muted))
+                            }
                         });
 
                     panel = panel.child(if disabled {
@@ -254,6 +307,9 @@ pub fn build_clan_menu(
     show_empty_categories: bool,
     can_create_category: bool,
     can_leave: bool,
+    clan_pro_plan: bool,
+    is_clan_owner: bool,
+    clan_pro_purchase_ready: bool,
 ) -> ClanMenuDropdown {
     let t = |key: &'static str| mezon_i18n::t(locale, key).to_string();
     let locale_owned = locale.to_string();
@@ -363,17 +419,37 @@ pub fn build_clan_menu(
     );
 
     if can_leave {
+        let leave_locale = locale_owned.clone();
         menu = menu.danger_item_icon(
             t("clanMenu.modalPanel.leaveClan"),
             IconName::Leave,
             move |window, cx| {
-                let locale = locale_owned.clone();
                 Shell::global(cx).update(cx, |shell, cx| {
-                    shell.confirm_leave_clan(clan_id, &locale, window, cx);
+                    shell.confirm_leave_clan(clan_id, &leave_locale, window, cx);
                 });
             },
         );
     }
+
+    let pro_label = t("common.upgradeProPlan");
+    let pro_locale = locale_owned;
+    let pro_clan_id = clan_id.0;
+    let pro_disabled = clan_pro_plan || !is_clan_owner || !clan_pro_purchase_ready;
+    menu = menu.promo_item_icon(
+        pro_label,
+        IconName::Unlock,
+        pro_disabled,
+        move |window, cx| {
+            Shell::global(cx).update(cx, |shell, cx| {
+                shell.begin_pro_plan_purchase(
+                    ProPlanUnlockTarget::Clan(pro_clan_id),
+                    &pro_locale,
+                    window,
+                    cx,
+                );
+            });
+        },
+    );
 
     menu
 }

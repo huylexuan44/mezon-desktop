@@ -201,6 +201,10 @@ mod tests {
         assert_eq!(super::types::TRANSFER_TYPE_GIVE_COFFEE, "give_coffee");
         assert_eq!(super::types::TRANSFER_TYPE_TRANSFER_TOKEN, "transfer_token");
         assert_eq!(super::types::TRANSFER_TYPE_UNLOCK_ITEM, "unlock_item");
+        assert_eq!(super::types::EMOJI_ITEM_TYPE, 0);
+        assert_eq!(super::types::STICKER_ITEM_TYPE, 1);
+        assert_eq!(super::types::USER_PRO_PLAN_ITEM_TYPE, 2);
+        assert_eq!(super::types::CLAN_PRO_PLAN_ITEM_TYPE, 3);
         assert_eq!(super::types::DECIMALS, 6);
         assert_eq!(super::types::DECIMAL_FACTOR, 1_000_000);
     }

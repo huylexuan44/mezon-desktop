@@ -1448,6 +1448,8 @@ pub struct ApiClanDesc {
     pub short_url: String,
     #[serde(default)]
     pub hashtags: String,
+    #[serde(default)]
+    pub pro_plan: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5372,6 +5374,7 @@ impl MezonTransport {
             about: clan.about,
             short_url: clan.short_url,
             hashtags: clan.hashtags,
+            pro_plan: clan.pro_plan,
         }
     }
 
@@ -11762,6 +11765,32 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn account_pro_plan_survives_proto_roundtrip() {
+        let response = super::api::Account {
+            pro_plan: true,
+            user: Some(super::api::User {
+                id: 7,
+                pro_plan: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let account = super::MezonTransport::account_from_proto(response).unwrap();
+        assert!(account.pro_plan);
+    }
+
+    #[test]
+    fn clan_desc_pro_plan_maps_from_proto() {
+        let clan = super::api::ClanDesc {
+            clan_id: 42,
+            pro_plan: true,
+            ..Default::default()
+        };
+        let mapped = super::MezonTransport::clan_desc_from_proto(clan);
+        assert!(mapped.pro_plan);
     }
 
     #[test]
