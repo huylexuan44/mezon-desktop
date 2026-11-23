@@ -13028,6 +13028,36 @@ mod tests {
     }
 
     #[test]
+    fn strip_markdown_parses_rich_paste_style_combinations() {
+        let italic = strip_markdown("*x*");
+        assert_eq!(italic.text, "x");
+        assert_eq!(italic.markdowns, vec![md("i", 0, 1)]);
+
+        let bold_italic = strip_markdown("***x***");
+        assert_eq!(bold_italic.text, "x");
+        assert_eq!(bold_italic.markdowns, vec![md("b", 0, 1), md("i", 0, 1)]);
+
+        let bold_strike = strip_markdown("**~~x~~**");
+        assert_eq!(bold_strike.text, "x");
+        assert_eq!(bold_strike.markdowns, vec![md("b", 0, 1), md("st", 0, 1)]);
+
+        let italic_strike = strip_markdown("*~~x~~*");
+        assert_eq!(italic_strike.text, "x");
+        assert_eq!(italic_strike.markdowns, vec![md("i", 0, 1), md("st", 0, 1)]);
+
+        let strike = strip_markdown("~~x~~");
+        assert_eq!(strike.text, "x");
+        assert_eq!(strike.markdowns, vec![md("st", 0, 1)]);
+
+        let all_three = strip_markdown("***~~x~~***");
+        assert_eq!(all_three.text, "x");
+        assert_eq!(
+            all_three.markdowns,
+            vec![md("b", 0, 1), md("i", 0, 1), md("st", 0, 1)]
+        );
+    }
+
+    #[test]
     fn strip_markdown_keeps_utf16_offsets_for_new_styles_after_astral_chars() {
         let out = strip_markdown("😀 *i* ~~s~~ ***bi***");
         assert_eq!(out.text, "😀 i s bi");
