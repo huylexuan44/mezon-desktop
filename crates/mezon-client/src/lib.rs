@@ -43,7 +43,8 @@ pub use auth::QrLoginId;
 pub use auth::SessionProbe;
 pub use auth::{DEFAULT_API_HOST, DEFAULT_API_PORT, DEFAULT_API_SECURE, DEFAULT_SERVER_KEY};
 pub use auth::{
-    HealthyEndpointStatusError, MeetLinkRejected, MezonClient, is_meeting_code, meeting_room_id,
+    HealthyEndpointStatusError, MeetLinkRejected, MezonClient, ProtoHttpStatusError,
+    is_meeting_code, meeting_room_id,
 };
 pub use channel_app_launch::{ChannelAppLaunchParams, build_channel_app_url, encode_url_param};
 pub use endpoint_health::{EndpointHealth, RealtimeEndpoint};

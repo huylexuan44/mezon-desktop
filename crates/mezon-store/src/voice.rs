@@ -747,7 +747,7 @@ impl MeetTokenSource {
     ) -> anyhow::Result<mezon_proto::api::GenerateMeetTokenResponse> {
         match self {
             Self::Channel { api, channel_id } => {
-                api.generate_meet_token(channel_id, SFU_TOKEN_ROOM_NAME, metadata)
+                api.generate_meet_token(channel_id, SFU_TOKEN_ROOM_NAME, metadata, None)
                     .await
             }
             Self::External {
@@ -950,6 +950,8 @@ pub struct VoiceStore {
     reconnect_token_fetches: u32,
     reconnect_attempts: u32,
     reconnect_healthy_since: Option<Instant>,
+    current_sfu_url: String,
+    sfu_failover_attempted: bool,
     frame_store: Option<Arc<VideoFrameStore>>,
     camera_devices: Vec<CameraDeviceInfo>,
     device_menu: Option<DeviceMenuKind>,
@@ -1388,6 +1390,8 @@ impl VoiceStore {
             reconnect_token_fetches: 0,
             reconnect_attempts: 0,
             reconnect_healthy_since: None,
+            current_sfu_url: String::new(),
+            sfu_failover_attempted: false,
             frame_store: None,
             camera_devices: Vec::new(),
             device_menu: None,
@@ -4712,6 +4716,7 @@ impl VoiceStore {
         self.ptt_hint_dismissed = false;
         self.pending_join_role = None;
         self.join_role_menu_open = false;
+        self.sfu_failover_attempted = false;
 
         let ws_url = AppConfig::global(cx).sfu_ws_url.clone();
         if ws_url.is_empty() {
@@ -4807,6 +4812,7 @@ impl VoiceStore {
         self._events_task = None;
         self.session = None;
         self.awaiting_room_snapshot = true;
+        self.current_sfu_url = ws_url.clone();
         let ice_servers = Self::ice_servers(cx);
         let local_user_id = AccountStore::try_global(cx)
             .and_then(|account| {
@@ -5074,6 +5080,58 @@ impl VoiceStore {
                 }
             });
         }));
+    }
+
+    fn fail_over_to_another_sfu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.sfu_failover_attempted {
+            return false;
+        }
+        let Some(snapshot) = self.reconnect_snapshot(cx) else {
+            return false;
+        };
+        let MeetTokenSource::Channel { api, channel_id } =
+            self.meet_token_source(&snapshot.channel_id)
+        else {
+            return false;
+        };
+        self.sfu_failover_attempted = true;
+        let failed_sfu_url = self.current_sfu_url.clone();
+        self.cancel_reconnect_watchdog();
+        self.clear_session_handles(None, cx);
+        self.call_status = VoiceCallStatus::Reconnecting;
+        let generation = self.reconnect_generation;
+        self._reconnect_watch_task = Some(cx.spawn(async move |this, cx| {
+            let token = api
+                .generate_meet_token(
+                    &channel_id,
+                    SFU_TOKEN_ROOM_NAME,
+                    &snapshot.metadata,
+                    Some(failed_sfu_url.as_str()),
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.reconnect_still_pending(generation) {
+                    return;
+                }
+                match token {
+                    Ok(token)
+                        if !token.token.is_empty()
+                            && !token.url.is_empty()
+                            && token.url != failed_sfu_url =>
+                    {
+                        this.reconnect_attempts = 0;
+                        this.restart_sfu_session(generation, snapshot, token, cx);
+                    }
+                    _ => this.handle_engine_event(
+                        VoiceEvent::Disconnected {
+                            reason: "reconnect attempts exhausted".into(),
+                        },
+                        cx,
+                    ),
+                }
+            });
+        }));
+        true
     }
 
     fn clear_session_handles(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -5410,6 +5468,10 @@ impl VoiceStore {
                 self.sync_screen_full_res();
             }
             VoiceEvent::Disconnected { reason } => {
+                if reason == "reconnect attempts exhausted" && self.fail_over_to_another_sfu(cx) {
+                    cx.notify();
+                    return;
+                }
                 tracing::info!("voice disconnected: {reason}");
                 let was_connected = matches!(&self.connection, VoiceConnection::Connected { .. });
                 let unjoined_channel = match &self.connection {

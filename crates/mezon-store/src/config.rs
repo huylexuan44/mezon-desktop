@@ -105,6 +105,25 @@ pub struct AppConfig {
     pub anonymous_user_id: String,
     pub max_length_name_allowed: u32,
     pub update_url: String,
+
+    pub pro_plan: ProPlanConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProPlanConfig {
+    pub recipient_wallet: String,
+    pub user_price: i64,
+    pub clan_price: i64,
+}
+
+impl ProPlanConfig {
+    pub fn user_purchase_ready(&self) -> bool {
+        mmn_client::validate_address(&self.recipient_wallet) && self.user_price > 0
+    }
+
+    pub fn clan_purchase_ready(&self) -> bool {
+        mmn_client::validate_address(&self.recipient_wallet) && self.clan_price > 0
+    }
 }
 
 impl Default for AppConfig {
@@ -187,6 +206,12 @@ impl AppConfig {
             anonymous_user_id: "1767478432163172999".into(),
             max_length_name_allowed: 64,
             update_url: "https://cdn.komu.vn/desktop/release/latest/".into(),
+
+            pro_plan: ProPlanConfig {
+                recipient_wallet: String::new(),
+                user_price: 500_000,
+                clan_price: 2_000_000,
+            },
         }
     }
 
@@ -368,6 +393,21 @@ impl AppConfig {
                 defaults.max_length_name_allowed,
             ),
             update_url: opt_str(baked_env::NX_UPDATE_URL, &defaults.update_url),
+
+            pro_plan: ProPlanConfig {
+                recipient_wallet: opt_str(
+                    baked_env::NX_PRO_PLAN_RECIPIENT_WALLET,
+                    &defaults.pro_plan.recipient_wallet,
+                ),
+                user_price: opt_i64(
+                    baked_env::NX_PRO_PLAN_USER_PRICE,
+                    defaults.pro_plan.user_price,
+                ),
+                clan_price: opt_i64(
+                    baked_env::NX_PRO_PLAN_CLAN_PRICE,
+                    defaults.pro_plan.clan_price,
+                ),
+            },
         }
     }
 
@@ -944,6 +984,12 @@ fn opt_u32(value: Option<&'static str>, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
+fn opt_i64(value: Option<&'static str>, default: i64) -> i64 {
+    normalize(value)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 fn opt_bool(value: Option<&'static str>, default: bool) -> bool {
     match normalize(value) {
         Some(v) => matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
@@ -1064,6 +1110,44 @@ mod tests {
         assert_eq!(cfg.imgproxy_base_url, "https://dev-imgproxy.nccsoft.vn");
         assert_eq!(cfg.mezon_cdn_url, "https://cdn-dev.nccsoft.vn");
         assert_eq!(cfg.cloudflare_cdn_url, "https://cdn-dev.tx8.vn");
+    }
+
+    #[test]
+    fn pro_plan_defaults_and_purchase_ready() {
+        let cfg = AppConfig::dev_defaults();
+        assert_eq!(
+            cfg.pro_plan,
+            ProPlanConfig {
+                recipient_wallet: String::new(),
+                user_price: 500_000,
+                clan_price: 2_000_000,
+            }
+        );
+        assert!(!cfg.pro_plan.user_purchase_ready());
+        assert!(!cfg.pro_plan.clan_purchase_ready());
+
+        let ready = ProPlanConfig {
+            recipient_wallet: mmn_client::address_from_user_id("treasury"),
+            user_price: 500_000,
+            clan_price: 2_000_000,
+        };
+        assert!(ready.user_purchase_ready());
+        assert!(ready.clan_purchase_ready());
+        let user_id = ProPlanConfig {
+            recipient_wallet: "99".into(),
+            user_price: 500_000,
+            clan_price: 2_000_000,
+        };
+        assert!(!user_id.user_purchase_ready());
+        assert!(!user_id.clan_purchase_ready());
+    }
+
+    #[test]
+    fn opt_i64_falls_back_on_invalid() {
+        assert_eq!(opt_i64(None, 500), 500);
+        assert_eq!(opt_i64(Some(""), 500), 500);
+        assert_eq!(opt_i64(Some("abc"), 500), 500);
+        assert_eq!(opt_i64(Some("2000000"), 500), 2_000_000);
     }
 
     #[test]

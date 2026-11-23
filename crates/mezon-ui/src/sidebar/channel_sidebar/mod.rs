@@ -10,8 +10,8 @@ use gpui::{
 use mezon_store::{
     BadgeService, BuzzStore, ChannelId, ChannelList, ChannelType, ClanId, ClanList,
     ClanMembersStore, EventsStore, FAVOR_CATE_ID, OnboardingStore, PERMISSION_ADMINISTRATOR,
-    PERMISSION_MANAGE_CLAN, PermissionStore, Settings, SidebarOrderKey, StreamMember, StreamStore,
-    TopicBadgeStore, VoiceMember,
+    PERMISSION_MANAGE_CLAN, PermissionStore, ProPlanUnlockTarget, Settings, SidebarOrderKey,
+    StreamMember, StreamStore, TopicBadgeStore, VoiceMember, pro_plan_purchase_ready,
 };
 
 use crate::channel_app::launch_channel_app_from_store;
@@ -1376,12 +1376,23 @@ impl Render for ChannelSidebar {
         let menu_overlay = self.channel_menu_data(&locale, cx);
         let category_menu_overlay = self.category_menu_data(&locale, cx);
         let clan_menu_data = self.clan_menu_open.then(|| {
+            let active_clan_id = self.active_clan_id.unwrap_or(ClanId(0));
+            let active_clan = self.clan_list.read(cx).clan_by_id(active_clan_id);
             let active_clan_for_menu = self.clan_list.read(cx).active_clan().map(|clan| {
                 (
                     clan.name.clone(),
                     clan.avatar_url.clone().unwrap_or_default(),
                 )
             });
+            let clan_pro_plan = active_clan.is_some_and(|clan| clan.pro_plan);
+            let is_clan_owner = BadgeService::try_global(cx)
+                .and_then(|badge| badge.read(cx).current_user_id(cx))
+                .zip(active_clan)
+                .is_some_and(|(user, clan)| clan.creator_id == user);
+            let clan_pro_purchase_ready = self
+                .active_clan_id
+                .map(|id| pro_plan_purchase_ready(ProPlanUnlockTarget::Clan(id.0), cx))
+                .unwrap_or(false);
             (
                 self.active_clan_id,
                 active_clan_for_menu
@@ -1394,13 +1405,13 @@ impl Render for ChannelSidebar {
                     .unwrap_or_default(),
                 self.channel_list
                     .read(cx)
-                    .is_show_empty_category(self.active_clan_id.unwrap_or(ClanId(0))),
+                    .is_show_empty_category(active_clan_id),
                 can_create_category,
-                crate::clan::clan_menu::can_leave_clan(
-                    self.active_clan_id.unwrap_or(ClanId(0)),
-                    cx,
-                ),
+                crate::clan::clan_menu::can_leave_clan(active_clan_id, cx),
                 locale.clone(),
+                clan_pro_plan,
+                is_clan_owner,
+                clan_pro_purchase_ready,
             )
         });
 
@@ -1581,6 +1592,9 @@ impl Render for ChannelSidebar {
                             can_create_category,
                             can_leave,
                             locale,
+                            clan_pro_plan,
+                            is_clan_owner,
+                            clan_pro_purchase_ready,
                         )| {
                             let Some(clan_id) = clan_id else {
                                 return el;
@@ -1596,6 +1610,9 @@ impl Render for ChannelSidebar {
                                     show_empty,
                                     can_create_category,
                                     can_leave,
+                                    clan_pro_plan,
+                                    is_clan_owner,
+                                    clan_pro_purchase_ready,
                                 ),
                                 px(50.),
                                 px(8.),

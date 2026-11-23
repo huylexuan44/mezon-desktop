@@ -35,8 +35,10 @@ mod confirm_leave_clan_modal;
 mod confirm_leave_thread_modal;
 mod confirm_remove_friend_modal;
 mod confirm_remove_group_member_modal;
+mod confirm_unlock_pro_plan_modal;
 mod disable_clan_community_modal;
 mod transfer_owner_modal;
+mod upgrade_pro_plan_modal;
 mod upload_limit_modal;
 mod wallet_not_available_modal;
 use confirm_archive_channel_modal::ConfirmArchiveChannelModal;
@@ -60,8 +62,10 @@ use confirm_leave_thread_modal::ConfirmLeaveThreadModal;
 pub use confirm_remove_friend_modal::FriendRemovalKind;
 use confirm_remove_friend_modal::{ConfirmRemoveFriendModal, interpolate_username};
 use confirm_remove_group_member_modal::ConfirmRemoveGroupMemberModal;
+use confirm_unlock_pro_plan_modal::{ConfirmUnlockProPlanModal, pro_plan_description};
 use disable_clan_community_modal::DisableClanCommunityModal;
 use transfer_owner_modal::{TransferOwnerModal, TransferOwnerParty};
+use upgrade_pro_plan_modal::UpgradeProPlanModal;
 use upload_limit_modal::UploadLimitModal;
 use wallet_not_available_modal::WalletNotAvailableModal;
 
@@ -89,7 +93,11 @@ impl Render for StackedModalHost {
             .track_focus(&self.focus_handle)
             .key_context("menu")
             .on_action(cx.listener(|_, _: &::menu::Cancel, window, cx| {
-                Shell::global(cx).update(cx, |shell, cx| shell.dismiss_modal(window, cx));
+                Shell::global(cx).update(cx, |shell, cx| {
+                    if shell.modal_backdrop_dismissible {
+                        shell.dismiss_modal(window, cx);
+                    }
+                });
             }))
             .child(self.view.clone())
     }
@@ -340,6 +348,10 @@ impl Shell {
         self.modal_backdrop_dismissible = false;
     }
 
+    pub fn set_modal_backdrop_dismissible(&mut self, dismissible: bool) {
+        self.modal_backdrop_dismissible = dismissible;
+    }
+
     pub fn modal_view_id(&self) -> Option<gpui::EntityId> {
         self.modal.as_ref().map(|modal| modal.entity_id())
     }
@@ -378,6 +390,7 @@ impl Shell {
         window.focus(&focus_handle, cx);
         self.command_palette_open = false;
         self.modal_fullscreen = false;
+        self.modal_backdrop_dismissible = true;
         self.modal = Some(host.into());
         cx.notify();
     }
@@ -1307,6 +1320,82 @@ impl Shell {
         cx.notify();
     }
 
+    pub fn begin_pro_plan_purchase(
+        &mut self,
+        target: mezon_store::ProPlanUnlockTarget,
+        locale: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| UpgradeProPlanModal::new(target, locale.to_string(), cx));
+        let focus_handle = view.read(cx).focus_handle.clone();
+        window.focus(&focus_handle, cx);
+        self.show_fullscreen_modal(view.into(), cx);
+    }
+
+    pub fn begin_pro_plan_checkout(
+        &mut self,
+        target: mezon_store::ProPlanUnlockTarget,
+        locale: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wallet_available = mezon_store::WalletStore::try_global(cx)
+            .map(|wallet| wallet.read(cx).is_available())
+            .unwrap_or(false);
+        if !wallet_available {
+            let message = mezon_i18n::t(locale, "message.wallet.notAvailable").to_string();
+            self.show_wallet_not_available(message, locale, window, cx);
+            return;
+        }
+        let Some(config) = mezon_store::AppConfig::try_global(cx) else {
+            self.error(
+                mezon_i18n::t(locale, "proPlan.notAvailable").to_string(),
+                cx,
+            );
+            return;
+        };
+        let Some(amount) = mezon_store::pro_plan_purchase_amount(target, &config.pro_plan) else {
+            self.error(
+                mezon_i18n::t(locale, "proPlan.notAvailable").to_string(),
+                cx,
+            );
+            return;
+        };
+        self.confirm_unlock_pro_plan(target, amount, locale, window, cx);
+    }
+
+    pub fn confirm_unlock_pro_plan(
+        &mut self,
+        target: mezon_store::ProPlanUnlockTarget,
+        amount: i64,
+        locale: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title: SharedString = mezon_i18n::t(locale, "common.upgradeProPlan")
+            .to_string()
+            .into();
+        let description = pro_plan_description(locale, amount);
+        let cancel_label: SharedString = mezon_i18n::t(locale, "common.cancel").to_string().into();
+        let confirm_label: SharedString =
+            mezon_i18n::t(locale, "common.confirm").to_string().into();
+        let view = cx.new(|cx| {
+            ConfirmUnlockProPlanModal::new(
+                target,
+                locale.to_string(),
+                title,
+                description,
+                cancel_label,
+                confirm_label,
+                cx,
+            )
+        });
+        let focus_handle = view.read(cx).focus_handle.clone();
+        window.focus(&focus_handle, cx);
+        self.show_stacked_modal(view.into(), window, cx);
+    }
+
     pub fn show_wallet_not_available(
         &mut self,
         message: impl Into<SharedString>,
@@ -1551,6 +1640,7 @@ impl Shell {
 
     fn pop_modal(&mut self, cx: &mut Context<Self>) -> Option<gpui::FocusHandle> {
         self.modal.take()?;
+        self.modal_backdrop_dismissible = true;
         let focus = if let Some((underlay, fullscreen, command_palette_open, focus_handle)) =
             self.modal_underlay.take()
         {
@@ -1586,6 +1676,7 @@ impl Shell {
         self.modal.take();
         self.command_palette_open = false;
         self.modal_fullscreen = false;
+        self.modal_backdrop_dismissible = true;
         cx.notify();
     }
 
@@ -1803,6 +1894,21 @@ mod tests {
         cx.executor().advance_clock(TOAST_TTL);
         cx.run_until_parked();
         assert_eq!(keyed(cx), 0);
+    }
+
+    #[gpui::test]
+    fn closing_a_modal_restores_backdrop_dismiss(cx: &mut TestAppContext) {
+        let shell = open_shell_with_modal(cx);
+        cx.update(|cx| {
+            shell.update(cx, |shell, _| {
+                shell.set_modal_backdrop_dismissible(false);
+            });
+        });
+        assert!(!shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible));
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| shell.close_modal(cx));
+        });
+        assert!(shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible));
     }
 
     #[gpui::test]

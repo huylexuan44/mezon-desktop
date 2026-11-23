@@ -939,6 +939,7 @@ mod tests {
                     description: String::new(),
                     short_url: String::new(),
                     hashtags: Vec::new(),
+                    pro_plan: false,
                 });
             });
             channels.update(cx, |channels, cx| {

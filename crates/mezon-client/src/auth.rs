@@ -53,6 +53,13 @@ pub struct HealthyEndpointStatusError {
     pub status: u16,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("HTTP {status} on {method}")]
+pub struct ProtoHttpStatusError {
+    pub status: u16,
+    pub method: String,
+}
+
 /// Whether the server still recognises a session. `SessionRefresh` answers every failure with a
 /// 500 (`codes.Internal`), so it cannot tell a dead credential from a backend incident; a plain
 /// authenticated call does — 403 for a refused token, 200 for a live one.
@@ -785,7 +792,11 @@ impl MezonClient {
             bail!("{method} response exceeds {MAX_PROTO_RESPONSE_BYTES} bytes");
         }
         if !status.is_success() {
-            bail!("HTTP {} on {method}", status.as_u16());
+            return Err(ProtoHttpStatusError {
+                status: status.as_u16(),
+                method: method.to_owned(),
+            }
+            .into());
         }
         Ok(bytes)
     }

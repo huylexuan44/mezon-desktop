@@ -5,7 +5,7 @@ use gpui::{
     App, Context, Entity, Focusable, FontWeight, MouseButton, ObjectFit, PathPromptOptions,
     Subscription, Window, div, img, prelude::*, px, rgb, rgba, white,
 };
-use mezon_client::Session;
+use mezon_client::{ProtoHttpStatusError, Session};
 use mezon_store::{AuthState, LoginStore, Settings};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -29,6 +29,12 @@ pub struct UpdateUsernameView {
     completed_session: Option<Session>,
     display_name_saved: String,
     username_input: Option<Entity<InputState>>,
+    custom_username_input: Option<Entity<InputState>>,
+    custom_username_mode: bool,
+    last_taken_username: Option<String>,
+    pending_custom_username_value: Option<String>,
+    pending_username_focus: bool,
+    ignore_next_custom_change: bool,
     dob_picker: Option<Entity<DatePicker>>,
     selected_dob: Option<NaiveDate>,
     default_avatar_url: Option<String>,
@@ -54,6 +60,11 @@ impl UpdateUsernameView {
                 this.step = OnboardingStep::DisplayName;
                 this.completed_session = None;
                 this.display_name_saved.clear();
+                this.custom_username_mode = false;
+                this.last_taken_username = None;
+                this.pending_custom_username_value = None;
+                this.pending_username_focus = false;
+                this.ignore_next_custom_change = false;
                 this.selected_dob = None;
                 this.default_avatar_url = None;
                 this.uploaded_avatar_url = None;
@@ -74,6 +85,12 @@ impl UpdateUsernameView {
             completed_session: None,
             display_name_saved: String::new(),
             username_input: None,
+            custom_username_input: None,
+            custom_username_mode: false,
+            last_taken_username: None,
+            pending_custom_username_value: None,
+            pending_username_focus: false,
+            ignore_next_custom_change: false,
             dob_picker: None,
             selected_dob: None,
             default_avatar_url: None,
@@ -89,15 +106,21 @@ impl UpdateUsernameView {
     }
 
     fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.username_input.is_some() {
-            return;
-        }
         let locale = self.settings.read(cx).language.clone();
-        let placeholder = mezon_i18n::t(&locale, "common.updateUsername.yourName");
-        let input = cx.new(|cx| LoginView::login_input(window, cx, placeholder));
-        self._subscriptions
-            .push(cx.subscribe_in(&input, window, Self::on_input_event));
-        self.username_input = Some(input);
+        if self.username_input.is_none() {
+            let placeholder = mezon_i18n::t(&locale, "common.updateUsername.yourName");
+            let input = cx.new(|cx| LoginView::login_input(window, cx, placeholder));
+            self._subscriptions
+                .push(cx.subscribe_in(&input, window, Self::on_input_event));
+            self.username_input = Some(input);
+        }
+        if self.custom_username_input.is_none() {
+            let placeholder = mezon_i18n::t(&locale, "common.updateUsername.customPlaceholder");
+            let input = cx.new(|cx| LoginView::login_input(window, cx, placeholder));
+            self._subscriptions
+                .push(cx.subscribe_in(&input, window, Self::on_input_event));
+            self.custom_username_input = Some(input);
+        }
     }
 
     fn ensure_dob_picker(&mut self, cx: &mut Context<Self>) {
@@ -140,18 +163,41 @@ impl UpdateUsernameView {
 
     fn on_input_event(
         &mut self,
-        _input: &Entity<InputState>,
+        input: &Entity<InputState>,
         event: &InputEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             InputEvent::Change => {
+                let is_custom = self
+                    .custom_username_input
+                    .as_ref()
+                    .is_some_and(|custom| custom == input);
+                if is_custom && self.ignore_next_custom_change {
+                    self.ignore_next_custom_change = false;
+                    cx.notify();
+                    return;
+                }
                 self.error = None;
                 cx.notify();
             }
             InputEvent::PressEnter => {
                 if self.step == OnboardingStep::DisplayName {
+                    let is_display_name = self
+                        .username_input
+                        .as_ref()
+                        .is_some_and(|name_input| name_input == input);
+                    if is_display_name
+                        && self.custom_username_mode
+                        && !self.can_submit_display_name(cx)
+                    {
+                        if let Some(custom) = &self.custom_username_input {
+                            let handle = custom.focus_handle(cx);
+                            window.focus(&handle, cx);
+                        }
+                        return;
+                    }
                     let entity = cx.entity();
                     window.defer(cx, move |_window, cx| Self::submit_display_name(&entity, cx));
                 }
@@ -165,15 +211,38 @@ impl UpdateUsernameView {
             .as_ref()
             .map(|input| sanitize_display_name(input.read(cx).value()))
             .unwrap_or_default();
-        let username = sanitize_username(&display_name);
+        let username = if self.custom_username_mode {
+            self.custom_username_input
+                .as_ref()
+                .map(|input| normalize_custom_username(input.read(cx).value()))
+                .unwrap_or_default()
+        } else {
+            sanitize_username(&display_name)
+        };
         (display_name, username)
     }
 
+    fn can_submit_display_name(&self, cx: &App) -> bool {
+        let (display_name, username) = self.typed_profile(cx);
+        if display_name.is_empty() || !is_valid_username(&username) {
+            return false;
+        }
+        if self.custom_username_mode
+            && self
+                .last_taken_username
+                .as_deref()
+                .is_some_and(|taken| taken == username)
+        {
+            return false;
+        }
+        true
+    }
+
     fn submit_display_name(entity: &Entity<UpdateUsernameView>, cx: &mut App) {
-        let (display_name, username) = entity.read(cx).typed_profile(cx);
-        if display_name.is_empty() || username.is_empty() || entity.read(cx).loading {
+        if !entity.read(cx).can_submit_display_name(cx) || entity.read(cx).loading {
             return;
         }
+        let (display_name, username) = entity.read(cx).typed_profile(cx);
         let auth_state = entity.read(cx).auth_state.clone();
         let session = match auth_state.read(cx) {
             AuthState::UsernameRequired(session) => session.clone(),
@@ -215,13 +284,27 @@ impl UpdateUsernameView {
                 }
                 Err(e) => {
                     tracing::warn!("Updating the username failed: {e}");
+                    let is_conflict = e
+                        .downcast_ref::<ProtoHttpStatusError>()
+                        .is_some_and(|err| matches!(err.status, 400 | 409));
                     entity_clone.update(cx, |this, cx| {
                         this.loading = false;
                         let locale = this.settings.read(cx).language.clone();
-                        this.error = Some(
-                            mezon_i18n::t(&locale, "common.updateUsername.errorDuplicate")
-                                .to_string(),
-                        );
+                        if is_conflict {
+                            this.custom_username_mode = true;
+                            this.last_taken_username = Some(username.clone());
+                            this.pending_custom_username_value = Some(username.clone());
+                            this.pending_username_focus = true;
+                            this.error = Some(
+                                mezon_i18n::t(&locale, "common.updateUsername.errorDuplicate")
+                                    .to_string(),
+                            );
+                        } else {
+                            this.error = Some(
+                                mezon_i18n::t(&locale, "common.updateUsername.errorGeneric")
+                                    .to_string(),
+                            );
+                        }
                         cx.notify();
                     });
                     None
@@ -433,22 +516,46 @@ impl UpdateUsernameView {
     fn render_display_name_card(&mut self, locale: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let blue = rgb(0x3b82f6);
         let gray400 = rgb(0x9ca3af);
-        let (display_name, username) = self.typed_profile(cx);
-        let can_submit = !display_name.is_empty() && !username.is_empty();
+        let (_, username) = self.typed_profile(cx);
+        let can_submit = self.can_submit_display_name(cx);
         let loading = self.loading;
 
         let mut form = div().flex().flex_col().gap_3();
         if let Some(input) = &self.username_input {
             form = form.child(Input::new(input));
         }
-        let preview = if username.is_empty() {
-            String::new()
+        if self.custom_username_mode {
+            form = form.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(white())
+                            .child(mezon_i18n::t(locale, "common.updateUsername.customLabel")),
+                    )
+                    .when_some(self.custom_username_input.as_ref(), |el, input| {
+                        el.child(Input::new(input))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_center()
+                            .text_color(gray400)
+                            .child(mezon_i18n::t(locale, "common.updateUsername.customHelper")),
+                    ),
+            );
         } else {
-            mezon_i18n::t(locale, "common.updateUsername.usernamePreview")
-                .replace("{{username}}", &username)
-        };
-        form = form
-            .child(
+            let preview = if username.is_empty() {
+                String::new()
+            } else {
+                mezon_i18n::t(locale, "common.updateUsername.usernamePreview")
+                    .replace("{{username}}", &username)
+            };
+            form = form.child(
                 div()
                     .min_h(px(20.))
                     .text_sm()
@@ -456,7 +563,9 @@ impl UpdateUsernameView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(white())
                     .child(preview),
-            )
+            );
+        }
+        form = form
             .child(login_button(
                 "update-username-submit",
                 mezon_i18n::t(locale, "common.updateUsername.update").to_string(),
@@ -822,6 +931,9 @@ impl Render for UpdateUsernameView {
             if let Some(input) = self.username_input.clone() {
                 input.update(cx, |input, cx| input.set_value("", window, cx));
             }
+            if let Some(input) = self.custom_username_input.clone() {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
             if let Some(picker) = self.dob_picker.clone() {
                 picker.update(cx, |picker, cx| {
                     picker.set_selected_silent(None, cx);
@@ -829,7 +941,21 @@ impl Render for UpdateUsernameView {
                 });
             }
         }
-        if self.pending_focus && self.step == OnboardingStep::DisplayName {
+        if let Some(val) = self.pending_custom_username_value.take()
+            && let Some(input) = self.custom_username_input.clone()
+        {
+            if input.read(cx).value() != val.as_str() {
+                self.ignore_next_custom_change = true;
+                input.update(cx, |input, cx| input.set_value(val, window, cx));
+            }
+        }
+        if self.pending_username_focus && self.step == OnboardingStep::DisplayName {
+            self.pending_username_focus = false;
+            if let Some(input) = &self.custom_username_input {
+                let handle = input.focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        } else if self.pending_focus && self.step == OnboardingStep::DisplayName {
             self.pending_focus = false;
             if let Some(input) = &self.username_input {
                 let handle = input.focus_handle(cx);
@@ -919,11 +1045,26 @@ pub(crate) fn sanitize_username(raw: &str) -> String {
         .collect()
 }
 
+pub(crate) fn normalize_custom_username(raw: &str) -> String {
+    raw.split_whitespace().collect::<String>().to_lowercase()
+}
+
+pub(crate) fn is_valid_username(username: &str) -> bool {
+    !username.is_empty()
+        && username.len() <= MAX_USERNAME_LEN
+        && username
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '+' | '-'))
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDate;
 
-    use super::{dob_date_to_seconds, sanitize_display_name, sanitize_username};
+    use super::{
+        dob_date_to_seconds, is_valid_username, normalize_custom_username, sanitize_display_name,
+        sanitize_username,
+    };
 
     #[test]
     fn sanitizes_display_name_whitespace_control_chars_and_length() {
@@ -1002,5 +1143,18 @@ mod tests {
             dob_date_to_seconds(NaiveDate::from_ymd_opt(2099, 1, 1).unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn normalizes_and_validates_custom_usernames() {
+        assert_eq!(
+            normalize_custom_username("  NguyenVanA_99 "),
+            "nguyenvana_99"
+        );
+        assert!(is_valid_username("nguyenvana_99"));
+        assert!(is_valid_username("a.b-c+1"));
+        assert!(!is_valid_username(""));
+        assert!(!is_valid_username("bad!name"));
+        assert!(!is_valid_username(&"a".repeat(33)));
     }
 }
