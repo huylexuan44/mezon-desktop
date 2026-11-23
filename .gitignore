@@ -59,5 +59,4 @@ perf-report*.json
 
 # ONNX models and grammar assets (downloaded from CDN)
 *.onnx
-!crates/mezon-voice/assets/selfie_segmentation.onnx
 crates/mezon-grammar/assets/
