@@ -124,6 +124,9 @@ impl CameraController {
     }
 
     pub fn set_background(&self, mode: VirtualBackgroundMode) {
+        if mode.is_enabled() {
+            crate::matting::prefetch_model();
+        }
         self.background.store(mode.as_u8(), Ordering::Relaxed);
     }
 
@@ -151,6 +154,9 @@ pub fn start_camera(
     CameraController,
     flume::Receiver<Result<NativeVideoSource, String>>,
 ) {
+    if initial_background.is_enabled() {
+        crate::matting::prefetch_model();
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let background = Arc::new(AtomicU8::new(initial_background.as_u8()));
     let (switch_tx, switch_rx) = flume::unbounded::<Option<String>>();
@@ -225,6 +231,9 @@ pub fn start_camera_into(
     err_tx: flume::Sender<String>,
     initial_background: VirtualBackgroundMode,
 ) -> CameraController {
+    if initial_background.is_enabled() {
+        crate::matting::prefetch_model();
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let background = Arc::new(AtomicU8::new(initial_background.as_u8()));
     let (switch_tx, switch_rx) = flume::unbounded::<Option<String>>();
@@ -481,6 +490,8 @@ fn push_camera_frame(
             su as usize,
             sv as usize,
         );
+    } else {
+        matte_processor.reset_states();
     }
 
     let frame = VideoFrame {

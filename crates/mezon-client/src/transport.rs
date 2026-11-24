@@ -5918,6 +5918,7 @@ impl MezonTransport {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<ListChannelMessagesResult> {
         let cid = self.generate_cid();
 
@@ -5928,6 +5929,7 @@ impl MezonTransport {
             message_id,
             direction,
             limit: limit as i32,
+            last_seen_message_id,
             ..Default::default()
         }
         .encode_to_vec();
@@ -5977,6 +5979,7 @@ impl MezonTransport {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<ListChannelMessagesResult> {
         let cid = self.generate_cid();
 
@@ -5988,6 +5991,7 @@ impl MezonTransport {
             direction,
             limit: limit as i32,
             topic_id,
+            last_seen_message_id,
         }
         .encode_to_vec();
 
@@ -14058,8 +14062,8 @@ mod tests {
         let t = MezonTransport::new(Box::new(ClosedAdapter), String::new());
         t.set_http_fallback(Some(expired_fallback(port)));
 
-        let channel_page = t.list_channel_messages(1, 2, 0, 3, 50).await.unwrap();
-        let topic_page = t.list_topic_messages(1, 2, 3, 0, 3, 50).await.unwrap();
+        let channel_page = t.list_channel_messages(1, 2, 0, 3, 50, 0).await.unwrap();
+        let topic_page = t.list_topic_messages(1, 2, 3, 0, 3, 50, 0).await.unwrap();
 
         assert!(channel_page.messages.is_empty());
         assert!(topic_page.messages.is_empty());
@@ -14075,10 +14079,27 @@ mod tests {
         t.connected_tx.send(true).unwrap();
         t.set_http_fallback(Some(expired_fallback(port)));
 
-        let error = t.list_channel_messages(1, 2, 0, 3, 50).await.unwrap_err();
+        let error = t.list_channel_messages(1, 2, 0, 3, 50, 0).await.unwrap_err();
 
         assert!(error.to_string().contains("mock send failed"));
         assert!(hits.lock().is_empty());
+    }
+
+    #[test]
+    fn list_channel_messages_request_roundtrips_last_seen_message_id() {
+        let req = api::ListChannelMessagesRequest {
+            clan_id: 10,
+            channel_id: 20,
+            message_id: 0,
+            limit: 50,
+            direction: 0,
+            topic_id: 30,
+            last_seen_message_id: 987_654_321,
+        };
+        let encoded = req.encode_to_vec();
+        let decoded = api::ListChannelMessagesRequest::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.last_seen_message_id, 987_654_321);
+        assert_eq!(decoded.topic_id, 30);
     }
 
     /// A burst of sends must share one refresh, not spend the refresh token once per message.

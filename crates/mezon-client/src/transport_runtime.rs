@@ -1765,13 +1765,21 @@ impl TransportClient {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<crate::transport::ListChannelMessagesResult> {
         let transport = self.inner.clone();
 
         runtime()
             .spawn(async move {
                 transport
-                    .list_channel_messages(clan_id, channel_id, message_id, direction, limit)
+                    .list_channel_messages(
+                        clan_id,
+                        channel_id,
+                        message_id,
+                        direction,
+                        limit,
+                        last_seen_message_id,
+                    )
                     .await
             })
             .await
@@ -1786,6 +1794,7 @@ impl TransportClient {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<crate::transport::ListChannelMessagesResult> {
         let transport = self.inner.clone();
 
@@ -1793,7 +1802,13 @@ impl TransportClient {
             .spawn(async move {
                 transport
                     .list_topic_messages(
-                        clan_id, channel_id, topic_id, message_id, direction, limit,
+                        clan_id,
+                        channel_id,
+                        topic_id,
+                        message_id,
+                        direction,
+                        limit,
+                        last_seen_message_id,
                     )
                     .await
             })

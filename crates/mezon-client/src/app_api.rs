@@ -118,6 +118,10 @@ fn public_image_url_for_upload(bases: Option<&CdnReadBases>, filename: &str) -> 
     Ok(format!("{}/{filename}", profile_read_base(bases)))
 }
 
+pub(crate) fn public_image_url(filename: &str) -> Result<String> {
+    public_image_url_for_upload(CDN_READ_BASES.get(), filename)
+}
+
 fn mezon_cdn_base() -> &'static str {
     read_base_url(CDN_READ_BASES.get(), 1, "")
 }
@@ -699,9 +703,17 @@ impl AppApi {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<crate::transport::ListChannelMessagesResult> {
         self.transport
-            .list_channel_messages(clan_id, channel_id, message_id, direction, limit)
+            .list_channel_messages(
+                clan_id,
+                channel_id,
+                message_id,
+                direction,
+                limit,
+                last_seen_message_id,
+            )
             .await
     }
 
@@ -713,9 +725,18 @@ impl AppApi {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<crate::transport::ListChannelMessagesResult> {
         self.transport
-            .list_topic_messages(clan_id, channel_id, topic_id, message_id, direction, limit)
+            .list_topic_messages(
+                clan_id,
+                channel_id,
+                topic_id,
+                message_id,
+                direction,
+                limit,
+                last_seen_message_id,
+            )
             .await
     }
 

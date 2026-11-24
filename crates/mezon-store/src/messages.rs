@@ -2260,6 +2260,7 @@ impl MessagesStore {
                     oldest_id.get(),
                     DIRECTION_BEFORE,
                     MESSAGE_PAGE_LIMIT,
+                    0,
                 )
                 .await;
             let msgs = match result {
@@ -2388,6 +2389,7 @@ impl MessagesStore {
                     newest_id.get(),
                     DIRECTION_AFTER,
                     MESSAGE_PAGE_LIMIT,
+                    0,
                 )
                 .await;
             let msgs = match result {
@@ -2590,6 +2592,7 @@ impl MessagesStore {
                     anchor,
                     DIRECTION_AROUND,
                     MESSAGE_PAGE_LIMIT,
+                    0,
                 )
                 .await;
             let msgs = match result {
@@ -4038,6 +4041,7 @@ impl MessagesStore {
         self.active_topic_parent = Some(ChannelId(parent_channel_id));
         self.topic_loading = true;
         cx.notify();
+        let last_seen_message_id = self.latest_cached_server_message_id(topic_key);
         let api = self.api.clone();
         let cfg = AppConfig::try_global(cx).cloned();
         let viewer_id = viewer_user_id(cx);
@@ -4050,6 +4054,7 @@ impl MessagesStore {
                     0,
                     0,
                     MESSAGE_PAGE_LIMIT,
+                    last_seen_message_id,
                 )
                 .await;
             let msgs = match result {
@@ -4071,7 +4076,17 @@ impl MessagesStore {
                     cx.notify();
                     return;
                 }
-                this.replace_channel(topic_key, parsed, fetched >= TOPIC_FULL_PAGE_LEN);
+                let unchanged = last_seen_message_id > 0
+                    && fetched == 0
+                    && this
+                        .cache
+                        .get(&topic_key)
+                        .is_some_and(|channel| !channel.messages.is_empty());
+                if unchanged {
+                    this.cache.touch(&topic_key);
+                } else {
+                    this.replace_channel(topic_key, parsed, fetched >= TOPIC_FULL_PAGE_LEN);
+                }
                 cx.emit(MessagesEvent::TopicUpdated { topic_id });
                 if let Some(jump_id) = this.pending_topic_jump {
                     if this.bucket_contains(topic_key, jump_id) {
@@ -4144,6 +4159,7 @@ impl MessagesStore {
                     anchor,
                     DIRECTION_AROUND,
                     MESSAGE_PAGE_LIMIT,
+                    0,
                 )
                 .await;
             let msgs = match result {
@@ -4268,6 +4284,7 @@ impl MessagesStore {
                     oldest_id.get(),
                     DIRECTION_BEFORE,
                     MESSAGE_PAGE_LIMIT,
+                    0,
                 )
                 .await;
             let msgs = match result {
@@ -4379,6 +4396,7 @@ impl MessagesStore {
                     newest_id.get(),
                     DIRECTION_AFTER,
                     MESSAGE_PAGE_LIMIT,
+                    0,
                 )
                 .await;
             let msgs = match result {
@@ -6983,7 +7001,7 @@ impl MessagesStore {
                 self.try_consume_pending_jump(cx);
                 return;
             }
-            self.refetch_current_messages(cx);
+            self.refetch_current_messages(false, cx);
             return;
         }
         let channel_list = ChannelList::global(cx).read(cx);
@@ -7034,7 +7052,7 @@ impl MessagesStore {
                 self.try_consume_pending_jump(cx);
                 return;
             }
-            self.refetch_current_messages(cx);
+            self.refetch_current_messages(false, cx);
             return;
         }
         let mode = if channel_type == 2 { 3 } else { 4 };
@@ -7148,6 +7166,32 @@ impl MessagesStore {
         .detach();
     }
 
+    fn latest_cached_server_message_id(&self, channel_id: ChannelId) -> i64 {
+        if self.is_viewing_older(channel_id) {
+            return 0;
+        }
+        let Some(channel) = self.cache.get(&channel_id) else {
+            return 0;
+        };
+        if channel.gap_bottom
+            || channel.messages.is_empty()
+            || has_more_bottom_for(
+                self.last_message_by_channel.get(&channel_id).copied(),
+                &channel.messages,
+            )
+        {
+            return 0;
+        }
+        channel
+            .messages
+            .as_slice()
+            .iter()
+            .rev()
+            .find(|m| !m.id.is_optimistic() && m.id.get() > 0 && m.code != MessageCode::Ephemeral)
+            .map(|m| m.id.get())
+            .unwrap_or(0)
+    }
+
     fn spawn_initial_fetch(
         &self,
         clan_id: ClanId,
@@ -7155,13 +7199,27 @@ impl MessagesStore {
         generation: u64,
         cx: &mut Context<Self>,
     ) {
+        let last_seen_message_id = self.latest_cached_server_message_id(channel_id);
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
             let result = api
-                .list_channel_messages(clan_id.get(), channel_id.get(), 0, 0, MESSAGE_PAGE_LIMIT)
+                .list_channel_messages(
+                    clan_id.get(),
+                    channel_id.get(),
+                    0,
+                    0,
+                    MESSAGE_PAGE_LIMIT,
+                    last_seen_message_id,
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_initial_fetch_result(channel_id, generation, result, cx);
+                this.apply_initial_fetch_result(
+                    channel_id,
+                    generation,
+                    last_seen_message_id,
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -7171,6 +7229,7 @@ impl MessagesStore {
         &mut self,
         channel_id: ChannelId,
         generation: u64,
+        sent_last_seen_id: i64,
         result: Result<mezon_client::transport::ListChannelMessagesResult, anyhow::Error>,
         cx: &mut Context<Self>,
     ) {
@@ -7201,9 +7260,17 @@ impl MessagesStore {
                 {
                     self.set_last_read_message(channel_id, MessageId(page.last_seen_message_id));
                 }
-                let messages =
-                    prepare_messages(page.messages, AppConfig::try_global(cx), viewer_user_id(cx));
-                self.set_channel(channel_id, messages);
+                let unchanged = sent_last_seen_id > 0 && page.messages.is_empty() && have_rows;
+                if unchanged {
+                    self.cache.touch(&channel_id);
+                } else {
+                    let messages = prepare_messages(
+                        page.messages,
+                        AppConfig::try_global(cx),
+                        viewer_user_id(cx),
+                    );
+                    self.set_channel(channel_id, messages);
+                }
                 self.schedule_presign_expiry(cx);
                 self.schedule_presign_probe(cx);
                 if is_current && self.messages().is_empty() {
@@ -8934,12 +9001,12 @@ impl MessagesStore {
                 cx,
             );
         }
-        self.refetch_current_messages(cx);
+        self.refetch_current_messages(false, cx);
     }
 
     /// Force a refetch of the open channel ignoring the cache (cf. React `noCache: true`).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.refetch_current_messages(cx);
+        self.refetch_current_messages(false, cx);
     }
 
     /// Reload the latest message page from the server (cf. React
@@ -8949,15 +9016,21 @@ impl MessagesStore {
             return;
         };
         self.set_viewing_older(channel_id, false);
-        self.refetch_current_messages(cx);
+        self.refetch_current_messages(true, cx);
     }
 
-    fn refetch_current_messages(&mut self, cx: &mut Context<Self>) {
+    fn refetch_current_messages(&mut self, bypass_last_seen: bool, cx: &mut Context<Self>) {
         let Some(channel_id) = self.active_channel_id else {
             return;
         };
         let Some(clan_id) = self.active_clan_id else {
             return;
+        };
+
+        let last_seen_message_id = if bypass_last_seen {
+            0
+        } else {
+            self.latest_cached_server_message_id(channel_id)
         };
 
         self.loading = true;
@@ -8970,10 +9043,23 @@ impl MessagesStore {
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
             let result = api
-                .list_channel_messages(clan_id.get(), channel_id.get(), 0, 0, MESSAGE_PAGE_LIMIT)
+                .list_channel_messages(
+                    clan_id.get(),
+                    channel_id.get(),
+                    0,
+                    0,
+                    MESSAGE_PAGE_LIMIT,
+                    last_seen_message_id,
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_initial_fetch_result(channel_id, generation, result, cx);
+                this.apply_initial_fetch_result(
+                    channel_id,
+                    generation,
+                    last_seen_message_id,
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -9718,6 +9804,7 @@ async fn current_upload_job(api: &AppApi, mut job: UploadJob) -> Option<UploadJo
             job.message_id,
             DIRECTION_AROUND,
             MESSAGE_PAGE_LIMIT,
+            0,
         )
         .await
     } else {
@@ -9727,6 +9814,7 @@ async fn current_upload_job(api: &AppApi, mut job: UploadJob) -> Option<UploadJo
             job.message_id,
             DIRECTION_AROUND,
             MESSAGE_PAGE_LIMIT,
+            0,
         )
         .await
     };
@@ -12620,8 +12708,8 @@ mod tests {
                 store.fetch_generation = 3;
                 store.latest_fetch.insert(dm, 3);
 
-                store.apply_initial_fetch_result(dm, 1, Ok(api_page(&[1, 2])), cx);
-                store.apply_initial_fetch_result(dm, 3, Err(anyhow::anyhow!("code=3")), cx);
+                store.apply_initial_fetch_result(dm, 1, 0, Ok(api_page(&[1, 2])), cx);
+                store.apply_initial_fetch_result(dm, 3, 0, Err(anyhow::anyhow!("code=3")), cx);
 
                 store.viewport_messages().len()
             })
@@ -12812,7 +12900,7 @@ mod tests {
                 store.fetch_generation = 5;
                 store.latest_fetch.insert(dm, 3);
 
-                store.apply_initial_fetch_result(dm, 3, Ok(api_page(&[1, 2])), cx);
+                store.apply_initial_fetch_result(dm, 3, 0, Ok(api_page(&[1, 2])), cx);
             });
         });
 
@@ -12844,12 +12932,12 @@ mod tests {
                 store.fetch_generation = 3;
                 store.latest_fetch.insert(dm, 3);
 
-                store.apply_initial_fetch_result(dm, 3, Ok(api_page(&[7, 8, 9])), cx);
+                store.apply_initial_fetch_result(dm, 3, 0, Ok(api_page(&[7, 8, 9])), cx);
                 assert_eq!(store.viewport_messages().len(), 3);
 
                 store.latest_fetch.insert(dm, 5);
                 store.fetch_generation = 5;
-                store.apply_initial_fetch_result(dm, 3, Ok(api_page(&[7])), cx);
+                store.apply_initial_fetch_result(dm, 3, 0, Ok(api_page(&[7])), cx);
 
                 assert_eq!(
                     store.viewport_messages().len(),
@@ -12888,6 +12976,7 @@ mod tests {
                 store.apply_initial_fetch_result(
                     channel,
                     5,
+                    0,
                     Err(anyhow::anyhow!("superseded")),
                     cx,
                 );
@@ -12905,12 +12994,55 @@ mod tests {
                     "the channel is still fetching"
                 );
 
-                store.apply_initial_fetch_result(channel, 7, Err(anyhow::anyhow!("failed")), cx);
+                store.apply_initial_fetch_result(channel, 7, 0, Err(anyhow::anyhow!("failed")), cx);
                 assert!(!store.loading, "the awaited result settles the flag");
                 assert!(
                     !store.latest_fetch.contains_key(&channel),
                     "a settled fetch releases its slot"
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn empty_response_for_last_seen_preserves_cached_messages_and_refreshes_ttl(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            crate::clan::ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            let store = MessagesStore::init(api, cx);
+            let ch = ChannelId(42);
+
+            store.update(cx, |store, cx| {
+                store.active_channel_id = Some(ch);
+                store.active_clan_id = Some(ClanId(1));
+                store.fetch_generation = 1;
+                store.latest_fetch.insert(ch, 1);
+
+                assert_eq!(store.latest_cached_server_message_id(ch), 0);
+
+                store.apply_initial_fetch_result(ch, 1, 0, Ok(api_page(&[100, 101])), cx);
+                assert_eq!(store.latest_cached_server_message_id(ch), 101);
+
+                store.set_viewing_older(ch, true);
+                assert_eq!(store.latest_cached_server_message_id(ch), 0);
+                store.set_viewing_older(ch, false);
+                assert_eq!(store.latest_cached_server_message_id(ch), 101);
+
+                store.cache.mark_all_stale();
+                assert!(!store.cache.is_fresh(&ch, crate::CACHE_TTL));
+                store.fetch_generation = 2;
+                store.latest_fetch.insert(ch, 2);
+                store.apply_initial_fetch_result(ch, 2, 101, Ok(api_page(&[])), cx);
+
+                assert_eq!(store.viewport_messages().len(), 2);
+                assert!(store.cache.is_fresh(&ch, crate::CACHE_TTL));
             });
         });
     }

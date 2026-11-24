@@ -26,6 +26,7 @@ PKGS=(
     -p mezon-updater
     -p mezon-audio
     -p mezon-voice
+    -p mezon-matte
     -p mezon-record
     -p mezon-active-windows
     -p mezon-grammar

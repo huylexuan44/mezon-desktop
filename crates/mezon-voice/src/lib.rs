@@ -61,7 +61,7 @@ pub use live::{
     LIVE_PREVIEW_KEY, LiveEndpoint, LiveEndpointRefresher, LiveEvent, LiveFailure, LiveOptions,
     LiveSession, LiveSource,
 };
-pub use matting::{MezonMatteProcessor, SelfieSegmentationProcessor, VirtualBackgroundMode};
+pub use matting::{MezonMatteProcessor, VirtualBackgroundMode};
 pub use mezon_record::{RecordError, RecordStats};
 pub use permission::{
     MediaDevice, MediaPermission, media_permission, media_permission_changes,
@@ -435,6 +435,9 @@ impl VoiceSession {
     }
 
     pub fn set_virtual_background(&self, mode: VirtualBackgroundMode) {
+        if mode.is_enabled() {
+            matting::prefetch_model();
+        }
         let _ = self.cmd_tx.send(Command::SetVirtualBackground(mode));
     }
 }
@@ -583,6 +586,9 @@ async fn session_main(
     let mut ptt_on = false;
     let mut camera_device_id = camera_device_id;
     let mut wanted_virtual_background = virtual_background;
+    if wanted_virtual_background.is_enabled() {
+        matting::prefetch_model();
+    }
     let mut camera_switch_pending = false;
     let mut camera_session: Option<CameraSession> = None;
     let mut screen_session: Option<ScreenSession> = None;

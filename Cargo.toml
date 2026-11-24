@@ -6,6 +6,7 @@ members = [
     "crates/mezon-client",
     "crates/mezon-store",
     "crates/mezon-voice",
+    "crates/mezon-matte",
     "crates/mezon-ns",
     "crates/mezon-call",
     "crates/mezon-video",
@@ -124,6 +125,7 @@ mezon-ui      = { path = "crates/mezon-ui" }
 mezon-client  = { path = "crates/mezon-client" }
 mezon-store   = { path = "crates/mezon-store" }
 mezon-voice   = { path = "crates/mezon-voice" }
+mezon-matte   = { path = "crates/mezon-matte" }
 mezon-ns      = { path = "crates/mezon-ns" }
 mezon-call    = { path = "crates/mezon-call" }
 mezon-video   = { path = "crates/mezon-video" }
@@ -403,6 +405,8 @@ opt-level = 3
 
 [profile.dev.package.mezon-voice]
 opt-level = 2
+[profile.dev.package.mezon-matte]
+opt-level = 3
 [profile.dev.package.tiny-skia]
 opt-level = 3
 [profile.dev.package.tiny-skia-path]

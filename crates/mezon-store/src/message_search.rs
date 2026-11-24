@@ -455,6 +455,7 @@ impl MessageSearchStore {
                         message_id.get(),
                         2,
                         5,
+                        0,
                     )
                     .await
                 {

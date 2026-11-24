@@ -2182,7 +2182,7 @@ impl TopicsStore {
                             return None;
                         }
                         let page = api
-                            .list_topic_messages(clan_id, parent, topic_id, 0, 0, 1)
+                            .list_topic_messages(clan_id, parent, topic_id, 0, 0, 1, 0)
                             .await;
                         Some((topic_key, page))
                     }
@@ -2330,7 +2330,7 @@ impl TopicsStore {
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
             let result = api
-                .list_topic_messages(clan_id, channel_id, topic_id, 0, 0, TOPICS_LIMIT as u32)
+                .list_topic_messages(clan_id, channel_id, topic_id, 0, 0, TOPICS_LIMIT as u32, 0)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.preview_generation != generation
