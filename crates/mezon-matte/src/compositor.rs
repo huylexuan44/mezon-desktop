@@ -60,20 +60,26 @@ impl Default for EffectOptions {
             solid_threshold: 0.96,
             background_cut: 0.02,
             enable_decontam: true,
-            temporal_stability: 0.70,
-            motion_sensitivity: 10.0,
+            temporal_stability: 0.65,
+            motion_sensitivity: 24.0,
             enable_guided_filter: false,
         }
     }
 }
 
-/// Motion-adaptive temporal EMA filter running at model output resolution (<0.3 ms via rayon).
-/// Keeps static silhouettes rock-solid while releasing instantly on rapid hand/head motion.
+/// Motion-adaptive temporal EMA filter running at model output resolution (<0.4 ms via rayon).
+/// Uses a 7×7 separable max-dilated RGB pixel motion map (NOT neural alpha jumps), so:
+///   - Static background objects (e.g., ergonomic chair headrests/bolsters) stay rock-solid
+///     even if raw neural alpha flickers.
+///   - Fast-moving limbs never leave 1-pixel zero-crossing ghost ribbons where foreground and
+///     background RGB momentarily match.
 pub struct TemporalAlphaFilter {
     width: usize,
     height: usize,
-    prev_luma: Vec<f32>,
+    prev_rgb: Vec<[f32; 3]>,
     prev_alpha: Vec<f32>,
+    motion_raw: Vec<f32>,
+    motion_tmp: Vec<f32>,
     initialized: bool,
 }
 
@@ -83,19 +89,23 @@ impl TemporalAlphaFilter {
         Self {
             width,
             height,
-            prev_luma: vec![0.0; n],
+            prev_rgb: vec![[0.0; 3]; n],
             prev_alpha: vec![0.0; n],
+            motion_raw: vec![0.0; n],
+            motion_tmp: vec![0.0; n],
             initialized: false,
         }
     }
 
     pub fn reset(&mut self) {
-        self.prev_luma.fill(0.0);
+        self.prev_rgb.fill([0.0; 3]);
         self.prev_alpha.fill(0.0);
+        self.motion_raw.fill(0.0);
+        self.motion_tmp.fill(0.0);
         self.initialized = false;
     }
 
-    /// Filters `raw_alpha` using planar CHW RGB `[3 * W * H]` luminance differences into `out_alpha`.
+    /// Filters `raw_alpha` using 7×7 max-dilated planar CHW RGB `[3 * W * H]` pixel motion.
     pub fn apply(
         &mut self,
         src_chw: &[f32],
@@ -104,7 +114,9 @@ impl TemporalAlphaFilter {
         motion_sensitivity: f32,
         out_alpha: &mut [f32],
     ) {
-        let n = self.width * self.height;
+        let w = self.width;
+        let h = self.height;
+        let n = w * h;
         debug_assert_eq!(raw_alpha.len(), n);
         debug_assert_eq!(out_alpha.len(), n);
         debug_assert!(src_chw.len() >= n * 3);
@@ -116,11 +128,11 @@ impl TemporalAlphaFilter {
         if !self.initialized || stability <= 0.001 {
             out_alpha.copy_from_slice(raw_alpha);
             self.prev_alpha.copy_from_slice(raw_alpha);
-            self.prev_luma
+            self.prev_rgb
                 .par_iter_mut()
                 .enumerate()
-                .for_each(|(i, l)| {
-                    *l = 0.299 * r_plane[i] + 0.587 * g_plane[i] + 0.114 * b_plane[i];
+                .for_each(|(i, rgb)| {
+                    *rgb = [r_plane[i], g_plane[i], b_plane[i]];
                 });
             self.initialized = true;
             return;
@@ -128,25 +140,78 @@ impl TemporalAlphaFilter {
 
         let stab = stability.clamp(0.0, 0.92);
         let sens = motion_sensitivity.max(1.0);
+        // Sensor/H.264 noise floor (~6/255) so static background pixels get full temporal stability
+        // while 7x7 dilated motion releases fast motion-blurred hands/arms cleanly with zero ribbons
+        const NOISE_FLOOR: f32 = 0.025;
+        const DILATE_R: usize = 3;
 
-        out_alpha
+        // Pass 1: per-pixel max-channel RGB motion + 2-frame RGB EMA reference update
+        self.motion_raw
             .par_iter_mut()
-            .zip(self.prev_alpha.par_iter_mut())
-            .zip(self.prev_luma.par_iter_mut())
+            .zip(self.prev_rgb.par_iter_mut())
             .enumerate()
-            .for_each(|(i, ((dst_a, prev_a), prev_l))| {
-                let luma = 0.299 * r_plane[i] + 0.587 * g_plane[i] + 0.114 * b_plane[i];
-                let motion = (luma - *prev_l).abs();
-                let a_raw = raw_alpha[i];
-                let alpha_jump = (a_raw - *prev_a).abs();
+            .for_each(|(i, (m_out, prev_c))| {
+                let r = r_plane[i];
+                let g = g_plane[i];
+                let b = b_plane[i];
+                *m_out = (r - prev_c[0])
+                    .abs()
+                    .max((g - prev_c[1]).abs())
+                    .max((b - prev_c[2]).abs());
+                prev_c[0] = 0.5 * prev_c[0] + 0.5 * r;
+                prev_c[1] = 0.5 * prev_c[1] + 0.5 * g;
+                prev_c[2] = 0.5 * prev_c[2] + 0.5 * b;
+            });
 
-                // Drop temporal weight exponentially when either RGB luminance OR neural mask jumps
-                let keep_w = stab * (-sens * (motion + 0.5 * alpha_jump)).exp();
-                let smoothed = a_raw * (1.0 - keep_w) + *prev_a * keep_w;
+        // Pass 2: horizontal 1D max dilation (radius 3)
+        let motion_raw = &self.motion_raw;
+        self.motion_tmp
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let src_row = &motion_raw[y * w..(y + 1) * w];
+                for (x, dst_cell) in dst_row.iter_mut().enumerate() {
+                    let x0 = x.saturating_sub(DILATE_R);
+                    let x1 = (x + DILATE_R).min(w - 1);
+                    let mut m = src_row[x0];
+                    for &v in &src_row[(x0 + 1)..=x1] {
+                        if v > m {
+                            m = v;
+                        }
+                    }
+                    *dst_cell = m;
+                }
+            });
 
-                *dst_a = smoothed;
-                *prev_a = smoothed;
-                *prev_l = luma;
+        // Pass 3: vertical 1D max dilation (radius 3) fused with motion-gated alpha EMA
+        let motion_tmp = &self.motion_tmp;
+        out_alpha
+            .par_chunks_exact_mut(w)
+            .zip(self.prev_alpha.par_chunks_exact_mut(w))
+            .enumerate()
+            .for_each(|(y, (dst_row, prev_row))| {
+                let y0 = y.saturating_sub(DILATE_R);
+                let y1 = (y + DILATE_R).min(h - 1);
+                let raw_row = &raw_alpha[y * w..(y + 1) * w];
+                for (x, ((dst_cell, prev_cell), &raw_cell)) in dst_row
+                    .iter_mut()
+                    .zip(prev_row.iter_mut())
+                    .zip(raw_row.iter())
+                    .enumerate()
+                {
+                    let mut m = motion_tmp[y0 * w + x];
+                    for yy in (y0 + 1)..=y1 {
+                        let v = motion_tmp[yy * w + x];
+                        if v > m {
+                            m = v;
+                        }
+                    }
+                    let eff_motion = (m - NOISE_FLOOR).max(0.0);
+                    let keep_w = stab * (-sens * eff_motion).exp();
+                    let smoothed = raw_cell * (1.0 - keep_w) + *prev_cell * keep_w;
+                    *dst_cell = smoothed;
+                    *prev_cell = smoothed;
+                }
             });
     }
 }

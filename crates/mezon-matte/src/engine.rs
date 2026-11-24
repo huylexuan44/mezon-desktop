@@ -62,6 +62,10 @@ pub struct MatteConfig {
     /// Optional fallback dimensions if the ONNX graph has dynamic spatial axes.
     pub fallback_width: usize,
     pub fallback_height: usize,
+    /// Damping multiplier applied to `next_mask` before feeding it back as `prev_mask`
+    /// (`0.0` = stateless, `1.0` = full feedback default for retrained V2 models;
+    /// lower e.g. `0.70` only if using legacy pre-fix weights with sticky background ghosts).
+    pub prev_mask_decay: f32,
 }
 
 impl Default for MatteConfig {
@@ -74,6 +78,7 @@ impl Default for MatteConfig {
             backend: HardwareBackend::Cpu,
             fallback_width: 640,
             fallback_height: 360,
+            prev_mask_decay: 1.0,
         }
     }
 }
@@ -82,6 +87,7 @@ impl Default for MatteConfig {
 pub struct MatteEngine {
     session: Session,
     backend: HardwareBackend,
+    prev_mask_decay: f32,
 
     // Auto-detected static model geometry
     model_width: usize,
@@ -184,9 +190,11 @@ impl MatteEngine {
         let hr_pixels = model_width * model_height;
         let lr_pixels = lr_width * lr_height;
 
+        let prev_mask_decay = config.prev_mask_decay.clamp(0.0, 1.0);
         Ok(Self {
             session,
             backend: active_backend,
+            prev_mask_decay,
             model_width,
             model_height,
             lr_width,
@@ -466,7 +474,16 @@ impl MatteEngine {
                     next_slice.len()
                 )));
             }
-            self.prev_mask.copy_from_slice(next_slice);
+            let decay = self.prev_mask_decay;
+            if (decay - 1.0).abs() < 1e-4 {
+                self.prev_mask.copy_from_slice(next_slice);
+            } else if decay <= 1e-4 {
+                self.prev_mask.fill(0.0);
+            } else {
+                for (dst, &src) in self.prev_mask.iter_mut().zip(next_slice.iter()) {
+                    *dst = (src * decay).clamp(0.0, 1.0);
+                }
+            }
         }
         let inference_ms = t_inf.elapsed().as_secs_f32() * 1000.0;
 
@@ -692,5 +709,43 @@ mod tests {
 
             engine.reset();
         }
+    }
+
+    #[test]
+    fn temporal_filter_damps_static_flicker_and_releases_on_rgb_motion() {
+        let (w, h) = (8, 8);
+        let n = w * h;
+        let mut tf = TemporalAlphaFilter::new(w, h);
+        let static_rgb = vec![0.5f32; 3 * n];
+        let mut out = vec![0.0f32; n];
+
+        // Frame 0: static chair pixel at alpha = 0.0
+        let alpha0 = vec![0.0f32; n];
+        tf.apply(&static_rgb, &alpha0, 0.65, 24.0, &mut out);
+        assert!((out[0] - 0.0).abs() < 1e-5);
+
+        // Frame 1: neural model suddenly flickers to 0.9 on identical static RGB (+0.01 noise)
+        let noisy_static_rgb = vec![0.51f32; 3 * n];
+        let flicker_alpha = vec![0.9f32; n];
+        tf.apply(&noisy_static_rgb, &flicker_alpha, 0.65, 24.0, &mut out);
+        assert!(
+            out[0] < 0.35,
+            "Expected static flicker to be strongly damped (<0.35), got {}",
+            out[0]
+        );
+
+        // Frame 2: real foreground moves across neighbors while center crosses zero RGB delta ->
+        // 7x7 motion dilation must still release center cleanly with no ribbon artifact
+        let mut moving_rgb = vec![0.75f32; 3 * n];
+        let center = 4 * w + 4;
+        moving_rgb[center] = 0.505;
+        moving_rgb[n + center] = 0.505;
+        moving_rgb[2 * n + center] = 0.505;
+        tf.apply(&moving_rgb, &flicker_alpha, 0.65, 24.0, &mut out);
+        assert!(
+            out[center] > 0.85,
+            "Expected 7x7 dilated RGB motion to release zero-crossing pixel (>0.85), got {}",
+            out[center]
+        );
     }
 }
