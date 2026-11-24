@@ -439,10 +439,27 @@ fn is_block_tag(tag: &str) -> bool {
 }
 
 fn is_bold_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-    )
+    matches!(tag, "b" | "strong")
+}
+
+fn heading_level(tag: &str) -> Option<u8> {
+    match tag {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        "h4" => Some(4),
+        "h5" => Some(5),
+        "h6" => Some(6),
+        _ => None,
+    }
+}
+
+fn is_italic_tag(tag: &str) -> bool {
+    matches!(tag, "i" | "em")
+}
+
+fn is_strike_tag(tag: &str) -> bool {
+    matches!(tag, "s" | "del" | "strike")
 }
 
 fn style_font_weight(style: Option<&str>) -> Option<bool> {
@@ -466,6 +483,51 @@ fn style_font_weight(style: Option<&str>) -> Option<bool> {
         } else if let Ok(weight) = token.parse::<u16>() {
             result = Some((600..=900).contains(&weight));
         }
+    }
+    result
+}
+
+fn style_font_style(style: Option<&str>) -> Option<bool> {
+    let style = style?;
+    let mut result = None;
+    for decl in style.split(';') {
+        let Some((prop, val)) = decl.split_once(':') else {
+            continue;
+        };
+        if !prop.trim().eq_ignore_ascii_case("font-style") {
+            continue;
+        }
+        let val = strip_important(val.trim()).trim();
+        let Some(token) = val.split_ascii_whitespace().next() else {
+            continue;
+        };
+        if token.eq_ignore_ascii_case("italic") || token.eq_ignore_ascii_case("oblique") {
+            result = Some(true);
+        } else if token.eq_ignore_ascii_case("normal") {
+            result = Some(false);
+        }
+    }
+    result
+}
+
+fn style_line_through(style: Option<&str>) -> Option<bool> {
+    let style = style?;
+    let mut result = None;
+    for decl in style.split(';') {
+        let Some((prop, val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim();
+        if !prop.eq_ignore_ascii_case("text-decoration")
+            && !prop.eq_ignore_ascii_case("text-decoration-line")
+        {
+            continue;
+        }
+        let val = strip_important(val.trim()).trim();
+        result = Some(
+            val.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("line-through")),
+        );
     }
     result
 }
@@ -586,9 +648,23 @@ struct LinkState {
     line_start_bytes: Option<usize>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RunStyle {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+}
+
+impl RunStyle {
+    fn is_empty(self) -> bool {
+        !(self.bold || self.italic || self.strike)
+    }
+}
+
 struct OpenElem {
     tag: String,
-    bold: bool,
+    style: RunStyle,
+    heading: Option<u8>,
     dropped: bool,
     in_pre: bool,
     keep_newlines: bool,
@@ -600,7 +676,7 @@ struct OpenElem {
 
 struct Run {
     text: String,
-    bold: bool,
+    style: RunStyle,
 }
 
 #[derive(Default)]
@@ -608,7 +684,7 @@ struct LineBuf {
     runs: Vec<Run>,
     list_prefix: Option<String>,
     pending_space: bool,
-    pending_space_bold: bool,
+    pending_space_style: RunStyle,
     suppress_space: bool,
     has_cells: bool,
 }
@@ -621,6 +697,9 @@ struct Builder {
     open_links: usize,
     after_link_suffix: bool,
     has_bold: bool,
+    has_italic: bool,
+    has_strike: bool,
+    has_heading: bool,
     has_link_url: bool,
     has_list: bool,
     has_quote: bool,
@@ -636,14 +715,30 @@ impl Builder {
             open_links: 0,
             after_link_suffix: false,
             has_bold: false,
+            has_italic: false,
+            has_strike: false,
+            has_heading: false,
             has_link_url: false,
             has_list: false,
             has_quote: false,
         }
     }
 
-    fn current_bold(&self) -> bool {
-        self.stack.last().is_some_and(|e| e.bold)
+    fn current_style(&self) -> RunStyle {
+        self.stack.last().map_or(RunStyle::default(), |e| e.style)
+    }
+
+    fn current_heading(&self) -> Option<u8> {
+        if self.stack.last().is_some_and(|e| e.code) {
+            return None;
+        }
+        self.stack.iter().rev().find_map(|e| e.heading)
+    }
+
+    fn in_list_quote_or_cell(&self) -> bool {
+        self.stack
+            .iter()
+            .any(|e| !e.dropped && matches!(e.tag.as_str(), "li" | "blockquote" | "td" | "th"))
     }
 
     fn current_dropped(&self) -> bool {
@@ -662,27 +757,27 @@ impl Builder {
         self.line.runs.iter().map(|r| r.text.len()).sum()
     }
 
-    fn unbold_line_from(&mut self, start_byte: usize) {
+    fn unstyle_line_from(&mut self, start_byte: usize) {
         let mut offset = 0usize;
         let old_runs = std::mem::take(&mut self.line.runs);
         for run in old_runs {
             let run_end = offset + run.text.len();
-            if run_end <= start_byte || !run.bold {
-                self.push_run(&run.text, run.bold);
+            if run_end <= start_byte || run.style.is_empty() {
+                self.push_run(&run.text, run.style);
             } else if offset >= start_byte {
                 if !run.text.trim().is_empty() {
                     self.has_link_url = true;
                 }
-                self.push_run(&run.text, false);
+                self.push_run(&run.text, RunStyle::default());
             } else if run.text.is_char_boundary(start_byte - offset) {
                 let split_at = start_byte - offset;
-                self.push_run(&run.text[..split_at], true);
+                self.push_run(&run.text[..split_at], run.style);
                 if !run.text[split_at..].trim().is_empty() {
                     self.has_link_url = true;
                 }
-                self.push_run(&run.text[split_at..], false);
+                self.push_run(&run.text[split_at..], RunStyle::default());
             } else {
-                self.push_run(&run.text, run.bold);
+                self.push_run(&run.text, run.style);
             }
             offset = run_end;
         }
@@ -718,31 +813,31 @@ impl Builder {
         }
     }
 
-    fn push_run(&mut self, text: &str, bold: bool) {
+    fn push_run(&mut self, text: &str, style: RunStyle) {
         if text.is_empty() {
             return;
         }
         if let Some(last) = self.line.runs.last_mut()
-            && last.bold == bold
+            && last.style == style
         {
             last.text.push_str(text);
         } else {
             self.line.runs.push(Run {
                 text: text.to_string(),
-                bold,
+                style,
             });
         }
     }
 
-    fn push_char(&mut self, ch: char, bold: bool) {
+    fn push_char(&mut self, ch: char, style: RunStyle) {
         if let Some(last) = self.line.runs.last_mut()
-            && last.bold == bold
+            && last.style == style
         {
             last.text.push(ch);
         } else {
             let mut text = String::with_capacity(ch.len_utf8());
             text.push(ch);
-            self.line.runs.push(Run { text, bold });
+            self.line.runs.push(Run { text, style });
         }
     }
 
@@ -768,7 +863,7 @@ impl Builder {
             return;
         }
         let decoded = decode_entities(raw);
-        let bold = self.current_bold();
+        let style = self.current_style();
 
         if self.current_in_pre() {
             let mut chars = decoded.chars().peekable();
@@ -786,9 +881,9 @@ impl Builder {
                         && !ch.is_whitespace()
                         && !matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')')
                     {
-                        self.push_char(' ', false);
+                        self.push_char(' ', RunStyle::default());
                     }
-                    self.push_char(ch, bold);
+                    self.push_char(ch, style);
                     self.append_link_label_char(ch);
                 }
             }
@@ -810,23 +905,23 @@ impl Builder {
                 if self.line_has_content() && !self.line.suppress_space && !self.line.pending_space
                 {
                     self.line.pending_space = true;
-                    self.line.pending_space_bold = bold;
+                    self.line.pending_space_style = style;
                 }
                 self.append_link_label_char(' ');
             } else {
                 self.take_li_prefix_if_needed();
                 if self.line.pending_space {
-                    let space_bold = self.line.pending_space_bold;
+                    let space_style = self.line.pending_space_style;
                     self.line.pending_space = false;
                     self.after_link_suffix = false;
-                    self.push_char(' ', space_bold);
+                    self.push_char(' ', space_style);
                 } else if std::mem::take(&mut self.after_link_suffix)
                     && !matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')')
                 {
-                    self.push_char(' ', false);
+                    self.push_char(' ', RunStyle::default());
                 }
                 self.line.suppress_space = false;
-                self.push_char(ch, bold);
+                self.push_char(ch, style);
                 self.append_link_label_char(ch);
             }
         }
@@ -872,7 +967,7 @@ impl Builder {
                 if index > 0 {
                     self.line.pending_space = false;
                     self.after_link_suffix = false;
-                    self.push_char('\t', false);
+                    self.push_char('\t', RunStyle::default());
                     self.line.suppress_space = true;
                 }
                 self.line.has_cells = true;
@@ -883,15 +978,39 @@ impl Builder {
             return;
         }
 
-        let parent_bold = self.current_bold();
+        let parent_style = self.current_style();
         let parent_in_pre = self.current_in_pre();
         let parent_keep_newlines = self.current_keep_newlines();
         let code = self.stack.last().is_some_and(|e| e.code)
             || is_code_tag(&tag.name)
             || style_is_monospace(tag.style.as_deref());
+        let in_list_quote_or_cell = self.in_list_quote_or_cell();
+        let tag_heading = heading_level(&tag.name);
+        let heading = if !dropped && !code && !in_list_quote_or_cell {
+            tag_heading
+        } else {
+            None
+        };
+        let bold_heading = tag_heading.is_some() && in_list_quote_or_cell;
+        let in_top_heading = heading.is_some() || self.current_heading().is_some();
         let bold = !code
+            && !in_top_heading
             && style_font_weight(tag.style.as_deref())
-                .unwrap_or_else(|| is_bold_tag(&tag.name) || parent_bold);
+                .unwrap_or_else(|| is_bold_tag(&tag.name) || bold_heading || parent_style.bold);
+        let italic = !code
+            && !in_top_heading
+            && style_font_style(tag.style.as_deref())
+                .unwrap_or_else(|| is_italic_tag(&tag.name) || parent_style.italic);
+        let strike = !code
+            && !in_top_heading
+            && (parent_style.strike
+                || style_line_through(tag.style.as_deref())
+                    .unwrap_or_else(|| is_strike_tag(&tag.name)));
+        let style = RunStyle {
+            bold,
+            italic,
+            strike,
+        };
         let in_pre = parent_in_pre || tag.name == "pre";
         let keep_newlines =
             style_keep_newlines(tag.style.as_deref()).unwrap_or(parent_keep_newlines);
@@ -929,7 +1048,8 @@ impl Builder {
 
         self.stack.push(OpenElem {
             tag: tag.name,
-            bold,
+            style,
+            heading,
             dropped,
             in_pre,
             keep_newlines,
@@ -980,7 +1100,7 @@ impl Builder {
         }
         if same_url(label, &url) {
             if let Some(start_byte) = link.line_start_bytes {
-                self.unbold_line_from(start_byte);
+                self.unstyle_line_from(start_byte);
             }
             return;
         }
@@ -989,17 +1109,17 @@ impl Builder {
         self.line.suppress_space = false;
         let suffix = format!(" ({url})");
         if self.line_has_content() {
-            self.push_run(&suffix, false);
+            self.push_run(&suffix, RunStyle::default());
             self.after_link_suffix = true;
         } else if let Some(prev) = self.lines.last_mut().filter(|l| !l.is_empty()) {
             prev.push_str(&suffix);
             self.after_link_suffix = true;
         } else {
-            self.push_run(&url, false);
+            self.push_run(&url, RunStyle::default());
         }
         if had_trailing_space && self.line_has_content() {
             self.line.pending_space = true;
-            self.line.pending_space_bold = false;
+            self.line.pending_space_style = RunStyle::default();
         }
         self.has_link_url = true;
     }
@@ -1007,6 +1127,7 @@ impl Builder {
     fn push_line(&mut self) {
         let in_pre = self.current_in_pre();
         let quote_depth = self.quote_depth();
+        let heading_level = self.current_heading();
         let mut line = std::mem::take(&mut self.line);
         self.after_link_suffix = false;
         for elem in &mut self.stack {
@@ -1033,7 +1154,7 @@ impl Builder {
                 continue;
             }
             if let Some(prev) = merged.last_mut()
-                && prev.bold == run.bold
+                && prev.style == run.style
             {
                 prev.text.push_str(&run.text);
             } else {
@@ -1041,9 +1162,24 @@ impl Builder {
             }
         }
 
+        let styles = marker_styles(&merged);
+        let mut runs: Vec<Run> = Vec::with_capacity(merged.len());
+        for (run, style) in merged.into_iter().zip(styles) {
+            if let Some(prev) = runs.last_mut()
+                && prev.style == style
+            {
+                prev.text.push_str(&run.text);
+            } else {
+                runs.push(Run {
+                    text: run.text,
+                    style,
+                });
+            }
+        }
+
         let mut body = String::new();
-        for run in merged {
-            if !run.bold {
+        for run in &runs {
+            if run.style.is_empty() {
                 body.push_str(&run.text);
                 continue;
             }
@@ -1054,12 +1190,36 @@ impl Builder {
             }
             let leading = run.text.len() - trimmed_start.len();
             let core = trimmed_start.trim_end_matches(char::is_whitespace);
+            let trailing = &trimmed_start[core.len()..];
+            let RunStyle {
+                bold,
+                italic,
+                strike,
+            } = run.style;
             body.push_str(&run.text[..leading]);
-            body.push_str("**");
+            if bold {
+                body.push_str("**");
+                self.has_bold = true;
+            }
+            if italic {
+                body.push('*');
+                self.has_italic = true;
+            }
+            if strike {
+                body.push_str("~~");
+                self.has_strike = true;
+            }
             body.push_str(core);
-            body.push_str("**");
-            body.push_str(&trimmed_start[core.len()..]);
-            self.has_bold = true;
+            if strike {
+                body.push_str("~~");
+            }
+            if italic {
+                body.push('*');
+            }
+            if bold {
+                body.push_str("**");
+            }
+            body.push_str(trailing);
         }
 
         if body.is_empty() {
@@ -1078,6 +1238,17 @@ impl Builder {
             full.push_str(&list_prefix);
             self.has_list = true;
         }
+        if quote_depth == 0
+            && full.is_empty()
+            && !body.trim().is_empty()
+            && let Some(level) = heading_level
+        {
+            for _ in 0..level {
+                full.push('#');
+            }
+            full.push(' ');
+            self.has_heading = true;
+        }
         full.push_str(&body);
         self.lines.push(full);
     }
@@ -1086,7 +1257,14 @@ impl Builder {
         self.pop_down_to(0);
         self.ensure_new_line();
 
-        if !(self.has_bold || self.has_link_url || self.has_list || self.has_quote) {
+        if !(self.has_bold
+            || self.has_italic
+            || self.has_strike
+            || self.has_heading
+            || self.has_link_url
+            || self.has_list
+            || self.has_quote)
+        {
             return None;
         }
 
@@ -1100,6 +1278,81 @@ impl Builder {
             Some(collapsed)
         }
     }
+}
+
+fn marker_styles(runs: &[Run]) -> Vec<RunStyle> {
+    let blocks_marker =
+        |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '*' || ch == '~');
+    let mut styles: Vec<RunStyle> = runs
+        .iter()
+        .enumerate()
+        .map(|(idx, run)| {
+            let mut style = run.style;
+            let core = run.text.trim_matches(char::is_whitespace);
+            if style.is_empty() || core.is_empty() {
+                return style;
+            }
+            let prev_char = if run.text.starts_with(char::is_whitespace) {
+                None
+            } else {
+                idx.checked_sub(1)
+                    .and_then(|prev| runs[prev].text.chars().next_back())
+            };
+            let next_char = if run.text.ends_with(char::is_whitespace) {
+                None
+            } else {
+                runs.get(idx + 1).and_then(|next| next.text.chars().next())
+            };
+            if blocks_marker(prev_char)
+                || blocks_marker(next_char)
+                || core.starts_with(['*', '~'])
+                || core.ends_with(['*', '~'])
+            {
+                style.italic = false;
+                style.strike = false;
+            }
+            if core.contains('*') {
+                style.italic = false;
+            }
+            if core.contains('~') {
+                style.strike = false;
+            }
+            style
+        })
+        .collect();
+
+    let touching: Vec<bool> = runs
+        .windows(2)
+        .zip(styles.windows(2))
+        .map(|(pair, pair_styles)| {
+            !pair_styles[0].is_empty()
+                && !pair_styles[1].is_empty()
+                && !pair[0].text.trim().is_empty()
+                && !pair[1].text.trim().is_empty()
+                && !pair[0].text.ends_with(char::is_whitespace)
+                && !pair[1].text.starts_with(char::is_whitespace)
+        })
+        .collect();
+    let mut start = 0;
+    while start < styles.len() {
+        let mut end = start;
+        while touching.get(end).copied().unwrap_or(false) {
+            end += 1;
+        }
+        let chain = &mut styles[start..=end];
+        let first = chain[0];
+        if chain.iter().any(|style| *style != first) {
+            let same_bold = chain.iter().all(|style| style.bold == first.bold);
+            let italic = same_bold && chain.iter().all(|style| style.italic);
+            let strike = same_bold && chain.iter().all(|style| style.strike);
+            for style in chain.iter_mut() {
+                style.italic = italic;
+                style.strike = strike;
+            }
+        }
+        start = end + 1;
+    }
+    styles
 }
 
 fn collapse_newlines(input: String) -> String {
@@ -1164,7 +1417,7 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown(html).as_deref(),
             Some(
-                "Hi **team**, please review the updated release spec (https://docs.mezon.vn/spec?v=2&lang=vi).\n\nChecklist:\n- **Desktop** rich paste\n- Homepage https://mezon.vn\n> Ship by **Friday**\n> Thanks!"
+                "Hi **team**, please review *the* updated release spec (https://docs.mezon.vn/spec?v=2&lang=vi).\n\nChecklist:\n- **Desktop** rich paste\n- Homepage https://mezon.vn\n> Ship by **Friday**\n> Thanks!"
             )
         );
     }
@@ -1189,7 +1442,7 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown(html).as_deref(),
             Some(
-                "**Sprint Goal** for desktop\n- Keep **bold** text\n- Read guide (https://mezon.vn/guide)\n**Bold** plain **again**"
+                "**Sprint Goal** *for desktop*\n- Keep **bold** text\n- Read guide (https://mezon.vn/guide)\n**Bold** plain **again**"
             )
         );
     }
@@ -1316,8 +1569,9 @@ mod tests {
         assert_eq!(clipboard_html_to_markdown(""), None);
         assert_eq!(clipboard_html_to_markdown("<span>just text</span>"), None);
         assert_eq!(
-            clipboard_html_to_markdown("<p><i>italic</i> <u>underline</u> <del>strike</del></p>"),
-            None
+            clipboard_html_to_markdown("<p><i>italic</i> <u>underline</u> <del>strike</del></p>")
+                .as_deref(),
+            Some("*italic* underline ~~strike~~")
         );
         assert_eq!(
             clipboard_html_to_markdown("<a href=\"https://mezon.vn/\">https://mezon.vn</a>"),
@@ -1345,7 +1599,7 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown(html).as_deref(),
             Some(
-                "**Summary**\n\n**Service**\tStatus\nAPI\tOK\nfn main() {\n    println!(\"hi\");\n}\nLink:"
+                "## Summary\n\n**Service**\tStatus\nAPI\tOK\nfn main() {\n    println!(\"hi\");\n}\nLink:"
             )
         );
     }
@@ -1484,5 +1738,202 @@ mod tests {
             Some("**top**text")
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn google_docs_headings_styles_links_nested_lists_and_quotes_convert() {
+        let html = concat!(
+            r#"<meta charset="utf-8">"#,
+            r#"<b style="font-weight:normal;" id="docs-internal-guid-1146">"#,
+            r#"<h1><span style="font-weight:400;">Tiêu đề 1</span></h1>"#,
+            r#"<h2><span style="font-weight:700;">Tiêu đề 2</span></h2>"#,
+            r#"<h3><span style="font-weight:400;">Tiêu đề 3</span></h3>"#,
+            r#"<p><span style="font-weight:700;">chữ đậm</span>, <span style="font-weight:400;font-style:italic;">chữ nghiêng</span>, <span style="font-weight:400;text-decoration:underline;">chữ gạch chân</span>, <a href="https://mezon.ai"><span style="font-weight:400;">trang Mezon</span></a></p>"#,
+            r#"<ul><li>Mục 1<ul><li>Mục con</li></ul></li></ul>"#,
+            r#"<blockquote><p>Trích dẫn</p></blockquote>"#,
+            r#"</b>"#
+        );
+
+        assert_eq!(
+            clipboard_html_to_markdown(html).as_deref(),
+            Some(concat!(
+                "# Tiêu đề 1\n",
+                "## Tiêu đề 2\n",
+                "### Tiêu đề 3\n",
+                "**chữ đậm**, *chữ nghiêng*, chữ gạch chân, trang Mezon (https://mezon.ai)\n",
+                "- Mục 1\n",
+                "  - Mục con\n",
+                "> Trích dẫn"
+            ))
+        );
+    }
+
+    #[test]
+    fn italic_and_strike_tags_css_and_combinations() {
+        assert_eq!(
+            clipboard_html_to_markdown("<em>em</em> <span style=\"font-style:italic\">css</span> <span style=\"font-style:oblique\">ob</span> <i style=\"font-style:normal\">norm</i>").as_deref(),
+            Some("*em* *css* *ob* norm")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<s>s</s> <del>del</del> <strike>st</strike> <span style=\"text-decoration: underline line-through\">td</span> <span style=\"text-decoration-line: line-through !important\"><span style=\"text-decoration: none\">tdl</span></span>").as_deref(),
+            Some("~~s~~ ~~del~~ ~~st~~ ~~td~~ ~~tdl~~")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                "<b><i>bi</i></b> <span style=\"font-weight:700;font-style:italic\">bispan</span>"
+            )
+            .as_deref(),
+            Some("***bi*** ***bispan***")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                "<b><s>bs</s></b> <i><s>is</s></i> <b><i><s>bis</s></i></b>"
+            )
+            .as_deref(),
+            Some("**~~bs~~** *~~is~~* ***~~bis~~***")
+        );
+    }
+
+    #[test]
+    fn intraword_italic_and_strike_drop_markers_while_bold_keeps_them() {
+        assert_eq!(clipboard_html_to_markdown("un<i>believ</i>able"), None);
+        assert_eq!(
+            clipboard_html_to_markdown("un<s>believ</s>able <i>ok</i>").as_deref(),
+            Some("unbelievable *ok*")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("un<b><i>believ</i></b>able").as_deref(),
+            Some("un**believ**able")
+        );
+    }
+
+    #[test]
+    fn headings_keep_levels_only_at_top_level_and_strip_inner_styles() {
+        assert_eq!(
+            clipboard_html_to_markdown("<h1><b>Title</b> <i>Sub</i> <s>Old</s></h1>").as_deref(),
+            Some("# Title Sub Old")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<h2><i>Overview</i></h2><p><i>body</i></p>").as_deref(),
+            Some("## Overview\n*body*")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<table><tr><td>A</td><td><h2>Title</h2></td></tr></table>")
+                .as_deref(),
+            Some("A\t\n**Title**")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<h1><pre>code\nline2</pre></h1><p><b>x</b></p>").as_deref(),
+            Some("code\nline2\n**x**")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<h1><pre>   </pre></h1><p><b>x</b></p>").as_deref(),
+            Some("**x**")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<h4>H4</h4><h5>H5</h5><h6>H6</h6>").as_deref(),
+            Some("#### H4\n##### H5\n###### H6")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<ul><li><h2>In list</h2></li></ul>").as_deref(),
+            Some("- **In list**")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<blockquote><h3>In quote</h3></blockquote>").as_deref(),
+            Some("> **In quote**")
+        );
+    }
+
+    #[test]
+    fn touching_runs_with_different_styles_never_stack_markers() {
+        let cases = [
+            ("<b>un<i>believ</i>able</b>", "**unbelievable**"),
+            ("<b><i>Note</i>:</b> text", "**Note:** text"),
+            (
+                r#"<p><span style="font-weight:700;font-style:italic">Bold</span><span style="font-weight:700">ly</span> ok</p>"#,
+                "**Boldly** ok",
+            ),
+            ("<b>Note:</b><i>text</i>", "**Note:**text"),
+            ("<i>x</i><b>!</b>", "x**!**"),
+            ("<i>(a)</i><i><s>(b)</s></i>", "*(a)(b)*"),
+            ("<b>(a)</b><b><i>(b)</i></b>", "**(a)(b)**"),
+            (
+                "<b>Hello <i>world</i> again</b>",
+                "**Hello** ***world*** **again**",
+            ),
+        ];
+        for (html, expected) in cases {
+            assert_eq!(
+                clipboard_html_to_markdown(html).as_deref(),
+                Some(expected),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_stars_and_tildes_turn_off_the_marker_they_would_break() {
+        let cases = [
+            ("<p><i>*note*</i> <b>b</b></p>", Some("*note* **b**")),
+            ("<p><s>~100ms</s> <b>b</b></p>", Some("~100ms **b**")),
+            ("<p><i>a *b</i> <b>c</b></p>", Some("a *b **c**")),
+            ("<p><i>c</i>*d <b>e</b></p>", Some("c*d **e**")),
+            ("<p><s>a*b</s> x</p>", Some("~~a*b~~ x")),
+            ("<p><s>a~b</s> x</p>", None),
+        ];
+        for (html, expected) in cases {
+            assert_eq!(
+                clipboard_html_to_markdown(html).as_deref(),
+                expected,
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn strike_tag_follows_its_own_text_decoration_override() {
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<p><del style="text-decoration: none">removed</del> <b>x</b></p>"#
+            )
+            .as_deref(),
+            Some("removed **x**")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<p><s style="text-decoration: underline line-through">old</s> x</p>"#
+            )
+            .as_deref(),
+            Some("~~old~~ x")
+        );
+    }
+
+    #[test]
+    fn url_only_link_clears_italic_and_strike_and_code_ignores_all_styles() {
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<i><a href="https://mezon.vn/x">https://mezon.vn/x</a></i>"#
+            )
+            .as_deref(),
+            Some("https://mezon.vn/x")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<i>See <a href="https://mezon.vn/x">https://mezon.vn/x</a></i>"#
+            )
+            .as_deref(),
+            Some("*See* https://mezon.vn/x")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<s><a href="https://mezon.vn/x">https://mezon.vn/x</a></s>"#
+            )
+            .as_deref(),
+            Some("https://mezon.vn/x")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<code><b><i><s>code</s></i></b></code>"#),
+            None
+        );
     }
 }
