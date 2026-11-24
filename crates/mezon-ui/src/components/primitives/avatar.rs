@@ -246,14 +246,14 @@ fn anonymous_circle(d: Pixels) -> AnyElement {
         .into_any_element()
 }
 
-fn loading_circle(d: Pixels, fill: Hsla, border: Hsla) -> AnyElement {
+fn loading_circle(d: Pixels, fill: Hsla) -> AnyElement {
     div()
         .size(d)
         .flex_shrink_0()
         .rounded_full()
+        .overflow_hidden()
         .bg(fill)
-        .border_1()
-        .border_color(border)
+        .child(default_user_avatar(d, d / 2.))
         .into_any_element()
 }
 
@@ -343,9 +343,7 @@ impl RenderOnce for Avatar {
         let element_bg = Hsla::from(cx.theme().bg_tertiary);
         let is_anonymous = self.is_anonymous;
         let group_default = self.group_default;
-        let loading_bg = Hsla::from(cx.theme().bg_hover);
-        let loading_border = Hsla::from(cx.theme().text_muted);
-        let loading = move || loading_circle(image_size, loading_bg, loading_border);
+        let loading = move || loading_circle(image_size, element_bg);
         let fallback = move || default_user_avatar(image_size, image_size / 2.);
 
         div()
