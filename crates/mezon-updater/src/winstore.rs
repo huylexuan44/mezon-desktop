@@ -1,5 +1,16 @@
 pub use imp::*;
 
+#[derive(Debug)]
+pub struct StoreUpdateCanceled;
+
+impl std::fmt::Display for StoreUpdateCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the Microsoft Store update was canceled")
+    }
+}
+
+impl std::error::Error for StoreUpdateCanceled {}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::sync::atomic::{AtomicIsize, Ordering};
@@ -53,9 +64,7 @@ mod imp {
     }
 
     fn update_failure_reason(state: StorePackageUpdateState) -> String {
-        if state == StorePackageUpdateState::Canceled {
-            "it was canceled".to_owned()
-        } else if state == StorePackageUpdateState::ErrorLowBattery {
+        if state == StorePackageUpdateState::ErrorLowBattery {
             "the device battery is too low; plug in and retry".to_owned()
         } else if state == StorePackageUpdateState::ErrorWiFiRequired
             || state == StorePackageUpdateState::ErrorWiFiRecommended
@@ -71,6 +80,8 @@ mod imp {
     fn ensure_completed(state: StorePackageUpdateState, action: &str) -> Result<()> {
         if state == StorePackageUpdateState::Completed {
             Ok(())
+        } else if state == StorePackageUpdateState::Canceled {
+            Err(anyhow::Error::new(super::StoreUpdateCanceled))
         } else {
             Err(anyhow!(
                 "Microsoft Store {action} couldn't complete - {}",
