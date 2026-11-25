@@ -1294,20 +1294,22 @@ pub fn open_message_image_viewer(
     let topic_id = mezon_store::TopicsStore::global(cx)
         .read(cx)
         .active_topic_id();
-    let (seed, id, create_time, uploader_id) = {
+    let (seed, id, create_time, uploader_id, in_topic) = {
         let store = store.read(cx);
         // A reply lives in the topic's own bucket, not the channel's, so looking
         // only at the channel makes every topic attachment unreachable from here.
-        let message = store
+        let (message, in_topic) = store
             .messages()
             .iter()
             .find(|message| message.id.0 == message_id)
+            .map(|message| (message, false))
             .or_else(|| {
                 topic_id.and_then(|id| {
                     store
                         .messages_in_channel(mezon_store::ChannelId(id))
                         .iter()
                         .find(|message| message.id.0 == message_id)
+                        .map(|message| (message, true))
                 })
             })
             .ok_or_else(|| {
@@ -1324,6 +1326,7 @@ pub fn open_message_image_viewer(
             message.id,
             message.create_time,
             crate::chat::message::parts::viewer_uploader_id(message),
+            in_topic,
         )
     };
     let main_handle = handle(cx).ok_or_else(|| anyhow::anyhow!("main window not found"))?;
@@ -1335,6 +1338,7 @@ pub fn open_message_image_viewer(
             id,
             create_time,
             uploader_id,
+            in_topic,
             window,
             cx,
         );

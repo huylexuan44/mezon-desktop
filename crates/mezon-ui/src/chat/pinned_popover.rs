@@ -2188,6 +2188,7 @@ fn render_pin_image_attachment(
                     message_id,
                     create_time,
                     uploader_id,
+                    false,
                     window,
                     cx,
                 );

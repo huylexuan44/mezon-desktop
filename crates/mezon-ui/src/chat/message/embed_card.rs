@@ -352,6 +352,7 @@ fn open_embed_media(
     let message_id = msg.id;
     let create_time = msg.create_time;
     let uploader_id: UserId = viewer_uploader_id(msg);
+    let in_topic = ctx.is_topic_box;
     move |window, cx| {
         let filename = url
             .rsplit('/')
@@ -372,6 +373,7 @@ fn open_embed_media(
             message_id,
             create_time,
             uploader_id,
+            in_topic,
             window,
             cx,
         );
