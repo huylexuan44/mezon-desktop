@@ -1,5 +1,5 @@
 use gpui::{
-    AnyElement, App, Background, BoxShadow, Hsla, Pixels, Rgba, SharedString, div,
+    AnyElement, App, Background, BoxShadow, ElementId, Hsla, Pixels, Rgba, SharedString, div,
     linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use mezon_store::ProfileBadge;
@@ -208,6 +208,62 @@ pub(crate) fn pro_avatar_frame(
     frame.into_any_element()
 }
 
+fn badge_tile(
+    id: impl Into<ElementId>,
+    visual: BadgeVisual,
+    tooltip: BadgeTooltip,
+    palette: ProPalette,
+) -> AnyElement {
+    let tile = div()
+        .id(id)
+        .size(px(22.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(visual.border)
+        .bg(visual.bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| {
+            let s = s.bg(visual.hover_bg).border_color(visual.hover_border);
+            if visual.hover_glow {
+                s.shadow(vec![BoxShadow {
+                    color: hsla_with_alpha(palette.accent, PRO_BADGE_HOVER_GLOW_ALPHA),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(10.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+            } else {
+                s
+            }
+        })
+        .child(
+            Icon::new(visual.icon)
+                .size(px(14.))
+                .text_color(visual.icon_color),
+        )
+        .tooltip(move |_, cx| match &tooltip {
+            BadgeTooltip::Static(title) => ui::Tooltip::simple(SharedString::new_static(title), cx),
+            BadgeTooltip::Simple(title) => ui::Tooltip::simple(title.clone(), cx),
+            BadgeTooltip::WithMeta { title, meta } => {
+                ui::Tooltip::with_meta(title.clone(), None, meta.clone(), cx)
+            }
+        });
+    Icon::motion_scope(tile, true).into_any_element()
+}
+
+pub(crate) fn render_clan_pro_badge(locale: &str, cx: &App) -> AnyElement {
+    let tokens = cx.theme().tokens;
+    let palette = active_pro_palette(cx);
+    badge_tile(
+        "clan-pro-badge",
+        badge_visual(&ProfileBadge::Pro, &tokens, palette),
+        BadgeTooltip::Static(mezon_i18n::t(locale, "proPlan.clan.name")),
+        palette,
+    )
+}
+
 pub(crate) fn render_profile_badges(
     id_prefix: &'static str,
     badges: &[ProfileBadge],
@@ -229,45 +285,7 @@ pub(crate) fn render_profile_badges(
             .children(badges.iter().enumerate().map(|(index, badge)| {
                 let visual = badge_visual(badge, &tokens, palette);
                 let tooltip = badge_tooltip(badge, locale);
-                let tile = div()
-                    .id((id_prefix, index))
-                    .size(px(22.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(visual.border)
-                    .bg(visual.bg)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(move |s| {
-                        let s = s.bg(visual.hover_bg).border_color(visual.hover_border);
-                        if visual.hover_glow {
-                            s.shadow(vec![BoxShadow {
-                                color: hsla_with_alpha(palette.accent, PRO_BADGE_HOVER_GLOW_ALPHA),
-                                offset: point(px(0.), px(0.)),
-                                blur_radius: px(10.),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }])
-                        } else {
-                            s
-                        }
-                    })
-                    .child(
-                        Icon::new(visual.icon)
-                            .size(px(14.))
-                            .text_color(visual.icon_color),
-                    )
-                    .tooltip(move |_, cx| match &tooltip {
-                        BadgeTooltip::Static(title) => {
-                            ui::Tooltip::simple(SharedString::new_static(title), cx)
-                        }
-                        BadgeTooltip::Simple(title) => ui::Tooltip::simple(title.clone(), cx),
-                        BadgeTooltip::WithMeta { title, meta } => {
-                            ui::Tooltip::with_meta(title.clone(), None, meta.clone(), cx)
-                        }
-                    });
-                Icon::motion_scope(tile, true)
+                badge_tile((id_prefix, index), visual, tooltip, palette)
             }))
             .into_any_element(),
     )
