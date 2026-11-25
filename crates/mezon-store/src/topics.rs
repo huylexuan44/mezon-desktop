@@ -628,6 +628,28 @@ impl TopicsStore {
         self.compose.error.as_deref()
     }
 
+    pub fn compose_parent(&self) -> Option<(ClanId, ChannelId)> {
+        Some((
+            ClanId(self.compose.clan_id?),
+            ChannelId(self.compose.parent_channel_id?),
+        ))
+    }
+
+    fn fail_send(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.compose.submitting = false;
+        self.compose.creating = false;
+        let refused = mezon_client::api_status_from_error(error)
+            .is_some_and(mezon_client::transport::ApiStatusError::is_permission_denied);
+        let parent = self.compose.parent_channel_id.map(ChannelId);
+        match (refused, parent, crate::BannedUsersStore::try_global(cx)) {
+            (true, Some(channel_id), Some(banned)) => {
+                self.compose.error = None;
+                banned.update(cx, |banned, cx| banned.note_send_refused(channel_id, cx));
+            }
+            _ => self.compose.error = Some(error.to_string()),
+        }
+    }
+
     pub fn topic_meta_for_topic(&self, topic_id: ChannelId) -> Option<&TopicMessageMeta> {
         self.data.topic_meta(&topic_id.to_string())
     }
@@ -1272,9 +1294,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.notify();
                         });
                         return;
@@ -1298,9 +1318,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.notify();
                         });
                         return;
@@ -1323,9 +1341,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.notify();
                         });
                         return;
@@ -1362,9 +1378,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.notify();
                         });
                         return;
@@ -1412,9 +1426,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.notify();
                         });
                         return;
@@ -1565,9 +1577,7 @@ impl TopicsStore {
                         if this.compose_generation != generation {
                             return;
                         }
-                        this.compose.submitting = false;
-                        this.compose.creating = false;
-                        this.compose.error = Some(e.to_string());
+                        this.fail_send(&e, cx);
                         cx.notify();
                     });
                 };
@@ -1785,9 +1795,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.notify();
                         });
                         return;
@@ -1819,9 +1827,7 @@ impl TopicsStore {
                         if this.compose_generation != generation {
                             return;
                         }
-                        this.compose.submitting = false;
-                        this.compose.creating = false;
-                        this.compose.error = Some(e.to_string());
+                        this.fail_send(&e, cx);
                         cx.notify();
                     });
                     return;
@@ -2572,6 +2578,44 @@ mod tests {
         let topics = TopicsStore::init(api, cx);
         topics.update(cx, |store, _| store.clan_id = Some("9".into()));
         (topics, messages)
+    }
+
+    #[gpui::test]
+    fn a_refused_topic_send_locks_the_parent_channel_instead_of_showing_the_raw_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let (topics, _) = inbox_test_stores(cx);
+            let banned = crate::BannedUsersStore::init(
+                Arc::new(AppApi::new(
+                    Arc::new(mezon_client::TransportClient::new(String::new())),
+                    String::new(),
+                )),
+                cx,
+            );
+            topics.update(cx, |store, cx| {
+                store.compose.parent_channel_id = Some(10);
+                store.compose.clan_id = Some(9);
+                store.compose.submitting = true;
+                store.fail_send(
+                    &anyhow::Error::new(mezon_client::transport::ApiStatusError {
+                        code: mezon_client::transport::ApiStatusError::PERMISSION_DENIED,
+                    }),
+                    cx,
+                );
+                assert_eq!(store.create_error(), None);
+                assert!(!store.is_submitting());
+                assert_eq!(store.compose_parent(), Some((ClanId(9), ChannelId(10))));
+            });
+            assert!(banned.read(cx).send_refused(ChannelId(10)));
+
+            topics.update(cx, |store, cx| {
+                store.compose.parent_channel_id = Some(12);
+                store.fail_send(&anyhow::anyhow!("network down"), cx);
+                assert_eq!(store.create_error(), Some("network down"));
+            });
+            assert!(!banned.read(cx).send_refused(ChannelId(12)));
+        });
     }
 
     #[gpui::test]

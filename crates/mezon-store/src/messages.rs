@@ -8575,6 +8575,9 @@ impl MessagesStore {
         if api_status_from_error(err).is_some_and(ApiStatusError::is_permission_denied) {
             self.pending_send_payloads.remove(&temp_id);
             self.remove_local_row(channel_id, temp_id, cx);
+            if let Some(banned) = crate::BannedUsersStore::try_global(cx) {
+                banned.update(cx, |banned, cx| banned.note_send_refused(channel_id, cx));
+            }
             cx.emit(MessagesEvent::SendPermissionDenied);
             return;
         }
@@ -18433,6 +18436,13 @@ mod tests {
         let sink = denied.clone();
         cx.update(|cx| {
             let store = test_store(cx);
+            let banned = crate::BannedUsersStore::init(
+                Arc::new(mezon_client::AppApi::new(
+                    Arc::new(mezon_client::TransportClient::new(String::new())),
+                    String::new(),
+                )),
+                cx,
+            );
             let channel = ChannelId(10);
             let temp_id = MessageId::next_optimistic();
             cx.subscribe(&store, move |_, event: &MessagesEvent, _| {
@@ -18462,6 +18472,8 @@ mod tests {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].id, MessageId(1));
             });
+            assert!(banned.read(cx).send_refused(channel));
+            assert!(!banned.read(cx).send_refused(ChannelId(11)));
         });
         assert_eq!(denied.get(), 1);
     }
