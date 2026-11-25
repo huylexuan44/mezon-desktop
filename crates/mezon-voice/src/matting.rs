@@ -60,58 +60,69 @@ fn decode_and_scale_bgra(
 ) -> Result<Vec<u8>, image::ImageError> {
     let img = image::load_from_memory(bytes)?;
     let scaled = img.resize_to_fill(target_w, target_h, image::imageops::FilterType::Triangle);
+    let rgba = scaled.to_rgba8();
     let mut bgra = Vec::with_capacity((target_w * target_h * 4) as usize);
-    for pixel in scaled.to_rgba8().pixels() {
-        bgra.push(pixel[2]); // B
-        bgra.push(pixel[1]); // G
-        bgra.push(pixel[0]); // R
+    for px in rgba.as_raw().chunks_exact(4) {
+        bgra.push(px[2]); // B
+        bgra.push(px[1]); // G
+        bgra.push(px[0]); // R
         bgra.push(255); // Opaque virtual background
     }
     Ok(bgra)
 }
 
+/// Lazily decodes and caches only the built-in background(s) actually selected at the active
+/// camera resolution (5x faster first-click switch and 5x less RAM vs decoding all 5 upfront).
 pub struct PreloadedBackgrounds {
-    pub bg1: Vec<u8>,
-    pub bg2: Vec<u8>,
-    pub bg3: Vec<u8>,
-    pub bg4: Vec<u8>,
-    pub bg5: Vec<u8>,
+    slots: [Option<Vec<u8>>; 5],
     pub width: u32,
     pub height: u32,
 }
 
 impl PreloadedBackgrounds {
-    pub fn load_scaled(target_w: u32, target_h: u32) -> Self {
-        let decode_and_scale = |bytes: &[u8]| -> Vec<u8> {
-            match decode_and_scale_bgra(bytes, target_w, target_h) {
-                Ok(bgra) => bgra,
-                Err(e) => {
-                    tracing::warn!("failed to decode vtbg image: {e}");
-                    vec![128; (target_w * target_h * 4) as usize]
-                }
-            }
-        };
-
+    pub fn new(target_w: u32, target_h: u32) -> Self {
         Self {
-            bg1: decode_and_scale(BG1_BYTES),
-            bg2: decode_and_scale(BG2_BYTES),
-            bg3: decode_and_scale(BG3_BYTES),
-            bg4: decode_and_scale(BG4_BYTES),
-            bg5: decode_and_scale(BG5_BYTES),
+            slots: [None, None, None, None, None],
             width: target_w,
             height: target_h,
         }
     }
 
-    pub fn get_bgra(&self, mode: &VirtualBackgroundMode) -> Option<&[u8]> {
+    pub fn load_scaled(target_w: u32, target_h: u32) -> Self {
+        Self::new(target_w, target_h)
+    }
+
+    fn slot_info(mode: &VirtualBackgroundMode) -> Option<(usize, &'static [u8])> {
         match mode {
-            VirtualBackgroundMode::Bg1 => Some(&self.bg1),
-            VirtualBackgroundMode::Bg2 => Some(&self.bg2),
-            VirtualBackgroundMode::Bg3 => Some(&self.bg3),
-            VirtualBackgroundMode::Bg4 => Some(&self.bg4),
-            VirtualBackgroundMode::Bg5 => Some(&self.bg5),
+            VirtualBackgroundMode::Bg1 => Some((0, BG1_BYTES)),
+            VirtualBackgroundMode::Bg2 => Some((1, BG2_BYTES)),
+            VirtualBackgroundMode::Bg3 => Some((2, BG3_BYTES)),
+            VirtualBackgroundMode::Bg4 => Some((3, BG4_BYTES)),
+            VirtualBackgroundMode::Bg5 => Some((4, BG5_BYTES)),
             _ => None,
         }
+    }
+
+    pub fn ensure_mode(&mut self, mode: &VirtualBackgroundMode) {
+        let Some((idx, bytes)) = Self::slot_info(mode) else {
+            return;
+        };
+        if self.slots[idx].is_some() {
+            return;
+        }
+        let bgra = match decode_and_scale_bgra(bytes, self.width, self.height) {
+            Ok(bgra) => bgra,
+            Err(e) => {
+                tracing::warn!("failed to decode vtbg image: {e}");
+                vec![128; (self.width * self.height * 4) as usize]
+            }
+        };
+        self.slots[idx] = Some(bgra);
+    }
+
+    pub fn get_bgra(&self, mode: &VirtualBackgroundMode) -> Option<&[u8]> {
+        let (idx, _) = Self::slot_info(mode)?;
+        self.slots[idx].as_deref()
     }
 }
 
@@ -252,21 +263,21 @@ impl MezonMatteProcessor {
             | VirtualBackgroundMode::Bg3
             | VirtualBackgroundMode::Bg4
             | VirtualBackgroundMode::Bg5 => {
-                self.ensure_backgrounds(width, height);
+                self.ensure_backgrounds(width, height, mode);
             }
         }
     }
 
-    fn ensure_backgrounds(&mut self, width: usize, height: usize) {
+    fn ensure_backgrounds(&mut self, width: usize, height: usize, mode: &VirtualBackgroundMode) {
         if self
             .cached_bg
             .as_ref()
             .is_none_or(|bg| bg.width != width as u32 || bg.height != height as u32)
         {
-            self.cached_bg = Some(PreloadedBackgrounds::load_scaled(
-                width as u32,
-                height as u32,
-            ));
+            self.cached_bg = Some(PreloadedBackgrounds::new(width as u32, height as u32));
+        }
+        if let Some(bg) = self.cached_bg.as_mut() {
+            bg.ensure_mode(mode);
         }
     }
 
@@ -341,6 +352,87 @@ impl MezonMatteProcessor {
             blurred,
         );
         bgra_pixels[..len].copy_from_slice(blurred);
+    }
+
+    /// Zero-memcpy variant of [`Self::process_frame`] for owned `Vec<u8>` preview buffers:
+    /// swaps the output buffer with `bgra_pixels` in O(1) instead of copying the full frame back.
+    pub fn process_frame_vec(
+        &mut self,
+        bgra_pixels: &mut Vec<u8>,
+        width: usize,
+        height: usize,
+        mode: &VirtualBackgroundMode,
+    ) {
+        if !mode.is_enabled() {
+            self.reset_states();
+            return;
+        }
+
+        let expected_len = width.saturating_mul(height).saturating_mul(4);
+        if width == 0 || height == 0 || bgra_pixels.len() < expected_len {
+            return;
+        }
+
+        self.ensure_background_for_mode(mode, width, height);
+
+        if self.ensure_engine().is_none() {
+            self.fail_closed(bgra_pixels, width, height, mode);
+            return;
+        }
+
+        if self.out_buf.len() != expected_len {
+            self.out_buf.resize(expected_len, 0);
+        }
+
+        let virtual_bg = if mode.is_blur() {
+            None
+        } else {
+            match Self::lookup_background_bgra(&self.cached_bg, &self.cached_custom_bg, mode) {
+                Some(bg) => Some(bg),
+                None => {
+                    self.fail_closed(bgra_pixels, width, height, mode);
+                    return;
+                }
+            }
+        };
+
+        let opts = EffectOptions {
+            mode: if mode.is_blur() {
+                EffectMode::Blur {
+                    strength: DEFAULT_BLUR_STRENGTH,
+                }
+            } else {
+                EffectMode::VirtualBackground
+            },
+            ..Default::default()
+        };
+
+        let result = {
+            let engine = self.engine.as_mut().expect("engine verified above");
+            engine.process_frame_bgra(
+                &bgra_pixels[..expected_len],
+                width,
+                height,
+                &opts,
+                virtual_bg,
+                &mut self.out_buf[..expected_len],
+            )
+        };
+
+        match result {
+            Ok(()) => {
+                if bgra_pixels.len() == expected_len {
+                    std::mem::swap(bgra_pixels, &mut self.out_buf);
+                } else {
+                    bgra_pixels[..expected_len].copy_from_slice(&self.out_buf[..expected_len]);
+                }
+                self.state_dirty = true;
+            }
+            Err(e) => {
+                tracing::warn!("MezonMatte V2 inference failed: {e}");
+                self.fail_closed(bgra_pixels, width, height, mode);
+            }
+        }
     }
 
     pub fn process_frame(
