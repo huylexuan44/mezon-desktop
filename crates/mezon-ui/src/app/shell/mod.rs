@@ -37,6 +37,7 @@ mod confirm_remove_friend_modal;
 mod confirm_remove_group_member_modal;
 mod confirm_unlock_pro_plan_modal;
 mod disable_clan_community_modal;
+mod long_message_modal;
 mod transfer_owner_modal;
 mod upgrade_pro_plan_modal;
 mod upload_limit_modal;
@@ -64,6 +65,7 @@ use confirm_remove_friend_modal::{ConfirmRemoveFriendModal, interpolate_username
 use confirm_remove_group_member_modal::ConfirmRemoveGroupMemberModal;
 use confirm_unlock_pro_plan_modal::{ConfirmUnlockProPlanModal, pro_plan_description};
 use disable_clan_community_modal::DisableClanCommunityModal;
+use long_message_modal::LongMessageModal;
 use transfer_owner_modal::{TransferOwnerModal, TransferOwnerParty};
 use upgrade_pro_plan_modal::UpgradeProPlanModal;
 use upload_limit_modal::UploadLimitModal;
@@ -1248,6 +1250,53 @@ impl Shell {
         let focus_handle = view.read(cx).focus_handle.clone();
         window.focus(&focus_handle, cx);
         self.show_modal(view.into(), cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_long_message(
+        &mut self,
+        char_count: usize,
+        limit: usize,
+        size_label: SharedString,
+        locale: &str,
+        on_confirm: impl FnOnce(&mut Window, &mut App) + 'static,
+        on_cancel: impl FnOnce(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count_str = char_count.to_string();
+        let multiplier_str = mezon_store::message_split::MESSAGE_FILE_LIMIT_MULTIPLIER.to_string();
+        let limit_str = limit.to_string();
+        let title: SharedString = mezon_i18n::t(locale, "messageBox.longMessage.title")
+            .to_string()
+            .into();
+        let description: SharedString = mezon_i18n::t(locale, "messageBox.longMessage.description")
+            .replace("{{count}}", &count_str)
+            .replace("{{multiplier}}", &multiplier_str)
+            .replace("{{limit}}", &limit_str)
+            .into();
+        let chars_label: SharedString = mezon_i18n::t(locale, "messageBox.longMessage.chars")
+            .replace("{{count}}", &count_str)
+            .into();
+        let cancel_label: SharedString = mezon_i18n::t(locale, "common.cancel").to_string().into();
+        let convert_label: SharedString = mezon_i18n::t(locale, "messageBox.longMessage.convert")
+            .to_string()
+            .into();
+        let view = cx.new(|cx| LongMessageModal {
+            focus_handle: cx.focus_handle(),
+            title,
+            description,
+            size_label,
+            chars_label,
+            cancel_label,
+            convert_label,
+            on_confirm: Some(Box::new(on_confirm)),
+            on_cancel: Some(Box::new(on_cancel)),
+        });
+        let focus_handle = view.read(cx).focus_handle.clone();
+        self.show_modal_restoring_focus(view.into(), window, cx);
+        self.modal_backdrop_dismissible = false;
+        window.focus(&focus_handle, cx);
     }
 
     pub fn confirm_remove_friend(

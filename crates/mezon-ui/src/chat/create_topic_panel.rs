@@ -6,6 +6,7 @@ use gpui::{
 };
 use mezon_store::{ChannelId, MessageId, MessagesStore, Settings, TopicsEvent, TopicsStore};
 
+use crate::app::shell::Shell;
 use crate::app::window_controls::APP_HEADER_HEIGHT;
 use crate::chat::ReplyTarget;
 use crate::chat::channel_typing::ChannelTyping;
@@ -94,6 +95,12 @@ impl TopicPanel {
             window,
             |this, store, event: &TopicsEvent, window, cx| {
                 this.sync_composer_target(window, cx);
+                if let TopicsEvent::RestoreUnsent(text) = event {
+                    this.mention_input.update(cx, |input, cx| {
+                        input.restore_unsent_text(text, window, cx);
+                    });
+                    return;
+                }
                 if !matches!(event, TopicsEvent::ReplyTargetChanged) {
                     return;
                 }
@@ -179,6 +186,25 @@ impl TopicPanel {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if TopicsStore::global(cx).read(cx).is_submitting() {
             return;
+        }
+        if TopicsStore::global(cx).read(cx).active_topic_id().is_none() {
+            let (content, content_tokens, _) = self.mention_input.read(cx).current_content(cx);
+            let limit = mezon_store::message_split::viewer_message_char_limit(cx);
+            let count = mezon_store::message_split::parsed_char_count(&content, &content_tokens);
+            if count > limit
+                && count
+                    <= limit
+                        .saturating_mul(mezon_store::message_split::MESSAGE_FILE_LIMIT_MULTIPLIER)
+            {
+                let locale = self.settings.read(cx).language.clone();
+                let toast = mezon_i18n::t(
+                    &locale,
+                    "channelTopbar.createThread.toast.messageLimitExceeded",
+                )
+                .replace("{{limit}}", &limit.to_string());
+                Shell::global(cx).update(cx, |shell, cx| shell.error(toast, cx));
+                return;
+            }
         }
         let Some((content, content_tokens, attachments, _ogp)) = self
             .mention_input

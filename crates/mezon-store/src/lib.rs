@@ -46,6 +46,7 @@ pub mod media_permission;
 pub mod mention_search;
 pub mod message;
 pub mod message_search;
+pub mod message_split;
 pub mod message_time;
 pub mod messages;
 pub mod name_validation;

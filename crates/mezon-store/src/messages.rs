@@ -287,7 +287,7 @@ impl OutgoingEmoji {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutgoingContent {
     pub mentions: Vec<OutgoingMention>,
     pub hashtags: Vec<OutgoingHashtag>,
@@ -5456,28 +5456,53 @@ impl MessagesStore {
             .flatten()
             .filter(|clan_id| clan_id.is_real_clan());
 
-        let OutgoingContent {
-            mentions,
-            hashtags,
-            emojis,
-        } = content_tokens;
-        let transport_mentions: Vec<TransportMention> = mentions
-            .into_iter()
-            .map(OutgoingMention::into_transport)
-            .collect();
-        let transport_hashtags = outgoing_hashtags(
+        let mut parts = crate::message_split::split_outgoing(
             &content,
-            hashtags
-                .into_iter()
-                .map(OutgoingHashtag::into_transport)
-                .collect(),
-            cx,
+            &content_tokens,
+            crate::message_split::viewer_message_char_limit(cx),
+            crate::message_split::MESSAGE_MAX_PART_BYTES,
         );
-        let transport_emojis: Vec<TransportEmoji> = emojis
-            .into_iter()
-            .map(OutgoingEmoji::into_transport)
-            .collect();
-        let reply_ref = reply.map(|draft| {
+        if parts.is_empty() {
+            if attachments.is_empty() {
+                return;
+            }
+            parts.push(crate::message_split::OutgoingPart {
+                text: content,
+                content: content_tokens,
+            });
+        }
+        let mut prepared_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            let OutgoingContent {
+                mentions,
+                hashtags,
+                emojis,
+            } = part.content;
+            let transport_mentions: Vec<TransportMention> = mentions
+                .into_iter()
+                .map(OutgoingMention::into_transport)
+                .collect();
+            let transport_hashtags = outgoing_hashtags(
+                &part.text,
+                hashtags
+                    .into_iter()
+                    .map(OutgoingHashtag::into_transport)
+                    .collect(),
+                cx,
+            );
+            let transport_emojis: Vec<TransportEmoji> = emojis
+                .into_iter()
+                .map(OutgoingEmoji::into_transport)
+                .collect();
+            prepared_parts.push((
+                part.text,
+                transport_mentions,
+                transport_hashtags,
+                transport_emojis,
+            ));
+        }
+
+        let mut reply_ref = reply.map(|draft| {
             let (clan_nick, display_name, username, avatar) = reference_sender_fields(
                 draft.sender_id,
                 (
@@ -5504,33 +5529,51 @@ impl MessagesStore {
         let api = self.api.clone();
         let clan_num = clan_id.get();
         let channel_num = channel_id.get();
-        cx.spawn(async move |_this, _cx| {
+        cx.spawn(async move |this, cx| {
             let uploaded = upload_attachments_now(&api, attachments, channel_num).await;
-            let proto_attachments = match uploaded {
-                Ok(attachments) => attachments,
+            let mut proto_attachments = match uploaded {
+                Ok(attachments) => Some(attachments),
                 Err(e) => {
                     tracing::error!("send_ephemeral_message attachments failed: {e}");
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(MessagesEvent::SendFailedWithoutRow);
+                    });
                     return;
                 }
             };
-            if let Err(e) = api
-                .write_ephemeral_message(
-                    receiver_id,
-                    clan_num,
-                    channel_num,
-                    &content,
-                    is_public,
-                    mode,
-                    transport_mentions,
-                    transport_hashtags,
-                    transport_emojis,
-                    proto_attachments,
-                    reply_ref,
-                    0,
-                )
-                .await
+            let total = prepared_parts.len();
+            for (index, (part_text, part_mentions, part_hashtags, part_emojis)) in
+                prepared_parts.into_iter().enumerate()
             {
-                tracing::error!("send_ephemeral_message failed: {e}");
+                let part_reply = if index == 0 { reply_ref.take() } else { None };
+                let part_attachments = if index + 1 == total {
+                    proto_attachments.take().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if let Err(e) = api
+                    .write_ephemeral_message(
+                        receiver_id,
+                        clan_num,
+                        channel_num,
+                        &part_text,
+                        is_public,
+                        mode,
+                        part_mentions,
+                        part_hashtags,
+                        part_emojis,
+                        part_attachments,
+                        part_reply,
+                        0,
+                    )
+                    .await
+                {
+                    tracing::error!("send_ephemeral_message failed: {e}");
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(MessagesEvent::SendFailedWithoutRow);
+                    });
+                    return;
+                }
             }
         })
         .detach();
@@ -6126,18 +6169,66 @@ impl MessagesStore {
         cx: &mut Context<Self>,
     ) {
         let anonymous = self.is_anonymous_mode();
-        self.send_message_with_payload(
-            content,
-            sender_id,
-            sender_name,
-            content_tokens,
-            attachments,
-            ogp,
-            None,
-            anonymous,
-            0,
-            cx,
+        let mut parts = crate::message_split::split_outgoing(
+            &content,
+            &content_tokens,
+            crate::message_split::viewer_message_char_limit(cx),
+            crate::message_split::MESSAGE_MAX_PART_BYTES,
         );
+        if parts.len() <= 1 {
+            let (content, content_tokens) = match parts.pop() {
+                Some(part) => (part.text, part.content),
+                None => (content, content_tokens),
+            };
+            self.send_message_with_payload(
+                content,
+                sender_id,
+                sender_name,
+                content_tokens,
+                attachments,
+                ogp,
+                None,
+                anonymous,
+                0,
+                cx,
+            );
+            return;
+        }
+        let total = parts.len();
+        let ogp_index = ogp.as_ref().map(|ogp| {
+            parts
+                .iter()
+                .position(|part| part.text.contains(&ogp.url))
+                .unwrap_or(total - 1)
+        });
+        let mut attachments = attachments;
+        let mut ogp = ogp;
+        let mut prev_done = None;
+        for (index, part) in parts.into_iter().enumerate() {
+            let part_attachments = if index + 1 == total {
+                std::mem::take(&mut attachments)
+            } else {
+                Vec::new()
+            };
+            let part_ogp = if ogp_index == Some(index) {
+                ogp.take()
+            } else {
+                None
+            };
+            prev_done = Some(self.send_message_with_payload_after(
+                part.text,
+                sender_id.clone(),
+                sender_name.clone(),
+                part.content,
+                part_attachments,
+                part_ogp,
+                None,
+                anonymous,
+                0,
+                prev_done,
+                cx,
+            ));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6154,13 +6245,44 @@ impl MessagesStore {
         message_code: i32,
         cx: &mut Context<Self>,
     ) {
+        drop(self.send_message_with_payload_after(
+            content,
+            sender_id,
+            sender_name,
+            content_tokens,
+            attachments,
+            ogp,
+            reply_override,
+            anonymous,
+            message_code,
+            None,
+            cx,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_message_with_payload_after(
+        &mut self,
+        content: String,
+        sender_id: String,
+        sender_name: String,
+        content_tokens: OutgoingContent,
+        attachments: Vec<OutgoingAttachment>,
+        ogp: Option<OutgoingOgp>,
+        reply_override: Option<ReplyDraft>,
+        anonymous: bool,
+        message_code: i32,
+        after: Option<futures::channel::oneshot::Receiver<bool>>,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<bool> {
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
         self.sync_anonymous_mode(cx);
         let anonymous = anonymous && !self.anonymous_prevented(cx);
         let Some(channel_id) = self.active_channel_id else {
-            return;
+            return done_rx;
         };
         let Some(clan_id) = self.active_clan_id else {
-            return;
+            return done_rx;
         };
         let is_public = self.is_public;
         let mode = self.mode;
@@ -6372,6 +6494,28 @@ impl MessagesStore {
             }
         });
         cx.spawn(async move |this, cx| {
+            if let Some(after) = after {
+                match after.await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.pending_send_payloads.remove(&temp_id);
+                            this.remove_local_row(channel_id, temp_id, cx);
+                        });
+                        let _ = done_tx.send(false);
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if has_attachments {
+                                this.fail_temp_attachments(channel_id, temp_id);
+                            }
+                            this.mark_temp_failed(channel_id, temp_id, cx);
+                        });
+                        return;
+                    }
+                }
+            }
             ensure_archived_thread_reactivated(&api, &this, channel_id, clan_id, mode, cx).await;
             ensure_thread_membership_for_send(
                 &api,
@@ -6461,6 +6605,9 @@ impl MessagesStore {
                     Ok(sent) => sent,
                     Err(e) => {
                         tracing::error!("send_presigned_message failed: {e}");
+                        if is_send_permission_denied(&e) {
+                            let _ = done_tx.send(false);
+                        }
                         let _ = this.update(cx, |this, cx| {
                             this.reject_send(channel_id, temp_id, &e, cx);
                         });
@@ -6474,6 +6621,7 @@ impl MessagesStore {
                         message_from_api(sent, AppConfig::try_global(cx), viewer_user_id(cx));
                     this.reconcile_temp(channel_id, temp_id, confirmed, cx);
                 });
+                let _ = done_tx.send(true);
                 note_own_send_and_maybe_reactivate(
                     &this,
                     channel_id,
@@ -6558,6 +6706,7 @@ impl MessagesStore {
                                 (create_time, message_id)
                             })
                             .unwrap_or((0, MessageId(0)));
+                        let _ = done_tx.send(true);
                         note_own_send_and_maybe_reactivate(
                             &this,
                             channel_id,
@@ -6570,6 +6719,9 @@ impl MessagesStore {
                     }
                     Err(e) => {
                         tracing::error!("send_channel_message failed: {e}");
+                        if is_send_permission_denied(&e) {
+                            let _ = done_tx.send(false);
+                        }
                         let _ = this.update(cx, |this, cx| {
                             this.reject_send(channel_id, temp_id, &e, cx);
                         });
@@ -6578,6 +6730,7 @@ impl MessagesStore {
             }
         })
         .detach();
+        done_rx
     }
 
     pub fn send_sticker(
@@ -8572,7 +8725,7 @@ impl MessagesStore {
         err: &anyhow::Error,
         cx: &mut Context<Self>,
     ) {
-        if api_status_from_error(err).is_some_and(ApiStatusError::is_permission_denied) {
+        if is_send_permission_denied(err) {
             self.pending_send_payloads.remove(&temp_id);
             self.remove_local_row(channel_id, temp_id, cx);
             cx.emit(MessagesEvent::SendPermissionDenied);
@@ -10825,6 +10978,10 @@ type EditTransportTokens = (
     Vec<TransportEmoji>,
     String,
 );
+
+fn is_send_permission_denied(err: &anyhow::Error) -> bool {
+    api_status_from_error(err).is_some_and(ApiStatusError::is_permission_denied)
+}
 
 pub(crate) fn outgoing_hashtags(
     content: &str,
@@ -18428,6 +18585,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_split_part_after_a_denied_part_is_dropped_and_after_a_failed_part_is_kept_failed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let channel = ChannelId(11);
+        let (store, denied_next, failed_next) = cx.update(|cx| {
+            let store = test_store(cx);
+            let (denied_next, failed_next) = store.update(cx, |store, cx| {
+                store.set_channel(
+                    channel,
+                    vec![Message::new(MessageId(1), "hi", "42", "Me", 100)],
+                );
+                store.active_clan_id = Some(ClanId(1));
+                store.active_channel_id = Some(channel);
+
+                let (denied_tx, denied_rx) = futures::channel::oneshot::channel();
+                let _ = denied_tx.send(false);
+                let denied_next = store.send_message_with_payload_after(
+                    "after denied".to_string(),
+                    "42".to_string(),
+                    "Me".to_string(),
+                    OutgoingContent::default(),
+                    Vec::new(),
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(denied_rx),
+                    cx,
+                );
+
+                let (failed_tx, failed_rx) = futures::channel::oneshot::channel::<bool>();
+                drop(failed_tx);
+                let failed_next = store.send_message_with_payload_after(
+                    "after failed".to_string(),
+                    "42".to_string(),
+                    "Me".to_string(),
+                    OutgoingContent::default(),
+                    Vec::new(),
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(failed_rx),
+                    cx,
+                );
+                assert_eq!(store.messages_in_channel(channel).len(), 3);
+                (denied_next, failed_next)
+            });
+            (store, denied_next, failed_next)
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let rows = store.read(cx).messages_in_channel(channel);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].id, MessageId(1));
+            assert_eq!(rows[1].content, "after failed");
+            assert!(rows[1].send_failed);
+        });
+        assert_eq!(futures::executor::block_on(denied_next), Ok(false));
+        assert!(futures::executor::block_on(failed_next).is_err());
+    }
+
+    #[gpui::test]
     fn a_permission_denied_send_drops_the_row_and_reports_it(cx: &mut gpui::TestAppContext) {
         let denied = std::rc::Rc::new(std::cell::Cell::new(0));
         let sink = denied.clone();
@@ -19043,6 +19263,150 @@ mod tests {
                 }));
             });
         });
+    }
+
+    #[gpui::test]
+    fn send_message_over_limit_splits_orders_and_fails_downstream_on_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.update(|cx| {
+            let transport = Arc::new(mezon_client::TransportClient::new(String::new()));
+            transport.set_http_fallback(Some(mezon_client::HttpFallbackSession {
+                base_url: "http://127.0.0.1:1".to_string(),
+                token: String::new(),
+                expires_at: u64::MAX,
+                refresh_token: String::new(),
+                is_remember: false,
+                server_key: String::new(),
+            }));
+            let api = Arc::new(mezon_client::AppApi::new(transport, String::new()));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            crate::clan::ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            crate::account::AccountStore::init(api.clone(), cx);
+            MessagesStore::init(api, cx)
+        });
+        let channel = ChannelId(500);
+        let target_id = MessageId(42);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.set_channel(
+                    channel,
+                    vec![Message::new(target_id, "origin", "6", "Eve", 100)],
+                );
+                store.active_clan_id = Some(ClanId(1));
+                store.active_channel_id = Some(channel);
+                store.set_reply_to(MessageRef::unbucketed(target_id), cx);
+
+                let text = format!("{}\n\n{}", "a".repeat(1500), "b".repeat(1500));
+                let attachment = OutgoingAttachment {
+                    path: PathBuf::from("/tmp/nonexistent-mezon-test-file.txt"),
+                    filename: "note.txt".to_string(),
+                    filetype: "text/plain".to_string(),
+                    width: 0,
+                    height: 0,
+                    duration: 0,
+                    poster_jpeg: None,
+                };
+                store.send_message(
+                    text,
+                    "5".to_string(),
+                    "Bob".to_string(),
+                    OutgoingContent::default(),
+                    vec![attachment],
+                    None,
+                    cx,
+                );
+
+                assert!(store.reply_target().is_none());
+                let cached = store.cache.get(&channel).expect("channel cached");
+                let rows = cached.messages.as_slice();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[1].content, "a".repeat(1500));
+                assert_eq!(rows[2].content, "b".repeat(1500));
+                assert_eq!(rows[1].references.len(), 1);
+                assert!(rows[2].references.is_empty());
+                assert!(rows[1].attachments.is_empty());
+                assert_eq!(rows[2].attachments.len(), 1);
+            });
+        });
+
+        cx.executor().allow_parking();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            let done = cx.read(|cx| {
+                let store = store.read(cx);
+                let rows = store.cache.get(&channel).unwrap().messages.as_slice();
+                rows[1].send_failed && rows[2].send_failed
+            });
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        cx.read(|cx| {
+            let store = store.read(cx);
+            let rows = store.cache.get(&channel).unwrap().messages.as_slice();
+            assert!(rows[1].send_failed);
+            assert!(rows[2].send_failed);
+            assert!(store.pending_send_payloads.contains_key(&rows[1].id));
+            assert!(store.pending_send_payloads.contains_key(&rows[2].id));
+        });
+    }
+
+    #[gpui::test]
+    fn send_ephemeral_message_failure_emits_send_failed_without_row(cx: &mut gpui::TestAppContext) {
+        let store = cx.update(|cx| {
+            let transport = Arc::new(mezon_client::TransportClient::new(String::new()));
+            transport.set_http_fallback(Some(mezon_client::HttpFallbackSession {
+                base_url: "http://127.0.0.1:1".to_string(),
+                token: String::new(),
+                expires_at: u64::MAX,
+                refresh_token: String::new(),
+                is_remember: false,
+                server_key: String::new(),
+            }));
+            let api = Arc::new(mezon_client::AppApi::new(transport, String::new()));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            crate::clan::ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            crate::account::AccountStore::init(api.clone(), cx);
+            MessagesStore::init(api, cx)
+        });
+        let failed_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let failed_count_sub = failed_count.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&store, move |_, event, _| {
+                if matches!(event, MessagesEvent::SendFailedWithoutRow) {
+                    failed_count_sub.set(failed_count_sub.get() + 1);
+                }
+            })
+        });
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.active_clan_id = Some(ClanId(1));
+                store.active_channel_id = Some(ChannelId(500));
+                store.send_ephemeral_message(
+                    42,
+                    "secret".to_string(),
+                    OutgoingContent::default(),
+                    Vec::new(),
+                    cx,
+                );
+            });
+        });
+
+        cx.executor().allow_parking();
+        for _ in 0..600 {
+            cx.run_until_parked();
+            if failed_count.get() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(failed_count.get(), 1);
     }
 
     #[gpui::test]
