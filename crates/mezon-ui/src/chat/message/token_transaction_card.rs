@@ -5,6 +5,8 @@ use mezon_store::Message;
 
 use super::content::{SelectableSectionCursor, SelectableTextContext};
 use super::context::RowCtx;
+use super::quick_reaction::mark_corner;
+use super::selection::CornerKind;
 
 const GREEN_600: u32 = 0x16_a3_4a;
 const BLUE_500: u32 = 0x3b_82_f6;
@@ -118,7 +120,7 @@ pub fn render_token_transaction_card(
     div()
         .py_2()
         .w_full()
-        .child(
+        .child(mark_corner(
             div()
                 .w(px(CARD_WIDTH))
                 .max_w_full()
@@ -129,7 +131,10 @@ pub fn render_token_transaction_card(
                 .shadow_md()
                 .child(body)
                 .child(footer),
-        )
+            msg.id,
+            CornerKind::Content,
+            ctx,
+        ))
         .into_any_element()
 }
 

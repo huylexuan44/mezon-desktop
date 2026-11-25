@@ -27,8 +27,9 @@ use super::content::{
 use super::context::{REPLY_USERNAME_COLOR, ROW_MEMO_CAPACITY, RecentEmojiCell, RowCtx};
 use super::gif_video::GifVideoView;
 use super::inline_content::{IconOverlay, ImageOverlay, InlineContent, StyledRun};
+use super::quick_reaction::{corner_cell, mark_corner, pop_pill_emoji, render_pill_fly};
 use super::reaction_detail::{UserReactionPanel, emoji_error_fallback};
-use super::selection::{SelectableRegion, TextSegment};
+use super::selection::{CornerKind, SelectableRegion, TextSegment};
 use super::time::format_message_time;
 use super::video_player::{VideoActivation, VideoFullscreenMode, VideoLayout};
 use crate::chat::role_style::{name_color, role_scope, role_style_view};
@@ -890,7 +891,12 @@ pub fn render_attachments(
         col = col.child(render_private_source_placeholder(ctx));
     }
     for &(att_index, att) in videos.iter() {
-        col = col.child(render_video(msg.id, att_index, att, ctx, att.uploading));
+        col = col.child(mark_corner(
+            render_video(msg.id, att_index, att, ctx, att.uploading),
+            msg.id,
+            CornerKind::Content,
+            ctx,
+        ));
     }
     for (i, att) in audios.iter().enumerate() {
         col = col.child(render_audio(msg.id, i, att, ctx, att.uploading));
@@ -898,13 +904,18 @@ pub fn render_attachments(
     if images.len() >= 2
         && let Some(layout) = msg.album_layout.as_ref()
     {
-        col = col.child(render_album(
-            &images,
-            layout,
-            &msg.viewer_media,
-            theme,
-            &uploader,
-            msg,
+        col = col.child(mark_corner(
+            render_album(
+                &images,
+                layout,
+                &msg.viewer_media,
+                theme,
+                &uploader,
+                msg,
+                ctx,
+            ),
+            msg.id,
+            CornerKind::Content,
             ctx,
         ));
     } else if let Some(&(att_index, att)) = images.first() {
@@ -912,19 +923,29 @@ pub fn render_attachments(
             .tenor_mp4
             .as_ref()
             .and_then(|_| ctx.gif_videos.get(&(msg.id, att_index)).cloned());
-        col = col.child(render_photo(
-            0,
-            att,
-            msg,
+        col = col.child(mark_corner(
+            render_photo(
+                0,
+                att,
+                msg,
+                ctx,
+                &msg.viewer_media,
+                &uploader,
+                gif_player,
+                att.uploading,
+            ),
+            msg.id,
+            CornerKind::Content,
             ctx,
-            &msg.viewer_media,
-            &uploader,
-            gif_player,
-            att.uploading,
         ));
     }
     for (i, att) in documents.iter().enumerate() {
-        col = col.child(render_file_box(i, att, msg, ctx));
+        col = col.child(mark_corner(
+            render_file_box(i, att, msg, ctx),
+            msg.id,
+            CornerKind::Content,
+            ctx,
+        ));
     }
     let bounds = Rc::new(Cell::new(None));
     let selected = range
@@ -1156,12 +1177,23 @@ fn render_audio(
     // keeps the row's height.
     let sending = sending || att.presign_pending;
     if att.upload_failed {
-        return audio_failed_pill(duration);
+        return audio_failed_pill(duration, corner_cell(msg_id, CornerKind::Content, ctx));
     }
     if sending {
-        return audio_sending_pill(duration, ctx.locale);
+        return audio_sending_pill(
+            duration,
+            ctx.locale,
+            corner_cell(msg_id, CornerKind::Content, ctx),
+        );
     }
     if let Some(view) = ctx.active_audios.get(&(msg_id, index)) {
+        if ctx.hovered_row == Some(msg_id) {
+            ctx.selection.borrow_mut().register_corner(
+                msg_id,
+                CornerKind::Content,
+                view.read(ctx.app).corner(),
+            );
+        }
         return div().w_full().child(view.clone()).into_any_element();
     }
     let url = SharedString::from(att.url.clone());
@@ -1236,6 +1268,7 @@ fn render_audio(
                 cx,
             )
         },
+        corner_cell(msg_id, CornerKind::Content, ctx),
     )
 }
 
@@ -2211,6 +2244,9 @@ fn reaction_pill(reaction: &Reaction, target: MessageRef, ctx: &RowCtx) -> AnyEl
     let reacted = !ctx.current_user_id.is_empty() && reaction.has_sender(ctx.current_user_id);
     let count_label = reaction.count_label.clone();
     let src = reaction_emoji_src(reaction, ctx);
+    let motion = ctx
+        .reaction_motion
+        .pop(target.id, &reaction.key, ctx.frame_instant);
 
     let mut pill = div()
         .id(super::content::hashed_element_id(
@@ -2277,26 +2313,39 @@ fn reaction_pill(reaction: &Reaction, target: MessageRef, ctx: &RowCtx) -> AnyEl
             .child(glyph)
             .into_any_element()
     } else {
+        let emoji = img(src.clone())
+            .id("reaction-emoji-frames")
+            .size(px(REACTION_EMOJI_PX))
+            .aspect_square()
+            .object_fit(ObjectFit::ScaleDown)
+            .with_fallback(emoji_error_fallback(
+                px(REACTION_EMOJI_PX),
+                theme.text_muted,
+            ));
+        let emoji = match motion {
+            Some(start) => pop_pill_emoji(emoji, start, px(REACTION_EMOJI_PX)),
+            None => emoji.into_any_element(),
+        };
         div()
             .absolute()
             .left(px(5.))
             .top(px(4.))
+            .size(px(REACTION_EMOJI_PX))
+            .flex()
+            .items_center()
+            .justify_center()
             .image_cache(ctx.icon_cache.clone())
-            .child(
-                img(src)
-                    .id("reaction-emoji-frames")
-                    .size(px(REACTION_EMOJI_PX))
-                    .aspect_square()
-                    .object_fit(ObjectFit::ScaleDown)
-                    .with_fallback(emoji_error_fallback(
-                        px(REACTION_EMOJI_PX),
-                        theme.text_muted,
-                    )),
-            )
+            .child(emoji)
             .into_any_element()
     };
+    let fly = motion
+        .filter(|_| !src.is_empty())
+        .map(|start| render_pill_fly(start, src, ctx));
 
-    pill.child(emoji_el).child(count_label).into_any_element()
+    pill.child(emoji_el)
+        .child(count_label)
+        .children(fly)
+        .into_any_element()
 }
 
 pub fn hover_actions_visible(msg: &Message, ctx: &RowCtx) -> bool {

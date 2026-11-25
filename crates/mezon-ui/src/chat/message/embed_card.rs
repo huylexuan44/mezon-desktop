@@ -13,6 +13,8 @@ use super::content::{
 use super::context::RowCtx;
 use super::embed_fields::render_embed_fields;
 use super::parts::{open_viewer_from_message, viewer_uploader_id};
+use super::quick_reaction::mark_corner;
+use super::selection::CornerKind;
 use super::share_contact_card::render_share_contact_card;
 use crate::channel_app::launch_channel_app_from_store;
 use crate::router::Route;
@@ -39,11 +41,12 @@ pub fn render_embeds(
             .get(index)
             .and_then(|range| range.as_ref())
             .map_or(0, |range| range.start);
-        column = column.child(if is_share_contact_embed(embed, msg.code) {
+        let card = if is_share_contact_embed(embed, msg.code) {
             render_share_contact_card(embed, base, selection_context, ctx)
         } else {
             render_embed_card(embed, msg, index, base, selection_context, ctx)
-        });
+        };
+        column = column.child(mark_corner(card, msg.id, CornerKind::Content, ctx));
     }
     column.into_any_element()
 }

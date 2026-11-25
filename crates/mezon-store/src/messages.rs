@@ -178,6 +178,10 @@ pub enum MessagesEvent {
     Updated {
         message_id: Option<MessageId>,
     },
+    OwnReactionAdded {
+        message_id: MessageId,
+        reaction_key: String,
+    },
     /// Scroll to and briefly highlight a message that is now in the buffer
     /// (cf. React `idMessageToJump`). Emitted by [`MessagesStore::jump_to_message`]
     /// once the target is loaded — either it was already present, or an
@@ -7894,8 +7898,12 @@ impl MessagesStore {
             if !remove {
                 *self
                     .pending_self_adds
-                    .entry((storage_id, message_id, key))
+                    .entry((storage_id, message_id, key.clone()))
                     .or_insert(0) += 1;
+                cx.emit(MessagesEvent::OwnReactionAdded {
+                    message_id,
+                    reaction_key: key,
+                });
             }
             if self.active_topic_id == Some(storage_id) {
                 cx.emit(MessagesEvent::TopicUpdated {
@@ -12322,6 +12330,70 @@ mod tests {
         Message::new(MessageId(id), "hi", "u1", "U1", create_time)
             .with_attachments(attachments)
             .with_media_presentation(album_layout, viewer_media)
+    }
+
+    #[gpui::test]
+    fn own_reaction_add_announces_the_reaction_and_removal_does_not(cx: &mut gpui::TestAppContext) {
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<(MessageId, String)>>> = Default::default();
+        let sink = seen.clone();
+        cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let auth_state = cx.new(|_| {
+                crate::AuthState::Authenticated(mezon_client::Session {
+                    user_id: "7".to_string(),
+                    ..Default::default()
+                })
+            });
+            crate::badge::BadgeService::init(auth_state, cx);
+            crate::clan::ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            let store = MessagesStore::init(api, cx);
+            let channel = ChannelId(10);
+            cx.subscribe(&store, move |_, event: &MessagesEvent, _| {
+                if let MessagesEvent::OwnReactionAdded {
+                    message_id,
+                    reaction_key,
+                } = event
+                {
+                    sink.borrow_mut().push((*message_id, reaction_key.clone()));
+                }
+            })
+            .detach();
+            store.update(cx, |store, cx| {
+                store.active_channel_id = Some(channel);
+                store.set_channel(
+                    channel,
+                    vec![Message::new(MessageId(1), "hi", "u1", "U1", 100)],
+                );
+                let target = MessageRef {
+                    id: MessageId(1),
+                    bucket: channel,
+                };
+                store.add_reaction(target, "42".into(), ":heart:".into(), cx);
+                store.add_reaction(target, String::new(), "👍".into(), cx);
+                store.remove_reaction(target, "42".into(), ":heart:".into(), cx);
+                store.add_reaction(
+                    MessageRef {
+                        id: MessageId(404),
+                        bucket: channel,
+                    },
+                    "42".into(),
+                    ":heart:".into(),
+                    cx,
+                );
+            });
+        });
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                (MessageId(1), "42".to_string()),
+                (MessageId(1), "👍".to_string()),
+            ]
+        );
     }
 
     #[gpui::test]

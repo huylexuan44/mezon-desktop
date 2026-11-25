@@ -618,6 +618,8 @@ pub struct Settings {
     pub voice_user_volumes: HashMap<String, u16>,
     #[serde(default)]
     pub last_download_dir: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub quick_reaction_emoji_id: Option<String>,
 }
 
 impl Default for Settings {
@@ -658,6 +660,7 @@ impl Default for Settings {
             stream_default_quality: StreamQuality::default(),
             voice_user_volumes: HashMap::new(),
             last_download_dir: None,
+            quick_reaction_emoji_id: None,
         }
     }
 }
