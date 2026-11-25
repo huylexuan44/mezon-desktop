@@ -2645,8 +2645,19 @@ fn topic_viewer_playlist(
     for row in rows {
         let create_time_seconds = row.create_time.max(0) as u32;
         let uploader_id = viewer_uploader_id(row);
+        let row_channel_id = if row.channel_id.is_zero() {
+            channel_id
+        } else {
+            row.channel_id
+        };
         for att in &row.attachments {
-            if att.uploading || att.upload_failed || att.presign_pending || att.url.is_empty() {
+            if att.uploading
+                || att.upload_failed
+                || att.presign_pending
+                || att.source_denied
+                || att.is_unsupported_media()
+                || att.url.is_empty()
+            {
                 continue;
             }
             let item = mezon_store::ChannelAttachment::seed_from_message(
@@ -2654,7 +2665,7 @@ fn topic_viewer_playlist(
                 row.id,
                 uploader_id,
                 create_time_seconds,
-                channel_id,
+                row_channel_id,
                 clan_id,
                 cfg,
             );
@@ -2953,6 +2964,16 @@ mod topic_viewer_playlist_tests {
                     presign_pending: true,
                     ..image_att("https://cdn.example/pending.png")
                 },
+                MessageAttachment {
+                    source_denied: true,
+                    ..image_att("https://cdn.example/denied.png")
+                },
+                MessageAttachment {
+                    url: "https://cdn.example/raw.bmp".to_string(),
+                    filename: "raw.bmp".to_string(),
+                    filetype: "image/bmp".to_string(),
+                    ..Default::default()
+                },
                 image_att(""),
             ],
         )];
@@ -2960,6 +2981,31 @@ mod topic_viewer_playlist_tests {
         let playlist = topic_viewer_playlist(&rows, seed, ClanId(10), ChannelId(20), Some(&cfg));
         let urls: Vec<&str> = playlist.iter().map(|a| a.url.as_str()).collect();
         assert_eq!(urls, vec!["https://cdn.example/ok.png"]);
+    }
+
+    #[test]
+    fn topic_playlist_items_keep_the_bucket_of_their_row() {
+        let cfg = AppConfig::default();
+        let mut origin = msg_with(1, 100, vec![image_att("https://cdn.example/origin.png")]);
+        origin.channel_id = ChannelId(10);
+        let mut reply = msg_with(2, 200, vec![image_att("https://cdn.example/reply.png")]);
+        reply.channel_id = ChannelId(555);
+        let fallback = msg_with(3, 300, vec![image_att("https://cdn.example/fallback.png")]);
+        let rows = vec![origin, reply, fallback];
+        let seed = seed_for("https://cdn.example/reply.png", 2, 200, &cfg);
+        let playlist = topic_viewer_playlist(&rows, seed, ClanId(10), ChannelId(10), Some(&cfg));
+        let items: Vec<(&str, ChannelId)> = playlist
+            .iter()
+            .map(|a| (a.url.as_str(), a.channel_id))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("https://cdn.example/fallback.png", ChannelId(10)),
+                ("https://cdn.example/reply.png", ChannelId(555)),
+                ("https://cdn.example/origin.png", ChannelId(10)),
+            ]
+        );
     }
 
     #[test]
