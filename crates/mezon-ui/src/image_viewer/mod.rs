@@ -127,6 +127,7 @@ pub struct OpenViewerRequest {
     pub selected_url: Option<SharedString>,
     /// Fetch anchor (unix seconds, message create_time + 1 day) for message-click.
     pub anchor_before: Option<u32>,
+    pub paginate: bool,
 }
 
 struct GlobalImageViewer(WindowHandle<ImageViewer>);
@@ -534,7 +535,7 @@ impl ImageViewer {
         self.drop_video_player(Some(window), cx);
         self.video_sync_token = None;
         self.attachments = request.attachments;
-        self.has_more_before = true;
+        self.has_more_before = request.paginate;
         self.has_more_after = false;
         self.oldest_fetched = None;
 

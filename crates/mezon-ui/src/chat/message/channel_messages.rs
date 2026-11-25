@@ -2414,7 +2414,7 @@ impl ChannelMessages {
             .scroll_to_reveal_item(usize::from(header_shown) + pos);
     }
 
-    fn collect_topic_messages(cx: &App) -> Vec<Message> {
+    pub(crate) fn collect_topic_messages(cx: &App) -> Vec<Message> {
         let topics = TopicsStore::global(cx).read(cx);
         let store = MessagesStore::global(cx).read(cx);
 

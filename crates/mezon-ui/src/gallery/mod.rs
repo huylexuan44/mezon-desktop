@@ -460,6 +460,7 @@ impl GalleryModal {
                 selected_index: index,
                 selected_url: None,
                 anchor_before: None,
+                paginate: true,
             },
             window,
             cx,
