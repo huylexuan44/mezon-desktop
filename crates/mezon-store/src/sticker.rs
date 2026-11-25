@@ -223,12 +223,12 @@ impl StickerStore {
             if self.sounds.iter().any(|existing| existing.id == sound.id) {
                 return false;
             }
-            self.sounds.push(sound);
+            self.sounds.insert(0, sound);
             return true;
         }
         match sticker_from_event(e) {
             Some(sticker) => {
-                self.insert(sticker);
+                self.insert_front(sticker);
                 true
             }
             None => false,
@@ -264,6 +264,13 @@ impl StickerStore {
         let id = sticker.id.clone();
         if self.by_id.insert(id.clone(), sticker).is_none() {
             self.order.push(id);
+        }
+    }
+
+    fn insert_front(&mut self, sticker: Sticker) {
+        let id = sticker.id.clone();
+        if self.by_id.insert(id.clone(), sticker).is_none() {
+            self.order.insert(0, id);
         }
     }
 
@@ -713,6 +720,36 @@ mod tests {
                 );
                 store.handle_sticker_event(&deleted, cx);
                 assert_eq!(store.sounds().len(), 2);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn created_stickers_and_sounds_go_first(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = init_sticker_store(cx);
+            store.update(cx, |store, cx| {
+                for (id, source) in [
+                    (1i64, "https://cdn/1.webp"),
+                    (2, "https://cdn/2.webp"),
+                    (3, "https://cdn/3.mp3"),
+                    (4, "https://cdn/4.mp3"),
+                ] {
+                    let created =
+                        RealtimeEvent::Unhandled(realtime::envelope::Message::StickerCreateEvent(
+                            realtime::StickerCreateEvent {
+                                sticker_id: id,
+                                source: source.into(),
+                                shortname: "x".into(),
+                                clan_id: 3,
+                                ..Default::default()
+                            },
+                        ));
+                    store.handle_sticker_event(&created, cx);
+                }
+                assert_eq!(ids(store.all()), vec!["2", "1"]);
+                let sound_ids: Vec<&str> = store.sounds().iter().map(|s| s.id.as_str()).collect();
+                assert_eq!(sound_ids, vec!["4", "3"]);
             });
         });
     }
