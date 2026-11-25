@@ -472,10 +472,10 @@ impl EmojiStore {
             .collect()
     }
 
-    fn insert(&mut self, emoji: Emoji) {
+    fn insert_front(&mut self, emoji: Emoji) {
         let id = emoji.id.clone();
         if self.by_id.insert(id.clone(), emoji).is_none() {
-            self.order.push(id);
+            self.order.insert(0, id);
         }
     }
 
@@ -615,7 +615,7 @@ impl EmojiStore {
         let changed = match e.action {
             EMOJI_ACTION_CREATED => {
                 if let Some(emoji) = emoji_from_event(e) {
-                    self.insert(emoji);
+                    self.insert_front(emoji);
                     true
                 } else {
                     false
@@ -1302,6 +1302,27 @@ mod tests {
         assert_eq!(recent.len(), RECENT_EMOJI_CAP);
         assert_eq!(recent[0], "new");
         assert!(!recent.contains(&(RECENT_EMOJI_CAP - 1).to_string()));
+    }
+
+    #[gpui::test]
+    fn created_emojis_go_first(cx: &mut gpui::TestAppContext) {
+        let (_api, store) = init_emoji_store(cx);
+        store.update(cx, |store, cx| {
+            for id in [1i64, 2] {
+                let created = RealtimeEvent::ClanEmoji(realtime::EventEmoji {
+                    id,
+                    short_name: format!("e{id}"),
+                    source: format!("https://cdn/{id}.png"),
+                    clan_name: "Party".into(),
+                    clan_id: 42,
+                    action: EMOJI_ACTION_CREATED,
+                    ..Default::default()
+                });
+                store.handle_event(&created, cx);
+            }
+            let order: Vec<&str> = store.all().iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(order, vec!["2", "1"]);
+        });
     }
 
     #[gpui::test]
