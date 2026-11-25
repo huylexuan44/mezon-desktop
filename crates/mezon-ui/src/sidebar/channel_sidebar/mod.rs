@@ -1546,6 +1546,7 @@ impl Render for ChannelSidebar {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(4.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.bg_hover))
                                 .on_mouse_down(MouseButton::Left, {
@@ -1572,6 +1573,7 @@ impl Render for ChannelSidebar {
                                         .child(
                                             div()
                                                 .min_w_0()
+                                                .truncate()
                                                 .text_base()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme.text_primary)
