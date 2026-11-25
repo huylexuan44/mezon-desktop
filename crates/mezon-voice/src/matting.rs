@@ -1,5 +1,7 @@
 mod model;
 
+use std::path::{Path, PathBuf};
+
 use mezon_matte::{
     DualKawaseBlur, EffectMode, EffectOptions, EngineStats, HardwareBackend, MatteConfig,
     MatteEngine,
@@ -20,39 +22,52 @@ static BG3_BYTES: &[u8] = include_bytes!("../assets/vtbg/bg3.png");
 static BG4_BYTES: &[u8] = include_bytes!("../assets/vtbg/bg4.png");
 static BG5_BYTES: &[u8] = include_bytes!("../assets/vtbg/bg5.png");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum VirtualBackgroundMode {
     #[default]
-    None = 0,
-    Blur = 1,
-    Bg1 = 2,
-    Bg2 = 3,
-    Bg3 = 4,
-    Bg4 = 5,
-    Bg5 = 6,
+    None,
+    Blur,
+    Bg1,
+    Bg2,
+    Bg3,
+    Bg4,
+    Bg5,
+    Custom(PathBuf),
 }
 
 impl VirtualBackgroundMode {
-    pub fn from_u8(val: u8) -> Self {
-        match val {
-            1 => Self::Blur,
-            2 => Self::Bg1,
-            3 => Self::Bg2,
-            4 => Self::Bg3,
-            5 => Self::Bg4,
-            6 => Self::Bg5,
-            _ => Self::None,
-        }
-    }
-
-    pub fn as_u8(&self) -> u8 {
-        *self as u8
-    }
-
     pub fn is_enabled(&self) -> bool {
         !matches!(self, Self::None)
     }
+
+    pub fn is_blur(&self) -> bool {
+        matches!(self, Self::Blur)
+    }
+
+    pub fn custom_path(&self) -> Option<&Path> {
+        match self {
+            Self::Custom(path) => Some(path.as_path()),
+            _ => None,
+        }
+    }
+}
+
+fn decode_and_scale_bgra(
+    bytes: &[u8],
+    target_w: u32,
+    target_h: u32,
+) -> Result<Vec<u8>, image::ImageError> {
+    let img = image::load_from_memory(bytes)?;
+    let scaled = img.resize_to_fill(target_w, target_h, image::imageops::FilterType::Triangle);
+    let mut bgra = Vec::with_capacity((target_w * target_h * 4) as usize);
+    for pixel in scaled.to_rgba8().pixels() {
+        bgra.push(pixel[2]); // B
+        bgra.push(pixel[1]); // G
+        bgra.push(pixel[0]); // R
+        bgra.push(255); // Opaque virtual background
+    }
+    Ok(bgra)
 }
 
 pub struct PreloadedBackgrounds {
@@ -68,22 +83,8 @@ pub struct PreloadedBackgrounds {
 impl PreloadedBackgrounds {
     pub fn load_scaled(target_w: u32, target_h: u32) -> Self {
         let decode_and_scale = |bytes: &[u8]| -> Vec<u8> {
-            match image::load_from_memory(bytes) {
-                Ok(img) => {
-                    let scaled = img.resize_to_fill(
-                        target_w,
-                        target_h,
-                        image::imageops::FilterType::Triangle,
-                    );
-                    let mut bgra = Vec::with_capacity((target_w * target_h * 4) as usize);
-                    for pixel in scaled.to_rgba8().pixels() {
-                        bgra.push(pixel[2]); // B
-                        bgra.push(pixel[1]); // G
-                        bgra.push(pixel[0]); // R
-                        bgra.push(255); // Opaque virtual background
-                    }
-                    bgra
-                }
+            match decode_and_scale_bgra(bytes, target_w, target_h) {
+                Ok(bgra) => bgra,
                 Err(e) => {
                     tracing::warn!("failed to decode vtbg image: {e}");
                     vec![128; (target_w * target_h * 4) as usize]
@@ -102,7 +103,7 @@ impl PreloadedBackgrounds {
         }
     }
 
-    pub fn get_bgra(&self, mode: VirtualBackgroundMode) -> Option<&[u8]> {
+    pub fn get_bgra(&self, mode: &VirtualBackgroundMode) -> Option<&[u8]> {
         match mode {
             VirtualBackgroundMode::Bg1 => Some(&self.bg1),
             VirtualBackgroundMode::Bg2 => Some(&self.bg2),
@@ -114,12 +115,21 @@ impl PreloadedBackgrounds {
     }
 }
 
+struct CachedCustomBg {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
 pub struct MezonMatteProcessor {
     engine: Option<MatteEngine>,
     engine_generation: u64,
     failed_generation: Option<u64>,
     state_dirty: bool,
     cached_bg: Option<PreloadedBackgrounds>,
+    cached_custom_bg: Option<CachedCustomBg>,
+    failed_custom_path: Option<PathBuf>,
     out_buf: Vec<u8>,
     fallback_blur: DualKawaseBlur,
     fallback_blur_buf: Vec<u8>,
@@ -139,6 +149,8 @@ impl MezonMatteProcessor {
             failed_generation: None,
             state_dirty: false,
             cached_bg: None,
+            cached_custom_bg: None,
+            failed_custom_path: None,
             out_buf: Vec::new(),
             fallback_blur: DualKawaseBlur::new(),
             fallback_blur_buf: Vec::new(),
@@ -200,7 +212,7 @@ impl MezonMatteProcessor {
         bgra_pixels: &mut [u8],
         width: usize,
         height: usize,
-        mode: VirtualBackgroundMode,
+        mode: &VirtualBackgroundMode,
     ) {
         let expected_len = width.saturating_mul(height).saturating_mul(4);
         if width == 0 || height == 0 || bgra_pixels.len() < expected_len {
@@ -208,9 +220,11 @@ impl MezonMatteProcessor {
         }
 
         // For image background modes, replace the frame with the chosen background image
-        if mode != VirtualBackgroundMode::Blur {
-            self.ensure_backgrounds(width, height);
-            if let Some(bg) = self.cached_bg.as_ref().and_then(|c| c.get_bgra(mode)) {
+        if !mode.is_blur() {
+            self.ensure_background_for_mode(mode, width, height);
+            if let Some(bg) =
+                Self::lookup_background_bgra(&self.cached_bg, &self.cached_custom_bg, mode)
+            {
                 let len = expected_len.min(bg.len());
                 bgra_pixels[..len].copy_from_slice(&bg[..len]);
                 return;
@@ -220,6 +234,27 @@ impl MezonMatteProcessor {
         // For blur mode (or fallback if background image loading failed):
         // Heavily blur the entire frame so no private content is leaked.
         self.blur_entire_frame(&mut bgra_pixels[..expected_len], width, height);
+    }
+
+    fn ensure_background_for_mode(
+        &mut self,
+        mode: &VirtualBackgroundMode,
+        width: usize,
+        height: usize,
+    ) {
+        match mode {
+            VirtualBackgroundMode::None | VirtualBackgroundMode::Blur => {}
+            VirtualBackgroundMode::Custom(path) => {
+                self.ensure_custom_background(path, width, height);
+            }
+            VirtualBackgroundMode::Bg1
+            | VirtualBackgroundMode::Bg2
+            | VirtualBackgroundMode::Bg3
+            | VirtualBackgroundMode::Bg4
+            | VirtualBackgroundMode::Bg5 => {
+                self.ensure_backgrounds(width, height);
+            }
+        }
     }
 
     fn ensure_backgrounds(&mut self, width: usize, height: usize) {
@@ -232,6 +267,58 @@ impl MezonMatteProcessor {
                 width as u32,
                 height as u32,
             ));
+        }
+    }
+
+    fn ensure_custom_background(&mut self, path: &Path, width: usize, height: usize) {
+        let target_w = width as u32;
+        let target_h = height as u32;
+        if self
+            .cached_custom_bg
+            .as_ref()
+            .is_some_and(|bg| bg.path == path && bg.width == target_w && bg.height == target_h)
+        {
+            return;
+        }
+        if self.failed_custom_path.as_deref() == Some(path) {
+            return;
+        }
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                decode_and_scale_bgra(&bytes, target_w, target_h).map_err(|e| e.to_string())
+            }) {
+            Ok(bgra) => {
+                self.cached_custom_bg = Some(CachedCustomBg {
+                    path: path.to_path_buf(),
+                    width: target_w,
+                    height: target_h,
+                    bgra,
+                });
+                self.failed_custom_path = None;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "failed to load custom virtual background: {e}"
+                );
+                self.cached_custom_bg = None;
+                self.failed_custom_path = Some(path.to_path_buf());
+            }
+        }
+    }
+
+    fn lookup_background_bgra<'a>(
+        cached_bg: &'a Option<PreloadedBackgrounds>,
+        cached_custom_bg: &'a Option<CachedCustomBg>,
+        mode: &VirtualBackgroundMode,
+    ) -> Option<&'a [u8]> {
+        match mode {
+            VirtualBackgroundMode::Custom(path) => cached_custom_bg
+                .as_ref()
+                .filter(|bg| bg.path == *path)
+                .map(|bg| bg.bgra.as_slice()),
+            _ => cached_bg.as_ref().and_then(|c| c.get_bgra(mode)),
         }
     }
 
@@ -261,7 +348,7 @@ impl MezonMatteProcessor {
         bgra_pixels: &mut [u8],
         width: usize,
         height: usize,
-        mode: VirtualBackgroundMode,
+        mode: &VirtualBackgroundMode,
     ) {
         if !mode.is_enabled() {
             self.reset_states();
@@ -273,17 +360,31 @@ impl MezonMatteProcessor {
             return;
         }
 
-        if mode != VirtualBackgroundMode::Blur {
-            self.ensure_backgrounds(width, height);
-        }
+        self.ensure_background_for_mode(mode, width, height);
 
         if self.ensure_engine().is_none() {
             self.fail_closed(bgra_pixels, width, height, mode);
             return;
         }
 
+        if self.out_buf.len() < expected_len {
+            self.out_buf.resize(expected_len, 0);
+        }
+
+        let virtual_bg = if mode.is_blur() {
+            None
+        } else {
+            match Self::lookup_background_bgra(&self.cached_bg, &self.cached_custom_bg, mode) {
+                Some(bg) => Some(bg),
+                None => {
+                    self.fail_closed(bgra_pixels, width, height, mode);
+                    return;
+                }
+            }
+        };
+
         let opts = EffectOptions {
-            mode: if mode == VirtualBackgroundMode::Blur {
+            mode: if mode.is_blur() {
                 EffectMode::Blur {
                     strength: DEFAULT_BLUR_STRENGTH,
                 }
@@ -292,16 +393,6 @@ impl MezonMatteProcessor {
             },
             ..Default::default()
         };
-
-        let virtual_bg = if mode == VirtualBackgroundMode::Blur {
-            None
-        } else {
-            self.cached_bg.as_ref().and_then(|c| c.get_bgra(mode))
-        };
-
-        if self.out_buf.len() < expected_len {
-            self.out_buf.resize(expected_len, 0);
-        }
 
         let frame_slice = &mut bgra_pixels[..expected_len];
         let result = {
@@ -356,12 +447,36 @@ mod tests {
     }
 
     #[test]
+    fn serde_roundtrips_builtin_and_custom_modes() {
+        for (mode, expected_json) in [
+            (VirtualBackgroundMode::None, "\"none\""),
+            (VirtualBackgroundMode::Blur, "\"blur\""),
+            (VirtualBackgroundMode::Bg1, "\"bg1\""),
+            (VirtualBackgroundMode::Bg5, "\"bg5\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize mode");
+            assert_eq!(encoded, expected_json);
+            let decoded: VirtualBackgroundMode =
+                serde_json::from_str(&encoded).expect("deserialize mode");
+            assert_eq!(decoded, mode);
+        }
+
+        let custom = VirtualBackgroundMode::Custom(PathBuf::from("/tmp/custom-bg.png"));
+        let encoded = serde_json::to_string(&custom).expect("serialize custom mode");
+        let decoded: VirtualBackgroundMode =
+            serde_json::from_str(&encoded).expect("deserialize custom mode");
+        assert_eq!(decoded, custom);
+        assert!(decoded.is_enabled());
+        assert_eq!(decoded.custom_path(), Some(Path::new("/tmp/custom-bg.png")));
+    }
+
+    #[test]
     fn none_mode_leaves_frame_untouched_without_loading_engine() {
         let mut processor = MezonMatteProcessor::new();
         let original = synthetic_bgra_frame(64, 36);
         let mut frame = original.clone();
 
-        processor.process_frame(&mut frame, 64, 36, VirtualBackgroundMode::None);
+        processor.process_frame(&mut frame, 64, 36, &VirtualBackgroundMode::None);
 
         assert_eq!(frame, original);
         assert!(processor.stats().is_none());
@@ -373,11 +488,36 @@ mod tests {
         let original = synthetic_bgra_frame(64, 36);
 
         let mut img_frame = original.clone();
-        processor.fail_closed(&mut img_frame, 64, 36, VirtualBackgroundMode::Bg2);
+        processor.fail_closed(&mut img_frame, 64, 36, &VirtualBackgroundMode::Bg2);
         assert_ne!(img_frame, original);
 
         let mut blur_frame = original.clone();
-        processor.fail_closed(&mut blur_frame, 64, 36, VirtualBackgroundMode::Blur);
+        processor.fail_closed(&mut blur_frame, 64, 36, &VirtualBackgroundMode::Blur);
         assert_ne!(blur_frame, original);
+    }
+
+    #[test]
+    fn custom_background_fail_closed_uses_uploaded_image_and_falls_back_when_missing() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("mezon_custom_vtbg_test_{}.png", std::process::id()));
+        let mut img = image::RgbaImage::new(8, 8);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([10, 200, 30, 255]); // RGB -> BGRA = [30, 200, 10, 255]
+        }
+        img.save(&tmp_path).expect("write custom png");
+
+        let mut processor = MezonMatteProcessor::new();
+        let original = synthetic_bgra_frame(16, 12);
+        let mut custom_frame = original.clone();
+        let mode = VirtualBackgroundMode::Custom(tmp_path.clone());
+        processor.fail_closed(&mut custom_frame, 16, 12, &mode);
+        assert_eq!(&custom_frame[0..4], &[30, 200, 10, 255]);
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut missing_frame = original.clone();
+        let missing_mode = VirtualBackgroundMode::Custom(tmp_path.with_extension("missing.png"));
+        processor.fail_closed(&mut missing_frame, 16, 12, &missing_mode);
+        assert_ne!(missing_frame, original);
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use nokhwa::utils::{
     Resolution,
 };
 use nokhwa::{native_api_backend, query};
+use parking_lot::RwLock;
 
 use crate::matting::{MezonMatteProcessor, VirtualBackgroundMode};
 use crate::video::{VideoFrameStore, local_camera_key, rgb_to_i420, yuyv422_to_i420};
@@ -112,10 +113,44 @@ fn init_camera_com() {
 #[cfg(not(target_os = "windows"))]
 fn init_camera_com() {}
 
+struct SharedBackground {
+    version: AtomicU64,
+    mode: RwLock<VirtualBackgroundMode>,
+}
+
+impl SharedBackground {
+    fn new(initial: VirtualBackgroundMode) -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            mode: RwLock::new(initial),
+        }
+    }
+
+    fn set(&self, mode: VirtualBackgroundMode) {
+        let mut current = self.mode.write();
+        if *current != mode {
+            *current = mode;
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn get(&self) -> VirtualBackgroundMode {
+        self.mode.read().clone()
+    }
+
+    fn sync(&self, seen_version: &mut u64, cached: &mut VirtualBackgroundMode) {
+        let current = self.version.load(Ordering::Acquire);
+        if current != *seen_version {
+            *cached = self.mode.read().clone();
+            *seen_version = current;
+        }
+    }
+}
+
 pub struct CameraController {
     stop: Arc<AtomicBool>,
     switch_tx: flume::Sender<Option<String>>,
-    background: Arc<AtomicU8>,
+    background: Arc<SharedBackground>,
 }
 
 impl CameraController {
@@ -127,11 +162,11 @@ impl CameraController {
         if mode.is_enabled() {
             crate::matting::prefetch_model();
         }
-        self.background.store(mode.as_u8(), Ordering::Relaxed);
+        self.background.set(mode);
     }
 
     pub fn background(&self) -> VirtualBackgroundMode {
-        VirtualBackgroundMode::from_u8(self.background.load(Ordering::Relaxed))
+        self.background.get()
     }
 
     pub fn stop(&self) {
@@ -158,7 +193,7 @@ pub fn start_camera(
         crate::matting::prefetch_model();
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let background = Arc::new(AtomicU8::new(initial_background.as_u8()));
+    let background = Arc::new(SharedBackground::new(initial_background));
     let (switch_tx, switch_rx) = flume::unbounded::<Option<String>>();
     let (track_tx, track_rx) = flume::bounded(1);
 
@@ -235,7 +270,7 @@ pub fn start_camera_into(
         crate::matting::prefetch_model();
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let background = Arc::new(AtomicU8::new(initial_background.as_u8()));
+    let background = Arc::new(SharedBackground::new(initial_background));
     let (switch_tx, switch_rx) = flume::unbounded::<Option<String>>();
 
     let thread_stop = stop.clone();
@@ -291,7 +326,7 @@ fn capture_loop(
     identity: &str,
     mut current_device: Option<String>,
     thread_stop: &AtomicBool,
-    background: &AtomicU8,
+    background: &SharedBackground,
     switch_rx: &flume::Receiver<Option<String>>,
 ) {
     let key = local_camera_key(identity);
@@ -304,6 +339,8 @@ fn capture_loop(
     );
 
     let mut matte_processor = MezonMatteProcessor::new();
+    let mut bg_version = background.version.load(Ordering::Acquire);
+    let mut bg_mode = background.get();
     let mut preview = Vec::new();
     let frame_interval = Duration::from_secs_f64(1.0 / TARGET_FPS as f64);
     let mut last_capture: Option<Instant> = None;
@@ -351,7 +388,7 @@ fn capture_loop(
                 continue;
             }
             last_capture = Some(Instant::now());
-            let bg_mode = VirtualBackgroundMode::from_u8(background.load(Ordering::Relaxed));
+            background.sync(&mut bg_version, &mut bg_mode);
             push_camera_frame(
                 &buffer,
                 &source,
@@ -360,7 +397,7 @@ fn capture_loop(
                 started.elapsed().as_micros() as i64,
                 &mut preview,
                 &mut matte_processor,
-                bg_mode,
+                &bg_mode,
             );
         };
 
@@ -401,7 +438,7 @@ fn push_camera_frame(
     timestamp_us: i64,
     preview: &mut Vec<u8>,
     matte_processor: &mut MezonMatteProcessor,
-    mode: VirtualBackgroundMode,
+    mode: &VirtualBackgroundMode,
 ) {
     let dw = (buffer.resolution().width() & !1).max(2);
     let dh = (buffer.resolution().height() & !1).max(2);

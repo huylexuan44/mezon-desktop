@@ -524,6 +524,13 @@ pub fn schedule_settings_save(settings: &gpui::Entity<Settings>, cx: &mut gpui::
 pub const DEFAULT_MCP_PORT: u16 = 3179;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomVirtualBackground {
+    pub id: String,
+    pub name: String,
+    pub path: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActivityStripDismissal {
     pub user_id: i64,
     pub clan_id: i64,
@@ -578,6 +585,9 @@ pub struct Settings {
     /// Selected virtual background mode
     #[serde(default)]
     pub virtual_background: mezon_voice::VirtualBackgroundMode,
+    /// User-uploaded custom virtual background images saved locally
+    #[serde(default)]
+    pub custom_virtual_backgrounds: Vec<CustomVirtualBackground>,
     /// User-defined clan ordering: list of clan_ids in display order
     #[serde(default)]
     pub clan_order: Vec<ClanId>,
@@ -639,6 +649,7 @@ impl Default for Settings {
             output_device_id: None,
             camera_device_id: None,
             virtual_background: mezon_voice::VirtualBackgroundMode::None,
+            custom_virtual_backgrounds: Vec::new(),
             clan_order: Vec::new(),
             last_clan_id: None,
             last_channel_id: None,
