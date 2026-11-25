@@ -129,6 +129,7 @@ fn grpc_code_from_envelope_status(http_like_code: i32) -> u32 {
         401 => ApiStatusError::UNAUTHENTICATED,
         403 => ApiStatusError::PERMISSION_DENIED,
         404 => ApiStatusError::NOT_FOUND,
+        409 => ApiStatusError::ALREADY_EXISTS,
         429 => ApiStatusError::RESOURCE_EXHAUSTED,
         500 => ApiStatusError::INTERNAL,
         _ => 2,
@@ -5696,6 +5697,8 @@ impl MezonTransport {
             "GetOverrideEveryoneChannel" => 218,
             "GetDMSetting" => 219,
             "UpdateDMSetting" => 220,
+            "RevokeAllSession" => 221,
+            "RedeemProPlanCoupon" => 222,
             _ => {
                 tracing::warn!("unknown API name: {api_name}");
                 return None;
@@ -8472,6 +8475,22 @@ impl MezonTransport {
         }
         let setting = api::DmSetting::decode(response.as_slice())?;
         Ok(setting.only_friends_dm)
+    }
+
+    pub async fn redeem_pro_plan_coupon(&self, code: &str, clan_id: i64) -> Result<()> {
+        let cid = self.generate_cid();
+        let body = api::RedeemProPlanCouponRequest {
+            code: code.to_string(),
+            clan_id,
+        }
+        .encode_to_vec();
+        let (status, _) = self
+            .send_api_request(cid, "RedeemProPlanCoupon", body)
+            .await?;
+        if status != 0 {
+            return Err(api_status_error(status));
+        }
+        Ok(())
     }
 
     /// Delete a channel or thread.
@@ -14365,6 +14384,8 @@ mod tests {
         assert_eq!(t.get_api_index("GetOverrideEveryoneChannel"), Some(218));
         assert_eq!(t.get_api_index("GetDMSetting"), Some(219));
         assert_eq!(t.get_api_index("UpdateDMSetting"), Some(220));
+        assert_eq!(t.get_api_index("RevokeAllSession"), Some(221));
+        assert_eq!(t.get_api_index("RedeemProPlanCoupon"), Some(222));
         assert_eq!(t.get_api_index("DefinitelyNotAnApi"), None);
     }
 
@@ -14951,6 +14972,10 @@ mod tests {
         assert_eq!(error.code, 403);
         assert_eq!(error.message, "Permission denied.");
         assert_eq!(grpc_code_from_envelope_status(error.code), 7);
+        assert_eq!(
+            grpc_code_from_envelope_status(409),
+            ApiStatusError::ALREADY_EXISTS
+        );
     }
 
     #[test]

@@ -182,10 +182,10 @@ impl AppConfig {
             contract_address: String::new(),
             mezon_treasury_url_network: "https://polygonscan.com".into(),
 
-            mmn_api_url: String::new(),
-            indexer_api_url: String::new(),
-            zk_api_url: String::new(),
-            dong_service_api_url: String::new(),
+            mmn_api_url: "https://dev-mmn.nccsoft.vn/mmn-api/".into(),
+            indexer_api_url: "https://dev-mmn.nccsoft.vn/indexer-api/".into(),
+            zk_api_url: "https://dev-mmn.nccsoft.vn/zk-api/".into(),
+            dong_service_api_url: "https://dev-mmn.nccsoft.vn/dong-service-api/".into(),
 
             webrtc_ice_servers_url: "turn:relay.mezon.vn:5349".into(),
             webrtc_ice_servers_username: "turnmezon".into(),
@@ -1110,6 +1110,16 @@ mod tests {
         assert_eq!(cfg.imgproxy_base_url, "https://dev-imgproxy.nccsoft.vn");
         assert_eq!(cfg.mezon_cdn_url, "https://cdn-dev.nccsoft.vn");
         assert_eq!(cfg.cloudflare_cdn_url, "https://cdn-dev.tx8.vn");
+        assert_eq!(cfg.mmn_api_url, "https://dev-mmn.nccsoft.vn/mmn-api/");
+        assert_eq!(
+            cfg.indexer_api_url,
+            "https://dev-mmn.nccsoft.vn/indexer-api/"
+        );
+        assert_eq!(cfg.zk_api_url, "https://dev-mmn.nccsoft.vn/zk-api/");
+        assert_eq!(
+            cfg.dong_service_api_url,
+            "https://dev-mmn.nccsoft.vn/dong-service-api/"
+        );
     }
 
     #[test]

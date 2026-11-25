@@ -1,11 +1,17 @@
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, FontWeight, Hsla, Rgba, SharedString,
-    Subscription, Window, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, white,
+    AnyElement, ClickEvent, Context, Entity, FocusHandle, FontWeight, Hsla, Rgba, SharedString,
+    Subscription, Task, Window, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    white,
 };
-use mezon_store::{AccountStore, AppConfig, ClanId, ClanList, ProPlanUnlockTarget, UserId};
+use mezon_store::{
+    AccountStore, AppConfig, ClanId, ClanList, ProPlanUnlockTarget, UserId, WalletStore,
+    apply_pro_plan_unlock_locally, can_afford,
+};
 
 use super::Shell;
-use crate::components::primitives::{Icon, IconName, h_flex, v_flex};
+use crate::components::primitives::{
+    Icon, IconName, Input, InputEvent, InputState, h_flex, v_flex,
+};
 use crate::theme::{ActiveTheme, Theme};
 
 const ON_GOLD: u32 = 0x1A1028;
@@ -108,14 +114,26 @@ pub(super) struct UpgradeProPlanModal {
     pub(super) focus_handle: FocusHandle,
     locale: String,
     preferred: ProPlanUnlockTarget,
+    user_code: Entity<InputState>,
+    clan_code: Entity<InputState>,
+    user_redeeming: bool,
+    clan_redeeming: bool,
+    user_coupon_error: Option<SharedString>,
+    clan_coupon_error: Option<SharedString>,
+    user_redeem_task: Option<Task<()>>,
+    clan_redeem_task: Option<Task<()>>,
     _account_sub: Option<Subscription>,
     _clan_sub: Option<Subscription>,
+    _wallet_sub: Option<Subscription>,
+    _user_code_sub: Subscription,
+    _clan_code_sub: Subscription,
 }
 
 impl UpgradeProPlanModal {
     pub(super) fn new(
         preferred: ProPlanUnlockTarget,
         locale: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let account_sub = AccountStore::try_global(cx).map(|store| {
@@ -128,12 +146,65 @@ impl UpgradeProPlanModal {
                 cx.notify();
             })
         });
+        let wallet_sub = WalletStore::try_global(cx).map(|store| {
+            cx.observe(&store, |_, _, cx| {
+                cx.notify();
+            })
+        });
+        let placeholder: SharedString = mezon_i18n::t(&locale, "proPlan.coupon.placeholder")
+            .to_string()
+            .into();
+        let user_code = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder.clone())
+                .height(px(40.))
+        });
+        let clan_code = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .height(px(40.))
+        });
+        let user_code_sub =
+            cx.subscribe(&user_code, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    if this.user_coupon_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter => this.redeem(ProPlanUnlockTarget::User, cx),
+            });
+        let clan_code_sub =
+            cx.subscribe(&clan_code, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    if this.clan_coupon_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter => {
+                    let clan_id = match this.preferred {
+                        ProPlanUnlockTarget::Clan(id) => id,
+                        ProPlanUnlockTarget::User => 0,
+                    };
+                    this.redeem(ProPlanUnlockTarget::Clan(clan_id), cx);
+                }
+            });
         Self {
             focus_handle: cx.focus_handle(),
             locale,
             preferred,
+            user_code,
+            clan_code,
+            user_redeeming: false,
+            clan_redeeming: false,
+            user_coupon_error: None,
+            clan_coupon_error: None,
+            user_redeem_task: None,
+            clan_redeem_task: None,
             _account_sub: account_sub,
             _clan_sub: clan_sub,
+            _wallet_sub: wallet_sub,
+            _user_code_sub: user_code_sub,
+            _clan_code_sub: clan_code_sub,
         }
     }
 
@@ -239,6 +310,29 @@ fn feature_row(text: SharedString, style: PlanStyle) -> AnyElement {
         .into_any_element()
 }
 
+fn coupon_message_key(code: u32) -> &'static str {
+    match code {
+        3 => "proPlan.coupon.invalid",
+        5 => "proPlan.coupon.notFound",
+        6 => "proPlan.coupon.used",
+        7 => "proPlan.coupon.forbidden",
+        _ => "proPlan.coupon.failed",
+    }
+}
+
+fn coupon_error_text(locale: &str, code: u32) -> SharedString {
+    t(locale, coupon_message_key(code))
+}
+
+fn pay_button_enabled(
+    eligible: bool,
+    purchase_ready: bool,
+    balance: Option<&str>,
+    price: i64,
+) -> bool {
+    eligible && purchase_ready && balance.is_some_and(|value| can_afford(value, price))
+}
+
 fn features_block(
     title: SharedString,
     keys: &[&'static str],
@@ -334,10 +428,19 @@ impl Render for UpgradeProPlanModal {
         };
         let clan_name = clan.as_ref().map(|clan| clan.name.clone());
 
+        let wallet = WalletStore::try_global(cx);
+        let wallet_state = wallet.as_ref().map(|store| store.read(cx));
+        let balance = wallet_state.as_ref().and_then(|store| store.balance());
         let user_current = user_pro;
         let clan_current = clan_pro;
-        let user_enabled = !user_current && user_ready;
-        let clan_enabled = clan_id.is_some() && is_owner && !clan_current && clan_ready;
+        let user_enabled =
+            pay_button_enabled(!user_current, user_ready, balance.as_deref(), user_price);
+        let clan_enabled = pay_button_enabled(
+            clan_id.is_some() && is_owner && !clan_current,
+            clan_ready,
+            balance.as_deref(),
+            clan_price,
+        );
         let clan_target_id = clan_id.map(|id| id.0);
         let highlight_user = matches!(self.preferred, ProPlanUnlockTarget::User);
         let highlight_clan = matches!(self.preferred, ProPlanUnlockTarget::Clan(_));
@@ -425,6 +528,7 @@ impl Render for UpgradeProPlanModal {
                                         highlight_clan,
                                         clan_target_id,
                                         clan_name,
+                                        clan_id.is_some() && is_owner,
                                         locale,
                                         style,
                                         cx,
@@ -649,6 +753,17 @@ impl UpgradeProPlanModal {
                 ProPlanUnlockTarget::User,
                 cx,
             ))
+            .when(!current, |el| {
+                el.child(self.coupon_row(
+                    "upgrade-user-pro-coupon",
+                    self.user_code.clone(),
+                    self.user_coupon_error.as_ref(),
+                    self.user_redeeming,
+                    ProPlanUnlockTarget::User,
+                    style,
+                    cx,
+                ))
+            })
             .child(features_block(
                 t(locale, "proPlan.user.featuresTitle"),
                 &USER_FEATURES,
@@ -698,6 +813,7 @@ impl UpgradeProPlanModal {
         featured: bool,
         clan_id: Option<i64>,
         clan_name: Option<String>,
+        can_redeem_coupon: bool,
         locale: &str,
         style: PlanStyle,
         cx: &mut Context<Self>,
@@ -781,6 +897,17 @@ impl UpgradeProPlanModal {
                 ProPlanUnlockTarget::Clan(clan_id.unwrap_or(0)),
                 cx,
             ))
+            .when(can_redeem_coupon && !current, |el| {
+                el.child(self.coupon_row(
+                    "upgrade-clan-pro-coupon",
+                    self.clan_code.clone(),
+                    self.clan_coupon_error.as_ref(),
+                    self.clan_redeeming,
+                    ProPlanUnlockTarget::Clan(clan_id.unwrap_or(0)),
+                    style,
+                    cx,
+                ))
+            })
             .child(features_block(
                 t(locale, "proPlan.clan.featuresTitle"),
                 &CLAN_FEATURES,
@@ -799,6 +926,160 @@ impl UpgradeProPlanModal {
                 ),
             )],
         )
+    }
+
+    fn redeem(&mut self, target: ProPlanUnlockTarget, cx: &mut Context<Self>) {
+        let (input, busy) = match target {
+            ProPlanUnlockTarget::User => (&self.user_code, self.user_redeeming),
+            ProPlanUnlockTarget::Clan(_) => (&self.clan_code, self.clan_redeeming),
+        };
+        if busy {
+            return;
+        }
+        let code = input.read(cx).value().trim().to_string();
+        let clan_id = match target {
+            ProPlanUnlockTarget::User => 0,
+            ProPlanUnlockTarget::Clan(id) if id > 0 => id,
+            ProPlanUnlockTarget::Clan(_) => {
+                self.set_coupon_error(target, Some(coupon_error_text(&self.locale, 3)), cx);
+                return;
+            }
+        };
+        if code.is_empty() {
+            self.set_coupon_error(target, Some(coupon_error_text(&self.locale, 3)), cx);
+            return;
+        }
+        let Some(account) = AccountStore::try_global(cx) else {
+            self.set_coupon_error(target, Some(coupon_error_text(&self.locale, 2)), cx);
+            return;
+        };
+        match target {
+            ProPlanUnlockTarget::User => {
+                self.user_redeeming = true;
+                self.user_coupon_error = None;
+            }
+            ProPlanUnlockTarget::Clan(_) => {
+                self.clan_redeeming = true;
+                self.clan_coupon_error = None;
+            }
+        }
+        cx.notify();
+        let task = account.update(cx, |store, cx| {
+            store.redeem_pro_plan_coupon(code, clan_id, cx)
+        });
+        let target_for_task = target;
+        let handle = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match target_for_task {
+                    ProPlanUnlockTarget::User => this.user_redeeming = false,
+                    ProPlanUnlockTarget::Clan(_) => this.clan_redeeming = false,
+                }
+                match result {
+                    Ok(()) => {
+                        apply_pro_plan_unlock_locally(target_for_task, cx);
+                        this.set_coupon_error(target_for_task, None, cx);
+                    }
+                    Err(code) => {
+                        this.set_coupon_error(
+                            target_for_task,
+                            Some(coupon_error_text(&this.locale, code)),
+                            cx,
+                        );
+                    }
+                }
+            });
+        });
+        match target {
+            ProPlanUnlockTarget::User => self.user_redeem_task = Some(handle),
+            ProPlanUnlockTarget::Clan(_) => self.clan_redeem_task = Some(handle),
+        }
+    }
+
+    fn set_coupon_error(
+        &mut self,
+        target: ProPlanUnlockTarget,
+        message: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            ProPlanUnlockTarget::User => self.user_coupon_error = message,
+            ProPlanUnlockTarget::Clan(_) => self.clan_coupon_error = message,
+        }
+        cx.notify();
+    }
+
+    fn coupon_row(
+        &self,
+        id: &'static str,
+        input: Entity<InputState>,
+        error: Option<&SharedString>,
+        busy: bool,
+        target: ProPlanUnlockTarget,
+        style: PlanStyle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let danger = cx.theme().danger_text;
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&input)))
+                    .child(self.coupon_button(id, busy, target, style, cx)),
+            )
+            .when_some(error.cloned(), |el, message| {
+                el.child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.))
+                        .text_color(danger)
+                        .whitespace_normal()
+                        .child(message),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn coupon_button(
+        &self,
+        id: &'static str,
+        busy: bool,
+        target: ProPlanUnlockTarget,
+        style: PlanStyle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let button = div()
+            .id(id)
+            .h(px(40.))
+            .px(px(14.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(13.))
+            .text_color(style.text)
+            .border_1()
+            .border_color(style.border)
+            .bg(style.hover)
+            .child(t(&self.locale, "proPlan.coupon.action"));
+        if busy {
+            button.opacity(0.45).cursor_not_allowed().into_any_element()
+        } else {
+            button
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.92))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.redeem(target, cx);
+                }))
+                .into_any_element()
+        }
     }
 
     fn cta_button(
@@ -860,5 +1141,62 @@ impl UpgradeProPlanModal {
         } else {
             button.opacity(0.45).cursor_not_allowed().into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{coupon_message_key, pay_button_enabled};
+
+    #[test]
+    fn coupon_errors_map_status_codes() {
+        assert_eq!(coupon_message_key(3), "proPlan.coupon.invalid");
+        assert_eq!(coupon_message_key(5), "proPlan.coupon.notFound");
+        assert_eq!(coupon_message_key(6), "proPlan.coupon.used");
+        assert_eq!(coupon_message_key(7), "proPlan.coupon.forbidden");
+        assert_eq!(coupon_message_key(2), "proPlan.coupon.failed");
+        assert_eq!(coupon_message_key(13), "proPlan.coupon.failed");
+    }
+
+    #[test]
+    fn pay_button_needs_the_wallet_to_cover_the_price() {
+        let user_price = 500_000;
+        let clan_price = 2_000_000;
+        let enough_for_user = "500000000000";
+        let enough_for_clan = "2000000000000";
+        let short = "499999000000";
+
+        assert!(pay_button_enabled(
+            true,
+            true,
+            Some(enough_for_user),
+            user_price
+        ));
+        assert!(!pay_button_enabled(true, true, Some(short), user_price));
+        assert!(!pay_button_enabled(
+            true,
+            true,
+            Some(enough_for_user),
+            clan_price
+        ));
+        assert!(pay_button_enabled(
+            true,
+            true,
+            Some(enough_for_clan),
+            clan_price
+        ));
+        assert!(!pay_button_enabled(true, true, None, user_price));
+        assert!(!pay_button_enabled(
+            false,
+            true,
+            Some(enough_for_clan),
+            clan_price
+        ));
+        assert!(!pay_button_enabled(
+            true,
+            false,
+            Some(enough_for_clan),
+            clan_price
+        ));
     }
 }

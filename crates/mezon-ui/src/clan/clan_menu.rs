@@ -309,7 +309,6 @@ pub fn build_clan_menu(
     can_leave: bool,
     clan_pro_plan: bool,
     is_clan_owner: bool,
-    clan_pro_purchase_ready: bool,
 ) -> ClanMenuDropdown {
     let t = |key: &'static str| mezon_i18n::t(locale, key).to_string();
     let locale_owned = locale.to_string();
@@ -431,15 +430,16 @@ pub fn build_clan_menu(
         );
     }
 
-    let pro_label = t("common.upgradeProPlan");
-    let pro_locale = locale_owned;
-    let pro_clan_id = clan_id.0;
-    let pro_disabled = clan_pro_plan || !is_clan_owner || !clan_pro_purchase_ready;
-    menu = menu.promo_item_icon(
-        pro_label,
-        IconName::Unlock,
-        pro_disabled,
-        move |window, cx| {
+    if is_clan_owner {
+        let pro_label = t("common.upgradeProPlan");
+        let pro_locale = locale_owned;
+        let pro_clan_id = clan_id.0;
+        let pro_icon = if clan_pro_plan {
+            IconName::Lock
+        } else {
+            IconName::Unlock
+        };
+        menu = menu.promo_item_icon(pro_label, pro_icon, clan_pro_plan, move |window, cx| {
             Shell::global(cx).update(cx, |shell, cx| {
                 shell.begin_pro_plan_purchase(
                     ProPlanUnlockTarget::Clan(pro_clan_id),
@@ -448,8 +448,8 @@ pub fn build_clan_menu(
                     cx,
                 );
             });
-        },
-    );
+        });
+    }
 
     menu
 }
