@@ -2058,8 +2058,8 @@ pub fn strip_code_fence(s: &str) -> (Option<String>, String) {
         if let Some(rest) = body.strip_suffix("```") {
             body = rest;
         }
+        body = body.trim_matches('`');
     }
-    body = body.trim_matches('`');
     let body = body.trim();
 
     if let Some((first, rest)) = body.split_once('\n') {
@@ -3346,6 +3346,16 @@ mod tests {
     #[test]
     fn code_fence_keeps_a_lone_language_word_as_body() {
         assert_eq!(strip_code_fence("rust"), (None, "rust".into()));
+    }
+
+    #[test]
+    fn strip_code_fence_preserves_backticks_in_fenceless_body_and_trims_fenced_stray_backticks() {
+        assert_eq!(
+            strip_code_fence("const b = `x`"),
+            (None, "const b = `x`".into())
+        );
+        assert_eq!(strip_code_fence("`x` = 1"), (None, "`x` = 1".into()));
+        assert_eq!(strip_code_fence("```code````"), (None, "code".into()));
     }
 
     #[test]

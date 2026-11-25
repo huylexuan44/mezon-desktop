@@ -4193,7 +4193,18 @@ pub fn strip_markdown(text: &str) -> StrippedContent {
     strip_markdown_protected(text, &[])
 }
 
-pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> StrippedContent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownSpan {
+    pub kind: &'static str,
+    pub start: usize,
+    pub end: usize,
+    pub marker: usize,
+}
+
+fn scan_markdown_protected(
+    text: &str,
+    protected_utf16: &[(i32, i32)],
+) -> (Vec<char>, Vec<i32>, Vec<MarkdownMatch>) {
     let chars: Vec<char> = text.chars().collect();
     let u16_at = utf16_prefix_offsets(&chars);
     let char_at = |u16_off: i32| -> usize {
@@ -4209,6 +4220,24 @@ pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> S
         .map(|&(s, e)| (char_at(s), char_at(e)))
         .collect();
     let matches = scan_markdown(&chars, &extra_protected);
+    (chars, u16_at, matches)
+}
+
+pub fn markdown_spans_protected(text: &str, protected_utf16: &[(i32, i32)]) -> Vec<MarkdownSpan> {
+    let (_, _, matches) = scan_markdown_protected(text, protected_utf16);
+    matches
+        .into_iter()
+        .map(|m| MarkdownSpan {
+            kind: m.kind,
+            start: m.start,
+            end: m.end,
+            marker: m.marker,
+        })
+        .collect()
+}
+
+pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> StrippedContent {
+    let (chars, u16_at, matches) = scan_markdown_protected(text, protected_utf16);
 
     let mut removed = vec![false; chars.len()];
     for m in &matches {
@@ -13189,6 +13218,55 @@ mod tests {
         let direct = strip_markdown_protected("@_bob_", &[(0, 6)]);
         assert_eq!(direct.text, "@_bob_");
         assert!(direct.markdowns.is_empty());
+    }
+
+    #[test]
+    fn markdown_spans_protected_returns_char_indices_and_marker_lengths() {
+        let text = "😀 **b** `c` ```pre``` https://a.com";
+        let spans = markdown_spans_protected(text, &[]);
+        assert_eq!(
+            spans,
+            vec![
+                MarkdownSpan {
+                    kind: "b",
+                    start: 2,
+                    end: 7,
+                    marker: 2,
+                },
+                MarkdownSpan {
+                    kind: "c",
+                    start: 8,
+                    end: 11,
+                    marker: 1,
+                },
+                MarkdownSpan {
+                    kind: "pre",
+                    start: 12,
+                    end: 21,
+                    marker: 3,
+                },
+                MarkdownSpan {
+                    kind: "lk",
+                    start: 22,
+                    end: 35,
+                    marker: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_spans_protected_respects_protected_ranges() {
+        let spans = markdown_spans_protected("_hi_ @_bob_", &[(5, 11)]);
+        assert_eq!(
+            spans,
+            vec![MarkdownSpan {
+                kind: "i",
+                start: 0,
+                end: 4,
+                marker: 1,
+            }]
+        );
     }
 
     #[test]

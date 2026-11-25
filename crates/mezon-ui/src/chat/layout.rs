@@ -588,7 +588,10 @@ impl ChatLayout {
                 cx.notify();
             }
             TopicsEvent::Closed => cx.notify(),
-            TopicsEvent::Updated | TopicsEvent::ReplySent | TopicsEvent::ReplyTargetChanged => {}
+            TopicsEvent::Updated
+            | TopicsEvent::ReplySent
+            | TopicsEvent::ReplyTargetChanged
+            | TopicsEvent::RestoreUnsent(_) => {}
         })
         .detach();
         cx.observe(&ThreadsStore::global(cx), |this, store, cx| {
@@ -2381,6 +2384,17 @@ impl ChatLayout {
             .as_ref()
             .map(|input| input.read(cx).current_content(cx))
             .unwrap_or_default();
+        let limit = mezon_store::message_split::viewer_message_char_limit(cx);
+        if mezon_store::message_split::parsed_char_count(&message, &tokens) > limit {
+            let locale = self.settings.read(cx).language.clone();
+            let toast = mezon_i18n::t(
+                &locale,
+                "channelTopbar.createThread.toast.messageLimitExceeded",
+            )
+            .replace("{{limit}}", &limit.to_string());
+            Shell::global(cx).update(cx, |shell, cx| shell.error(toast, cx));
+            return;
+        }
         ThreadsStore::global(cx).update(cx, |store, cx| {
             store.submit_create(name, message, tokens, attachments, cx);
         });
