@@ -163,12 +163,11 @@ fn load_model() -> Result<LoadOutcome, String> {
         return Ok(LoadOutcome::Updated(bytes));
     }
 
-    // 2. Check on-disk cache first and expose it immediately before CDN ETag refresh
+    // 2. Check on-disk cache first and expose it immediately before CDN ETag refresh.
+    //    `read_cached_model` already verifies SHA-256 against metadata saved after prior
+    //    ORT validation, avoiding a redundant ~250ms throwaway Session build on warm startup.
     let dir = cache_dir();
-    let cached = dir
-        .as_deref()
-        .and_then(read_cached_model)
-        .filter(|file| validate_model_bytes(&file.model).is_ok());
+    let cached = dir.as_deref().and_then(read_cached_model);
 
     let mut published_cached = false;
     if let Some(cached) = &cached {

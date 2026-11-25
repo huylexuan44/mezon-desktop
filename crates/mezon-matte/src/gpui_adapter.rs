@@ -1,15 +1,19 @@
 //! GPUI Desktop Integration Helper for Mezon Desktop Application.
 //!
-//! Uses a **latest-frame-wins 1-slot mailbox** so camera capture never builds up
-//! multi-frame lag during live WebRTC calls, plus zero-clone buffer handover.
+//! Uses a **latest-frame-wins 1-slot mailbox**, a **bounded output channel** (prevents unbounded
+//! memory growth when GPUI is hidden/minimized), and a **zero-allocation recycled buffer pool**
+//! so camera capture never builds up lag or churns multi-megabyte heap allocations per frame.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::compositor::{EffectOptions, PixelFormat};
 use crate::engine::{EngineStats, MatteConfig, MatteEngine, MatteError};
+
+const MAX_POOLED_BUFFERS: usize = 3;
+const OUTPUT_QUEUE_BOUND: usize = 2;
 
 /// Raw video frame captured from camera.
 #[derive(Clone)]
@@ -43,6 +47,42 @@ struct MailboxState {
     stopped: bool,
 }
 
+/// Small thread-safe `Vec<u8>` pool for zero-allocation steady-state frame processing.
+struct BufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufferPool {
+    fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(MAX_POOLED_BUFFERS)),
+        }
+    }
+
+    fn take(&self, required_len: usize) -> Vec<u8> {
+        if let Ok(mut pool) = self.buffers.lock()
+            && let Some(mut buf) = pool.pop()
+        {
+            if buf.len() != required_len {
+                buf.resize(required_len, 0);
+            }
+            return buf;
+        }
+        vec![0u8; required_len]
+    }
+
+    fn put(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut pool) = self.buffers.lock()
+            && pool.len() < MAX_POOLED_BUFFERS
+        {
+            pool.push(buf);
+        }
+    }
+}
+
 /// Non-blocking latest-frame-wins feeder handle (can be cloned and moved to camera thread).
 #[derive(Clone)]
 pub struct FrameSubmitter {
@@ -53,13 +93,21 @@ impl FrameSubmitter {
     /// Submits the newest camera frame. If an older unprocessed frame is still waiting,
     /// it is immediately overwritten (eliminates WebRTC queue buildup / latency drift).
     pub fn submit(&self, frame: CameraFrame) {
+        let _ = self.submit_and_recycle(frame);
+    }
+
+    /// Submits the newest camera frame and returns the overwritten stale frame's buffer
+    /// (if any) so the camera capture thread can reuse its allocation immediately.
+    pub fn submit_and_recycle(&self, frame: CameraFrame) -> Option<Vec<u8>> {
         let (lock, cvar) = &*self.mailbox;
         if let Ok(mut state) = lock.lock()
             && !state.stopped
         {
-            state.latest_frame = Some(frame);
+            let dropped = state.latest_frame.replace(frame).map(|old| old.data);
             cvar.notify_one();
+            return dropped;
         }
+        None
     }
 }
 
@@ -67,6 +115,7 @@ impl FrameSubmitter {
 pub struct GpuiMattingPipeline {
     mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
     cmd_tx: Sender<MattingCommand>,
+    pool: Arc<BufferPool>,
     running: Arc<AtomicBool>,
 }
 
@@ -99,11 +148,13 @@ impl GpuiMattingPipeline {
             }),
             Condvar::new(),
         ));
+        let pool = Arc::new(BufferPool::new());
         let (cmd_tx, cmd_rx) = mpsc::channel::<MattingCommand>();
-        let (output_tx, output_rx) = mpsc::channel::<ProcessedFrame>();
+        let (output_tx, output_rx) = mpsc::sync_channel::<ProcessedFrame>(OUTPUT_QUEUE_BOUND);
         let running = Arc::new(AtomicBool::new(true));
 
         let worker_mailbox = Arc::clone(&mailbox);
+        let worker_pool = Arc::clone(&pool);
         let worker_running = Arc::clone(&running);
 
         std::thread::Builder::new()
@@ -143,7 +194,7 @@ impl GpuiMattingPipeline {
                     }
 
                     let required_len = frame.width * frame.height * 4;
-                    let mut out_buf = vec![0u8; required_len];
+                    let mut out_buf = worker_pool.take(required_len);
 
                     if let Err(err) = engine.process_frame(
                         &frame.data,
@@ -160,6 +211,9 @@ impl GpuiMattingPipeline {
                         }
                     }
 
+                    // Recycle the consumed input buffer if pool has spare capacity
+                    worker_pool.put(frame.data);
+
                     let processed = ProcessedFrame {
                         width: frame.width,
                         height: frame.height,
@@ -169,8 +223,13 @@ impl GpuiMattingPipeline {
                         stats: engine.stats(),
                     };
 
-                    if output_tx.send(processed).is_err() {
-                        break;
+                    match output_tx.try_send(processed) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(dropped)) => {
+                            // UI stalled/minimized: drop frame cleanly and recycle its buffer
+                            worker_pool.put(dropped.data);
+                        }
+                        Err(TrySendError::Disconnected(_)) => break,
                     }
                 }
                 worker_running.store(false, Ordering::SeqCst);
@@ -184,11 +243,18 @@ impl GpuiMattingPipeline {
             Self {
                 mailbox,
                 cmd_tx,
+                pool,
                 running,
             },
             submitter,
             output_rx,
         ))
+    }
+
+    /// Returns a consumed `ProcessedFrame::data` buffer back to the worker pool for
+    /// zero-allocation steady-state GPUI rendering.
+    pub fn recycle_buffer(&self, buf: Vec<u8>) {
+        self.pool.put(buf);
     }
 
     pub fn set_effect(&self, effect: EffectOptions) {
