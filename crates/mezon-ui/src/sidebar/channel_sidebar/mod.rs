@@ -18,6 +18,7 @@ use crate::channel_app::launch_channel_app_from_store;
 use ui::{ScrollAxes, Scrollbars, Tooltip, WithScrollbar};
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::render_clan_pro_badge;
 use crate::clan::clan_menu::{build_clan_menu, clan_menu_overlay};
 use crate::clan::create_channel_modal::CreateChannelModal;
 use crate::components::compositions::channel_row::{channel_type_icon, shows_left_unread_nub};
@@ -142,6 +143,7 @@ pub struct ChannelSidebar {
     first_badged_index: Option<usize>,
     active_clan_name: String,
     active_clan_name_upper: String,
+    active_clan_pro: bool,
     active_clan_id: Option<ClanId>,
     loaded_clans: HashSet<ClanId>,
     channel_list_handle: Entity<ChannelList>,
@@ -450,6 +452,7 @@ impl ChannelSidebar {
             first_badged_index: None,
             active_clan_name: String::new(),
             active_clan_name_upper: String::new(),
+            active_clan_pro: false,
             active_clan_id: None,
             loaded_clans: HashSet::new(),
             channel_list_handle,
@@ -759,6 +762,9 @@ impl ChannelSidebar {
         if name_changed {
             self.active_clan_name_upper = new_clan_name.to_uppercase();
         }
+        let new_clan_pro = clans.active_clan().is_some_and(|c| c.pro_plan);
+        let pro_changed = new_clan_pro != self.active_clan_pro;
+        self.active_clan_pro = new_clan_pro;
         self.active_clan_name = new_clan_name;
         self.active_clan_id = new_clan_id;
 
@@ -1065,7 +1071,8 @@ impl ChannelSidebar {
         }
 
         let skeleton_changed = self.advance_skeleton(cold_loading, new_clan_id, cx);
-        let changed = items_changed || name_changed || clan_changed || skeleton_changed;
+        let changed =
+            items_changed || name_changed || pro_changed || clan_changed || skeleton_changed;
         if self.channel_list.read(cx).ctrlk_focus_channel().is_some() {
             self.pending_ctrlk_scroll = true;
         }
@@ -1521,6 +1528,7 @@ impl Render for ChannelSidebar {
                 let channel_list_for_menu = channel_list_for_clan_menu.clone();
                 let clan_name = self.active_clan_name_upper.clone();
                 let has_clan = self.active_clan_id.is_some();
+                let active_clan_pro = self.active_clan_pro;
                 div()
                     .relative()
                     .children(crate::tour::probe(crate::tour::TourAnchor::ClanHeader))
@@ -1556,10 +1564,26 @@ impl Render for ChannelSidebar {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_base()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .child(clan_name.clone()),
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(clan_name.clone()),
+                                        )
+                                        .when(active_clan_pro, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .child(render_clan_pro_badge(&locale, cx)),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     Icon::new(IconName::ChevronDown)
@@ -2223,7 +2247,12 @@ fn category_under<'a>(
     None
 }
 
-fn clan_inputs_fingerprint(clans: &ClanList) -> (Option<ClanId>, u64) {
+fn clan_header_inputs_hash(
+    name: &str,
+    is_onboarding: bool,
+    pro_plan: bool,
+    banner: Option<&str>,
+) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     fn fold(hash: u64, bytes: &[u8]) -> u64 {
@@ -2232,13 +2261,23 @@ fn clan_inputs_fingerprint(clans: &ClanList) -> (Option<ClanId>, u64) {
             .fold(hash, |h, b| (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME))
     }
     let mut hash = FNV_OFFSET;
-    if let Some(clan) = clans.active_clan() {
-        hash = fold(hash, clan.name.as_bytes());
-        hash = fold(hash, &[u8::from(clan.is_onboarding)]);
-    }
-    if let Some(banner) = clans.active_clan_banner() {
+    hash = fold(hash, name.as_bytes());
+    hash = fold(hash, &[u8::from(is_onboarding), u8::from(pro_plan)]);
+    if let Some(banner) = banner {
         hash = fold(hash, banner.as_bytes());
     }
+    hash
+}
+
+fn clan_inputs_fingerprint(clans: &ClanList) -> (Option<ClanId>, u64) {
+    let hash = clans.active_clan().map_or(0, |clan| {
+        clan_header_inputs_hash(
+            &clan.name,
+            clan.is_onboarding,
+            clan.pro_plan,
+            clans.active_clan_banner(),
+        )
+    });
     (clans.active_clan_id, hash)
 }
 
@@ -3228,7 +3267,10 @@ fn viewer_count_badge(viewer_count: u32, theme: &Theme) -> gpui::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScrollAnchor, SidebarItem, anchor_target, changed_range, voice_member_items};
+    use super::{
+        ScrollAnchor, SidebarItem, anchor_target, changed_range, clan_header_inputs_hash,
+        voice_member_items,
+    };
     use crate::sidebar::channel_sidebar::items::VoiceMemberSlot;
     use gpui::{SharedString, px};
     use mezon_store::ChannelId;
@@ -3343,5 +3385,29 @@ mod tests {
             anchor_target(&items, &anchor("gone", 2, 12.), Some(&before)).expect("b is drawn");
         assert_eq!((target.item_ix, target.offset_in_item), (1, px(0.)));
         assert!(anchor_target(&items, &anchor("gone", 2, 12.), None).is_none());
+    }
+
+    #[test]
+    fn clan_header_hash_changes_when_pro_plan_flips() {
+        assert_ne!(
+            clan_header_inputs_hash("KOMU", false, false, Some("https://cdn/banner.png")),
+            clan_header_inputs_hash("KOMU", false, true, Some("https://cdn/banner.png")),
+        );
+        assert_ne!(
+            clan_header_inputs_hash("KOMU", false, false, None),
+            clan_header_inputs_hash("KOMU", false, true, None),
+        );
+    }
+
+    #[test]
+    fn clan_header_hash_is_stable_for_the_same_inputs() {
+        assert_eq!(
+            clan_header_inputs_hash("KOMU", false, false, Some("https://cdn/banner.png")),
+            clan_header_inputs_hash("KOMU", false, false, Some("https://cdn/banner.png")),
+        );
+        assert_eq!(
+            clan_header_inputs_hash("KOMU", true, true, None),
+            clan_header_inputs_hash("KOMU", true, true, None),
+        );
     }
 }
