@@ -330,12 +330,9 @@ impl MotionFrame {
             MotionKind::Swing => {
                 let angle = keyframe(SWING_KEYFRAMES, self.progress).to_radians();
                 let pivot_offset = bounds.size.height * (SWING_ORIGIN_Y - 0.5);
-                Transformation::rotate(radians(angle)).with_translation(snap_point(
-                    point(
-                        pivot_offset * angle.sin(),
-                        pivot_offset * (1. - angle.cos()),
-                    ),
-                    scale,
+                Transformation::rotate(radians(angle)).with_translation(point(
+                    pivot_offset * angle.sin(),
+                    pivot_offset * (1. - angle.cos()),
                 ))
             }
             MotionKind::Spin => Transformation::rotate(radians(
@@ -343,12 +340,9 @@ impl MotionFrame {
             )),
             MotionKind::Zoom => {
                 let factor = keyframe(ZOOM_KEYFRAMES, self.progress);
-                Transformation::scale(size(factor, factor)).with_translation(snap_point(
-                    point(
-                        bounds.size.width * (ZOOM_ORIGIN - 0.5) * (1. - factor),
-                        bounds.size.height * (ZOOM_ORIGIN - 0.5) * (1. - factor),
-                    ),
-                    scale,
+                Transformation::scale(size(factor, factor)).with_translation(point(
+                    bounds.size.width * (ZOOM_ORIGIN - 0.5) * (1. - factor),
+                    bounds.size.height * (ZOOM_ORIGIN - 0.5) * (1. - factor),
                 ))
             }
             MotionKind::None => Transformation::default(),
@@ -696,6 +690,45 @@ mod tests {
             Transformation::translate(point(px(0.), px(-snapped)))
         );
         assert_eq!((snapped * 2.).round(), snapped * 2.);
+    }
+
+    #[test]
+    fn swing_and_zoom_keep_subpixel_pivot_shift() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(20.), px(20.)));
+        let swing = MotionFrame {
+            kind: MotionKind::Swing,
+            progress: 0.2,
+            turn_deg: 0.,
+            running: true,
+        };
+        let angle = keyframe(SWING_KEYFRAMES, 0.2).to_radians();
+        let pivot_offset = px(20.) * (SWING_ORIGIN_Y - 0.5);
+        let swing_shift = point(
+            pivot_offset * angle.sin(),
+            pivot_offset * (1. - angle.cos()),
+        );
+        assert_eq!(
+            swing.transformation(bounds, 2.),
+            Transformation::rotate(radians(angle)).with_translation(swing_shift)
+        );
+        assert_ne!(swing_shift, snap_point(swing_shift, 2.));
+
+        let zoom = MotionFrame {
+            kind: MotionKind::Zoom,
+            progress: 0.5,
+            turn_deg: 0.,
+            running: true,
+        };
+        let factor = keyframe(ZOOM_KEYFRAMES, 0.5);
+        let zoom_shift = point(
+            px(20.) * (ZOOM_ORIGIN - 0.5) * (1. - factor),
+            px(20.) * (ZOOM_ORIGIN - 0.5) * (1. - factor),
+        );
+        assert_eq!(
+            zoom.transformation(bounds, 2.),
+            Transformation::scale(size(factor, factor)).with_translation(zoom_shift)
+        );
+        assert_ne!(zoom_shift, snap_point(zoom_shift, 2.));
     }
 
     #[test]
