@@ -471,6 +471,12 @@ impl Render for JoinRequestsSettingPage {
         let locale = self.settings.read(cx).language.clone();
         let next_cursor = self.cursor.clone();
 
+        let is_community = self
+            .clan_list
+            .read(cx)
+            .clan_by_id(self.clan_id)
+            .is_some_and(|c| c.is_community);
+
         let join_mode_section = v_flex()
             .w_full()
             .gap_2()
@@ -500,7 +506,25 @@ impl Render for JoinRequestsSettingPage {
                 mezon_i18n::t(&locale, "clanSettings.joinMode.requestDesc").into(),
                 &theme,
                 cx,
-            ));
+            ))
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .text_xs()
+                    .when(is_community, |el| {
+                        el.px(px(10.0))
+                            .py(px(8.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.status_idle)
+                            .text_color(theme.status_idle)
+                    })
+                    .when(!is_community, |el| el.text_color(theme.text_secondary))
+                    .child(mezon_i18n::t(
+                        &locale,
+                        "clanSettings.joinMode.communityNote",
+                    )),
+            );
 
         let header = h_flex()
             .w_full()

@@ -5082,6 +5082,9 @@
       "approveSuccess": "Member approved and added to the clan.",
       "rejectSuccess": "Join request rejected.",
       "reviewError": "Failed to update join request."
+    },
+    "joinMode": {
+      "communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately."
     }
   }
 }

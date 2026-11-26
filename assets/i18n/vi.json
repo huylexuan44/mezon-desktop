@@ -5080,6 +5080,9 @@
       "approveSuccess": "Đã chấp nhận và thêm thành viên vào clan.",
       "rejectSuccess": "Đã từ chối yêu cầu tham gia.",
       "reviewError": "Không thể xử lý yêu cầu tham gia."
+    },
+    "joinMode": {
+      "communityNote": "Lưu ý: Nếu clan là Cộng đồng, cài đặt chế độ tham gia sẽ bị bỏ qua và mọi người có thể tham gia ngay lập tức."
     }
   }
 }
