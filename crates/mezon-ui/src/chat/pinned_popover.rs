@@ -1273,6 +1273,22 @@ fn render_pin_body(
         .iter()
         .find(|att| !att.is_image())
         .map(|att| render_pin_file_attachment(att, theme, cx));
+    let shown_attachments = image_preview.is_some() as usize + file_preview.is_some() as usize;
+    let hidden_attachments = pin.attachments.len().saturating_sub(shown_attachments);
+    let more_attachments = (hidden_attachments > 0).then(|| {
+        let suffix_key = if hidden_attachments == 1 {
+            "channelTopbar.moreFile"
+        } else {
+            "channelTopbar.moreFiles"
+        };
+        div()
+            .text_xs()
+            .text_color(theme.text_muted)
+            .child(SharedString::from(format!(
+                "+ {hidden_attachments} {}",
+                mezon_i18n::t(locale, suffix_key)
+            )))
+    });
     let ogp = pin
         .ogp
         .as_ref()
@@ -1288,6 +1304,7 @@ fn render_pin_body(
         .children(ogp)
         .children(image_preview)
         .children(file_preview)
+        .children(more_attachments)
         .children(embeds)
         .into_any_element()
 }
