@@ -118,6 +118,10 @@ fn public_image_url_for_upload(bases: Option<&CdnReadBases>, filename: &str) -> 
     Ok(format!("{}/{filename}", profile_read_base(bases)))
 }
 
+pub(crate) fn public_image_url(filename: &str) -> Result<String> {
+    public_image_url_for_upload(CDN_READ_BASES.get(), filename)
+}
+
 fn mezon_cdn_base() -> &'static str {
     read_base_url(CDN_READ_BASES.get(), 1, "")
 }
@@ -403,6 +407,34 @@ enum UploadPlan {
         content_type: String,
         size: u64,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresignedRoute {
+    Ingest,
+    Single,
+    MultipartUnmapped,
+    MultipartTooLarge,
+}
+
+fn presigned_route(
+    ingest: bool,
+    mapped_host: bool,
+    upload_name: &str,
+    raw_size: u64,
+) -> PresignedRoute {
+    match (mapped_host, ingest) {
+        (true, true) => PresignedRoute::Ingest,
+        (true, false)
+            if raw_size < MULTIPART_MIN_FILE_SIZE
+                || crate::file_ingest::fits_direct_put(upload_name, raw_size) =>
+        {
+            PresignedRoute::Single
+        }
+        (false, _) if raw_size >= MULTIPART_MIN_FILE_SIZE => PresignedRoute::MultipartUnmapped,
+        (true, false) => PresignedRoute::MultipartTooLarge,
+        (false, _) => PresignedRoute::Single,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -699,9 +731,17 @@ impl AppApi {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<crate::transport::ListChannelMessagesResult> {
         self.transport
-            .list_channel_messages(clan_id, channel_id, message_id, direction, limit)
+            .list_channel_messages(
+                clan_id,
+                channel_id,
+                message_id,
+                direction,
+                limit,
+                last_seen_message_id,
+            )
             .await
     }
 
@@ -713,9 +753,18 @@ impl AppApi {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<crate::transport::ListChannelMessagesResult> {
         self.transport
-            .list_topic_messages(clan_id, channel_id, topic_id, message_id, direction, limit)
+            .list_topic_messages(
+                clan_id,
+                channel_id,
+                topic_id,
+                message_id,
+                direction,
+                limit,
+                last_seen_message_id,
+            )
             .await
     }
 
@@ -2290,8 +2339,9 @@ impl AppApi {
         let upload_name = sanitize_upload_filename(&filename);
         let upload_type = upload_attachment_type(&filetype);
         let raw_size = crate::transport_runtime::file_len(path.clone()).await?;
-        let ingest = stream_while_uploading
-            && crate::file_ingest::is_ingest_candidate(&upload_name, &filetype, raw_size)
+        let candidate = stream_while_uploading
+            && crate::file_ingest::is_ingest_candidate(&upload_name, &filetype, raw_size);
+        let ingest = candidate
             && match crate::ingest_probe::hls_rejection_at(path.clone(), raw_size).await {
                 None => true,
                 Some(reason) => {
@@ -2309,7 +2359,7 @@ impl AppApi {
             Some(thumb) => self.upload_thumbnail(thumb, channel_id).await,
             None => String::new(),
         };
-        let (url, plan) = if !ingest && size as u64 >= MULTIPART_MIN_FILE_SIZE {
+        let (url, plan) = if !candidate && size as u64 >= MULTIPART_MIN_FILE_SIZE {
             self.presign_multipart(
                 &upload_name,
                 upload_type,
@@ -2346,13 +2396,14 @@ impl AppApi {
                 &self.base_img_url,
                 &upload.filename,
             )?;
-            let ingest_url = ingest
+            let ingest_url = candidate
                 .then(|| {
                     crate::file_ingest::ingest_url(&upload.url, &upload_name, &filetype, raw_size)
                 })
                 .flatten();
-            match ingest_url {
-                Some(ingest_url) => (
+            let route = presigned_route(ingest, ingest_url.is_some(), &upload_name, raw_size);
+            match (route, ingest_url) {
+                (PresignedRoute::Ingest, Some(ingest_url)) => (
                     url,
                     UploadPlan::Ingest {
                         put_url: upload.url,
@@ -2362,7 +2413,7 @@ impl AppApi {
                         size: raw_size,
                     },
                 ),
-                None if ingest && raw_size >= MULTIPART_MIN_FILE_SIZE => {
+                (PresignedRoute::MultipartUnmapped, _) => {
                     tracing::info!(
                         push_host = ?upload_push_host(&upload.url),
                         "presigned host is not on the file ingest; uploading in parts instead"
@@ -2378,7 +2429,22 @@ impl AppApi {
                     )
                     .await?
                 }
-                None => (
+                (PresignedRoute::MultipartTooLarge, _) => {
+                    tracing::info!(
+                        "video is too large for one upload under this name; uploading in parts instead"
+                    );
+                    self.presign_multipart(
+                        &upload_name,
+                        upload_type,
+                        size,
+                        (width, height),
+                        channel_id,
+                        path,
+                        filetype,
+                    )
+                    .await?
+                }
+                (PresignedRoute::Single, _) | (PresignedRoute::Ingest, None) => (
                     url,
                     UploadPlan::Single {
                         put_url: upload.url,
@@ -2507,6 +2573,11 @@ impl AppApi {
                 path,
                 content_type,
             } => {
+                let size = crate::transport_runtime::file_len(path.clone()).await?;
+                if size >= MULTIPART_MIN_FILE_SIZE {
+                    return crate::transport_runtime::put_file(&put_url, path, size, &content_type)
+                        .await;
+                }
                 let data = crate::transport_runtime::read_file(path).await?;
                 // S3 stores whatever Content-Type the PUT carries and the CDN
                 // serves it back forever after, so sending the placeholder here
@@ -3775,6 +3846,7 @@ mod tests {
         public_image_url_for_upload, read_base_url, sanitize_upload_filename,
         upload_attachment_type,
     };
+    use super::{MULTIPART_MIN_FILE_SIZE, PresignedRoute, presigned_route};
     use crate::TransportClient;
     use crate::transport::{ApiAttachment, HttpFallbackSession};
 
@@ -4222,6 +4294,55 @@ mod tests {
             linked
                 .iter()
                 .all(|attachment| attachment.filename == "file")
+        );
+    }
+
+    #[test]
+    fn presigned_route_sends_refused_videos_in_one_put_when_mapped_and_within_limit() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            presigned_route(false, true, "recording.mp4", 403 * MIB),
+            PresignedRoute::Single
+        );
+        assert_eq!(
+            presigned_route(false, true, "recording.mp4", 958 * MIB),
+            PresignedRoute::Single
+        );
+        assert_eq!(
+            presigned_route(false, true, "clip.mts", 403 * MIB),
+            PresignedRoute::Single
+        );
+        assert_eq!(
+            presigned_route(false, true, "clip.mts", 600 * MIB),
+            PresignedRoute::MultipartTooLarge
+        );
+        assert_eq!(
+            presigned_route(false, false, "recording.mp4", 403 * MIB),
+            PresignedRoute::MultipartUnmapped
+        );
+        assert_eq!(
+            presigned_route(true, false, "clip.mp4", 40 * MIB),
+            PresignedRoute::MultipartUnmapped
+        );
+        assert_eq!(
+            presigned_route(true, true, "clip.mp4", 40 * MIB),
+            PresignedRoute::Ingest
+        );
+        assert_eq!(
+            presigned_route(true, true, "clip.mts", 600 * MIB),
+            PresignedRoute::Ingest
+        );
+        assert_eq!(
+            presigned_route(false, true, "clip.mts", MULTIPART_MIN_FILE_SIZE - 1),
+            PresignedRoute::Single
+        );
+        assert_eq!(
+            presigned_route(false, false, "clip.mp4", MULTIPART_MIN_FILE_SIZE - 1),
+            PresignedRoute::Single
+        );
+        assert_eq!(
+            presigned_route(true, false, "clip.mp4", MULTIPART_MIN_FILE_SIZE - 1),
+            PresignedRoute::Single
         );
     }
 }

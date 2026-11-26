@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -11,6 +13,7 @@ use gpui::{
 };
 use mezon_audio::{AudioPlayer, DecodedPcm, PcmStream};
 
+use super::selection::{BoundsCell, SelectableRegion};
 use crate::app::shell::Shell;
 use crate::components::primitives::{Icon, IconName, Sizable, Size, Spinner};
 
@@ -96,11 +99,16 @@ pub struct AudioPlayerView {
     track_bounds: Bounds<Pixels>,
     time_label: SharedString,
     last_label_seconds: (u64, u64),
+    corner: BoundsCell,
     _load_task: Option<Task<()>>,
     tick_task: Option<Task<()>>,
 }
 
 impl AudioPlayerView {
+    pub(crate) fn corner(&self) -> BoundsCell {
+        self.corner.clone()
+    }
+
     pub fn new(activation: AudioActivation, cx: &mut Context<Self>) -> Self {
         let AudioActivation {
             url,
@@ -123,6 +131,7 @@ impl AudioPlayerView {
             track_bounds: Bounds::default(),
             time_label: SharedString::from(time_label(start_secs.max(0.0), duration)),
             last_label_seconds: (whole_seconds(start_secs), whole_seconds(duration)),
+            corner: Rc::new(Cell::new(None)),
             _load_task: None,
             tick_task: None,
         };
@@ -517,6 +526,7 @@ impl Render for AudioPlayerView {
                     cx,
                 )
             },
+            Some(self.corner.clone()),
         )
     }
 }
@@ -654,6 +664,18 @@ pub(crate) fn preview_seek_track(
         .into_any_element()
 }
 
+fn pill_row(corner: Option<BoundsCell>, pill: impl IntoElement) -> gpui::AnyElement {
+    let pill = pill.into_any_element();
+    div()
+        .flex()
+        .w_full()
+        .child(match corner {
+            Some(bounds) => SelectableRegion::new(pill, bounds, None).into_any_element(),
+            None => pill,
+        })
+        .into_any_element()
+}
+
 pub(crate) fn audio_pill(
     play_id: impl Into<ElementId>,
     download_id: impl Into<ElementId>,
@@ -662,160 +684,156 @@ pub(crate) fn audio_pill(
     seek: gpui::AnyElement,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_download: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    corner: Option<BoundsCell>,
 ) -> gpui::AnyElement {
-    div()
-        .flex()
-        .w_full()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .min_w(px(PILL_MIN_WIDTH))
-                .rounded_full()
-                .py(px(6.))
-                .pl(px(6.))
-                .pr(px(14.))
-                .bg(PILL_BG)
-                .text_color(gpui::white())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .id(play_id)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(24.))
-                                .rounded_full()
-                                .bg(gpui::white())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(PLAY_HOVER_BG))
-                                .on_click(on_toggle)
-                                .child(Icon::new(play_icon).size(px(16.)).text_color(PILL_BG)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_features(TABULAR_FIGURES.clone())
-                                .whitespace_nowrap()
-                                .child(time_label),
-                        ),
-                )
-                .child(seek)
-                .child(
-                    div()
-                        .id(download_id)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(on_download)
-                        .child(
-                            Icon::new(IconName::Download)
-                                .size(px(20.))
-                                .text_color(gpui::white()),
-                        ),
-                ),
-        )
-        .into_any_element()
+    pill_row(
+        corner,
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .min_w(px(PILL_MIN_WIDTH))
+            .rounded_full()
+            .py(px(6.))
+            .pl(px(6.))
+            .pr(px(14.))
+            .bg(PILL_BG)
+            .text_color(gpui::white())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id(play_id)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded_full()
+                            .bg(gpui::white())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(PLAY_HOVER_BG))
+                            .on_click(on_toggle)
+                            .child(Icon::new(play_icon).size(px(16.)).text_color(PILL_BG)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_features(TABULAR_FIGURES.clone())
+                            .whitespace_nowrap()
+                            .child(time_label),
+                    ),
+            )
+            .child(seek)
+            .child(
+                div()
+                    .id(download_id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(on_download)
+                    .child(
+                        Icon::new(IconName::Download)
+                            .size(px(20.))
+                            .text_color(gpui::white()),
+                    ),
+            ),
+    )
 }
 
 /// The pill a voice message shows while its bytes are still on their way — for
 /// the sender until the upload finishes, for everyone else until `presign_finish`
 /// names the key. Spelling out "Uploading…" beats a bare spinner: the row is
 /// otherwise indistinguishable from an audio player that simply will not start.
-pub(crate) fn audio_sending_pill(duration: f64, locale: &str) -> gpui::AnyElement {
-    div()
-        .flex()
-        .w_full()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .min_w(px(PILL_MIN_WIDTH))
-                .rounded_full()
-                .py(px(6.))
-                .pl(px(6.))
-                .pr(px(14.))
-                .bg(PILL_BG)
-                .text_color(gpui::white())
-                .child(
+pub(crate) fn audio_sending_pill(
+    duration: f64,
+    locale: &str,
+    corner: Option<BoundsCell>,
+) -> gpui::AnyElement {
+    pill_row(
+        corner,
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .min_w(px(PILL_MIN_WIDTH))
+            .rounded_full()
+            .py(px(6.))
+            .pl(px(6.))
+            .pr(px(14.))
+            .bg(PILL_BG)
+            .text_color(gpui::white())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded_full()
+                    .bg(gpui::white())
+                    .child(Spinner::new().with_size(Size::Small).color(PILL_BG.into())),
+            )
+            .child(
+                div()
+                    .ml_2()
+                    .text_size(px(14.))
+                    .whitespace_nowrap()
+                    .child(mezon_i18n::t(locale, "message.attachment.uploading")),
+            )
+            .when(duration > 0.0, |d| {
+                d.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(24.))
-                        .rounded_full()
-                        .bg(gpui::white())
-                        .child(Spinner::new().with_size(Size::Small).color(PILL_BG.into())),
-                )
-                .child(
-                    div()
-                        .ml_2()
-                        .text_size(px(14.))
-                        .whitespace_nowrap()
-                        .child(mezon_i18n::t(locale, "message.attachment.uploading")),
-                )
-                .when(duration > 0.0, |d| {
-                    d.child(
-                        div()
-                            .text_size(px(14.))
-                            .whitespace_nowrap()
-                            .child(audio_time_label(0.0, duration)),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
-pub(crate) fn audio_failed_pill(duration: f64) -> gpui::AnyElement {
-    div()
-        .flex()
-        .w_full()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .min_w(px(PILL_MIN_WIDTH))
-                .rounded_full()
-                .py(px(6.))
-                .pl(px(6.))
-                .pr(px(14.))
-                .bg(PILL_BG)
-                .text_color(gpui::white())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(24.))
-                        .rounded_full()
-                        .bg(gpui::white())
-                        .child(
-                            Icon::new(IconName::Warning)
-                                .size(px(16.))
-                                .text_color(PILL_BG),
-                        ),
-                )
-                .child(
-                    div()
-                        .ml_2()
                         .text_size(px(14.))
                         .whitespace_nowrap()
                         .child(audio_time_label(0.0, duration)),
-                ),
-        )
-        .into_any_element()
+                )
+            }),
+    )
+}
+
+pub(crate) fn audio_failed_pill(duration: f64, corner: Option<BoundsCell>) -> gpui::AnyElement {
+    pill_row(
+        corner,
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .min_w(px(PILL_MIN_WIDTH))
+            .rounded_full()
+            .py(px(6.))
+            .pl(px(6.))
+            .pr(px(14.))
+            .bg(PILL_BG)
+            .text_color(gpui::white())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded_full()
+                    .bg(gpui::white())
+                    .child(
+                        Icon::new(IconName::Warning)
+                            .size(px(16.))
+                            .text_color(PILL_BG),
+                    ),
+            )
+            .child(
+                div()
+                    .ml_2()
+                    .text_size(px(14.))
+                    .whitespace_nowrap()
+                    .child(audio_time_label(0.0, duration)),
+            ),
+    )
 }
 
 async fn fetch_audio(

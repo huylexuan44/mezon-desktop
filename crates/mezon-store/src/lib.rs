@@ -46,6 +46,7 @@ pub mod media_permission;
 pub mod mention_search;
 pub mod message;
 pub mod message_search;
+pub mod message_split;
 pub mod message_time;
 pub mod messages;
 pub mod name_validation;
@@ -236,7 +237,7 @@ pub use name_validation::{
     is_valid_clan_name, is_valid_menu_name, is_valid_name_content,
     prepare_clan_nickname_for_update, prepare_display_name_for_update,
 };
-pub use notification_push::NotificationPushStore;
+pub use notification_push::{MeetingChatNotification, NotificationPushStore};
 pub use notification_setting::{NotificationSettingEvent, NotificationSettingStore};
 pub use ogp::{
     OgpResult, OutgoingOgp, fetch_invite_preview, fetch_ogp, first_previewable_url,
@@ -524,6 +525,13 @@ pub fn schedule_settings_save(settings: &gpui::Entity<Settings>, cx: &mut gpui::
 pub const DEFAULT_MCP_PORT: u16 = 3179;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomVirtualBackground {
+    pub id: String,
+    pub name: String,
+    pub path: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActivityStripDismissal {
     pub user_id: i64,
     pub clan_id: i64,
@@ -578,6 +586,9 @@ pub struct Settings {
     /// Selected virtual background mode
     #[serde(default)]
     pub virtual_background: mezon_voice::VirtualBackgroundMode,
+    /// User-uploaded custom virtual background images saved locally
+    #[serde(default)]
+    pub custom_virtual_backgrounds: Vec<CustomVirtualBackground>,
     /// User-defined clan ordering: list of clan_ids in display order
     #[serde(default)]
     pub clan_order: Vec<ClanId>,
@@ -617,6 +628,8 @@ pub struct Settings {
     pub voice_user_volumes: HashMap<String, u16>,
     #[serde(default)]
     pub last_download_dir: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub quick_reaction_emoji_id: Option<String>,
 }
 
 impl Default for Settings {
@@ -639,6 +652,7 @@ impl Default for Settings {
             output_device_id: None,
             camera_device_id: None,
             virtual_background: mezon_voice::VirtualBackgroundMode::None,
+            custom_virtual_backgrounds: Vec::new(),
             clan_order: Vec::new(),
             last_clan_id: None,
             last_channel_id: None,
@@ -657,6 +671,7 @@ impl Default for Settings {
             stream_default_quality: StreamQuality::default(),
             voice_user_volumes: HashMap::new(),
             last_download_dir: None,
+            quick_reaction_emoji_id: None,
         }
     }
 }

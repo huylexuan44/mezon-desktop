@@ -61,7 +61,7 @@ pub use live::{
     LIVE_PREVIEW_KEY, LiveEndpoint, LiveEndpointRefresher, LiveEvent, LiveFailure, LiveOptions,
     LiveSession, LiveSource,
 };
-pub use matting::{MezonMatteProcessor, SelfieSegmentationProcessor, VirtualBackgroundMode};
+pub use matting::{MezonMatteProcessor, VirtualBackgroundMode};
 pub use mezon_record::{RecordError, RecordStats};
 pub use permission::{
     MediaDevice, MediaPermission, media_permission, media_permission_changes,
@@ -435,6 +435,9 @@ impl VoiceSession {
     }
 
     pub fn set_virtual_background(&self, mode: VirtualBackgroundMode) {
+        if mode.is_enabled() {
+            matting::prefetch_model();
+        }
         let _ = self.cmd_tx.send(Command::SetVirtualBackground(mode));
     }
 }
@@ -583,6 +586,9 @@ async fn session_main(
     let mut ptt_on = false;
     let mut camera_device_id = camera_device_id;
     let mut wanted_virtual_background = virtual_background;
+    if wanted_virtual_background.is_enabled() {
+        matting::prefetch_model();
+    }
     let mut camera_switch_pending = false;
     let mut camera_session: Option<CameraSession> = None;
     let mut screen_session: Option<ScreenSession> = None;
@@ -811,7 +817,7 @@ async fn session_main(
                             let tx = cam_tx.clone();
                             let generation = camera_gen;
                             let device = camera_device_id.clone();
-                            let bg_mode = wanted_virtual_background;
+                            let bg_mode = wanted_virtual_background.clone();
                             camera_task = Some(runtime::runtime().spawn(async move {
                                 let result = start_camera_track(&factory, &identity, store, device, bg_mode).await;
                                 let _ = tx.send_async((generation, result)).await;
@@ -819,7 +825,7 @@ async fn session_main(
                         }
                     }
                     Ok(Command::SetVirtualBackground(mode)) => {
-                        wanted_virtual_background = mode;
+                        wanted_virtual_background = mode.clone();
                         if let Some(session) = &camera_session {
                             session.controller.set_background(mode);
                         }
@@ -960,7 +966,9 @@ async fn session_main(
                             camera_switch_pending = false;
                             session.controller.switch(camera_device_id.clone());
                         }
-                        session.controller.set_background(wanted_virtual_background);
+                        session
+                            .controller
+                            .set_background(wanted_virtual_background.clone());
                         engine.set_local_camera(Some(session.track.clone()));
                         engine.set_camera_active(true);
                         camera_session = Some(session);

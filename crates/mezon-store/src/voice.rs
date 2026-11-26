@@ -643,6 +643,88 @@ fn retain_hosted_breakouts_for_user(
     hosted_breakouts.len() != before
 }
 
+const MAX_CUSTOM_VTBG_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_CUSTOM_VTBG_WIDTH: u32 = 1280;
+const MAX_CUSTOM_VTBG_HEIGHT: u32 = 720;
+const MAX_CUSTOM_VTBG_NAME_CHARS: usize = 32;
+
+fn custom_virtual_backgrounds_dir() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("mezon")
+        .join("virtual_backgrounds")
+}
+
+fn custom_virtual_background_name(source: &std::path::Path) -> String {
+    let raw = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Custom");
+    raw.chars().take(MAX_CUSTOM_VTBG_NAME_CHARS).collect()
+}
+
+fn import_custom_virtual_background_into(
+    source: &std::path::Path,
+    dest_dir: &std::path::Path,
+) -> Result<crate::CustomVirtualBackground, String> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    let meta =
+        std::fs::metadata(source).map_err(|err| format!("Could not read selected image: {err}"))?;
+    if meta.len() == 0 {
+        return Err("Selected image file is empty.".into());
+    }
+    if meta.len() > MAX_CUSTOM_VTBG_BYTES {
+        return Err("Background image must be 20 MB or smaller.".into());
+    }
+    let bytes =
+        std::fs::read(source).map_err(|err| format!("Could not read selected image: {err}"))?;
+    let img = image::load_from_memory(&bytes).map_err(|_| {
+        "Unsupported or invalid image file. Choose a PNG, JPEG, or WebP image.".to_string()
+    })?;
+    let processed = if img.width() > MAX_CUSTOM_VTBG_WIDTH || img.height() > MAX_CUSTOM_VTBG_HEIGHT
+    {
+        img.resize(
+            MAX_CUSTOM_VTBG_WIDTH,
+            MAX_CUSTOM_VTBG_HEIGHT,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|err| format!("Could not create background storage folder: {err}"))?;
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("bg-{now_ms}-{seq}");
+    let dest_path = dest_dir.join(format!("{id}.png"));
+    let partial_path = dest_dir.join(format!("{id}.png.part"));
+
+    processed
+        .save_with_format(&partial_path, image::ImageFormat::Png)
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&partial_path);
+            format!("Could not save background image: {err}")
+        })?;
+    std::fs::rename(&partial_path, &dest_path).map_err(|err| {
+        let _ = std::fs::remove_file(&partial_path);
+        format!("Could not finalize background image: {err}")
+    })?;
+
+    Ok(crate::CustomVirtualBackground {
+        id,
+        name: custom_virtual_background_name(source),
+        path: dest_path,
+    })
+}
+
 fn hosted_breakouts_path(user_id: i64) -> std::path::PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -893,6 +975,7 @@ pub struct VoiceStore {
     mic_enabled: bool,
     camera_enabled: bool,
     virtual_background: mezon_voice::VirtualBackgroundMode,
+    custom_virtual_backgrounds: Vec<crate::CustomVirtualBackground>,
     screen_share_enabled: bool,
     noise_suppression_enabled: bool,
     noise_suppression_status: Option<NoiseSuppressionStatus>,
@@ -1323,6 +1406,26 @@ impl VoiceStore {
                 _ => {}
             })
         });
+        let (virtual_background, custom_virtual_backgrounds) = crate::Settings::try_global(cx)
+            .map(|s| {
+                let settings = s.read(cx);
+                let custom: Vec<crate::CustomVirtualBackground> = settings
+                    .custom_virtual_backgrounds
+                    .iter()
+                    .filter(|bg| cfg!(test) || bg.path.is_file())
+                    .cloned()
+                    .collect();
+                let mode = match &settings.virtual_background {
+                    mezon_voice::VirtualBackgroundMode::Custom(path)
+                        if !cfg!(test) && !path.is_file() =>
+                    {
+                        mezon_voice::VirtualBackgroundMode::None
+                    }
+                    other => other.clone(),
+                };
+                (mode, custom)
+            })
+            .unwrap_or_default();
         Self {
             api,
             connection: VoiceConnection::Idle,
@@ -1330,9 +1433,8 @@ impl VoiceStore {
             channel_label: String::new(),
             mic_enabled: false,
             camera_enabled: false,
-            virtual_background: crate::Settings::try_global(cx)
-                .map(|s| s.read(cx).virtual_background)
-                .unwrap_or_default(),
+            virtual_background,
+            custom_virtual_backgrounds,
             screen_share_enabled: false,
             noise_suppression_enabled: NOISE_SUPPRESSION_DEFAULT_ENABLED,
             noise_suppression_status: None,
@@ -4851,7 +4953,7 @@ impl VoiceStore {
             input_device_id,
             output_device_id,
             camera_device_id,
-            virtual_background: self.virtual_background,
+            virtual_background: self.virtual_background.clone(),
             ice_servers,
             refresh_token: Some(TokenRefresher::new(move || {
                 let source = refresh_source.clone();
@@ -5003,7 +5105,7 @@ impl VoiceStore {
             camera_device_id,
             mic_enabled: self.mic_enabled,
             camera_enabled: self.camera_enabled,
-            virtual_background: self.virtual_background,
+            virtual_background: self.virtual_background.clone(),
             screen_share,
         })
     }
@@ -5230,6 +5332,7 @@ impl VoiceStore {
     ) {
         self.mic_enabled = mic_enabled;
         self.camera_enabled = camera_enabled;
+        self.close_virtual_background_menu_if_camera_off();
         self.screen_share_enabled = screen_share.is_some();
         self.last_screen_share = screen_share.clone();
 
@@ -5460,6 +5563,7 @@ impl VoiceStore {
                     self.camera_enabled = local.camera.is_some();
                     self.screen_share_enabled = local.screenshare.is_some();
                 }
+                self.close_virtual_background_menu_if_camera_off();
                 self.end_desktop_draw_if_unshared(cx);
                 self.sync_screen_auto_focus();
                 self.evict_stale_render_cache();
@@ -5497,6 +5601,7 @@ impl VoiceStore {
                 tracing::warn!("voice error: {message}");
                 if message.starts_with("camera:") {
                     self.camera_enabled = false;
+                    self.close_virtual_background_menu_if_camera_off();
                     MediaPermissionStore::warn_if_denied_global(MediaDevice::Camera, cx);
                 } else if message.starts_with("screen:") {
                     self.screen_share_enabled = false;
@@ -5662,14 +5767,22 @@ impl VoiceStore {
         if enabled && !self.media_granted(MediaDevice::Camera, cx) {
             return;
         }
+        if !enabled && self.device_menu == Some(DeviceMenuKind::VirtualBackground) {
+            self.device_menu = None;
+            self.device_submenu = None;
+        }
         if let Some(session) = &self.session {
             session.set_camera_enabled(enabled);
         }
         cx.notify();
     }
 
-    pub fn virtual_background(&self) -> mezon_voice::VirtualBackgroundMode {
-        self.virtual_background
+    pub fn virtual_background(&self) -> &mezon_voice::VirtualBackgroundMode {
+        &self.virtual_background
+    }
+
+    pub fn custom_virtual_backgrounds(&self) -> &[crate::CustomVirtualBackground] {
+        &self.custom_virtual_backgrounds
     }
 
     pub fn set_virtual_background(
@@ -5680,9 +5793,9 @@ impl VoiceStore {
         if self.virtual_background == mode {
             return;
         }
-        self.virtual_background = mode;
+        self.virtual_background = mode.clone();
         if let Some(session) = &self.session {
-            session.set_virtual_background(mode);
+            session.set_virtual_background(mode.clone());
         }
         if let Some(settings) = crate::Settings::try_global(cx) {
             settings.update(cx, |s, _| {
@@ -5691,6 +5804,69 @@ impl VoiceStore {
             crate::schedule_settings_save(&settings, cx);
         }
         cx.notify();
+    }
+
+    pub fn import_custom_virtual_background(
+        source: &std::path::Path,
+    ) -> Result<crate::CustomVirtualBackground, String> {
+        let dir = custom_virtual_backgrounds_dir();
+        import_custom_virtual_background_into(source, &dir)
+    }
+
+    pub fn add_custom_virtual_background(
+        &mut self,
+        bg: crate::CustomVirtualBackground,
+        cx: &mut Context<Self>,
+    ) {
+        let path = bg.path.clone();
+        self.custom_virtual_backgrounds.push(bg);
+        if let Some(settings) = crate::Settings::try_global(cx) {
+            let list = self.custom_virtual_backgrounds.clone();
+            settings.update(cx, |s, _| {
+                s.custom_virtual_backgrounds = list;
+            });
+            crate::schedule_settings_save(&settings, cx);
+        }
+        self.set_virtual_background(mezon_voice::VirtualBackgroundMode::Custom(path), cx);
+    }
+
+    pub fn remove_custom_virtual_background(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self
+            .custom_virtual_backgrounds
+            .iter()
+            .position(|bg| bg.id == id)
+        else {
+            return;
+        };
+        let removed = self.custom_virtual_backgrounds.remove(pos);
+        if let Some(settings) = crate::Settings::try_global(cx) {
+            let list = self.custom_virtual_backgrounds.clone();
+            settings.update(cx, |s, _| {
+                s.custom_virtual_backgrounds = list;
+            });
+            crate::schedule_settings_save(&settings, cx);
+        }
+        if self.virtual_background.custom_path() == Some(removed.path.as_path()) {
+            self.set_virtual_background(mezon_voice::VirtualBackgroundMode::None, cx);
+        } else {
+            cx.notify();
+        }
+        let managed_dir = custom_virtual_backgrounds_dir();
+        if removed.path.parent() == Some(managed_dir.as_path()) {
+            let path = removed.path;
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = std::fs::remove_file(&path)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "failed to remove custom virtual background file: {err}"
+                        );
+                    }
+                })
+                .detach();
+        }
     }
 
     fn media_granted(&self, device: MediaDevice, cx: &mut Context<Self>) -> bool {
@@ -5883,7 +6059,25 @@ impl VoiceStore {
         &self.camera_devices
     }
 
+    fn close_virtual_background_menu_if_camera_off(&mut self) {
+        if (!self.camera_enabled || self.is_audience())
+            && self.device_menu == Some(DeviceMenuKind::VirtualBackground)
+        {
+            self.device_menu = None;
+            self.device_submenu = None;
+        }
+    }
+
     pub fn toggle_device_menu(&mut self, kind: DeviceMenuKind, cx: &mut Context<Self>) {
+        if kind == DeviceMenuKind::VirtualBackground && (!self.camera_enabled || self.is_audience())
+        {
+            if self.device_menu == Some(DeviceMenuKind::VirtualBackground) {
+                self.device_menu = None;
+                self.device_submenu = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.device_menu == Some(kind) {
             self.device_menu = None;
             self.device_submenu = None;
@@ -8453,5 +8647,131 @@ mod tests {
         let image = RenderImage::new_recyclable(image::Frame::new(buffer), recycler);
         drop(image);
         assert_eq!(returned.lock().as_slice(), &[vec![7; 16]]);
+    }
+
+    #[gpui::test]
+    fn virtual_background_menu_requires_active_camera_and_closes_when_camera_turns_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let voice = cx.update(init_voice_store);
+
+        // Camera off -> cannot open VirtualBackground menu
+        cx.update(|cx| {
+            voice.update(cx, |store, cx| {
+                store.role = super::SfuRole::Speaker;
+                store.camera_enabled = false;
+                store.toggle_device_menu(super::DeviceMenuKind::VirtualBackground, cx);
+                assert_eq!(store.device_menu(), None);
+            });
+        });
+
+        // Audience -> cannot open VirtualBackground menu even if camera_enabled is true
+        cx.update(|cx| {
+            voice.update(cx, |store, cx| {
+                store.role = super::SfuRole::Audience;
+                store.camera_enabled = true;
+                store.toggle_device_menu(super::DeviceMenuKind::VirtualBackground, cx);
+                assert_eq!(store.device_menu(), None);
+            });
+        });
+
+        // Speaker with camera on -> opens, and turning camera off clears it
+        cx.update(|cx| {
+            voice.update(cx, |store, cx| {
+                store.role = super::SfuRole::Speaker;
+                store.camera_enabled = true;
+                store.toggle_device_menu(super::DeviceMenuKind::VirtualBackground, cx);
+                assert_eq!(
+                    store.device_menu(),
+                    Some(super::DeviceMenuKind::VirtualBackground)
+                );
+
+                store.set_camera_enabled(false, cx);
+                assert_eq!(store.device_menu(), None);
+            });
+        });
+
+        // Participants event turning local camera off also clears VirtualBackground menu
+        cx.update(|cx| {
+            voice.update(cx, |store, cx| {
+                store.camera_enabled = true;
+                store.toggle_device_menu(super::DeviceMenuKind::VirtualBackground, cx);
+                assert_eq!(
+                    store.device_menu(),
+                    Some(super::DeviceMenuKind::VirtualBackground)
+                );
+
+                store.handle_engine_event(
+                    VoiceEvent::Participants(vec![VoiceParticipant {
+                        session_id: "s1".into(),
+                        identity: ME.to_string(),
+                        name: "Me".into(),
+                        metadata_name: String::new(),
+                        metadata_avatar: String::new(),
+                        is_local: true,
+                        is_audience: false,
+                        is_agent: false,
+                        muted: false,
+                        speaking: false,
+                        camera: None,
+                        screenshare: None,
+                        quality: mezon_voice::NetworkQuality::Good,
+                    }]),
+                    cx,
+                );
+                assert!(!store.camera_enabled());
+                assert_eq!(store.device_menu(), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn custom_virtual_background_import_select_and_remove(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "mezon_custom_vtbg_store_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        let src_path = dir.join("My Cool Office.png");
+        let mut src_img = image::RgbaImage::new(32, 18);
+        for px in src_img.pixels_mut() {
+            *px = image::Rgba([40, 120, 220, 255]);
+        }
+        src_img.save(&src_path).expect("save source png");
+
+        let invalid_path = dir.join("not_an_image.txt");
+        std::fs::write(&invalid_path, b"plain text").expect("write invalid file");
+        assert!(super::import_custom_virtual_background_into(&invalid_path, &dir).is_err());
+
+        let imported =
+            super::import_custom_virtual_background_into(&src_path, &dir).expect("import png");
+        assert_eq!(imported.name, "My Cool Office");
+        assert!(imported.path.is_file());
+
+        let voice = cx.update(init_voice_store);
+        let imported_id = imported.id.clone();
+        let imported_path = imported.path.clone();
+
+        cx.update(|cx| {
+            voice.update(cx, |store, cx| {
+                store.add_custom_virtual_background(imported, cx);
+                assert_eq!(store.custom_virtual_backgrounds().len(), 1);
+                assert_eq!(
+                    store.virtual_background(),
+                    &mezon_voice::VirtualBackgroundMode::Custom(imported_path.clone())
+                );
+
+                store.remove_custom_virtual_background(&imported_id, cx);
+                assert!(store.custom_virtual_backgrounds().is_empty());
+                assert_eq!(
+                    store.virtual_background(),
+                    &mezon_voice::VirtualBackgroundMode::None
+                );
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

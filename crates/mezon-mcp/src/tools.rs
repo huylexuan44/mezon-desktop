@@ -1035,7 +1035,7 @@ impl McpBackend {
     ) -> anyhow::Result<Value> {
         let result = self
             .api
-            .list_channel_messages(clan_id, channel_id, message_id, direction, limit)
+            .list_channel_messages(clan_id, channel_id, message_id, direction, limit, 0)
             .await?;
         #[derive(Serialize)]
         struct MessageSummary {
@@ -1209,7 +1209,7 @@ impl McpBackend {
         for anchor in [message_id, 0] {
             let result = self
                 .api
-                .list_channel_messages(clan_id, channel_id, anchor, 0, 50)
+                .list_channel_messages(clan_id, channel_id, anchor, 0, 50, 0)
                 .await?;
             if let Some(message) = result
                 .messages

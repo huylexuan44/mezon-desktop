@@ -5690,6 +5690,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mezon-matte"
+version = "2.1.24"
+dependencies = [
+ "ort",
+ "rayon",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "mezon-mcp"
 version = "2.1.24"
 dependencies = [
@@ -5956,6 +5966,7 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "libwebrtc",
+ "mezon-matte",
  "mezon-native",
  "mezon-ns",
  "mezon-record",
@@ -5963,7 +5974,6 @@ dependencies = [
  "objc",
  "objc2-core-audio",
  "objc2-core-foundation",
- "ort",
  "parking_lot",
  "percent-encoding",
  "pipewire",

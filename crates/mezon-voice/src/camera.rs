@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use nokhwa::utils::{
     Resolution,
 };
 use nokhwa::{native_api_backend, query};
+use parking_lot::RwLock;
 
 use crate::matting::{MezonMatteProcessor, VirtualBackgroundMode};
 use crate::video::{VideoFrameStore, local_camera_key, rgb_to_i420, yuyv422_to_i420};
@@ -112,10 +113,44 @@ fn init_camera_com() {
 #[cfg(not(target_os = "windows"))]
 fn init_camera_com() {}
 
+struct SharedBackground {
+    version: AtomicU64,
+    mode: RwLock<VirtualBackgroundMode>,
+}
+
+impl SharedBackground {
+    fn new(initial: VirtualBackgroundMode) -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            mode: RwLock::new(initial),
+        }
+    }
+
+    fn set(&self, mode: VirtualBackgroundMode) {
+        let mut current = self.mode.write();
+        if *current != mode {
+            *current = mode;
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn get(&self) -> VirtualBackgroundMode {
+        self.mode.read().clone()
+    }
+
+    fn sync(&self, seen_version: &mut u64, cached: &mut VirtualBackgroundMode) {
+        let current = self.version.load(Ordering::Acquire);
+        if current != *seen_version {
+            *cached = self.mode.read().clone();
+            *seen_version = current;
+        }
+    }
+}
+
 pub struct CameraController {
     stop: Arc<AtomicBool>,
     switch_tx: flume::Sender<Option<String>>,
-    background: Arc<AtomicU8>,
+    background: Arc<SharedBackground>,
 }
 
 impl CameraController {
@@ -124,11 +159,14 @@ impl CameraController {
     }
 
     pub fn set_background(&self, mode: VirtualBackgroundMode) {
-        self.background.store(mode.as_u8(), Ordering::Relaxed);
+        if mode.is_enabled() {
+            crate::matting::prefetch_model();
+        }
+        self.background.set(mode);
     }
 
     pub fn background(&self) -> VirtualBackgroundMode {
-        VirtualBackgroundMode::from_u8(self.background.load(Ordering::Relaxed))
+        self.background.get()
     }
 
     pub fn stop(&self) {
@@ -151,8 +189,11 @@ pub fn start_camera(
     CameraController,
     flume::Receiver<Result<NativeVideoSource, String>>,
 ) {
+    if initial_background.is_enabled() {
+        crate::matting::prefetch_model();
+    }
     let stop = Arc::new(AtomicBool::new(false));
-    let background = Arc::new(AtomicU8::new(initial_background.as_u8()));
+    let background = Arc::new(SharedBackground::new(initial_background));
     let (switch_tx, switch_rx) = flume::unbounded::<Option<String>>();
     let (track_tx, track_rx) = flume::bounded(1);
 
@@ -225,8 +266,11 @@ pub fn start_camera_into(
     err_tx: flume::Sender<String>,
     initial_background: VirtualBackgroundMode,
 ) -> CameraController {
+    if initial_background.is_enabled() {
+        crate::matting::prefetch_model();
+    }
     let stop = Arc::new(AtomicBool::new(false));
-    let background = Arc::new(AtomicU8::new(initial_background.as_u8()));
+    let background = Arc::new(SharedBackground::new(initial_background));
     let (switch_tx, switch_rx) = flume::unbounded::<Option<String>>();
 
     let thread_stop = stop.clone();
@@ -282,7 +326,7 @@ fn capture_loop(
     identity: &str,
     mut current_device: Option<String>,
     thread_stop: &AtomicBool,
-    background: &AtomicU8,
+    background: &SharedBackground,
     switch_rx: &flume::Receiver<Option<String>>,
 ) {
     let key = local_camera_key(identity);
@@ -295,6 +339,8 @@ fn capture_loop(
     );
 
     let mut matte_processor = MezonMatteProcessor::new();
+    let mut bg_version = background.version.load(Ordering::Acquire);
+    let mut bg_mode = background.get();
     let mut preview = Vec::new();
     let frame_interval = Duration::from_secs_f64(1.0 / TARGET_FPS as f64);
     let mut last_capture: Option<Instant> = None;
@@ -342,7 +388,7 @@ fn capture_loop(
                 continue;
             }
             last_capture = Some(Instant::now());
-            let bg_mode = VirtualBackgroundMode::from_u8(background.load(Ordering::Relaxed));
+            background.sync(&mut bg_version, &mut bg_mode);
             push_camera_frame(
                 &buffer,
                 &source,
@@ -351,7 +397,7 @@ fn capture_loop(
                 started.elapsed().as_micros() as i64,
                 &mut preview,
                 &mut matte_processor,
-                bg_mode,
+                &bg_mode,
             );
         };
 
@@ -392,7 +438,7 @@ fn push_camera_frame(
     timestamp_us: i64,
     preview: &mut Vec<u8>,
     matte_processor: &mut MezonMatteProcessor,
-    mode: VirtualBackgroundMode,
+    mode: &VirtualBackgroundMode,
 ) {
     let dw = (buffer.resolution().width() & !1).max(2);
     let dh = (buffer.resolution().height() & !1).max(2);
@@ -439,12 +485,12 @@ fn push_camera_frame(
     }
 
     let (tw, th) = fit_dimensions(dw, dh);
-    let i420 = if (tw, th) != (dw, dh) {
+    let mut i420 = if (tw, th) != (dw, dh) {
         i420.scale(tw as i32, th as i32)
     } else {
         i420
     };
-    let mut i420 = flip_i420_horizontal(&i420);
+    flip_i420_horizontal_in_place(&mut i420);
     let fw = i420.width();
     let fh = i420.height();
 
@@ -466,7 +512,7 @@ fn push_camera_frame(
     }
 
     if mode.is_enabled() {
-        matte_processor.process_frame(preview, fw as usize, fh as usize, mode);
+        matte_processor.process_frame_vec(preview, fw as usize, fh as usize, mode);
         let (sy, su, sv) = i420.strides();
         let (y, u, v) = i420.data_mut();
         let _ = crate::video::bgra_to_i420(
@@ -481,6 +527,8 @@ fn push_camera_frame(
             su as usize,
             sv as usize,
         );
+    } else {
+        matte_processor.reset_states();
     }
 
     let frame = VideoFrame {
@@ -495,44 +543,23 @@ fn push_camera_frame(
     }
 }
 
-fn flip_i420_horizontal(src: &I420Buffer) -> I420Buffer {
-    let width = src.width();
-    let height = src.height();
-    let mut dst = I420Buffer::new(width, height);
-
-    let (ssy, ssu, ssv) = src.strides();
-    let (src_y, src_u, src_v) = src.data();
-    let (dsy, dsu, dsv) = dst.strides();
-    let (dst_y, dst_u, dst_v) = dst.data_mut();
-
-    let w = width as usize;
-    let h = height as usize;
+fn flip_i420_horizontal_in_place(buf: &mut I420Buffer) {
+    let w = buf.width() as usize;
+    let h = buf.height() as usize;
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
 
-    flip_plane(src_y, ssy as usize, dst_y, dsy as usize, w, h);
-    flip_plane(src_u, ssu as usize, dst_u, dsu as usize, cw, ch);
-    flip_plane(src_v, ssv as usize, dst_v, dsv as usize, cw, ch);
+    let (sy, su, sv) = buf.strides();
+    let (y, u, v) = buf.data_mut();
 
-    dst
+    flip_plane_in_place(y, sy as usize, w, h);
+    flip_plane_in_place(u, su as usize, cw, ch);
+    flip_plane_in_place(v, sv as usize, cw, ch);
 }
 
-fn flip_plane(
-    src: &[u8],
-    src_stride: usize,
-    dst: &mut [u8],
-    dst_stride: usize,
-    width: usize,
-    height: usize,
-) {
-    let rows = src
-        .chunks(src_stride)
-        .zip(dst.chunks_mut(dst_stride))
-        .take(height);
-    for (s, d) in rows {
-        for (out, inp) in d[..width].iter_mut().zip(s[..width].iter().rev()) {
-            *out = *inp;
-        }
+fn flip_plane_in_place(plane: &mut [u8], stride: usize, width: usize, height: usize) {
+    for row in plane.chunks_mut(stride).take(height) {
+        row[..width].reverse();
     }
 }
 

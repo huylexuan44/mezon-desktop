@@ -18,6 +18,10 @@ use super::parts::{
     render_reactions, render_reply,
 };
 use super::poll_card::render_poll_card;
+use super::quick_reaction::{
+    has_trailing_preview, mark_corner, quick_reaction_scope, render_quick_reaction,
+};
+use super::selection::CornerKind;
 use super::token_transaction_card::render_token_transaction_card;
 use super::topic_view_button::render_topic_view_button;
 use crate::chat::mention_input::MentionInput;
@@ -132,7 +136,12 @@ pub fn render_user_message(
     } else if let (Some(location), Some(selection_context)) =
         (display_location, selection_context.as_ref())
     {
-        render_location_card(msg, location, is_me, ctx, primary_base, selection_context)
+        mark_corner(
+            render_location_card(msg, location, is_me, ctx, primary_base, selection_context),
+            msg.id,
+            CornerKind::Content,
+            ctx,
+        )
     } else if sending {
         div()
             .w_full()
@@ -169,7 +178,7 @@ pub fn render_user_message(
             selection_context,
         )
     {
-        body_column = body_column.child(ogp);
+        body_column = body_column.child(mark_corner(ogp, msg.id, CornerKind::Preview, ctx));
     }
 
     if !msg.attachments.is_empty()
@@ -262,6 +271,25 @@ pub fn render_user_message(
     let hover_host = ctx.video_host.clone();
     let hover_id = msg.id;
     let interactive = !ephemeral && !sending;
+    let show_hover_actions = interactive && hover_actions_visible(msg, ctx);
+    let quick_reaction =
+        (show_hover_actions && !editing && !msg.send_failed && !msg.is_deleted_placeholder)
+            .then(|| {
+                let is_card = msg.call_log.is_some()
+                    || display_location.is_some()
+                    || msg.code == MessageCode::Location
+                    || msg.code == MessageCode::SendToken
+                    || msg.poll.is_some();
+                let scope = quick_reaction_scope(
+                    is_card,
+                    has_trailing_preview(msg),
+                    selection_layout
+                        .as_ref()
+                        .map(|layout| layout.primary.as_ref()),
+                );
+                render_quick_reaction(msg, scope, ctx)
+            })
+            .flatten();
     div()
         .id(("msg-row", row_key as usize))
         .when(interactive && ctx.context_menu_enabled, |d| {
@@ -327,9 +355,10 @@ pub fn render_user_message(
             d.child(render_reply(msg, &msg.references[0], ctx))
         })
         .child(body)
-        .when(interactive && hover_actions_visible(msg, ctx), |d| {
+        .when(show_hover_actions, |d| {
             d.child(render_hover_actions(msg, is_different_day, ctx))
         })
+        .children(quick_reaction)
         .when(
             !ctx.is_topic_box && msg.is_card && !ephemeral && msg.code != MessageCode::Topic,
             |d| d.child(render_go_to_topic_footer(msg, ctx)),

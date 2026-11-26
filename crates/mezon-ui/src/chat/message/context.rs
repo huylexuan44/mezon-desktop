@@ -117,6 +117,9 @@ pub struct RowCtx<'a> {
     /// locale change and day rollover.
     pub row_memo: Rc<RefCell<RowMemo>>,
     pub selection: super::selection::SharedSelection,
+    pub quick_reaction: Option<&'a super::quick_reaction::QuickReactionCell>,
+    pub reaction_motion: &'a super::quick_reaction::ReactionMotion,
+    pub frame_instant: std::time::Instant,
 }
 
 /// Per-frame view model for the quick-reaction strip. The proxied url and the

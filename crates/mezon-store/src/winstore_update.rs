@@ -85,6 +85,27 @@ fn auto_update_disabled() -> bool {
     std::env::var("MEZON_DISABLE_AUTO_UPDATE").is_ok()
 }
 
+fn status_after_store_operation(
+    result: anyhow::Result<()>,
+    operation: &str,
+    on_success: AutoUpdateStatus,
+    on_cancel: AutoUpdateStatus,
+) -> AutoUpdateStatus {
+    match result {
+        Ok(()) => on_success,
+        Err(error) if error.is::<mezon_updater::winstore::StoreUpdateCanceled>() => {
+            tracing::info!("microsoft store {operation} canceled by the user");
+            on_cancel
+        }
+        Err(error) => {
+            tracing::error!("microsoft store {operation} failed: {error:#}");
+            AutoUpdateStatus::Errored {
+                message: SharedString::from(format!("{error:#}")),
+            }
+        }
+    }
+}
+
 impl WinstoreUpdateStore {
     pub fn init(cx: &mut App) {
         if !enabled() {
@@ -223,17 +244,14 @@ impl WinstoreUpdateStore {
 
             let _ = this.update(cx, |this, cx| {
                 this.pending = None;
-                this.status = match result {
-                    Ok(()) => AutoUpdateStatus::Updated {
+                this.status = status_after_store_operation(
+                    result,
+                    "download",
+                    AutoUpdateStatus::Updated {
                         version: version.clone(),
                     },
-                    Err(error) => {
-                        tracing::error!("microsoft store download failed: {error:#}");
-                        AutoUpdateStatus::Errored {
-                            message: SharedString::from(format!("{error:#}")),
-                        }
-                    }
-                };
+                    AutoUpdateStatus::UpdateAvailable { version },
+                );
                 cx.notify();
             });
         }));
@@ -257,19 +275,106 @@ impl WinstoreUpdateStore {
 
             let _ = this.update(cx, |this, cx| {
                 this.pending = None;
-                this.status = match result {
-                    Ok(()) => AutoUpdateStatus::Updated {
+                this.status = status_after_store_operation(
+                    result,
+                    "install",
+                    AutoUpdateStatus::Updated {
                         version: version.clone(),
                     },
-                    Err(error) => {
-                        tracing::error!("microsoft store install failed: {error:#}");
-                        AutoUpdateStatus::Errored {
-                            message: SharedString::from(format!("{error:#}")),
-                        }
-                    }
-                };
+                    AutoUpdateStatus::Updated { version },
+                );
                 cx.notify();
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mezon_updater::winstore::StoreUpdateCanceled;
+
+    #[test]
+    fn install_success_returns_updated() {
+        let version = SharedString::from("1.2.3");
+        let status = status_after_store_operation(
+            Ok(()),
+            "install",
+            AutoUpdateStatus::Updated {
+                version: version.clone(),
+            },
+            AutoUpdateStatus::Updated {
+                version: version.clone(),
+            },
+        );
+        assert_eq!(status, AutoUpdateStatus::Updated { version });
+    }
+
+    #[test]
+    fn install_canceled_returns_updated() {
+        let version = SharedString::from("1.2.3");
+        let status = status_after_store_operation(
+            Err(anyhow::Error::new(StoreUpdateCanceled)),
+            "install",
+            AutoUpdateStatus::Updated {
+                version: version.clone(),
+            },
+            AutoUpdateStatus::Updated {
+                version: version.clone(),
+            },
+        );
+        assert_eq!(status, AutoUpdateStatus::Updated { version });
+    }
+
+    #[test]
+    fn download_canceled_returns_update_available() {
+        let version = SharedString::from("1.2.3");
+        let status = status_after_store_operation(
+            Err(anyhow::Error::new(StoreUpdateCanceled)),
+            "download",
+            AutoUpdateStatus::Updated {
+                version: version.clone(),
+            },
+            AutoUpdateStatus::UpdateAvailable {
+                version: version.clone(),
+            },
+        );
+        assert_eq!(status, AutoUpdateStatus::UpdateAvailable { version });
+    }
+
+    #[test]
+    fn other_store_error_returns_errored_with_message() {
+        let version = SharedString::from("1.2.3");
+        let msg = "Microsoft Store install couldn't complete - a Wi-Fi or unmetered connection is required; connect and retry";
+        let status = status_after_store_operation(
+            Err(anyhow::anyhow!("{msg}")),
+            "install",
+            AutoUpdateStatus::Updated {
+                version: version.clone(),
+            },
+            AutoUpdateStatus::Updated { version },
+        );
+        assert_eq!(
+            status,
+            AutoUpdateStatus::Errored {
+                message: SharedString::from(msg),
+            }
+        );
+    }
+
+    #[test]
+    fn canceled_error_with_context() {
+        let version = SharedString::from("1.2.3");
+        let status = status_after_store_operation(
+            Err(anyhow::Error::new(StoreUpdateCanceled).context("x")),
+            "install",
+            AutoUpdateStatus::Updated {
+                version: version.clone(),
+            },
+            AutoUpdateStatus::Updated {
+                version: version.clone(),
+            },
+        );
+        assert_eq!(status, AutoUpdateStatus::Updated { version });
     }
 }

@@ -1471,6 +1471,7 @@ fn open_inbox_media_viewer(media: InboxMediaOpen, window: &Window, cx: &mut App)
             selected_index: 0,
             selected_url: Some(url),
             anchor_before: (media.create_time_seconds > 0).then_some(anchor),
+            paginate: true,
         },
         window,
         cx,

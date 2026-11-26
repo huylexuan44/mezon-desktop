@@ -5184,50 +5184,52 @@ fn device_flyout(
         )
     });
 
-    let vtbg_shortcut = (menu_kind == DeviceMenuKind::Camera).then(|| {
-        let voice = voice.clone();
-        let hover_bg = theme.bg_hover;
-        div()
-            .id("camera-flyout-vtbg-btn")
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .py_2()
-            .rounded(px(6.))
-            .bg(theme.bg_secondary)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, _, cx| {
-                voice.update(cx, |store, cx| {
-                    store.toggle_device_menu(DeviceMenuKind::VirtualBackground, cx);
-                });
-            })
-            .child(
+    let vtbg_shortcut =
+        (menu_kind == DeviceMenuKind::Camera && store.camera_enabled() && !store.is_audience())
+            .then(|| {
+                let voice = voice.clone();
+                let hover_bg = theme.bg_hover;
                 div()
+                    .id("camera-flyout-vtbg-btn")
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::Sparkles)
-                            .size(px(14.))
-                            .text_color(theme.text_primary),
-                    )
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .bg(theme.bg_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_, _, cx| {
+                        voice.update(cx, |store, cx| {
+                            store.toggle_device_menu(DeviceMenuKind::VirtualBackground, cx);
+                        });
+                    })
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(theme.text_primary)
-                            .child("Virtual Background..."),
-                    ),
-            )
-            .child(
-                Icon::new(IconName::ChevronRight)
-                    .size(px(12.))
-                    .text_color(theme.text_secondary),
-            )
-    });
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::Sparkles)
+                                    .size(px(14.))
+                                    .text_color(theme.text_primary),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.text_primary)
+                                    .child("Virtual Background..."),
+                            ),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(12.))
+                            .text_color(theme.text_secondary),
+                    )
+            });
 
     let rows_panel = div()
         .flex()
@@ -5421,7 +5423,26 @@ fn virtual_background_flyout(
     voice: &Entity<VoiceStore>,
     store: &VoiceStore,
 ) -> AnyElement {
-    let current_mode = store.virtual_background();
+    let current_mode = store.virtual_background().clone();
+    let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
+    let muted: Hsla = theme.text_muted.into();
+    let hover_bg = theme.bg_hover;
+
+    let make_radio = |selected: bool| {
+        div()
+            .flex_none()
+            .size(px(16.))
+            .rounded_full()
+            .border_2()
+            .border_color(if selected { accent } else { muted })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |radio| {
+                radio.child(div().size(px(8.)).rounded_full().bg(accent))
+            })
+    };
+
     let options = [
         (mezon_voice::VirtualBackgroundMode::None, "None", None),
         (mezon_voice::VirtualBackgroundMode::Blur, "Blur", None),
@@ -5452,17 +5473,14 @@ fn virtual_background_flyout(
         ),
     ];
 
-    let rows = options.into_iter().map(|(mode, label, img_path)| {
+    let builtin_rows = options.into_iter().map(|(mode, label, img_path)| {
         let selected = mode == current_mode;
         let voice = voice.clone();
-        let hover_bg = theme.bg_hover;
         let base_bg = if selected {
             theme.bg_hover
         } else {
             theme.bg_secondary
         };
-        let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
-        let muted: Hsla = theme.text_muted.into();
 
         let preview = if let Some(path) = img_path {
             div()
@@ -5496,7 +5514,7 @@ fn virtual_background_flyout(
                 .items_center()
                 .justify_center()
                 .child(
-                    Icon::new(if mode == mezon_voice::VirtualBackgroundMode::Blur {
+                    Icon::new(if mode.is_blur() {
                         IconName::Sparkles
                     } else {
                         IconName::VideoOff
@@ -5511,19 +5529,7 @@ fn virtual_background_flyout(
                 .into_any_element()
         };
 
-        let radio = div()
-            .flex_none()
-            .size(px(16.))
-            .rounded_full()
-            .border_2()
-            .border_color(if selected { accent } else { muted })
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(selected, |radio| {
-                radio.child(div().size(px(8.)).rounded_full().bg(accent))
-            });
-
+        let mode_for_click = mode.clone();
         div()
             .id(SharedString::from(format!("vtbg-{:?}", mode)))
             .flex()
@@ -5538,6 +5544,7 @@ fn virtual_background_flyout(
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(move |_, _, cx| {
+                let mode = mode_for_click.clone();
                 voice.update(cx, |store, cx| {
                     store.set_virtual_background(mode, cx);
                 });
@@ -5548,9 +5555,12 @@ fn virtual_background_flyout(
                     .flex_row()
                     .items_center()
                     .gap_3()
+                    .min_w_0()
                     .child(preview)
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_sm()
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
@@ -5565,9 +5575,191 @@ fn virtual_background_flyout(
                             .child(label),
                     ),
             )
-            .child(radio)
+            .child(make_radio(selected))
             .into_any_element()
     });
+
+    let custom_rows = store
+        .custom_virtual_backgrounds()
+        .iter()
+        .cloned()
+        .map(|bg| {
+            let selected = current_mode.custom_path() == Some(bg.path.as_path());
+            let voice_select = voice.clone();
+            let voice_remove = voice.clone();
+            let base_bg = if selected {
+                theme.bg_hover
+            } else {
+                theme.bg_secondary
+            };
+            let bg_id = bg.id.clone();
+            let bg_path = bg.path.clone();
+            let bg_name = bg.name.clone();
+            let remove_hover = theme.bg_tertiary;
+            let danger_text = theme.danger_text;
+
+            let preview = div()
+                .w(px(48.))
+                .h(px(28.))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .flex_none()
+                .border_1()
+                .border_color(if selected {
+                    accent
+                } else {
+                    theme.border.into()
+                })
+                .child(img(bg.path).size_full().object_fit(ObjectFit::Cover));
+
+            let remove_btn = div()
+                .id(SharedString::from(format!("vtbg-remove-{bg_id}")))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(remove_hover))
+                .tooltip(Tooltip::text("Remove"))
+                .child(
+                    Icon::new(IconName::Trash)
+                        .size(px(13.))
+                        .text_color(danger_text),
+                )
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let id = bg_id.clone();
+                    voice_remove.update(cx, |store, cx| {
+                        store.remove_custom_virtual_background(&id, cx);
+                    });
+                });
+
+            div()
+                .id(SharedString::from(format!("vtbg-custom-{}", bg.id)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .bg(base_bg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, _, cx| {
+                    let mode = mezon_voice::VirtualBackgroundMode::Custom(bg_path.clone());
+                    voice_select.update(cx, |store, cx| {
+                        store.set_virtual_background(mode, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_3()
+                        .child(preview)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(bg_name),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_none()
+                        .child(remove_btn)
+                        .child(make_radio(selected)),
+                )
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
+
+    let upload_btn = {
+        let voice = voice.clone();
+        div()
+            .id("voice-vtbg-upload-btn")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .px_3()
+            .py(px(7.))
+            .rounded(px(6.))
+            .bg(theme.bg_secondary)
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Choose background image".into()),
+                });
+                let voice = voice.clone();
+                cx.spawn(async move |cx| {
+                    let paths = crate::util::file_dialog::resolve(rx, cx).await;
+                    let Some(path) = paths.and_then(|paths| paths.into_iter().next()) else {
+                        return;
+                    };
+                    let imported = cx
+                        .background_executor()
+                        .spawn(async move { VoiceStore::import_custom_virtual_background(&path) })
+                        .await;
+                    cx.update(|cx| match imported {
+                        Ok(bg) => {
+                            voice.update(cx, |store, cx| {
+                                store.add_custom_virtual_background(bg, cx);
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!("custom virtual background upload failed: {err}");
+                            if let Some(shell) = Shell::try_global(cx) {
+                                shell.update(cx, |shell, cx| shell.error(err, cx));
+                            }
+                        }
+                    });
+                })
+                .detach();
+            })
+            .child(
+                Icon::new(IconName::UploadImageIcon)
+                    .size(px(14.))
+                    .text_color(theme.text_primary),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child("Upload Background"),
+            )
+    };
 
     deferred(
         div()
@@ -5603,7 +5795,19 @@ fn virtual_background_flyout(
                             .text_color(theme.text_secondary)
                             .child("VIRTUAL BACKGROUND"),
                     )
-                    .children(rows),
+                    .child(
+                        div()
+                            .id("voice-vtbg-list")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .max_h(px(340.))
+                            .overflow_y_scroll()
+                            .children(builtin_rows)
+                            .children(custom_rows),
+                    )
+                    .child(div().h(px(1.)).my_1().bg(theme.border))
+                    .child(upload_btn),
             ),
     )
     .into_any_element()

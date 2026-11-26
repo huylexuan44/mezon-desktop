@@ -1,177 +1,221 @@
-use ort::session::Session;
-use ort::value::Tensor;
+mod model;
+
+use std::path::{Path, PathBuf};
+
+use mezon_matte::{
+    DualKawaseBlur, EffectMode, EffectOptions, EngineStats, HardwareBackend, MatteConfig,
+    MatteEngine,
+};
 use serde::{Deserialize, Serialize};
 
-pub const MODEL_WIDTH: usize = 256;
-pub const MODEL_HEIGHT: usize = 144;
-pub const MATTE_WIDTH: usize = MODEL_WIDTH;
-pub const MATTE_HEIGHT: usize = MODEL_HEIGHT;
+pub use model::{DEFAULT_MODEL_URL, MODEL_FILE, prefetch_model};
 
-static SEGMENTATION_MODEL_BYTES: &[u8] = include_bytes!("../assets/selfie_segmentation.onnx");
+pub const MATTE_WIDTH: usize = 640;
+pub const MATTE_HEIGHT: usize = 360;
+
+const DEFAULT_BLUR_STRENGTH: f32 = 0.75;
+const FAIL_CLOSED_BLUR_STRENGTH: f32 = 1.0;
+
 static BG1_BYTES: &[u8] = include_bytes!("../assets/vtbg/bg1.png");
 static BG2_BYTES: &[u8] = include_bytes!("../assets/vtbg/bg2.png");
 static BG3_BYTES: &[u8] = include_bytes!("../assets/vtbg/bg3.png");
 static BG4_BYTES: &[u8] = include_bytes!("../assets/vtbg/bg4.png");
 static BG5_BYTES: &[u8] = include_bytes!("../assets/vtbg/bg5.png");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum VirtualBackgroundMode {
     #[default]
-    None = 0,
-    Blur = 1,
-    Bg1 = 2,
-    Bg2 = 3,
-    Bg3 = 4,
-    Bg4 = 5,
-    Bg5 = 6,
+    None,
+    Blur,
+    Bg1,
+    Bg2,
+    Bg3,
+    Bg4,
+    Bg5,
+    Custom(PathBuf),
 }
 
 impl VirtualBackgroundMode {
-    pub fn from_u8(val: u8) -> Self {
-        match val {
-            1 => Self::Blur,
-            2 => Self::Bg1,
-            3 => Self::Bg2,
-            4 => Self::Bg3,
-            5 => Self::Bg4,
-            6 => Self::Bg5,
-            _ => Self::None,
-        }
-    }
-
-    pub fn as_u8(&self) -> u8 {
-        *self as u8
-    }
-
     pub fn is_enabled(&self) -> bool {
         !matches!(self, Self::None)
     }
-}
 
-pub struct PreloadedBackgrounds {
-    pub bg1: Vec<u8>,
-    pub bg2: Vec<u8>,
-    pub bg3: Vec<u8>,
-    pub bg4: Vec<u8>,
-    pub bg5: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl PreloadedBackgrounds {
-    pub fn load_scaled(target_w: u32, target_h: u32) -> Self {
-        let decode_and_scale = |bytes: &[u8]| -> Vec<u8> {
-            match image::load_from_memory(bytes) {
-                Ok(img) => {
-                    let scaled =
-                        img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle);
-                    let mut bgra = Vec::with_capacity((target_w * target_h * 4) as usize);
-                    for pixel in scaled.to_rgba8().pixels() {
-                        bgra.push(pixel[2]); // B
-                        bgra.push(pixel[1]); // G
-                        bgra.push(pixel[0]); // R
-                        bgra.push(pixel[3]); // A
-                    }
-                    bgra
-                }
-                Err(e) => {
-                    tracing::warn!("failed to decode vtbg image: {e}");
-                    vec![128; (target_w * target_h * 4) as usize]
-                }
-            }
-        };
-
-        Self {
-            bg1: decode_and_scale(BG1_BYTES),
-            bg2: decode_and_scale(BG2_BYTES),
-            bg3: decode_and_scale(BG3_BYTES),
-            bg4: decode_and_scale(BG4_BYTES),
-            bg5: decode_and_scale(BG5_BYTES),
-            width: target_w,
-            height: target_h,
-        }
+    pub fn is_blur(&self) -> bool {
+        matches!(self, Self::Blur)
     }
 
-    pub fn get_bgra(&self, mode: VirtualBackgroundMode) -> Option<&[u8]> {
-        match mode {
-            VirtualBackgroundMode::Bg1 => Some(&self.bg1),
-            VirtualBackgroundMode::Bg2 => Some(&self.bg2),
-            VirtualBackgroundMode::Bg3 => Some(&self.bg3),
-            VirtualBackgroundMode::Bg4 => Some(&self.bg4),
-            VirtualBackgroundMode::Bg5 => Some(&self.bg5),
+    pub fn custom_path(&self) -> Option<&Path> {
+        match self {
+            Self::Custom(path) => Some(path.as_path()),
             _ => None,
         }
     }
 }
 
-pub struct SelfieSegmentationProcessor {
-    session: Option<Session>,
-    input_tensor_buf: Vec<f32>,
-    pha_buf: Vec<f32>,
-    prev_pha: Vec<f32>,
-    has_prev_frame: bool,
-    cached_bg: Option<PreloadedBackgrounds>,
-    small_blur: Vec<u8>,
+fn decode_and_scale_bgra(
+    bytes: &[u8],
+    target_w: u32,
+    target_h: u32,
+) -> Result<Vec<u8>, image::ImageError> {
+    let img = image::load_from_memory(bytes)?;
+    let scaled = img.resize_to_fill(target_w, target_h, image::imageops::FilterType::Triangle);
+    let rgba = scaled.to_rgba8();
+    let mut bgra = Vec::with_capacity((target_w * target_h * 4) as usize);
+    for px in rgba.as_raw().chunks_exact(4) {
+        bgra.push(px[2]); // B
+        bgra.push(px[1]); // G
+        bgra.push(px[0]); // R
+        bgra.push(255); // Opaque virtual background
+    }
+    Ok(bgra)
 }
 
-pub type MezonMatteProcessor = SelfieSegmentationProcessor;
+/// Lazily decodes and caches only the built-in background(s) actually selected at the active
+/// camera resolution (5x faster first-click switch and 5x less RAM vs decoding all 5 upfront).
+pub struct PreloadedBackgrounds {
+    slots: [Option<Vec<u8>>; 5],
+    pub width: u32,
+    pub height: u32,
+}
 
-impl Default for SelfieSegmentationProcessor {
+impl PreloadedBackgrounds {
+    pub fn new(target_w: u32, target_h: u32) -> Self {
+        Self {
+            slots: [None, None, None, None, None],
+            width: target_w,
+            height: target_h,
+        }
+    }
+
+    pub fn load_scaled(target_w: u32, target_h: u32) -> Self {
+        Self::new(target_w, target_h)
+    }
+
+    fn slot_info(mode: &VirtualBackgroundMode) -> Option<(usize, &'static [u8])> {
+        match mode {
+            VirtualBackgroundMode::Bg1 => Some((0, BG1_BYTES)),
+            VirtualBackgroundMode::Bg2 => Some((1, BG2_BYTES)),
+            VirtualBackgroundMode::Bg3 => Some((2, BG3_BYTES)),
+            VirtualBackgroundMode::Bg4 => Some((3, BG4_BYTES)),
+            VirtualBackgroundMode::Bg5 => Some((4, BG5_BYTES)),
+            _ => None,
+        }
+    }
+
+    pub fn ensure_mode(&mut self, mode: &VirtualBackgroundMode) {
+        let Some((idx, bytes)) = Self::slot_info(mode) else {
+            return;
+        };
+        if self.slots[idx].is_some() {
+            return;
+        }
+        let bgra = match decode_and_scale_bgra(bytes, self.width, self.height) {
+            Ok(bgra) => bgra,
+            Err(e) => {
+                tracing::warn!("failed to decode vtbg image: {e}");
+                vec![128; (self.width * self.height * 4) as usize]
+            }
+        };
+        self.slots[idx] = Some(bgra);
+    }
+
+    pub fn get_bgra(&self, mode: &VirtualBackgroundMode) -> Option<&[u8]> {
+        let (idx, _) = Self::slot_info(mode)?;
+        self.slots[idx].as_deref()
+    }
+}
+
+struct CachedCustomBg {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+pub struct MezonMatteProcessor {
+    engine: Option<MatteEngine>,
+    engine_generation: u64,
+    failed_generation: Option<u64>,
+    state_dirty: bool,
+    cached_bg: Option<PreloadedBackgrounds>,
+    cached_custom_bg: Option<CachedCustomBg>,
+    failed_custom_path: Option<PathBuf>,
+    out_buf: Vec<u8>,
+    fallback_blur: DualKawaseBlur,
+    fallback_blur_buf: Vec<u8>,
+}
+
+impl Default for MezonMatteProcessor {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SelfieSegmentationProcessor {
+impl MezonMatteProcessor {
     pub fn new() -> Self {
-        let session = match Session::builder()
-            .and_then(|b| b.with_intra_threads(2))
-            .and_then(|b| b.commit_from_memory(SEGMENTATION_MODEL_BYTES))
-        {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to initialize ONNX SelfieSegmentation session from memory: {e}, attempting runtime file fallback"
-                );
-                let paths = [
-                    "crates/mezon-voice/assets/selfie_segmentation.onnx",
-                    "assets/selfie_segmentation.onnx",
-                ];
-                let mut loaded = None;
-                for p in paths {
-                    if let Ok(s) = Session::builder()
-                        .and_then(|b| b.with_intra_threads(2))
-                        .and_then(|b| b.commit_from_file(p))
-                    {
-                        loaded = Some(s);
-                        break;
-                    }
-                }
-                if loaded.is_none() {
-                    tracing::warn!(
-                        "Failed to initialize ONNX SelfieSegmentation session from runtime paths"
-                    );
-                }
-                loaded
-            }
-        };
-
         Self {
-            session,
-            input_tensor_buf: vec![0.0f32; 3 * MODEL_HEIGHT * MODEL_WIDTH],
-            pha_buf: vec![0.0f32; MODEL_HEIGHT * MODEL_WIDTH],
-            prev_pha: vec![0.0f32; MODEL_HEIGHT * MODEL_WIDTH],
-            has_prev_frame: false,
+            engine: None,
+            engine_generation: 0,
+            failed_generation: None,
+            state_dirty: false,
             cached_bg: None,
-            small_blur: Vec::new(),
+            cached_custom_bg: None,
+            failed_custom_path: None,
+            out_buf: Vec::new(),
+            fallback_blur: DualKawaseBlur::new(),
+            fallback_blur_buf: Vec::new(),
         }
     }
 
+    fn engine_config() -> MatteConfig {
+        MatteConfig {
+            backend: HardwareBackend::Cpu,
+            fallback_width: MATTE_WIDTH,
+            fallback_height: MATTE_HEIGHT,
+            ..Default::default()
+        }
+    }
+
+    fn ensure_engine(&mut self) -> Option<&mut MatteEngine> {
+        match model::try_model_bytes() {
+            model::ModelLookup::Ready { bytes, generation } => {
+                let needs_init = self.engine.is_none() || self.engine_generation != generation;
+                if needs_init && self.failed_generation != Some(generation) {
+                    match MatteEngine::from_memory(&bytes, Self::engine_config()) {
+                        Ok(engine) => {
+                            self.engine = Some(engine);
+                            self.engine_generation = generation;
+                            self.failed_generation = None;
+                            self.state_dirty = false;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                generation,
+                                "Failed to initialize MezonMatte V2 Pro FP32 session: {e}"
+                            );
+                            self.failed_generation = Some(generation);
+                        }
+                    }
+                }
+            }
+            model::ModelLookup::Loading | model::ModelLookup::Unavailable => {}
+        }
+
+        self.engine.as_mut()
+    }
+
+    pub fn stats(&self) -> Option<EngineStats> {
+        self.engine.as_ref().map(MatteEngine::stats)
+    }
+
     pub fn reset_states(&mut self) {
-        self.has_prev_frame = false;
-        self.prev_pha.fill(0.0);
-        self.pha_buf.fill(0.0);
+        if self.state_dirty {
+            if let Some(engine) = self.engine.as_mut() {
+                engine.reset();
+            }
+            self.state_dirty = false;
+        }
     }
 
     pub fn fail_closed(
@@ -179,27 +223,20 @@ impl SelfieSegmentationProcessor {
         bgra_pixels: &mut [u8],
         width: usize,
         height: usize,
-        mode: VirtualBackgroundMode,
+        mode: &VirtualBackgroundMode,
     ) {
-        if width == 0 || height == 0 || bgra_pixels.len() < width * height * 4 {
+        let expected_len = width.saturating_mul(height).saturating_mul(4);
+        if width == 0 || height == 0 || bgra_pixels.len() < expected_len {
             return;
         }
 
         // For image background modes, replace the frame with the chosen background image
-        if mode != VirtualBackgroundMode::Blur {
-            if self
-                .cached_bg
-                .as_ref()
-                .is_none_or(|bg| bg.width != width as u32 || bg.height != height as u32)
+        if !mode.is_blur() {
+            self.ensure_background_for_mode(mode, width, height);
+            if let Some(bg) =
+                Self::lookup_background_bgra(&self.cached_bg, &self.cached_custom_bg, mode)
             {
-                self.cached_bg = Some(PreloadedBackgrounds::load_scaled(
-                    width as u32,
-                    height as u32,
-                ));
-            }
-
-            if let Some(bg) = self.cached_bg.as_ref().and_then(|c| c.get_bgra(mode)) {
-                let len = (width * height * 4).min(bgra_pixels.len()).min(bg.len());
+                let len = expected_len.min(bg.len());
                 bgra_pixels[..len].copy_from_slice(&bg[..len]);
                 return;
             }
@@ -207,56 +244,193 @@ impl SelfieSegmentationProcessor {
 
         // For blur mode (or fallback if background image loading failed):
         // Heavily blur the entire frame so no private content is leaked.
-        self.blur_entire_frame(bgra_pixels, width, height);
+        self.blur_entire_frame(&mut bgra_pixels[..expected_len], width, height);
+    }
+
+    fn ensure_background_for_mode(
+        &mut self,
+        mode: &VirtualBackgroundMode,
+        width: usize,
+        height: usize,
+    ) {
+        match mode {
+            VirtualBackgroundMode::None | VirtualBackgroundMode::Blur => {}
+            VirtualBackgroundMode::Custom(path) => {
+                self.ensure_custom_background(path, width, height);
+            }
+            VirtualBackgroundMode::Bg1
+            | VirtualBackgroundMode::Bg2
+            | VirtualBackgroundMode::Bg3
+            | VirtualBackgroundMode::Bg4
+            | VirtualBackgroundMode::Bg5 => {
+                self.ensure_backgrounds(width, height, mode);
+            }
+        }
+    }
+
+    fn ensure_backgrounds(&mut self, width: usize, height: usize, mode: &VirtualBackgroundMode) {
+        if self
+            .cached_bg
+            .as_ref()
+            .is_none_or(|bg| bg.width != width as u32 || bg.height != height as u32)
+        {
+            self.cached_bg = Some(PreloadedBackgrounds::new(width as u32, height as u32));
+        }
+        if let Some(bg) = self.cached_bg.as_mut() {
+            bg.ensure_mode(mode);
+        }
+    }
+
+    fn ensure_custom_background(&mut self, path: &Path, width: usize, height: usize) {
+        let target_w = width as u32;
+        let target_h = height as u32;
+        if self
+            .cached_custom_bg
+            .as_ref()
+            .is_some_and(|bg| bg.path == path && bg.width == target_w && bg.height == target_h)
+        {
+            return;
+        }
+        if self.failed_custom_path.as_deref() == Some(path) {
+            return;
+        }
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                decode_and_scale_bgra(&bytes, target_w, target_h).map_err(|e| e.to_string())
+            }) {
+            Ok(bgra) => {
+                self.cached_custom_bg = Some(CachedCustomBg {
+                    path: path.to_path_buf(),
+                    width: target_w,
+                    height: target_h,
+                    bgra,
+                });
+                self.failed_custom_path = None;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "failed to load custom virtual background: {e}"
+                );
+                self.cached_custom_bg = None;
+                self.failed_custom_path = Some(path.to_path_buf());
+            }
+        }
+    }
+
+    fn lookup_background_bgra<'a>(
+        cached_bg: &'a Option<PreloadedBackgrounds>,
+        cached_custom_bg: &'a Option<CachedCustomBg>,
+        mode: &VirtualBackgroundMode,
+    ) -> Option<&'a [u8]> {
+        match mode {
+            VirtualBackgroundMode::Custom(path) => cached_custom_bg
+                .as_ref()
+                .filter(|bg| bg.path == *path)
+                .map(|bg| bg.bgra.as_slice()),
+            _ => cached_bg.as_ref().and_then(|c| c.get_bgra(mode)),
+        }
     }
 
     fn blur_entire_frame(&mut self, bgra_pixels: &mut [u8], width: usize, height: usize) {
-        let sw = (width / 4).max(1);
-        let sh = (height / 4).max(1);
-        if bgra_pixels.len() < width * height * 4 {
+        let len = width * height * 4;
+        if bgra_pixels.len() < len {
             return;
         }
 
-        self.small_blur.resize(sw * sh * 4, 0);
-
-        // Downscale
-        for sy in 0..sh {
-            let oy = sy * 4;
-            for sx in 0..sw {
-                let ox = sx * 4;
-                let s_idx = (sy * sw + sx) * 4;
-                let o_idx = (oy * width + ox) * 4;
-                if o_idx + 3 < bgra_pixels.len() {
-                    self.small_blur[s_idx] = bgra_pixels[o_idx];
-                    self.small_blur[s_idx + 1] = bgra_pixels[o_idx + 1];
-                    self.small_blur[s_idx + 2] = bgra_pixels[o_idx + 2];
-                    self.small_blur[s_idx + 3] = 255;
-                }
-            }
+        if self.fallback_blur_buf.len() < len {
+            self.fallback_blur_buf.resize(len, 0);
         }
 
-        // 2-pass box blur on downscaled image
-        box_blur_bgra(&mut self.small_blur, sw, sh, 5);
-        box_blur_bgra(&mut self.small_blur, sw, sh, 5);
+        let blurred = &mut self.fallback_blur_buf[..len];
+        self.fallback_blur.process_rgba(
+            &bgra_pixels[..len],
+            width,
+            height,
+            FAIL_CLOSED_BLUR_STRENGTH,
+            blurred,
+        );
+        bgra_pixels[..len].copy_from_slice(blurred);
+    }
 
-        // Upscale blurred result back to the original image
-        let scale_x = sw as f32 / width as f32;
-        let scale_y = sh as f32 / height as f32;
-        for y in 0..height {
-            let sy = ((y as f32 * scale_y) as usize).min(sh - 1);
-            let s_row = sy * sw * 4;
-            let row = y * width * 4;
+    /// Zero-memcpy variant of [`Self::process_frame`] for owned `Vec<u8>` preview buffers:
+    /// swaps the output buffer with `bgra_pixels` in O(1) instead of copying the full frame back.
+    pub fn process_frame_vec(
+        &mut self,
+        bgra_pixels: &mut Vec<u8>,
+        width: usize,
+        height: usize,
+        mode: &VirtualBackgroundMode,
+    ) {
+        if !mode.is_enabled() {
+            self.reset_states();
+            return;
+        }
 
-            for x in 0..width {
-                let sx = ((x as f32 * scale_x) as usize).min(sw - 1);
-                let blur_idx = s_row + sx * 4;
-                let out_idx = row + x * 4;
+        let expected_len = width.saturating_mul(height).saturating_mul(4);
+        if width == 0 || height == 0 || bgra_pixels.len() < expected_len {
+            return;
+        }
 
-                if out_idx + 3 <= bgra_pixels.len() && blur_idx + 3 <= self.small_blur.len() {
-                    bgra_pixels[out_idx] = self.small_blur[blur_idx];
-                    bgra_pixels[out_idx + 1] = self.small_blur[blur_idx + 1];
-                    bgra_pixels[out_idx + 2] = self.small_blur[blur_idx + 2];
+        self.ensure_background_for_mode(mode, width, height);
+
+        if self.ensure_engine().is_none() {
+            self.fail_closed(bgra_pixels, width, height, mode);
+            return;
+        }
+
+        if self.out_buf.len() != expected_len {
+            self.out_buf.resize(expected_len, 0);
+        }
+
+        let virtual_bg = if mode.is_blur() {
+            None
+        } else {
+            match Self::lookup_background_bgra(&self.cached_bg, &self.cached_custom_bg, mode) {
+                Some(bg) => Some(bg),
+                None => {
+                    self.fail_closed(bgra_pixels, width, height, mode);
+                    return;
                 }
+            }
+        };
+
+        let opts = EffectOptions {
+            mode: if mode.is_blur() {
+                EffectMode::Blur {
+                    strength: DEFAULT_BLUR_STRENGTH,
+                }
+            } else {
+                EffectMode::VirtualBackground
+            },
+            ..Default::default()
+        };
+
+        let result = {
+            let engine = self.engine.as_mut().expect("engine verified above");
+            engine.process_frame_bgra(
+                &bgra_pixels[..expected_len],
+                width,
+                height,
+                &opts,
+                virtual_bg,
+                &mut self.out_buf[..expected_len],
+            )
+        };
+
+        match result {
+            Ok(()) => {
+                if bgra_pixels.len() == expected_len {
+                    std::mem::swap(bgra_pixels, &mut self.out_buf);
+                } else {
+                    bgra_pixels[..expected_len].copy_from_slice(&self.out_buf[..expected_len]);
+                }
+                self.state_dirty = true;
+            }
+            Err(e) => {
+                tracing::warn!("MezonMatte V2 inference failed: {e}");
+                self.fail_closed(bgra_pixels, width, height, mode);
             }
         }
     }
@@ -266,353 +440,176 @@ impl SelfieSegmentationProcessor {
         bgra_pixels: &mut [u8],
         width: usize,
         height: usize,
-        mode: VirtualBackgroundMode,
+        mode: &VirtualBackgroundMode,
     ) {
         if !mode.is_enabled() {
+            self.reset_states();
             return;
         }
 
-        if self.session.is_none() {
+        let expected_len = width.saturating_mul(height).saturating_mul(4);
+        if width == 0 || height == 0 || bgra_pixels.len() < expected_len {
+            return;
+        }
+
+        self.ensure_background_for_mode(mode, width, height);
+
+        if self.ensure_engine().is_none() {
             self.fail_closed(bgra_pixels, width, height, mode);
             return;
         }
 
-        if width == 0 || height == 0 || bgra_pixels.len() < width * height * 4 {
-            return;
+        if self.out_buf.len() < expected_len {
+            self.out_buf.resize(expected_len, 0);
         }
 
-        // 1. Prepare input tensor: resize BGRA to MODEL_WIDTH x MODEL_HEIGHT normalized RGB [1, 3, 144, 256]
-        let step_x = width as f32 / MODEL_WIDTH as f32;
-        let step_y = height as f32 / MODEL_HEIGHT as f32;
-
-        let hw = MODEL_HEIGHT * MODEL_WIDTH;
-        let r_offset = 0;
-        let g_offset = hw;
-        let b_offset = hw * 2;
-
-        for my in 0..MODEL_HEIGHT {
-            let sy = ((my as f32 * step_y) as usize).min(height - 1);
-            let row_offset = sy * width * 4;
-            let m_row_offset = my * MODEL_WIDTH;
-
-            for mx in 0..MODEL_WIDTH {
-                let sx = ((mx as f32 * step_x) as usize).min(width - 1);
-                let src_idx = row_offset + sx * 4;
-                // bgra_pixels layout: B, G, R, A
-                let b = bgra_pixels[src_idx] as f32 * 0.003921569;
-                let g = bgra_pixels[src_idx + 1] as f32 * 0.003921569;
-                let r = bgra_pixels[src_idx + 2] as f32 * 0.003921569;
-
-                let dst_idx = m_row_offset + mx;
-                self.input_tensor_buf[r_offset + dst_idx] = r;
-                self.input_tensor_buf[g_offset + dst_idx] = g;
-                self.input_tensor_buf[b_offset + dst_idx] = b;
+        let virtual_bg = if mode.is_blur() {
+            None
+        } else {
+            match Self::lookup_background_bgra(&self.cached_bg, &self.cached_custom_bg, mode) {
+                Some(bg) => Some(bg),
+                None => {
+                    self.fail_closed(bgra_pixels, width, height, mode);
+                    return;
+                }
             }
-        }
+        };
 
-        // 2. Run ONNX neural inference
-        let input_tensor = match Tensor::from_array((
-            [1, 3, MODEL_HEIGHT as i64, MODEL_WIDTH as i64],
-            self.input_tensor_buf.clone(),
-        )) {
-            Ok(t) => t,
+        let opts = EffectOptions {
+            mode: if mode.is_blur() {
+                EffectMode::Blur {
+                    strength: DEFAULT_BLUR_STRENGTH,
+                }
+            } else {
+                EffectMode::VirtualBackground
+            },
+            ..Default::default()
+        };
+
+        let frame_slice = &mut bgra_pixels[..expected_len];
+        let result = {
+            let engine = self.engine.as_mut().expect("engine verified above");
+            engine.process_frame_bgra(
+                frame_slice,
+                width,
+                height,
+                &opts,
+                virtual_bg,
+                &mut self.out_buf[..expected_len],
+            )
+        };
+
+        match result {
+            Ok(()) => {
+                frame_slice.copy_from_slice(&self.out_buf[..expected_len]);
+                self.state_dirty = true;
+            }
             Err(e) => {
-                tracing::warn!("segmentation tensor create failed: {e}");
-                self.fail_closed(bgra_pixels, width, height, mode);
-                return;
-            }
-        };
-
-        let inference_ok = if let Some(session) = self.session.as_mut() {
-            match session.run(ort::inputs!["pixel_values" => input_tensor]) {
-                Ok(outputs) => {
-                    // Extract alpha mask output: "alphas"
-                    match outputs
-                        .get("alphas")
-                        .and_then(|v| v.try_extract_tensor::<f32>().ok())
-                    {
-                        Some((_shape, alphas)) if alphas.len() == self.pha_buf.len() => {
-                            // 3. Post-process mask: S-curve choke & motion-adaptive temporal smoothing
-                            // Matches the MediaPipe enhancement logic in Mezon Web / Meet:
-                            // Background / Foreground gate with smooth transition between choke_low and choke_high
-                            let choke_low = 0.28f32;
-                            let choke_high = 0.65f32;
-                            let inv_choke_range = 1.0 / (choke_high - choke_low);
-
-                            for (i, &raw) in alphas.iter().enumerate().take(self.pha_buf.len()) {
-                                let cur = if raw <= 0.03 {
-                                    0.0
-                                } else if raw >= 0.97 {
-                                    1.0
-                                } else {
-                                    let t = ((raw - choke_low) * inv_choke_range).clamp(0.0, 1.0);
-                                    t * t * (3.0 - 2.0 * t)
-                                };
-
-                                if !self.has_prev_frame {
-                                    self.pha_buf[i] = cur;
-                                } else {
-                                    let prev = self.prev_pha[i];
-                                    if cur < prev - 0.02 {
-                                        // Fast release: person moved away, reveal virtual background immediately without ghosting
-                                        self.pha_buf[i] = cur;
-                                    } else {
-                                        // Stationary / subtle edge: smooth transition to stabilize jitter
-                                        let d = (cur - prev).abs();
-                                        let beta = 0.8 * (1.0 - (d / 0.15).min(1.0));
-                                        self.pha_buf[i] = beta * prev + (1.0 - beta) * cur;
-                                    }
-                                }
-                            }
-                            self.prev_pha.copy_from_slice(&self.pha_buf);
-                            self.has_prev_frame = true;
-                            true
-                        }
-                        _ => {
-                            tracing::warn!("failed to extract 'alphas' output or length mismatch");
-                            false
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("segmentation inference failed: {e}");
-                    false
-                }
-            }
-        } else {
-            false
-        };
-
-        if !inference_ok {
-            self.fail_closed(bgra_pixels, width, height, mode);
-            return;
-        }
-
-        // 4. Composite background (Blur or Image bg1..bg5)
-        if mode == VirtualBackgroundMode::Blur {
-            self.composite_blur(bgra_pixels, width, height);
-        } else {
-            self.composite_image(bgra_pixels, width, height, mode);
-        }
-    }
-
-    fn composite_blur(&mut self, bgra_pixels: &mut [u8], width: usize, height: usize) {
-        // Fast dual-pass bokeh blur:
-        // Downscale to 1/4 size, apply box blur, and bilinearly sample
-        let sw = width / 4;
-        let sh = height / 4;
-        if sw == 0 || sh == 0 {
-            return;
-        }
-
-        self.small_blur.resize(sw * sh * 4, 0);
-
-        // Downscale
-        for sy in 0..sh {
-            let oy = sy * 4;
-            for sx in 0..sw {
-                let ox = sx * 4;
-                let s_idx = (sy * sw + sx) * 4;
-                let o_idx = (oy * width + ox) * 4;
-                if o_idx + 3 < bgra_pixels.len() {
-                    self.small_blur[s_idx] = bgra_pixels[o_idx];
-                    self.small_blur[s_idx + 1] = bgra_pixels[o_idx + 1];
-                    self.small_blur[s_idx + 2] = bgra_pixels[o_idx + 2];
-                    self.small_blur[s_idx + 3] = 255;
-                }
-            }
-        }
-
-        // 2-pass 3x3 box blur on downscaled image
-        box_blur_bgra(&mut self.small_blur, sw, sh, 3);
-        box_blur_bgra(&mut self.small_blur, sw, sh, 3);
-
-        // Bilinear blend onto original image using smoothed alpha
-        let scale_x = (MODEL_WIDTH as f32 - 1.0) / (width as f32 - 1.0).max(1.0);
-        let scale_y = (MODEL_HEIGHT as f32 - 1.0) / (height as f32 - 1.0).max(1.0);
-
-        for y in 0..height {
-            let fy = (y as f32 * scale_y).clamp(0.0, (MODEL_HEIGHT - 1) as f32);
-            let y0 = fy as usize;
-            let y1 = (y0 + 1).min(MODEL_HEIGHT - 1);
-            let dy = fy - y0 as f32;
-
-            let row0 = y0 * MODEL_WIDTH;
-            let row1 = y1 * MODEL_WIDTH;
-            let sy = (y / 4).min(sh - 1);
-            let s_row = sy * sw * 4;
-            let row = y * width * 4;
-
-            for x in 0..width {
-                let fx = (x as f32 * scale_x).clamp(0.0, (MODEL_WIDTH - 1) as f32);
-                let x0 = fx as usize;
-                let x1 = (x0 + 1).min(MODEL_WIDTH - 1);
-                let dx = fx - x0 as f32;
-
-                let a00 = self.pha_buf[row0 + x0];
-                let a10 = self.pha_buf[row0 + x1];
-                let a01 = self.pha_buf[row1 + x0];
-                let a11 = self.pha_buf[row1 + x1];
-
-                let alpha = ((a00 * (1.0 - dx) + a10 * dx) * (1.0 - dy)
-                    + (a01 * (1.0 - dx) + a11 * dx) * dy)
-                    .clamp(0.0, 1.0);
-
-                if alpha < 0.999 {
-                    let sx = (x / 4).min(sw - 1);
-                    let blur_idx = s_row + sx * 4;
-                    let out_idx = row + x * 4;
-
-                    if out_idx + 3 <= bgra_pixels.len() && blur_idx + 3 <= self.small_blur.len() {
-                        let bg_b = self.small_blur[blur_idx] as f32;
-                        let bg_g = self.small_blur[blur_idx + 1] as f32;
-                        let bg_r = self.small_blur[blur_idx + 2] as f32;
-
-                        let fg_b = bgra_pixels[out_idx] as f32;
-                        let fg_g = bgra_pixels[out_idx + 1] as f32;
-                        let fg_r = bgra_pixels[out_idx + 2] as f32;
-
-                        let inv = 1.0 - alpha;
-                        bgra_pixels[out_idx] = (fg_b * alpha + bg_b * inv) as u8;
-                        bgra_pixels[out_idx + 1] = (fg_g * alpha + bg_g * inv) as u8;
-                        bgra_pixels[out_idx + 2] = (fg_r * alpha + bg_r * inv) as u8;
-                    }
-                }
-            }
-        }
-    }
-
-    fn composite_image(
-        &mut self,
-        bgra_pixels: &mut [u8],
-        width: usize,
-        height: usize,
-        mode: VirtualBackgroundMode,
-    ) {
-        if self
-            .cached_bg
-            .as_ref()
-            .is_none_or(|bg| bg.width != width as u32 || bg.height != height as u32)
-        {
-            self.cached_bg = Some(PreloadedBackgrounds::load_scaled(
-                width as u32,
-                height as u32,
-            ));
-        }
-
-        let bg = match self.cached_bg.as_ref().and_then(|c| c.get_bgra(mode)) {
-            Some(b) => b,
-            None => {
-                self.blur_entire_frame(bgra_pixels, width, height);
-                return;
-            }
-        };
-
-        let scale_x = (MODEL_WIDTH as f32 - 1.0) / (width as f32 - 1.0).max(1.0);
-        let scale_y = (MODEL_HEIGHT as f32 - 1.0) / (height as f32 - 1.0).max(1.0);
-
-        for y in 0..height {
-            let fy = (y as f32 * scale_y).clamp(0.0, (MODEL_HEIGHT - 1) as f32);
-            let y0 = fy as usize;
-            let y1 = (y0 + 1).min(MODEL_HEIGHT - 1);
-            let dy = fy - y0 as f32;
-
-            let row0 = y0 * MODEL_WIDTH;
-            let row1 = y1 * MODEL_WIDTH;
-            let row = y * width * 4;
-
-            for x in 0..width {
-                let fx = (x as f32 * scale_x).clamp(0.0, (MODEL_WIDTH - 1) as f32);
-                let x0 = fx as usize;
-                let x1 = (x0 + 1).min(MODEL_WIDTH - 1);
-                let dx = fx - x0 as f32;
-
-                let a00 = self.pha_buf[row0 + x0];
-                let a10 = self.pha_buf[row0 + x1];
-                let a01 = self.pha_buf[row1 + x0];
-                let a11 = self.pha_buf[row1 + x1];
-
-                let alpha = ((a00 * (1.0 - dx) + a10 * dx) * (1.0 - dy)
-                    + (a01 * (1.0 - dx) + a11 * dx) * dy)
-                    .clamp(0.0, 1.0);
-
-                if alpha < 0.999 {
-                    let idx = row + x * 4;
-                    if idx + 3 <= bgra_pixels.len() && idx + 3 <= bg.len() {
-                        let bg_b = bg[idx] as f32;
-                        let bg_g = bg[idx + 1] as f32;
-                        let bg_r = bg[idx + 2] as f32;
-
-                        let fg_b = bgra_pixels[idx] as f32;
-                        let fg_g = bgra_pixels[idx + 1] as f32;
-                        let fg_r = bgra_pixels[idx + 2] as f32;
-
-                        let inv = 1.0 - alpha;
-                        bgra_pixels[idx] = (fg_b * alpha + bg_b * inv) as u8;
-                        bgra_pixels[idx + 1] = (fg_g * alpha + bg_g * inv) as u8;
-                        bgra_pixels[idx + 2] = (fg_r * alpha + bg_r * inv) as u8;
-                    }
-                }
+                tracing::warn!("MezonMatte V2 inference failed: {e}");
+                self.fail_closed(frame_slice, width, height, mode);
             }
         }
     }
 }
 
-fn box_blur_bgra(pixels: &mut [u8], w: usize, h: usize, radius: usize) {
-    if radius == 0 || w == 0 || h == 0 {
-        return;
-    }
-    let mut temp = pixels.to_vec();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Horizontal pass
-    for y in 0..h {
-        let row_offset = y * w * 4;
-        for x in 0..w {
-            let min_x = x.saturating_sub(radius);
-            let max_x = (x + radius).min(w - 1);
-            let count = (max_x - min_x + 1) as u32;
-
-            let mut b_acc = 0u32;
-            let mut g_acc = 0u32;
-            let mut r_acc = 0u32;
-
-            for kx in min_x..=max_x {
-                let idx = row_offset + kx * 4;
-                b_acc += pixels[idx] as u32;
-                g_acc += pixels[idx + 1] as u32;
-                r_acc += pixels[idx + 2] as u32;
+    fn synthetic_bgra_frame(w: usize, h: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                buf[idx] = ((x * 255) / w.max(1)) as u8;
+                buf[idx + 1] = ((y * 255) / h.max(1)) as u8;
+                buf[idx + 2] = 180;
+                buf[idx + 3] = 255;
             }
-
-            let dst_idx = row_offset + x * 4;
-            temp[dst_idx] = (b_acc / count) as u8;
-            temp[dst_idx + 1] = (g_acc / count) as u8;
-            temp[dst_idx + 2] = (r_acc / count) as u8;
         }
+        buf
     }
 
-    // Vertical pass
-    for y in 0..h {
-        let min_y = y.saturating_sub(radius);
-        let max_y = (y + radius).min(h - 1);
-        let count = (max_y - min_y + 1) as u32;
+    #[test]
+    fn default_cdn_url_points_to_komu_matte() {
+        assert_eq!(
+            DEFAULT_MODEL_URL,
+            "https://cdn.komu.vn/matte/mezon_matte_v2_pro.onnx"
+        );
+    }
 
-        let row_offset = y * w * 4;
-        for x in 0..w {
-            let mut b_acc = 0u32;
-            let mut g_acc = 0u32;
-            let mut r_acc = 0u32;
-
-            for ky in min_y..=max_y {
-                let idx = ky * w * 4 + x * 4;
-                b_acc += temp[idx] as u32;
-                g_acc += temp[idx + 1] as u32;
-                r_acc += temp[idx + 2] as u32;
-            }
-
-            let dst_idx = row_offset + x * 4;
-            pixels[dst_idx] = (b_acc / count) as u8;
-            pixels[dst_idx + 1] = (g_acc / count) as u8;
-            pixels[dst_idx + 2] = (r_acc / count) as u8;
+    #[test]
+    fn serde_roundtrips_builtin_and_custom_modes() {
+        for (mode, expected_json) in [
+            (VirtualBackgroundMode::None, "\"none\""),
+            (VirtualBackgroundMode::Blur, "\"blur\""),
+            (VirtualBackgroundMode::Bg1, "\"bg1\""),
+            (VirtualBackgroundMode::Bg5, "\"bg5\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).expect("serialize mode");
+            assert_eq!(encoded, expected_json);
+            let decoded: VirtualBackgroundMode =
+                serde_json::from_str(&encoded).expect("deserialize mode");
+            assert_eq!(decoded, mode);
         }
+
+        let custom = VirtualBackgroundMode::Custom(PathBuf::from("/tmp/custom-bg.png"));
+        let encoded = serde_json::to_string(&custom).expect("serialize custom mode");
+        let decoded: VirtualBackgroundMode =
+            serde_json::from_str(&encoded).expect("deserialize custom mode");
+        assert_eq!(decoded, custom);
+        assert!(decoded.is_enabled());
+        assert_eq!(decoded.custom_path(), Some(Path::new("/tmp/custom-bg.png")));
+    }
+
+    #[test]
+    fn none_mode_leaves_frame_untouched_without_loading_engine() {
+        let mut processor = MezonMatteProcessor::new();
+        let original = synthetic_bgra_frame(64, 36);
+        let mut frame = original.clone();
+
+        processor.process_frame(&mut frame, 64, 36, &VirtualBackgroundMode::None);
+
+        assert_eq!(frame, original);
+        assert!(processor.stats().is_none());
+    }
+
+    #[test]
+    fn fail_closed_masks_frame_for_blur_and_image_modes() {
+        let mut processor = MezonMatteProcessor::new();
+        let original = synthetic_bgra_frame(64, 36);
+
+        let mut img_frame = original.clone();
+        processor.fail_closed(&mut img_frame, 64, 36, &VirtualBackgroundMode::Bg2);
+        assert_ne!(img_frame, original);
+
+        let mut blur_frame = original.clone();
+        processor.fail_closed(&mut blur_frame, 64, 36, &VirtualBackgroundMode::Blur);
+        assert_ne!(blur_frame, original);
+    }
+
+    #[test]
+    fn custom_background_fail_closed_uses_uploaded_image_and_falls_back_when_missing() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("mezon_custom_vtbg_test_{}.png", std::process::id()));
+        let mut img = image::RgbaImage::new(8, 8);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([10, 200, 30, 255]); // RGB -> BGRA = [30, 200, 10, 255]
+        }
+        img.save(&tmp_path).expect("write custom png");
+
+        let mut processor = MezonMatteProcessor::new();
+        let original = synthetic_bgra_frame(16, 12);
+        let mut custom_frame = original.clone();
+        let mode = VirtualBackgroundMode::Custom(tmp_path.clone());
+        processor.fail_closed(&mut custom_frame, 16, 12, &mode);
+        assert_eq!(&custom_frame[0..4], &[30, 200, 10, 255]);
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut missing_frame = original.clone();
+        let missing_mode = VirtualBackgroundMode::Custom(tmp_path.with_extension("missing.png"));
+        processor.fail_closed(&mut missing_frame, 16, 12, &missing_mode);
+        assert_ne!(missing_frame, original);
     }
 }

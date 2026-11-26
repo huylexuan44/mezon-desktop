@@ -396,7 +396,10 @@ fn render_image(image: DynamicImage) -> Arc<RenderImage> {
 fn prepare_editor(
     source_path: PathBuf,
 ) -> anyhow::Result<(Arc<DynamicImage>, Vec<Arc<RenderImage>>, Arc<RenderImage>)> {
-    let source = image::open(source_path)?.thumbnail(1024, 1024);
+    let source = image::ImageReader::open(&source_path)?
+        .with_guessed_format()?
+        .decode()?
+        .thumbnail(1024, 1024);
     let render_images = [
         source.clone(),
         source.rotate90(),
@@ -496,4 +499,60 @@ fn crop_avatar(
     image::imageops::overlay(&mut cropped, &resized.to_rgba8(), output_x, output_y);
     DynamicImage::ImageRgba8(cropped).save_with_format(output, image::ImageFormat::Png)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, RgbImage};
+    use std::{io::Cursor, path::Path};
+
+    fn temp_test_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("mezon-1403-{}-{name}", std::process::id()))
+    }
+
+    fn write_encoded_image(path: &Path, format: ImageFormat) {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 16, image::Rgb([12, 34, 56])));
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, format).expect("encode test image");
+        std::fs::write(path, buf.into_inner()).expect("write test image");
+    }
+
+    #[test]
+    fn prepare_editor_decodes_jpeg_with_webp_extension() {
+        let path = temp_test_path("jpeg-as.webp");
+        write_encoded_image(&path, ImageFormat::Jpeg);
+        let result = prepare_editor(path.clone());
+        let _ = std::fs::remove_file(&path);
+        let (source, render_images, _) = result.expect("jpeg with .webp extension should decode");
+        assert_eq!(source.dimensions(), (1024, 1024));
+        assert_eq!(render_images.len(), 4);
+    }
+
+    #[test]
+    fn prepare_editor_decodes_png_with_jpg_extension() {
+        let path = temp_test_path("png-as.jpg");
+        write_encoded_image(&path, ImageFormat::Png);
+        let result = prepare_editor(path.clone());
+        let _ = std::fs::remove_file(&path);
+        let _ = result.expect("png with .jpg extension should decode");
+    }
+
+    #[test]
+    fn prepare_editor_decodes_valid_png() {
+        let path = temp_test_path("valid.png");
+        write_encoded_image(&path, ImageFormat::Png);
+        let result = prepare_editor(path.clone());
+        let _ = std::fs::remove_file(&path);
+        let _ = result.expect("valid png should decode");
+    }
+
+    #[test]
+    fn prepare_editor_rejects_non_image_bytes_with_png_extension() {
+        let path = temp_test_path("not-an-image.png");
+        std::fs::write(&path, b"not valid image bytes 1234567890").expect("write test bytes");
+        let result = prepare_editor(path.clone());
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_err());
+    }
 }

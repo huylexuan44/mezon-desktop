@@ -464,6 +464,7 @@ impl PinnedMessagesStore {
                                         anchor,
                                         PIN_SOURCE_DIRECTION_AROUND,
                                         PIN_SOURCE_PAGE_LIMIT,
+                                        0,
                                     )
                                     .await
                                     .map(|page| Some(page.messages))
@@ -799,7 +800,7 @@ impl PinnedMessagesStore {
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
             let source = match api
-                .list_channel_messages(clan_id_i64, channel_id_i64, message_id_i64, 2, 3)
+                .list_channel_messages(clan_id_i64, channel_id_i64, message_id_i64, 2, 3, 0)
                 .await
             {
                 Ok(page) => page

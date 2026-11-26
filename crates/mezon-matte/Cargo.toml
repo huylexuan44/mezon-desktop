@@ -1,0 +1,21 @@
+[package]
+name = "mezon-matte"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Real-time video portrait matting and virtual background engine (V2) for Mezon Desktop"
+
+[lints]
+workspace = true
+
+[dependencies]
+ort = { version = "=2.0.0-rc.10", default-features = false, features = [
+    "std",
+    "ndarray",
+    "download-binaries",
+    "copy-dylibs",
+] }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

@@ -20,6 +20,9 @@ use gpui::{
     uniform_list,
 };
 use mezon_client::transport::QUICK_MENU_TYPE_FLASH;
+use mezon_store::message_split::{
+    MESSAGE_FILE_LIMIT_MULTIPLIER, parsed_char_count, viewer_message_char_limit,
+};
 use mezon_store::{
     AccountEvent, AccountStore, AppConfig, AudioStore, AuthState, BadgeService, Channel,
     ChannelEvent, ChannelId, ChannelList, ChannelMembersEvent, ChannelMembersStore, ChannelType,
@@ -75,8 +78,6 @@ const SLOW_SEARCH_HINT: Duration = Duration::from_secs(1);
 const MAX_EMOJI_CANDIDATES: usize = 20;
 const MENTION_HERE_DISPLAY: &str = "@here";
 const MENTION_HERE_NORM: &str = "@HERE";
-const CONVERT_TO_FILE_THRESHOLD: usize = 3700;
-const CONVERT_PREFIX_LEN: usize = 8;
 const PASTE_SAFETY_CAP_UTF16: usize = 100_000;
 const STREAM_MODE_DM: i32 = 4;
 const MENTION_ROW_PX: f32 = 40.;
@@ -828,7 +829,7 @@ pub struct MentionInput {
     for_topic: bool,
     file_menu_open: bool,
     overflow_to_file: bool,
-    overflow_counter: Option<isize>,
+    pending_long_message: Option<PendingLongMessage>,
     converting_to_file: bool,
     last_content: SharedString,
     draft_channel: Option<ChannelId>,
@@ -867,21 +868,32 @@ fn single_edit_region(old: &str, new: &str) -> (usize, usize, usize) {
     )
 }
 
-/// Byte length of the `{"t": text}` payload the socket carries. The realtime server caps a
-/// frame in bytes, so every convert-to-file gate (paste, counter, Enter) measures this — a
-/// UTF-16 count would let non-ASCII drafts slip past the counter and still convert on send.
-fn content_payload_utf8_len(text: &str) -> usize {
-    serde_json::to_string(&serde_json::json!({ "t": text }))
-        .map(|j| j.len())
-        .unwrap_or(text.len() + CONVERT_PREFIX_LEN)
+enum PendingLongMessage {
+    Send {
+        text: String,
+        generation: u64,
+    },
+    Paste {
+        text: String,
+        mentions: Vec<CopiedMention>,
+        file_text: Option<String>,
+        generation: u64,
+    },
 }
 
-fn exceeds_convert_threshold(text: &str) -> bool {
-    content_payload_utf8_len(text) > CONVERT_TO_FILE_THRESHOLD
+fn exceeds_file_limit(char_count: usize, limit: usize) -> bool {
+    char_count > limit.saturating_mul(MESSAGE_FILE_LIMIT_MULTIPLIER)
 }
 
-fn should_convert_paste_to_file(current_input: &str, pasted: &str) -> bool {
-    current_input.trim().is_empty() && exceeds_convert_threshold(pasted)
+fn should_prompt_paste_to_file(
+    current_input: &str,
+    pasted: &str,
+    limit: usize,
+    staged_attachments: usize,
+) -> bool {
+    staged_attachments < MAX_FILE_ATTACHMENTS
+        && current_input.trim().is_empty()
+        && exceeds_file_limit(pasted.chars().count(), limit)
 }
 
 fn paste_file_text<'a>(pasted: &'a str, file_text: Option<&'a str>) -> &'a str {
@@ -1317,7 +1329,7 @@ impl MentionInput {
             for_topic: false,
             file_menu_open: false,
             overflow_to_file: false,
-            overflow_counter: None,
+            pending_long_message: None,
             converting_to_file: false,
             last_content: SharedString::default(),
             draft_channel: None,
@@ -1454,7 +1466,7 @@ impl MentionInput {
         self.clear_ephemeral(cx);
         self.clear_ogp_preview(cx);
         self.flash_command = None;
-        self.overflow_counter = None;
+        self.pending_long_message = None;
         self.suppress_typing = true;
         self.last_content = SharedString::from(text.clone());
         self.input.update(cx, |input, cx| {
@@ -1501,8 +1513,17 @@ impl MentionInput {
         } else {
             raw.trim_end().to_string()
         };
-        if self.overflow_to_file && !text.is_empty() && exceeds_convert_threshold(&text) {
-            if MessagesStore::global(cx).read(cx).is_anonymous_mode() {
+        let content = outgoing_content_from_committed(&raw, &self.committed);
+        let over_file_limit = (self.overflow_to_file && !text.is_empty())
+            .then(|| {
+                (
+                    parsed_char_count(&text, &content),
+                    viewer_message_char_limit(cx),
+                )
+            })
+            .filter(|&(char_count, limit)| exceeds_file_limit(char_count, limit));
+        if let Some((char_count, limit)) = over_file_limit {
+            if self.composer_anonymous(cx) {
                 self.show_anonymous_convert_blocked(cx);
                 return None;
             }
@@ -1510,14 +1531,16 @@ impl MentionInput {
                 Self::show_upload_limit(AttachmentLimit::Count, window, cx);
                 return None;
             }
-            // The draft stays in the composer until the .txt exists; the conversion re-emits
-            // Submit, so one Enter still sends. A second Enter meanwhile is a no-op.
             if !self.converting_to_file {
-                self.convert_text_to_file(text, true, window, cx);
+                let byte_len = text.len();
+                self.pending_long_message = Some(PendingLongMessage::Send {
+                    text,
+                    generation: self.bind_generation,
+                });
+                self.open_long_message_modal(char_count, limit, byte_len, window, cx);
             }
             return None;
         }
-        let content = outgoing_content_from_committed(&raw, &self.committed);
         let ogp = self.take_outgoing_ogp();
         let attachments = outgoing_attachments(&std::mem::take(&mut self.pending_attachments));
         self.flash_send = self.flash_command.take();
@@ -1763,23 +1786,41 @@ impl MentionInput {
         }
         let current = self.input.read(cx).value().to_string();
         let gate_text = paste_file_text(&text, file_text.as_deref());
-        if self.overflow_to_file && should_convert_paste_to_file(&current, gate_text) {
-            if MessagesStore::global(cx).read(cx).is_anonymous_mode() {
+        let limit = viewer_message_char_limit(cx);
+        if self.overflow_to_file
+            && should_prompt_paste_to_file(
+                &current,
+                gate_text,
+                limit,
+                self.pending_attachments.len(),
+            )
+        {
+            if self.composer_anonymous(cx) {
                 self.show_anonymous_convert_blocked(cx);
             } else {
-                if !current.is_empty() {
-                    self.committed.clear();
-                    self.reset_popup(cx);
-                    self.input.update(cx, |input, cx| {
-                        input.set_mention_spans(Vec::new(), cx);
-                        input.set_value("", window, cx);
-                    });
-                }
-                let to_write = file_text.filter(|plain| !plain.is_empty()).unwrap_or(text);
-                self.convert_text_to_file(to_write, false, window, cx);
+                let char_count = gate_text.chars().count();
+                let byte_len = gate_text.len();
+                self.pending_long_message = Some(PendingLongMessage::Paste {
+                    text,
+                    mentions,
+                    file_text,
+                    generation: self.bind_generation,
+                });
+                self.open_long_message_modal(char_count, limit, byte_len, window, cx);
                 return;
             }
         }
+        self.insert_paste(text, mentions, window, cx);
+    }
+
+    fn insert_paste(
+        &mut self,
+        text: String,
+        mentions: Vec<CopiedMention>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.input.read(cx).value().to_string();
         let pasted = trim_paste_to_utf16_cap(&current, &text, PASTE_SAFETY_CAP_UTF16);
         if pasted.len() < text.len() {
             Self::show_paste_truncated(cx);
@@ -1820,6 +1861,90 @@ impl MentionInput {
         }
         self.input
             .update(cx, |input, cx| input.insert_text(pasted, window, cx));
+    }
+
+    fn open_long_message_modal(
+        &mut self,
+        char_count: usize,
+        limit: usize,
+        byte_len: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.settings.read(cx).language.clone();
+        let size_label = SharedString::from(format!("{:.1} KB", byte_len as f64 / 1024.0));
+        let weak_confirm = cx.entity().downgrade();
+        let weak_cancel = cx.entity().downgrade();
+        Shell::global(cx).update(cx, |shell, cx| {
+            shell.confirm_long_message(
+                char_count,
+                limit,
+                size_label,
+                &locale,
+                move |window, cx| {
+                    let _ = weak_confirm.update(cx, |this, cx| {
+                        this.confirm_long_message(window, cx);
+                    });
+                },
+                move |window, cx| {
+                    let _ = weak_cancel.update(cx, |this, cx| {
+                        this.cancel_long_message(window, cx);
+                    });
+                },
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn confirm_long_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_long_message.take() else {
+            return;
+        };
+        match pending {
+            PendingLongMessage::Send { text, generation } => {
+                if generation != self.bind_generation || self.converting_to_file {
+                    return;
+                }
+                self.convert_text_to_file(text, true, window, cx);
+            }
+            PendingLongMessage::Paste {
+                text,
+                file_text,
+                generation,
+                ..
+            } => {
+                if generation != self.bind_generation {
+                    return;
+                }
+                if !self.input.read(cx).value().is_empty() {
+                    self.committed.clear();
+                    self.reset_popup(cx);
+                    self.input.update(cx, |input, cx| {
+                        input.set_mention_spans(Vec::new(), cx);
+                        input.set_value("", window, cx);
+                    });
+                }
+                let to_write = file_text.filter(|plain| !plain.is_empty()).unwrap_or(text);
+                self.convert_text_to_file(to_write, false, window, cx);
+            }
+        }
+    }
+
+    fn cancel_long_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_long_message.take() else {
+            return;
+        };
+        if let PendingLongMessage::Paste {
+            text,
+            mentions,
+            generation,
+            ..
+        } = pending
+            && generation == self.bind_generation
+        {
+            self.insert_paste(text, mentions, window, cx);
+        }
     }
 
     /// Writes `text` to a temp `.txt` off the foreground thread and stages it as a pending
@@ -2320,18 +2445,6 @@ impl MentionInput {
         {
             self.flash_command = None;
         }
-        self.overflow_counter = {
-            // Raw UTF-8 length is a lower bound on the payload, so serialize only when the
-            // draft can actually be over.
-            let threshold = CONVERT_TO_FILE_THRESHOLD - CONVERT_PREFIX_LEN;
-            if self.overflow_to_file && content.len() > threshold {
-                let over = content_payload_utf8_len(&content) as isize
-                    - CONVERT_TO_FILE_THRESHOLD as isize;
-                (over > 0).then_some(-over)
-            } else {
-                None
-            }
-        };
         self.update_ogp_preview(&content, cx);
         self.last_content = content;
         if std::mem::take(&mut self.suppress_typing) {
@@ -3380,6 +3493,27 @@ impl MentionInput {
         self.on_change(cx);
     }
 
+    pub(crate) fn restore_unsent_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let current = self.input.read(cx).value().to_string();
+        let next = if current.is_empty() {
+            text.to_string()
+        } else {
+            format!("{current}\n{text}")
+        };
+        self.input.update(cx, |input, cx| {
+            input.set_value(&next, window, cx);
+        });
+        self.on_change(cx);
+    }
+
     pub(crate) fn probe_text(&self, cx: &App) -> SharedString {
         self.input.read(cx).value_shared()
     }
@@ -4224,7 +4358,6 @@ impl Render for MentionInput {
         let icon_hover = theme.text_primary;
         let icon_bg_hover = theme.bg_hover;
         let has_pending = !self.pending_attachments.is_empty();
-        let overflow_counter = self.overflow_counter;
 
         let popup = open.then(|| self.build_suggestion_popup(cx));
 
@@ -4373,18 +4506,7 @@ impl Render for MentionInput {
                     ),
             )
             .when_some(popup, |this, popup| this.child(popup))
-            .when_some(picker, |this, picker| this.child(picker))
-            .when_some(overflow_counter, |this, remaining| {
-                this.child(
-                    div()
-                        .absolute()
-                        .bottom(px(4.))
-                        .right(px(8.))
-                        .text_xs()
-                        .text_color(gpui::rgb(0xfca5a5))
-                        .child(remaining.to_string()),
-                )
-            });
+            .when_some(picker, |this, picker| this.child(picker));
 
         div()
             .relative()
@@ -4546,49 +4668,79 @@ mod channel_suggest_tests {
 #[cfg(test)]
 mod convert_tests {
     use super::{
-        CONVERT_PREFIX_LEN, CONVERT_TO_FILE_THRESHOLD, PASTE_SAFETY_CAP_UTF16,
-        content_payload_utf8_len, exceeds_convert_threshold, paste_file_text,
-        should_convert_paste_to_file, trim_paste_to_utf16_cap, write_text_as_pending_attachment,
+        PASTE_SAFETY_CAP_UTF16, exceeds_file_limit, paste_file_text, should_prompt_paste_to_file,
+        trim_paste_to_utf16_cap, write_text_as_pending_attachment,
     };
-
-    #[test]
-    fn prefix_len_matches_empty_content_wrapper() {
-        assert_eq!(CONVERT_PREFIX_LEN, 8);
-        assert_eq!(content_payload_utf8_len(""), 8);
-    }
-
-    #[test]
-    fn payload_counts_utf8_bytes_and_json_escapes() {
-        assert_eq!(content_payload_utf8_len("é"), 10);
-        assert_eq!(content_payload_utf8_len("\n"), 10);
-    }
+    use mezon_store::message_split::{MESSAGE_CHAR_LIMIT, MESSAGE_FILE_LIMIT_MULTIPLIER};
 
     #[test]
     fn paste_gate_and_send_gate_agree_on_non_ascii_text() {
-        // Fewer UTF-16 units than the threshold, but more payload bytes: both gates must trip
-        // together, otherwise the draft converts on Enter with no warning beforehand.
-        let text = "ế".repeat(CONVERT_TO_FILE_THRESHOLD / 3 + 1);
-        assert!(text.encode_utf16().count() < CONVERT_TO_FILE_THRESHOLD);
-        assert!(exceeds_convert_threshold(&text));
-        assert!(should_convert_paste_to_file("", &text));
+        let max_chars = MESSAGE_CHAR_LIMIT * MESSAGE_FILE_LIMIT_MULTIPLIER;
+        let at_limit = "ế".repeat(max_chars);
+        assert!(!exceeds_file_limit(
+            at_limit.chars().count(),
+            MESSAGE_CHAR_LIMIT
+        ));
+        assert!(!should_prompt_paste_to_file(
+            "",
+            &at_limit,
+            MESSAGE_CHAR_LIMIT,
+            0
+        ));
+
+        let over_limit = "ế".repeat(max_chars + 1);
+        assert!(exceeds_file_limit(
+            over_limit.chars().count(),
+            MESSAGE_CHAR_LIMIT
+        ));
+        assert!(should_prompt_paste_to_file(
+            "",
+            &over_limit,
+            MESSAGE_CHAR_LIMIT,
+            0
+        ));
     }
 
     #[test]
     fn threshold_boundary_is_strict() {
-        let text = "a".repeat(CONVERT_TO_FILE_THRESHOLD - CONVERT_PREFIX_LEN);
-        assert_eq!(content_payload_utf8_len(&text), CONVERT_TO_FILE_THRESHOLD);
-        assert!(content_payload_utf8_len(&text) <= CONVERT_TO_FILE_THRESHOLD);
-        let over = "a".repeat(CONVERT_TO_FILE_THRESHOLD - CONVERT_PREFIX_LEN + 1);
-        assert!(content_payload_utf8_len(&over) > CONVERT_TO_FILE_THRESHOLD);
+        let max_chars = MESSAGE_CHAR_LIMIT * MESSAGE_FILE_LIMIT_MULTIPLIER;
+        assert!(!exceeds_file_limit(max_chars, MESSAGE_CHAR_LIMIT));
+        assert!(exceeds_file_limit(max_chars + 1, MESSAGE_CHAR_LIMIT));
     }
 
     #[test]
     fn paste_converts_only_when_input_empty_and_chunk_over_threshold() {
-        let over = "a".repeat(CONVERT_TO_FILE_THRESHOLD);
-        assert!(should_convert_paste_to_file("", &over));
-        assert!(should_convert_paste_to_file("   ", &over));
-        assert!(!should_convert_paste_to_file("draft", &over));
-        assert!(!should_convert_paste_to_file("", "short"));
+        let over = "a".repeat(MESSAGE_CHAR_LIMIT * MESSAGE_FILE_LIMIT_MULTIPLIER + 1);
+        assert!(should_prompt_paste_to_file(
+            "",
+            &over,
+            MESSAGE_CHAR_LIMIT,
+            0
+        ));
+        assert!(!should_prompt_paste_to_file(
+            "",
+            &over,
+            MESSAGE_CHAR_LIMIT,
+            super::MAX_FILE_ATTACHMENTS
+        ));
+        assert!(should_prompt_paste_to_file(
+            "   ",
+            &over,
+            MESSAGE_CHAR_LIMIT,
+            0
+        ));
+        assert!(!should_prompt_paste_to_file(
+            "draft",
+            &over,
+            MESSAGE_CHAR_LIMIT,
+            0
+        ));
+        assert!(!should_prompt_paste_to_file(
+            "",
+            "short",
+            MESSAGE_CHAR_LIMIT,
+            0
+        ));
     }
 
     #[test]
@@ -4612,7 +4764,12 @@ mod convert_tests {
             PASTE_SAFETY_CAP_UTF16
         );
         assert!(trimmed.chars().all(|ch| ch == 'b'));
-        assert!(!should_convert_paste_to_file(&current, &pasted));
+        assert!(!should_prompt_paste_to_file(
+            &current,
+            &pasted,
+            MESSAGE_CHAR_LIMIT,
+            0
+        ));
     }
 
     #[test]
@@ -4636,20 +4793,29 @@ mod convert_tests {
 
     #[test]
     fn rich_paste_overflow_gate_and_file_text_use_plain_text() {
-        let plain = "a".repeat(CONVERT_TO_FILE_THRESHOLD - CONVERT_PREFIX_LEN);
+        let plain = "a".repeat(MESSAGE_CHAR_LIMIT * MESSAGE_FILE_LIMIT_MULTIPLIER);
         let markdown = format!("**{plain}** (https://mezon.vn/docs)");
-        assert!(should_convert_paste_to_file("", &markdown));
-        assert!(!should_convert_paste_to_file(
+        assert!(should_prompt_paste_to_file(
             "",
-            paste_file_text(&markdown, Some(&plain))
+            &markdown,
+            MESSAGE_CHAR_LIMIT,
+            0
+        ));
+        assert!(!should_prompt_paste_to_file(
+            "",
+            paste_file_text(&markdown, Some(&plain)),
+            MESSAGE_CHAR_LIMIT,
+            0
         ));
         assert_eq!(paste_file_text(&markdown, Some(&plain)), plain);
         assert_eq!(paste_file_text(&markdown, None), markdown);
 
         let over_plain = format!("{plain}x");
-        assert!(should_convert_paste_to_file(
+        assert!(should_prompt_paste_to_file(
             "",
-            paste_file_text(&markdown, Some(&over_plain))
+            paste_file_text(&markdown, Some(&over_plain)),
+            MESSAGE_CHAR_LIMIT,
+            0
         ));
         assert_eq!(paste_file_text(&markdown, Some(&over_plain)), over_plain);
     }

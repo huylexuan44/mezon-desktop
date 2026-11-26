@@ -812,6 +812,7 @@ pub(crate) mod message_avatar {
                 key.message_id.get(),
                 AVATAR_MESSAGE_DIRECTION_AROUND,
                 AVATAR_MESSAGE_LOOKUP_LIMIT,
+                0,
             )
             .await?
         } else {
@@ -822,6 +823,7 @@ pub(crate) mod message_avatar {
                 key.message_id.get(),
                 AVATAR_MESSAGE_DIRECTION_AROUND,
                 AVATAR_MESSAGE_LOOKUP_LIMIT,
+                0,
             )
             .await?
         };

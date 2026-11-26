@@ -4194,7 +4194,18 @@ pub fn strip_markdown(text: &str) -> StrippedContent {
     strip_markdown_protected(text, &[])
 }
 
-pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> StrippedContent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownSpan {
+    pub kind: &'static str,
+    pub start: usize,
+    pub end: usize,
+    pub marker: usize,
+}
+
+fn scan_markdown_protected(
+    text: &str,
+    protected_utf16: &[(i32, i32)],
+) -> (Vec<char>, Vec<i32>, Vec<MarkdownMatch>) {
     let chars: Vec<char> = text.chars().collect();
     let u16_at = utf16_prefix_offsets(&chars);
     let char_at = |u16_off: i32| -> usize {
@@ -4210,6 +4221,24 @@ pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> S
         .map(|&(s, e)| (char_at(s), char_at(e)))
         .collect();
     let matches = scan_markdown(&chars, &extra_protected);
+    (chars, u16_at, matches)
+}
+
+pub fn markdown_spans_protected(text: &str, protected_utf16: &[(i32, i32)]) -> Vec<MarkdownSpan> {
+    let (_, _, matches) = scan_markdown_protected(text, protected_utf16);
+    matches
+        .into_iter()
+        .map(|m| MarkdownSpan {
+            kind: m.kind,
+            start: m.start,
+            end: m.end,
+            marker: m.marker,
+        })
+        .collect()
+}
+
+pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> StrippedContent {
+    let (chars, u16_at, matches) = scan_markdown_protected(text, protected_utf16);
 
     let mut removed = vec![false; chars.len()];
     for m in &matches {
@@ -5921,6 +5950,7 @@ impl MezonTransport {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<ListChannelMessagesResult> {
         let cid = self.generate_cid();
 
@@ -5931,6 +5961,7 @@ impl MezonTransport {
             message_id,
             direction,
             limit: limit as i32,
+            last_seen_message_id,
             ..Default::default()
         }
         .encode_to_vec();
@@ -5980,6 +6011,7 @@ impl MezonTransport {
         message_id: i64,
         direction: i32,
         limit: u32,
+        last_seen_message_id: i64,
     ) -> Result<ListChannelMessagesResult> {
         let cid = self.generate_cid();
 
@@ -5991,6 +6023,7 @@ impl MezonTransport {
             direction,
             limit: limit as i32,
             topic_id,
+            last_seen_message_id,
         }
         .encode_to_vec();
 
@@ -13047,6 +13080,56 @@ mod tests {
     }
 
     #[test]
+    fn strip_markdown_parses_rich_paste_style_combinations() {
+        let italic = strip_markdown("*x*");
+        assert_eq!(italic.text, "x");
+        assert_eq!(italic.markdowns, vec![md("i", 0, 1)]);
+
+        let bold_italic = strip_markdown("***x***");
+        assert_eq!(bold_italic.text, "x");
+        assert_eq!(bold_italic.markdowns, vec![md("b", 0, 1), md("i", 0, 1)]);
+
+        let bold_strike = strip_markdown("**~~x~~**");
+        assert_eq!(bold_strike.text, "x");
+        assert_eq!(bold_strike.markdowns, vec![md("b", 0, 1), md("st", 0, 1)]);
+
+        let italic_strike = strip_markdown("*~~x~~*");
+        assert_eq!(italic_strike.text, "x");
+        assert_eq!(italic_strike.markdowns, vec![md("i", 0, 1), md("st", 0, 1)]);
+
+        let strike = strip_markdown("~~x~~");
+        assert_eq!(strike.text, "x");
+        assert_eq!(strike.markdowns, vec![md("st", 0, 1)]);
+
+        let all_three = strip_markdown("***~~x~~***");
+        assert_eq!(all_three.text, "x");
+        assert_eq!(
+            all_three.markdowns,
+            vec![md("b", 0, 1), md("i", 0, 1), md("st", 0, 1)]
+        );
+    }
+
+    #[test]
+    fn strip_markdown_parses_rich_paste_touching_run_outputs() {
+        let cases = [
+            ("**unbelievable**", "unbelievable", vec![md("b", 0, 12)]),
+            ("**Note:** text", "Note: text", vec![md("b", 0, 5)]),
+            ("**Note:**text", "Note:text", vec![md("b", 0, 5)]),
+            ("x**!**", "x!", vec![md("b", 1, 2)]),
+            ("*(a)(b)*", "(a)(b)", vec![md("i", 0, 6)]),
+            ("**(a)(b)**", "(a)(b)", vec![md("b", 0, 6)]),
+            ("~~a*b~~ x", "a*b x", vec![md("st", 0, 3)]),
+            ("c*d **e**", "c*d e", vec![md("b", 4, 5)]),
+            ("# Title Sub Old", "# Title Sub Old", vec![]),
+        ];
+        for (input, text, markdowns) in cases {
+            let out = strip_markdown(input);
+            assert_eq!(out.text, text, "{input}");
+            assert_eq!(out.markdowns, markdowns, "{input}");
+        }
+    }
+
+    #[test]
     fn strip_markdown_keeps_utf16_offsets_for_new_styles_after_astral_chars() {
         let out = strip_markdown("😀 *i* ~~s~~ ***bi***");
         assert_eq!(out.text, "😀 i s bi");
@@ -13154,6 +13237,55 @@ mod tests {
         let direct = strip_markdown_protected("@_bob_", &[(0, 6)]);
         assert_eq!(direct.text, "@_bob_");
         assert!(direct.markdowns.is_empty());
+    }
+
+    #[test]
+    fn markdown_spans_protected_returns_char_indices_and_marker_lengths() {
+        let text = "😀 **b** `c` ```pre``` https://a.com";
+        let spans = markdown_spans_protected(text, &[]);
+        assert_eq!(
+            spans,
+            vec![
+                MarkdownSpan {
+                    kind: "b",
+                    start: 2,
+                    end: 7,
+                    marker: 2,
+                },
+                MarkdownSpan {
+                    kind: "c",
+                    start: 8,
+                    end: 11,
+                    marker: 1,
+                },
+                MarkdownSpan {
+                    kind: "pre",
+                    start: 12,
+                    end: 21,
+                    marker: 3,
+                },
+                MarkdownSpan {
+                    kind: "lk",
+                    start: 22,
+                    end: 35,
+                    marker: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_spans_protected_respects_protected_ranges() {
+        let spans = markdown_spans_protected("_hi_ @_bob_", &[(5, 11)]);
+        assert_eq!(
+            spans,
+            vec![MarkdownSpan {
+                kind: "i",
+                start: 0,
+                end: 4,
+                marker: 1,
+            }]
+        );
     }
 
     #[test]
@@ -14077,8 +14209,8 @@ mod tests {
         let t = MezonTransport::new(Box::new(ClosedAdapter), String::new());
         t.set_http_fallback(Some(expired_fallback(port)));
 
-        let channel_page = t.list_channel_messages(1, 2, 0, 3, 50).await.unwrap();
-        let topic_page = t.list_topic_messages(1, 2, 3, 0, 3, 50).await.unwrap();
+        let channel_page = t.list_channel_messages(1, 2, 0, 3, 50, 0).await.unwrap();
+        let topic_page = t.list_topic_messages(1, 2, 3, 0, 3, 50, 0).await.unwrap();
 
         assert!(channel_page.messages.is_empty());
         assert!(topic_page.messages.is_empty());
@@ -14094,10 +14226,27 @@ mod tests {
         t.connected_tx.send(true).unwrap();
         t.set_http_fallback(Some(expired_fallback(port)));
 
-        let error = t.list_channel_messages(1, 2, 0, 3, 50).await.unwrap_err();
+        let error = t.list_channel_messages(1, 2, 0, 3, 50, 0).await.unwrap_err();
 
         assert!(error.to_string().contains("mock send failed"));
         assert!(hits.lock().is_empty());
+    }
+
+    #[test]
+    fn list_channel_messages_request_roundtrips_last_seen_message_id() {
+        let req = api::ListChannelMessagesRequest {
+            clan_id: 10,
+            channel_id: 20,
+            message_id: 0,
+            limit: 50,
+            direction: 0,
+            topic_id: 30,
+            last_seen_message_id: 987_654_321,
+        };
+        let encoded = req.encode_to_vec();
+        let decoded = api::ListChannelMessagesRequest::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.last_seen_message_id, 987_654_321);
+        assert_eq!(decoded.topic_id, 30);
     }
 
     /// A burst of sends must share one refresh, not spend the refresh token once per message.

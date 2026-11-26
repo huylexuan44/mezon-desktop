@@ -113,10 +113,10 @@ pub fn render_message_content(
             .w_full()
             .min_w_0()
             .child(content)
-            .child(super::invite_card::render_invite_card(
-                invite,
-                invite_base,
-                selection_context,
+            .child(super::quick_reaction::mark_corner(
+                super::invite_card::render_invite_card(invite, invite_base, selection_context, ctx),
+                msg.id,
+                super::selection::CornerKind::Preview,
                 ctx,
             ))
             .into_any_element(),
@@ -207,7 +207,7 @@ fn render_message_content_with_options(
     {
         let mut row = message_content_row(body_color).child(inline);
         if msg.is_edited {
-            row = row.child(edited_marker(theme, ctx.locale));
+            row = row.child(edited_marker(msg.id, ctx));
         }
         return row.into_any_element();
     }
@@ -251,7 +251,7 @@ fn render_message_content_with_options(
         }
     }
     if msg.is_edited {
-        row = row.child(edited_marker(theme, ctx.locale));
+        row = row.child(edited_marker(msg.id, ctx));
     }
     row.into_any_element()
 }
@@ -632,7 +632,7 @@ pub(crate) fn render_rich_layout(
     let mut row =
         message_content_row(body_color).child(div().max_w_full().min_w_0().child(content));
     if msg.is_edited {
-        row = row.child(edited_marker(theme, ctx.locale));
+        row = row.child(edited_marker(msg.id, ctx));
     }
     row.cursor(gpui::CursorStyle::IBeam).into_any_element()
 }
@@ -660,7 +660,7 @@ fn render_mention_only_content(
         row = append_span(row, span, ctx, body_color, px(EMOJI_SIZE), &mut span_key);
     }
     if msg.is_edited {
-        row = row.child(edited_marker(ctx.theme, ctx.locale));
+        row = row.child(edited_marker(msg.id, ctx));
     }
     row.into_any_element()
 }
@@ -1120,7 +1120,7 @@ fn render_selectable_segmented_spans(
         }
     }
     if show_edited {
-        row = row.child(div().ml(px(4.)).child(edited_marker(ctx.theme, ctx.locale)));
+        row = row.child(div().ml(px(4.)).child(edited_marker(msg.id, ctx)));
     }
     drop(context_segments);
     if let Some(segments) = owned_segments {
@@ -1927,12 +1927,18 @@ fn message_content_row(body_color: gpui::Rgba) -> gpui::Div {
     rich_content_row(body_color, false).min_h(px(MESSAGE_CONTENT_MIN_HEIGHT))
 }
 
-fn edited_marker(theme: &Theme, locale: &str) -> AnyElement {
-    div()
-        .text_color(theme.text_muted)
-        .text_size(px(9.))
-        .child(mezon_i18n::t(locale, "message.edited"))
-        .into_any_element()
+fn edited_marker(message_id: MessageId, ctx: &RowCtx) -> AnyElement {
+    let bounds = ctx.selection.borrow_mut().trailing_mark(message_id);
+    SelectableRegion::new(
+        div()
+            .text_color(ctx.theme.text_muted)
+            .text_size(px(9.))
+            .child(mezon_i18n::t(ctx.locale, "message.edited"))
+            .into_any_element(),
+        bounds,
+        None,
+    )
+    .into_any_element()
 }
 
 pub fn append_selectable_system_mention_spans(
@@ -2305,52 +2311,60 @@ fn render_social_link_card(
     let card_width = poster.as_ref().map_or(SOCIAL_CARD_WIDTH, |(poster, _)| {
         (poster.width + SOCIAL_CARD_PADDING * 2.).max(SOCIAL_CARD_WIDTH)
     });
+    let card = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        .max_w(px(card_width))
+        .my_1()
+        .p(px(SOCIAL_CARD_PADDING))
+        .rounded(px(4.))
+        .border_l_4()
+        .border_color(rgb(accent))
+        .bg(rgb(SOCIAL_CARD_BG))
+        .overflow_hidden()
+        .cursor_pointer()
+        .when_some(message_id, |card, message_id| {
+            card.on_mouse_down(
+                gpui::MouseButton::Right,
+                note_context_link(ctx, message_id, resolved.clone()),
+            )
+        })
+        .on_click(move |_, _, cx| {
+            if !selection.borrow().has_selection() {
+                PlatformStore::open_app_window(social_card_launch_url(&resolved, cx), cx);
+            }
+        })
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(accent))
+                .child(label),
+        )
+        .child(url_row)
+        .when_some(poster, |card, (poster, cache)| {
+            card.child(render_social_poster(poster, cache))
+        });
+    let card = match message_id {
+        Some(message_id) => super::quick_reaction::mark_corner(
+            card,
+            message_id,
+            super::selection::CornerKind::Preview,
+            ctx,
+        ),
+        None => card.into_any_element(),
+    };
     div()
         .flex()
         .flex_row()
         .flex_basis(relative(1.))
         .w_full()
         .min_w_0()
-        .child(
-            div()
-                .id(id)
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w_full()
-                .min_w_0()
-                .max_w(px(card_width))
-                .my_1()
-                .p(px(SOCIAL_CARD_PADDING))
-                .rounded(px(4.))
-                .border_l_4()
-                .border_color(rgb(accent))
-                .bg(rgb(SOCIAL_CARD_BG))
-                .overflow_hidden()
-                .cursor_pointer()
-                .when_some(message_id, |card, message_id| {
-                    card.on_mouse_down(
-                        gpui::MouseButton::Right,
-                        note_context_link(ctx, message_id, resolved.clone()),
-                    )
-                })
-                .on_click(move |_, _, cx| {
-                    if !selection.borrow().has_selection() {
-                        PlatformStore::open_app_window(social_card_launch_url(&resolved, cx), cx);
-                    }
-                })
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(accent))
-                        .child(label),
-                )
-                .child(url_row)
-                .when_some(poster, |card, (poster, cache)| {
-                    card.child(render_social_poster(poster, cache))
-                }),
-        )
+        .child(card)
         .into_any_element()
 }
 

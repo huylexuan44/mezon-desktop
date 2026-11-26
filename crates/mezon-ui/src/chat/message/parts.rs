@@ -27,8 +27,9 @@ use super::content::{
 use super::context::{REPLY_USERNAME_COLOR, ROW_MEMO_CAPACITY, RecentEmojiCell, RowCtx};
 use super::gif_video::GifVideoView;
 use super::inline_content::{IconOverlay, ImageOverlay, InlineContent, StyledRun};
+use super::quick_reaction::{corner_cell, mark_corner, pop_pill_emoji, render_pill_fly};
 use super::reaction_detail::{UserReactionPanel, emoji_error_fallback};
-use super::selection::{SelectableRegion, TextSegment};
+use super::selection::{CornerKind, SelectableRegion, TextSegment};
 use super::time::format_message_time;
 use super::video_player::{VideoActivation, VideoFullscreenMode, VideoLayout};
 use crate::chat::role_style::{name_color, role_scope, role_style_view};
@@ -890,7 +891,12 @@ pub fn render_attachments(
         col = col.child(render_private_source_placeholder(ctx));
     }
     for &(att_index, att) in videos.iter() {
-        col = col.child(render_video(msg.id, att_index, att, ctx, att.uploading));
+        col = col.child(mark_corner(
+            render_video(msg.id, att_index, att, ctx, att.uploading),
+            msg.id,
+            CornerKind::Content,
+            ctx,
+        ));
     }
     for (i, att) in audios.iter().enumerate() {
         col = col.child(render_audio(msg.id, i, att, ctx, att.uploading));
@@ -898,13 +904,18 @@ pub fn render_attachments(
     if images.len() >= 2
         && let Some(layout) = msg.album_layout.as_ref()
     {
-        col = col.child(render_album(
-            &images,
-            layout,
-            &msg.viewer_media,
-            theme,
-            &uploader,
-            msg,
+        col = col.child(mark_corner(
+            render_album(
+                &images,
+                layout,
+                &msg.viewer_media,
+                theme,
+                &uploader,
+                msg,
+                ctx,
+            ),
+            msg.id,
+            CornerKind::Content,
             ctx,
         ));
     } else if let Some(&(att_index, att)) = images.first() {
@@ -912,19 +923,29 @@ pub fn render_attachments(
             .tenor_mp4
             .as_ref()
             .and_then(|_| ctx.gif_videos.get(&(msg.id, att_index)).cloned());
-        col = col.child(render_photo(
-            0,
-            att,
-            msg,
+        col = col.child(mark_corner(
+            render_photo(
+                0,
+                att,
+                msg,
+                ctx,
+                &msg.viewer_media,
+                &uploader,
+                gif_player,
+                att.uploading,
+            ),
+            msg.id,
+            CornerKind::Content,
             ctx,
-            &msg.viewer_media,
-            &uploader,
-            gif_player,
-            att.uploading,
         ));
     }
     for (i, att) in documents.iter().enumerate() {
-        col = col.child(render_file_box(i, att, msg, ctx));
+        col = col.child(mark_corner(
+            render_file_box(i, att, msg, ctx),
+            msg.id,
+            CornerKind::Content,
+            ctx,
+        ));
     }
     let bounds = Rc::new(Cell::new(None));
     let selected = range
@@ -1156,12 +1177,23 @@ fn render_audio(
     // keeps the row's height.
     let sending = sending || att.presign_pending;
     if att.upload_failed {
-        return audio_failed_pill(duration);
+        return audio_failed_pill(duration, corner_cell(msg_id, CornerKind::Content, ctx));
     }
     if sending {
-        return audio_sending_pill(duration, ctx.locale);
+        return audio_sending_pill(
+            duration,
+            ctx.locale,
+            corner_cell(msg_id, CornerKind::Content, ctx),
+        );
     }
     if let Some(view) = ctx.active_audios.get(&(msg_id, index)) {
+        if ctx.hovered_row == Some(msg_id) {
+            ctx.selection.borrow_mut().register_corner(
+                msg_id,
+                CornerKind::Content,
+                view.read(ctx.app).corner(),
+            );
+        }
         return div().w_full().child(view.clone()).into_any_element();
     }
     let url = SharedString::from(att.url.clone());
@@ -1236,6 +1268,7 @@ fn render_audio(
                 cx,
             )
         },
+        corner_cell(msg_id, CornerKind::Content, ctx),
     )
 }
 
@@ -1264,6 +1297,7 @@ fn render_album(
         let message_id = msg.id;
         let create_time = msg.create_time;
         let uploader_id = viewer_uploader_id(msg);
+        let in_topic = ctx.is_topic_box;
         let mut tile_element = div()
             .id(("msg-album", index))
             .on_mouse_down(
@@ -1296,6 +1330,7 @@ fn render_album(
                                 message_id,
                                 create_time,
                                 uploader_id,
+                                in_topic,
                                 window,
                                 cx,
                             );
@@ -1340,6 +1375,7 @@ fn render_album(
                             message_id,
                             create_time,
                             uploader_id,
+                            in_topic,
                             window,
                             cx,
                         );
@@ -1480,6 +1516,7 @@ fn render_photo(
         let message_id = msg.id;
         let create_time = msg.create_time;
         let uploader_id = viewer_uploader_id(msg);
+        let in_topic = ctx.is_topic_box;
         let fallback_bg = theme.bg_tertiary;
         let fallback_fg = theme.text_muted;
         let selection = ctx.selection.clone();
@@ -1506,6 +1543,7 @@ fn render_photo(
                             message_id,
                             create_time,
                             uploader_id,
+                            in_topic,
                             window,
                             cx,
                         );
@@ -1611,6 +1649,7 @@ fn render_photo(
     let message_id = msg.id;
     let create_time = msg.create_time;
     let uploader_id = viewer_uploader_id(msg);
+    let in_topic = ctx.is_topic_box;
     let selection = ctx.selection.clone();
     let mut el = div()
         .id(("msg-img", index))
@@ -1636,6 +1675,7 @@ fn render_photo(
                     message_id,
                     create_time,
                     uploader_id,
+                    in_topic,
                     window,
                     cx,
                 );
@@ -2211,6 +2251,9 @@ fn reaction_pill(reaction: &Reaction, target: MessageRef, ctx: &RowCtx) -> AnyEl
     let reacted = !ctx.current_user_id.is_empty() && reaction.has_sender(ctx.current_user_id);
     let count_label = reaction.count_label.clone();
     let src = reaction_emoji_src(reaction, ctx);
+    let motion = ctx
+        .reaction_motion
+        .pop(target.id, &reaction.key, ctx.frame_instant);
 
     let mut pill = div()
         .id(super::content::hashed_element_id(
@@ -2277,26 +2320,39 @@ fn reaction_pill(reaction: &Reaction, target: MessageRef, ctx: &RowCtx) -> AnyEl
             .child(glyph)
             .into_any_element()
     } else {
+        let emoji = img(src.clone())
+            .id("reaction-emoji-frames")
+            .size(px(REACTION_EMOJI_PX))
+            .aspect_square()
+            .object_fit(ObjectFit::ScaleDown)
+            .with_fallback(emoji_error_fallback(
+                px(REACTION_EMOJI_PX),
+                theme.text_muted,
+            ));
+        let emoji = match motion {
+            Some(start) => pop_pill_emoji(emoji, start, px(REACTION_EMOJI_PX)),
+            None => emoji.into_any_element(),
+        };
         div()
             .absolute()
             .left(px(5.))
             .top(px(4.))
+            .size(px(REACTION_EMOJI_PX))
+            .flex()
+            .items_center()
+            .justify_center()
             .image_cache(ctx.icon_cache.clone())
-            .child(
-                img(src)
-                    .id("reaction-emoji-frames")
-                    .size(px(REACTION_EMOJI_PX))
-                    .aspect_square()
-                    .object_fit(ObjectFit::ScaleDown)
-                    .with_fallback(emoji_error_fallback(
-                        px(REACTION_EMOJI_PX),
-                        theme.text_muted,
-                    )),
-            )
+            .child(emoji)
             .into_any_element()
     };
+    let fly = motion
+        .filter(|_| !src.is_empty())
+        .map(|start| render_pill_fly(start, src, ctx));
 
-    pill.child(emoji_el).child(count_label).into_any_element()
+    pill.child(emoji_el)
+        .child(count_label)
+        .children(fly)
+        .into_any_element()
 }
 
 pub fn hover_actions_visible(msg: &Message, ctx: &RowCtx) -> bool {
@@ -2517,9 +2573,11 @@ pub(crate) fn open_viewer_from_message(
     message_id: mezon_store::MessageId,
     create_time: i64,
     uploader_id: mezon_store::UserId,
+    in_topic: bool,
     window: &gpui::Window,
     cx: &mut gpui::App,
 ) {
+    use super::ChannelMessages;
     use crate::image_viewer::{OpenViewerRequest, open_image_viewer, resolve_channel_label};
     use crate::router::Router;
     use mezon_store::{AppConfig, ChannelAttachment};
@@ -2535,6 +2593,7 @@ pub(crate) fn open_viewer_from_message(
         return;
     };
 
+    let cfg = AppConfig::try_global(cx);
     let seed = ChannelAttachment::seed_from_message(
         &att,
         message_id,
@@ -2542,10 +2601,20 @@ pub(crate) fn open_viewer_from_message(
         create_time.max(0) as u32,
         channel_id,
         clan_id,
-        AppConfig::try_global(cx),
+        cfg,
     );
     let url = SharedString::from(seed.url.clone());
-    let anchor = (create_time + 86_400).max(0) as u32;
+    let (attachments, anchor_before, paginate) = if in_topic {
+        let rows = ChannelMessages::collect_topic_messages(cx);
+        (
+            topic_viewer_playlist(&rows, seed, clan_id, channel_id, cfg),
+            None,
+            false,
+        )
+    } else {
+        let anchor = (create_time + 86_400).max(0) as u32;
+        (vec![seed], Some(anchor), true)
+    };
 
     open_image_viewer(
         OpenViewerRequest {
@@ -2553,14 +2622,71 @@ pub(crate) fn open_viewer_from_message(
             channel_id,
             channel_label: resolve_channel_label(clan_id, channel_id, SharedString::default(), cx),
             settings: settings.clone(),
-            attachments: vec![seed],
+            attachments,
             selected_index: 0,
             selected_url: Some(url),
-            anchor_before: Some(anchor),
+            anchor_before,
+            paginate,
         },
         window,
         cx,
     );
+}
+
+fn topic_viewer_playlist(
+    rows: &[Message],
+    seed: mezon_store::ChannelAttachment,
+    clan_id: ClanId,
+    channel_id: ChannelId,
+    cfg: Option<&AppConfig>,
+) -> Vec<mezon_store::ChannelAttachment> {
+    let mut seen = std::collections::HashSet::new();
+    let mut playlist = Vec::new();
+    for row in rows {
+        let create_time_seconds = row.create_time.max(0) as u32;
+        let uploader_id = viewer_uploader_id(row);
+        let row_channel_id = if row.channel_id.is_zero() {
+            channel_id
+        } else {
+            row.channel_id
+        };
+        for att in &row.attachments {
+            if att.uploading
+                || att.upload_failed
+                || att.presign_pending
+                || att.source_denied
+                || att.is_unsupported_media()
+                || att.url.is_empty()
+            {
+                continue;
+            }
+            let item = mezon_store::ChannelAttachment::seed_from_message(
+                &AttachmentSeedInput::from_message(att),
+                row.id,
+                uploader_id,
+                create_time_seconds,
+                row_channel_id,
+                clan_id,
+                cfg,
+            );
+            if !item.is_media() {
+                continue;
+            }
+            if !seen.insert(item.url.clone()) {
+                continue;
+            }
+            playlist.push(item);
+        }
+    }
+    playlist.reverse();
+    let has_seed = playlist
+        .iter()
+        .any(|item| item.url == seed.url || item.viewer_src.as_ref() == seed.url.as_str());
+    if !has_seed {
+        playlist.push(seed);
+        playlist.sort_by_key(|a| std::cmp::Reverse(a.create_time_seconds));
+    }
+    playlist
 }
 
 pub(crate) fn viewer_uploader_id(msg: &Message) -> mezon_store::UserId {
@@ -2726,5 +2852,205 @@ mod anonymous_persona_tests {
                 SharedString::from(mezon_store::ANONYMOUS_SENDER_NAME)
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod topic_viewer_playlist_tests {
+    use mezon_store::{
+        AppConfig, AttachmentSeedInput, ChannelAttachment, ChannelId, ClanId, Message,
+        MessageAttachment, MessageId, STICKER_FILETYPE, UserId,
+    };
+
+    use super::topic_viewer_playlist;
+
+    fn image_att(url: &str) -> MessageAttachment {
+        MessageAttachment {
+            url: url.to_string(),
+            filename: "photo.png".to_string(),
+            filetype: "image/png".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn msg_with(id: i64, create_time: i64, attachments: Vec<MessageAttachment>) -> Message {
+        let mut msg = Message::new(MessageId(id), "", "1", "alice", create_time);
+        msg.attachments = attachments;
+        msg
+    }
+
+    fn seed_for(
+        url: &str,
+        message_id: i64,
+        create_time: u32,
+        cfg: &AppConfig,
+    ) -> ChannelAttachment {
+        ChannelAttachment::seed_from_message(
+            &AttachmentSeedInput {
+                url: url.to_string(),
+                filename: "photo.png".to_string(),
+                filetype: "image/png".to_string(),
+                width: 0,
+                height: 0,
+                presign_pending: false,
+            },
+            MessageId(message_id),
+            UserId(1),
+            create_time,
+            ChannelId(20),
+            ClanId(10),
+            Some(cfg),
+        )
+    }
+
+    #[test]
+    fn topic_playlist_holds_only_topic_rows_newest_first() {
+        let cfg = AppConfig::default();
+        let rows = vec![
+            msg_with(1, 100, vec![image_att("https://cdn.example/origin.png")]),
+            msg_with(2, 200, vec![image_att("https://cdn.example/r1.png")]),
+            msg_with(
+                3,
+                300,
+                vec![
+                    image_att("https://cdn.example/r2a.png"),
+                    image_att("https://cdn.example/r2b.png"),
+                ],
+            ),
+        ];
+        let seed = seed_for("https://cdn.example/r1.png", 2, 200, &cfg);
+        let playlist = topic_viewer_playlist(&rows, seed, ClanId(10), ChannelId(20), Some(&cfg));
+        let urls: Vec<&str> = playlist.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example/r2b.png",
+                "https://cdn.example/r2a.png",
+                "https://cdn.example/r1.png",
+                "https://cdn.example/origin.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn topic_playlist_skips_files_stickers_and_unfinished_uploads() {
+        let cfg = AppConfig::default();
+        let rows = vec![msg_with(
+            1,
+            100,
+            vec![
+                image_att("https://cdn.example/ok.png"),
+                MessageAttachment {
+                    url: "https://cdn.example/doc.pdf".to_string(),
+                    filename: "doc.pdf".to_string(),
+                    filetype: "application/pdf".to_string(),
+                    ..Default::default()
+                },
+                MessageAttachment {
+                    url: "https://cdn.example/sticker.webp".to_string(),
+                    filename: "sticker.webp".to_string(),
+                    filetype: STICKER_FILETYPE.to_string(),
+                    ..Default::default()
+                },
+                MessageAttachment {
+                    uploading: true,
+                    ..image_att("https://cdn.example/uploading.png")
+                },
+                MessageAttachment {
+                    upload_failed: true,
+                    ..image_att("https://cdn.example/failed.png")
+                },
+                MessageAttachment {
+                    presign_pending: true,
+                    ..image_att("https://cdn.example/pending.png")
+                },
+                MessageAttachment {
+                    source_denied: true,
+                    ..image_att("https://cdn.example/denied.png")
+                },
+                MessageAttachment {
+                    url: "https://cdn.example/raw.bmp".to_string(),
+                    filename: "raw.bmp".to_string(),
+                    filetype: "image/bmp".to_string(),
+                    ..Default::default()
+                },
+                image_att(""),
+            ],
+        )];
+        let seed = seed_for("https://cdn.example/ok.png", 1, 100, &cfg);
+        let playlist = topic_viewer_playlist(&rows, seed, ClanId(10), ChannelId(20), Some(&cfg));
+        let urls: Vec<&str> = playlist.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://cdn.example/ok.png"]);
+    }
+
+    #[test]
+    fn topic_playlist_items_keep_the_bucket_of_their_row() {
+        let cfg = AppConfig::default();
+        let mut origin = msg_with(1, 100, vec![image_att("https://cdn.example/origin.png")]);
+        origin.channel_id = ChannelId(10);
+        let mut reply = msg_with(2, 200, vec![image_att("https://cdn.example/reply.png")]);
+        reply.channel_id = ChannelId(555);
+        let fallback = msg_with(3, 300, vec![image_att("https://cdn.example/fallback.png")]);
+        let rows = vec![origin, reply, fallback];
+        let seed = seed_for("https://cdn.example/reply.png", 2, 200, &cfg);
+        let playlist = topic_viewer_playlist(&rows, seed, ClanId(10), ChannelId(10), Some(&cfg));
+        let items: Vec<(&str, ChannelId)> = playlist
+            .iter()
+            .map(|a| (a.url.as_str(), a.channel_id))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("https://cdn.example/fallback.png", ChannelId(10)),
+                ("https://cdn.example/reply.png", ChannelId(555)),
+                ("https://cdn.example/origin.png", ChannelId(10)),
+            ]
+        );
+    }
+
+    #[test]
+    fn topic_playlist_keeps_the_clicked_seed_when_rows_miss_it() {
+        let cfg = AppConfig::default();
+        let rows = vec![
+            msg_with(1, 100, vec![image_att("https://cdn.example/old.png")]),
+            msg_with(3, 300, vec![image_att("https://cdn.example/new.png")]),
+        ];
+        let seed = seed_for("https://cdn.example/clicked.png", 2, 200, &cfg);
+        let playlist = topic_viewer_playlist(&rows, seed, ClanId(10), ChannelId(20), Some(&cfg));
+        let urls: Vec<&str> = playlist.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example/new.png",
+                "https://cdn.example/clicked.png",
+                "https://cdn.example/old.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn topic_playlist_dedupes_repeated_urls() {
+        let cfg = AppConfig::default();
+        let rows = vec![
+            msg_with(1, 100, vec![image_att("https://cdn.example/dup.png")]),
+            msg_with(
+                2,
+                200,
+                vec![
+                    image_att("https://cdn.example/dup.png"),
+                    image_att("https://cdn.example/unique.png"),
+                ],
+            ),
+        ];
+        let seed = seed_for("https://cdn.example/dup.png", 1, 100, &cfg);
+        let playlist = topic_viewer_playlist(&rows, seed, ClanId(10), ChannelId(20), Some(&cfg));
+        let urls: Vec<&str> = playlist.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example/unique.png",
+                "https://cdn.example/dup.png",
+            ]
+        );
     }
 }
