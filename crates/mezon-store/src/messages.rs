@@ -7698,6 +7698,7 @@ impl MessagesStore {
             .map(|c| c.base_img_url.clone())
             .unwrap_or_default();
         let is_active = self.active_channel_id == Some(storage_id);
+        let viewer_id = viewer_user_id(cx);
         let preview = incoming.content.clone();
         let preview_spans = incoming.spans.clone();
         let Some(channel) = self.cache.get_mut(&storage_id) else {
@@ -7707,7 +7708,7 @@ impl MessagesStore {
             return;
         };
         let attachments_in_update = !incoming.attachments.is_empty();
-        merge_message_update(existing, &incoming);
+        merge_message_update(existing, &incoming, viewer_id);
         mark_ingest_attachments(&mut existing.attachments, &presign.ingest_keys);
         if let Some(keys) = &presign.finish_keys {
             apply_presign_gate(
@@ -9508,7 +9509,7 @@ pub(crate) fn message_from_channel_proto(
     message_from_api(api_msg, cfg, viewer_id)
 }
 
-fn merge_message_update(existing: &mut Message, incoming: &Message) {
+fn merge_message_update(existing: &mut Message, incoming: &Message, viewer_id: Option<UserId>) {
     existing.content = incoming.content.clone();
     existing.spans = incoming.spans.clone();
     existing.rich_layout = incoming.rich_layout.clone();
@@ -9555,8 +9556,15 @@ fn merge_message_update(existing: &mut Message, incoming: &Message) {
     existing.is_deleted_placeholder = incoming.is_deleted_placeholder;
     existing.topic_id = incoming.topic_id;
     existing.topic_creator_id = incoming.topic_creator_id;
-    existing.highlights_viewer_direct = incoming.highlights_viewer_direct
-        || (kept_prior_references && existing.highlights_viewer_direct);
+    let kept_reply_highlight = kept_prior_references
+        && match viewer_id {
+            Some(viewer_id) => existing
+                .references
+                .iter()
+                .any(|reference| reference.sender_id == viewer_id),
+            None => existing.highlights_viewer_direct,
+        };
+    existing.highlights_viewer_direct = incoming.highlights_viewer_direct || kept_reply_highlight;
     existing.raw_content = incoming.raw_content.clone();
     existing.mention_targets = incoming.mention_targets.clone();
     if incoming.poll.is_some() {
@@ -15065,7 +15073,7 @@ mod tests {
         let incoming = Message::new(MessageId(9), "edited", "1", "Alice", 0)
             .with_attachments(vec![attachment]);
 
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
 
         assert!(existing.attachments[0].source_denied);
     }
@@ -15236,7 +15244,7 @@ mod tests {
 
         let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100);
         assert!(incoming.attachments.is_empty());
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
         assert!(
             existing.attachments[0].presign_pending,
             "partial update keeps the prior attachment with its stale flag"
@@ -15271,7 +15279,7 @@ mod tests {
         let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100);
         assert!(incoming.references.is_empty());
         assert!(incoming.attachments.is_empty());
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
 
         assert_eq!(
             existing.references.len(),
@@ -15294,7 +15302,7 @@ mod tests {
 
         let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100);
         assert!(!incoming.highlights_viewer_direct);
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
 
         assert!(
             existing.highlights_viewer_direct,
@@ -15318,8 +15326,31 @@ mod tests {
                 ..Default::default()
             },
         ]);
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
         assert!(!existing.highlights_viewer_direct);
+    }
+
+    #[test]
+    fn edit_that_removes_the_viewer_mention_clears_the_highlight() {
+        let mut existing =
+            Message::new(MessageId(1), "@me hi", "u1", "U1", 100).with_viewer_highlight(true);
+        let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100);
+        merge_message_update(&mut existing, &incoming, Some(UserId(42)));
+        assert!(!existing.highlights_viewer_direct);
+    }
+
+    #[test]
+    fn edit_without_references_keeps_a_reply_to_viewer_highlight() {
+        let mut existing = Message::new(MessageId(1), "hi", "u1", "U1", 100)
+            .with_references(vec![MessageReference {
+                message_ref_id: MessageId(7),
+                sender_id: UserId(42),
+                ..Default::default()
+            }])
+            .with_viewer_highlight(true);
+        let incoming = Message::new(MessageId(1), "edited", "u1", "U1", 100);
+        merge_message_update(&mut existing, &incoming, Some(UserId(42)));
+        assert!(existing.highlights_viewer_direct);
     }
 
     #[test]
@@ -15336,7 +15367,7 @@ mod tests {
                 ..Default::default()
             },
         ]);
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
         assert_eq!(existing.references[0].message_ref_id, MessageId(9));
     }
 
@@ -15383,7 +15414,7 @@ mod tests {
             .with_code(MessageCode::ChatUpdate)
             .with_spans(vec![MessageSpan::Text("```jb```".into())]);
 
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
 
         assert_eq!(existing.code, MessageCode::MessageBuzz);
         assert_eq!(existing.content, "```jb```");
@@ -17540,7 +17571,7 @@ mod tests {
         }];
         let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100)
             .with_attachments(vec![cdn_attachment(url)]);
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
         assert!(existing.attachments[0].presign_ingest);
         assert!(existing.attachments[0].stream_ready);
     }
@@ -18822,7 +18853,7 @@ mod tests {
             let mut existing = Message::new(MessageId(1), "hi", "42", "Me", 100).with_code(code);
             let incoming = Message::new(MessageId(1), "hi", "42", "Me", 100)
                 .with_code(MessageCode::ChatUpdate);
-            merge_message_update(&mut existing, &incoming);
+            merge_message_update(&mut existing, &incoming, None);
             assert_eq!(existing.code, code);
         }
         let mut transient =
@@ -18830,6 +18861,7 @@ mod tests {
         merge_message_update(
             &mut transient,
             &Message::new(MessageId(1), "hi", "42", "Me", 100),
+            None,
         );
         assert_eq!(transient.code, MessageCode::Chat);
     }
