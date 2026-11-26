@@ -913,10 +913,11 @@ impl Element for Icon {
                         window.request_animation_frame();
                     }
                     if let Some(frame) = frame {
+                        let scale = window.scale_factor();
                         if self.explicit_transformation {
-                            paint_bounds = frame.translated_bounds(paint_bounds);
+                            paint_bounds = frame.translated_bounds(paint_bounds, scale);
                         } else {
-                            transformation = frame.transformation(paint_bounds);
+                            transformation = frame.transformation(paint_bounds, scale);
                         }
                         if frame.running {
                             window.request_animation_frame();

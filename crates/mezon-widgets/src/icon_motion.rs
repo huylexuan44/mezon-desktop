@@ -56,7 +56,7 @@ impl IconMotion {
         let transformation = frame
             .as_ref()
             .map_or_else(Transformation::default, |frame| {
-                frame.transformation(bounds)
+                frame.transformation(bounds, window.scale_factor())
             });
         if frame.is_some_and(|frame| frame.running) {
             window.request_animation_frame();
@@ -307,18 +307,22 @@ impl MotionFrame {
         )
     }
 
-    pub(crate) fn translated_bounds(&self, mut bounds: Bounds<Pixels>) -> Bounds<Pixels> {
-        bounds.origin += self.hop_offset(bounds.size.height);
+    pub(crate) fn translated_bounds(
+        &self,
+        mut bounds: Bounds<Pixels>,
+        scale: f32,
+    ) -> Bounds<Pixels> {
+        bounds.origin += snap_point(self.hop_offset(bounds.size.height), scale);
         bounds
     }
 
-    pub(crate) fn transformation(&self, bounds: Bounds<Pixels>) -> Transformation {
+    pub(crate) fn transformation(&self, bounds: Bounds<Pixels>, scale: f32) -> Transformation {
         if !self.running {
             return Transformation::default();
         }
         match self.kind {
             MotionKind::Hop | MotionKind::Typing | MotionKind::Live => {
-                Transformation::translate(self.hop_offset(bounds.size.height))
+                Transformation::translate(snap_point(self.hop_offset(bounds.size.height), scale))
             }
             MotionKind::Ring => Transformation::rotate(radians(
                 keyframe(RING_KEYFRAMES, self.progress).to_radians(),
@@ -326,24 +330,41 @@ impl MotionFrame {
             MotionKind::Swing => {
                 let angle = keyframe(SWING_KEYFRAMES, self.progress).to_radians();
                 let pivot_offset = bounds.size.height * (SWING_ORIGIN_Y - 0.5);
-                Transformation::rotate(radians(angle)).with_translation(point(
-                    pivot_offset * angle.sin(),
-                    pivot_offset * (1. - angle.cos()),
+                Transformation::rotate(radians(angle)).with_translation(snap_point(
+                    point(
+                        pivot_offset * angle.sin(),
+                        pivot_offset * (1. - angle.cos()),
+                    ),
+                    scale,
                 ))
             }
             MotionKind::Spin => Transformation::rotate(radians(
                 self.turn_deg.to_radians() * cubic_bezier(self.progress, 0.2, 0., 0., 1.),
             )),
             MotionKind::Zoom => {
-                let scale = keyframe(ZOOM_KEYFRAMES, self.progress);
-                Transformation::scale(size(scale, scale)).with_translation(point(
-                    bounds.size.width * (ZOOM_ORIGIN - 0.5) * (1. - scale),
-                    bounds.size.height * (ZOOM_ORIGIN - 0.5) * (1. - scale),
+                let factor = keyframe(ZOOM_KEYFRAMES, self.progress);
+                Transformation::scale(size(factor, factor)).with_translation(snap_point(
+                    point(
+                        bounds.size.width * (ZOOM_ORIGIN - 0.5) * (1. - factor),
+                        bounds.size.height * (ZOOM_ORIGIN - 0.5) * (1. - factor),
+                    ),
+                    scale,
                 ))
             }
             MotionKind::None => Transformation::default(),
         }
     }
+}
+
+fn snap_point(offset: gpui::Point<Pixels>, scale: f32) -> gpui::Point<Pixels> {
+    point(snap_axis(offset.x, scale), snap_axis(offset.y, scale))
+}
+
+fn snap_axis(value: Pixels, scale: f32) -> Pixels {
+    if scale <= f32::EPSILON {
+        return value;
+    }
+    px((value.as_f32() * scale).round() / scale)
 }
 
 fn keyframe(frames: &[(f32, f32)], progress: f32) -> f32 {
@@ -640,9 +661,10 @@ mod tests {
                 running: true,
             };
             let bounds = Bounds::new(point(px(0.), px(0.)), size(px(diameter), px(diameter)));
+            let snapped = (diameter * HOP_HEIGHT).round();
             assert_eq!(
-                frame.transformation(bounds),
-                Transformation::translate(point(px(0.), -bounds.size.height * HOP_HEIGHT))
+                frame.transformation(bounds, 1.),
+                Transformation::translate(point(px(0.), px(-snapped)))
             );
         }
     }
@@ -656,7 +678,24 @@ mod tests {
             turn_deg: 45.,
             running: false,
         };
-        assert_eq!(frame.transformation(bounds), Transformation::default());
+        assert_eq!(frame.transformation(bounds, 1.), Transformation::default());
+    }
+
+    #[test]
+    fn hop_translation_lands_on_whole_device_pixels() {
+        let frame = MotionFrame {
+            kind: MotionKind::Hop,
+            progress: 0.35,
+            turn_deg: 0.,
+            running: true,
+        };
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(20.), px(20.)));
+        let snapped = ((20. * HOP_HEIGHT) * 2.).round() / 2.;
+        assert_eq!(
+            frame.transformation(bounds, 2.),
+            Transformation::translate(point(px(0.), px(-snapped)))
+        );
+        assert_eq!((snapped * 2.).round(), snapped * 2.);
     }
 
     #[test]
@@ -668,12 +707,12 @@ mod tests {
             turn_deg: 0.,
             running: true,
         };
-        let painted = frame.translated_bounds(bounds);
+        let painted = frame.translated_bounds(bounds, 1.);
         assert_eq!(painted.size, bounds.size);
         assert_eq!(painted.origin.x, bounds.origin.x);
         assert!(painted.origin.y < bounds.origin.y);
         frame.running = false;
-        assert_eq!(frame.translated_bounds(bounds), bounds);
+        assert_eq!(frame.translated_bounds(bounds, 1.), bounds);
     }
 
     #[test]
