@@ -8,7 +8,7 @@ use gpui::{
 use mezon_store::{
     AccountStore, BadgeService, ClanMembersStore, DirectMessageBody, DirectMessageStore,
     ProPlanUnlockTarget, ProfileBadge, Settings, UserId, UserPresence, WalletStore,
-    current_user_status, pro_plan_purchase_ready, resolve_profile_badges,
+    current_user_status, resolve_profile_badges,
 };
 
 use crate::app::shell::Shell;
@@ -1010,11 +1010,15 @@ impl Render for FooterProfilePopup {
                 let user_pro_plan = AccountStore::try_global(cx)
                     .and_then(|a| a.read(cx).account.as_ref().map(|acct| acct.pro_plan))
                     .unwrap_or(false);
-                let purchase_ready = pro_plan_purchase_ready(ProPlanUnlockTarget::User, cx);
-                let enabled = !user_pro_plan && purchase_ready;
+                let enabled = !user_pro_plan;
+                let icon = if user_pro_plan {
+                    IconName::Lock
+                } else {
+                    IconName::Unlock
+                };
                 Self::pro_plan_action_row(
                     "footer-action-enable-pro-plan",
-                    IconName::Unlock,
+                    icon,
                     enable_label,
                     enabled,
                     |this, window, cx| {

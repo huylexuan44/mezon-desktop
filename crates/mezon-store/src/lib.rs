@@ -265,8 +265,8 @@ pub use platform::{
 };
 pub use presence::*;
 pub use pro_plan::{
-    ProPlanUnlockTarget, purchase_amount as pro_plan_purchase_amount,
-    purchase_ready as pro_plan_purchase_ready,
+    ProPlanUnlockTarget, apply_pro_plan_unlock_locally,
+    purchase_amount as pro_plan_purchase_amount, purchase_ready as pro_plan_purchase_ready,
 };
 pub use quick_menu::{
     QUICK_MENU_ACTION_MSG_MAX_BYTES, QUICK_MENU_NAME_MAX_RUNES, QUICK_MENU_TYPE_FLASH,

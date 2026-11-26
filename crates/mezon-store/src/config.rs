@@ -1110,6 +1110,10 @@ mod tests {
         assert_eq!(cfg.imgproxy_base_url, "https://dev-imgproxy.nccsoft.vn");
         assert_eq!(cfg.mezon_cdn_url, "https://cdn-dev.nccsoft.vn");
         assert_eq!(cfg.cloudflare_cdn_url, "https://cdn-dev.tx8.vn");
+        assert!(cfg.mmn_api_url.is_empty());
+        assert!(cfg.indexer_api_url.is_empty());
+        assert!(cfg.zk_api_url.is_empty());
+        assert!(cfg.dong_service_api_url.is_empty());
     }
 
     #[test]

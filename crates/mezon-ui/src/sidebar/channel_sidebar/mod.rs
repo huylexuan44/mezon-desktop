@@ -10,8 +10,8 @@ use gpui::{
 use mezon_store::{
     BadgeService, BuzzStore, ChannelId, ChannelList, ChannelType, ClanId, ClanList,
     ClanMembersStore, EventsStore, FAVOR_CATE_ID, OnboardingStore, PERMISSION_ADMINISTRATOR,
-    PERMISSION_MANAGE_CLAN, PermissionStore, ProPlanUnlockTarget, Settings, SidebarOrderKey,
-    StreamMember, StreamStore, TopicBadgeStore, VoiceMember, pro_plan_purchase_ready,
+    PERMISSION_MANAGE_CLAN, PermissionStore, Settings, SidebarOrderKey, StreamMember, StreamStore,
+    TopicBadgeStore, VoiceMember,
 };
 
 use crate::channel_app::launch_channel_app_from_store;
@@ -1396,10 +1396,6 @@ impl Render for ChannelSidebar {
                 .and_then(|badge| badge.read(cx).current_user_id(cx))
                 .zip(active_clan)
                 .is_some_and(|(user, clan)| clan.creator_id == user);
-            let clan_pro_purchase_ready = self
-                .active_clan_id
-                .map(|id| pro_plan_purchase_ready(ProPlanUnlockTarget::Clan(id.0), cx))
-                .unwrap_or(false);
             (
                 self.active_clan_id,
                 active_clan_for_menu
@@ -1418,7 +1414,6 @@ impl Render for ChannelSidebar {
                 locale.clone(),
                 clan_pro_plan,
                 is_clan_owner,
-                clan_pro_purchase_ready,
             )
         });
 
@@ -1620,7 +1615,6 @@ impl Render for ChannelSidebar {
                             locale,
                             clan_pro_plan,
                             is_clan_owner,
-                            clan_pro_purchase_ready,
                         )| {
                             let Some(clan_id) = clan_id else {
                                 return el;
@@ -1638,7 +1632,6 @@ impl Render for ChannelSidebar {
                                     can_leave,
                                     clan_pro_plan,
                                     is_clan_owner,
-                                    clan_pro_purchase_ready,
                                 ),
                                 px(50.),
                                 px(8.),

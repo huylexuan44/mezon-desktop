@@ -3424,6 +3424,15 @@ impl TransportClient {
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }
 
+    pub async fn redeem_pro_plan_coupon(&self, code: &str, clan_id: i64) -> Result<()> {
+        let transport = self.inner.clone();
+        let code = code.to_string();
+        runtime()
+            .spawn(async move { transport.redeem_pro_plan_coupon(&code, clan_id).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
     pub async fn create_link_invite_user(
         &self,
         clan_id: i64,

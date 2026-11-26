@@ -1376,7 +1376,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| UpgradeProPlanModal::new(target, locale.to_string(), cx));
+        let view = cx.new(|cx| UpgradeProPlanModal::new(target, locale.to_string(), window, cx));
         let focus_handle = view.read(cx).focus_handle.clone();
         window.focus(&focus_handle, cx);
         self.show_fullscreen_modal(view.into(), cx);
