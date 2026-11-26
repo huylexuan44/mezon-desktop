@@ -8,6 +8,7 @@ mod community_setting_page;
 mod emoji_setting_page;
 mod emoji_sticker_picker;
 mod integration_setting_page;
+mod join_requests_setting_page;
 mod onboarding_modal;
 mod onboarding_setting_page;
 mod overview_setting_page;
@@ -31,6 +32,7 @@ pub use emoji_setting_page::EmojiSettingPage;
 pub use integration_setting_page::{
     IntegrationSettingPage, random_webhook_avatar, random_webhook_name, upload_webhook_avatar,
 };
+pub use join_requests_setting_page::JoinRequestsSettingPage;
 pub use onboarding_setting_page::OnboardingSettingPage;
 pub use overview_setting_page::OverviewSettingPage;
 pub use role_setting_page::{RoleSettingPage, render_role_save_bar};

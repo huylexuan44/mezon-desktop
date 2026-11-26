@@ -199,6 +199,25 @@ fn sniffed_clan_image_type(bytes: &[u8]) -> Result<ClanImageMimeType, String> {
 pub const CLAN_JOIN_MODE_INSTANT: i32 = 0;
 pub const CLAN_JOIN_MODE_REQUEST_APPROVAL: i32 = 1;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinPendingItem {
+    pub id: i64,
+    pub clan_id: ClanId,
+    pub user_id: UserId,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub channel_id: i64,
+    pub invite_id: i64,
+    pub create_time_seconds: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinPendingPage {
+    pub items: Vec<JoinPendingItem>,
+    pub cursor: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Clan {
     pub id: ClanId,
@@ -992,6 +1011,57 @@ impl ClanList {
             this.update(cx, |this, cx| this.drop_clan(clan_id, cx))
                 .map_err(|_| "store dropped".to_string())?;
             Ok(())
+        })
+    }
+
+    pub fn list_join_pending(
+        &self,
+        clan_id: ClanId,
+        limit: i32,
+        cursor: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<JoinPendingPage, String>> {
+        let api = self.api.clone();
+        cx.spawn(async move |_, _| {
+            let res = api
+                .list_join_pending(clan_id.get(), limit, cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(JoinPendingPage {
+                items: res
+                    .items
+                    .into_iter()
+                    .map(|item| JoinPendingItem {
+                        id: item.id,
+                        clan_id: ClanId(item.clan_id),
+                        user_id: UserId(item.user_id),
+                        username: item.username,
+                        display_name: item.display_name,
+                        avatar_url: item.avatar_url,
+                        channel_id: item.channel_id,
+                        invite_id: item.invite_id,
+                        create_time_seconds: item.create_time_seconds,
+                    })
+                    .collect(),
+                cursor: res.cursor,
+            })
+        })
+    }
+
+    pub fn review_join_pending(
+        &self,
+        clan_id: ClanId,
+        user_id: UserId,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool, String>> {
+        let api = self.api.clone();
+        cx.spawn(async move |_, _| {
+            let res = api
+                .review_join_pending(clan_id.get(), user_id.get(), approve)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(res.approved)
         })
     }
 
