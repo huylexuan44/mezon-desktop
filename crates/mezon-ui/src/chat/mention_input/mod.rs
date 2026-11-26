@@ -4405,7 +4405,7 @@ impl Render for MentionInput {
                                 cx.listener(|this, _event, _window, cx| this.toggle_file_menu(cx)),
                             ),
                     )
-                    .when_some(file_menu, |el, menu| el.child(menu)),
+                    .when_some(file_menu, |el, menu| el.child(deferred(menu))),
             )
             .child(
                 div()
