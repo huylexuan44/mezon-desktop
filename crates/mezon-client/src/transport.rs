@@ -5991,7 +5991,6 @@ impl MezonTransport {
             direction,
             limit: limit as i32,
             topic_id,
-            ..Default::default()
         }
         .encode_to_vec();
 
