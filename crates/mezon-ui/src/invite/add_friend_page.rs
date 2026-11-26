@@ -129,7 +129,6 @@ impl AddFriendPage {
                 target_size: 200,
                 min_module_scale: 2,
                 error_correction: qrcode::EcLevel::L,
-                clipboard_border: 0,
             },
         );
 

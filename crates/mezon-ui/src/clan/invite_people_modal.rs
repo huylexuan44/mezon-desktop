@@ -1,14 +1,11 @@
 use crate::app::shell::Shell;
-use crate::components::primitives::{
-    Avatar, Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState,
-};
+use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::imgproxy;
-use crate::util::qr_image::{QrImage, QrImageOptions, build_qr_image};
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    FontWeight, ObjectFit, SharedString, Subscription, UniformListScrollHandle, Window, div, img,
-    prelude::*, px, uniform_list,
+    FontWeight, SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
 use mezon_store::{
     AppConfig, ChannelId, ChannelList, ClanId, ClanInviteLink, ClanList, ClanMembersEvent,
@@ -33,14 +30,11 @@ pub struct InvitePeopleModal {
     focus_handle: FocusHandle,
     clan_id: ClanId,
     clan_name: String,
-    clan_avatar_src: SharedString,
     clan_avatar_raw: SharedString,
     locale: String,
     invite_link: String,
     invite_link_loading: bool,
     invite_link_error: Option<String>,
-    qr_image: Option<QrImage>,
-    show_qr: bool,
     search_input: Entity<InputState>,
     rows: Vec<InviteFriendRow>,
     sent: HashSet<SharedString>,
@@ -140,24 +134,16 @@ impl InvitePeopleModal {
         );
         search_input.update(cx, |input, cx| input.focus(window, cx));
 
-        let clan_avatar_src = if clan_avatar_url.is_empty() {
-            String::new()
-        } else {
-            imgproxy::avatar_url(cx, &clan_avatar_url)
-        };
         let external_event = external_link.is_some();
         let mut modal = Self {
             focus_handle: cx.focus_handle(),
             clan_id,
             clan_name,
-            clan_avatar_src: SharedString::from(clan_avatar_src),
             clan_avatar_raw: SharedString::from(clan_avatar_url),
             locale,
             invite_link: external_link.unwrap_or_default(),
             invite_link_loading: !external_event,
             invite_link_error: None,
-            qr_image: None,
-            show_qr: false,
             search_input,
             rows: Vec::new(),
             sent: HashSet::new(),
@@ -213,22 +199,12 @@ impl InvitePeopleModal {
                 let _ = this.update(cx, |this, cx| match invite_link {
                     Ok(invite_link) => {
                         this.invite_link = invite_link;
-                        this.qr_image = build_qr_image(
-                            &this.invite_link,
-                            QrImageOptions {
-                                target_size: 320,
-                                min_module_scale: 2,
-                                error_correction: qrcode::EcLevel::M,
-                                clipboard_border: 0,
-                            },
-                        );
                         this.invite_link_loading = false;
                         this.invite_link_error = None;
                         cx.notify();
                     }
                     Err(err) => {
                         this.invite_link.clear();
-                        this.qr_image = None;
                         this.invite_link_loading = false;
                         this.invite_link_error = Some(err);
                         cx.notify();
@@ -239,7 +215,6 @@ impl InvitePeopleModal {
                 tracing::warn!("create clan invite link failed: {err}");
                 let _ = this.update(cx, |this, cx| {
                     this.invite_link.clear();
-                    this.qr_image = None;
                     this.invite_link_loading = false;
                     this.invite_link_error =
                         Some(tr(&this.locale, "inviteToChannel.share.errorCreateLink"));
@@ -473,30 +448,26 @@ impl InvitePeopleModal {
         .detach();
     }
 
-    fn open_qr(&mut self, cx: &mut Context<Self>) {
+    fn open_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::settings::qr_profile_modal::{QrOwner, QrProfileModal, card_initial};
         if !self.invite_link_ready() {
             return;
         }
-        self.show_qr = true;
-        cx.notify();
-    }
-
-    fn close_qr(&mut self, cx: &mut Context<Self>) {
-        self.show_qr = false;
-        cx.notify();
-    }
-
-    fn copy_qr(&mut self, cx: &mut Context<Self>) {
-        let Some(qr) = &self.qr_image else {
-            let message =
-                mezon_i18n::t(&self.locale, "inviteToChannel.qrModal.errorGenerating").to_string();
-            Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
-            return;
+        let member_count = ClanMembersStore::global(cx).read(cx).count(self.clan_id);
+        let owner = QrOwner {
+            name: self.clan_name.clone(),
+            subtitle: crate::chat::message::invite_card::member_count_label(
+                &self.locale,
+                member_count as i64,
+            )
+            .to_string(),
+            initial: card_initial(&self.clan_name),
+            avatar_url: (!self.clan_avatar_raw.is_empty())
+                .then(|| self.clan_avatar_raw.to_string()),
+            badge: mezon_i18n::t(&self.locale, "invitation.modal.clanInvite"),
+            file_name: "mezon-clan-invite-qr.png",
         };
-        cx.write_to_clipboard(ClipboardItem::new_image(&qr.clipboard));
-        let message =
-            mezon_i18n::t(&self.locale, "invitation.messages.qrCopiedSuccess").to_string();
-        Shell::global(cx).update(cx, |shell, cx| shell.success(message, cx));
+        QrProfileModal::open_stacked(self.invite_link(), owner, self.locale.clone(), window, cx);
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -512,10 +483,6 @@ impl InvitePeopleModal {
 
 impl Render for InvitePeopleModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.show_qr {
-            return render_qr_modal(cx.theme(), cx.entity(), self);
-        }
-
         let theme = cx.theme().clone();
         let entity = cx.entity();
         let title = SharedString::from(if self.external_event {
@@ -673,9 +640,9 @@ impl Render for InvitePeopleModal {
                                             .text_color(theme.text_link)
                                             .when(invite_ready, |el| {
                                                 el.cursor_pointer().on_click(
-                                                    move |_: &ClickEvent, _window, cx| {
+                                                    move |_: &ClickEvent, window, cx| {
                                                         qr_entity.update(cx, |this, cx| {
-                                                            this.open_qr(cx)
+                                                            this.open_qr(window, cx)
                                                         });
                                                     },
                                                 )
@@ -699,128 +666,6 @@ impl Render for InvitePeopleModal {
             )
             .into_any_element()
     }
-}
-fn render_qr_modal(
-    theme: &Theme,
-    entity: Entity<InvitePeopleModal>,
-    modal: &InvitePeopleModal,
-) -> AnyElement {
-    let mut clan_avatar = Avatar::new().size_px(px(40.));
-    if !modal.clan_avatar_src.is_empty() {
-        clan_avatar = clan_avatar.src(modal.clan_avatar_src.clone());
-        if !modal.clan_avatar_raw.is_empty() && modal.clan_avatar_raw != modal.clan_avatar_src {
-            clan_avatar = clan_avatar.fallback_src(modal.clan_avatar_raw.clone());
-        }
-    } else if !modal.clan_avatar_raw.is_empty() {
-        clan_avatar = clan_avatar.src(modal.clan_avatar_raw.clone());
-    }
-
-    let cancel_entity = entity.clone();
-    let copy_entity = entity.clone();
-    let qr_content = match &modal.qr_image {
-        Some(qr) => img(qr.render.clone())
-            .size(px(260.))
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
-        None => div()
-            .size(px(260.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(theme.text_secondary)
-            .child(mezon_i18n::t(
-                &modal.locale,
-                "inviteToChannel.qrModal.errorGenerating",
-            ))
-            .into_any_element(),
-    };
-
-    div()
-        .track_focus(&modal.focus_handle)
-        .key_context("menu")
-        .occlude()
-        .on_action({
-            let entity = entity.clone();
-            move |_: &::menu::Cancel, _window, cx| {
-                entity.update(cx, |this, cx| this.close_qr(cx));
-            }
-        })
-        .w(px(340.))
-        .max_w(px(340.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .rounded(px(12.))
-        .bg(theme.tokens.theme_setting_primary)
-        .shadow_lg()
-        .p(px(22.))
-        .child(
-            div()
-                .relative()
-                .w(px(290.))
-                .pt(px(20.))
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(px(6.))
-                        .bg(gpui::white())
-                        .p(px(14.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(qr_content),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(0.))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .size(px(46.))
-                                .rounded_full()
-                                .bg(gpui::white())
-                                .p(px(3.))
-                                .child(clan_avatar),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .mt(px(20.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(
-                    Button::new("invite-qr-cancel")
-                        .label(mezon_i18n::t(&modal.locale, "invitation.buttons.cancel"))
-                        .ghost()
-                        .h(px(40.))
-                        .min_w(px(88.))
-                        .border_1()
-                        .border_color(theme.tokens.border_primary)
-                        .on_click(move |_, _window, cx| {
-                            cancel_entity.update(cx, |this, cx| this.close_qr(cx));
-                        }),
-                )
-                .child(
-                    Button::new("invite-qr-copy")
-                        .label(copy_qr_label(&modal.locale))
-                        .primary()
-                        .h(px(40.))
-                        .min_w(px(96.))
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::BOLD)
-                        .on_click(move |_, _window, cx| {
-                            copy_entity.update(cx, |this, cx| this.copy_qr(cx));
-                        }),
-                ),
-        )
-        .into_any_element()
 }
 fn friend_matches_query(friend: &Friend, query: &str) -> bool {
     if query.is_empty() {
@@ -1230,21 +1075,5 @@ mod tests {
             invite_link_from_api(&link, Some(&cfg)),
             Some("https://mezon.ai/invite/2076277531916374016".to_string())
         );
-    }
-
-    #[test]
-    fn qr_invite_image_generates_renderable_and_clipboard_png() {
-        let qr = build_qr_image(
-            "https://mezon.ai/invite/42",
-            QrImageOptions {
-                target_size: 320,
-                min_module_scale: 2,
-                error_correction: qrcode::EcLevel::M,
-                clipboard_border: 0,
-            },
-        )
-        .expect("qr image");
-        assert_eq!(qr.clipboard.format, gpui::ImageFormat::Png);
-        assert!(!qr.clipboard.bytes.is_empty());
     }
 }
