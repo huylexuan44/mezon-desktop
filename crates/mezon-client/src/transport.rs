@@ -1451,6 +1451,8 @@ pub struct ApiClanDesc {
     pub hashtags: String,
     #[serde(default)]
     pub pro_plan: bool,
+    #[serde(default)]
+    pub frame: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5405,6 +5407,7 @@ impl MezonTransport {
             short_url: clan.short_url,
             hashtags: clan.hashtags,
             pro_plan: clan.pro_plan,
+            frame: clan.frame,
         }
     }
 
@@ -11843,6 +11846,17 @@ mod tests {
         };
         let mapped = super::MezonTransport::clan_desc_from_proto(clan);
         assert!(mapped.pro_plan);
+    }
+
+    #[test]
+    fn clan_desc_frame_maps_from_proto() {
+        let clan = super::api::ClanDesc {
+            clan_id: 42,
+            frame: 5,
+            ..Default::default()
+        };
+        let mapped = super::MezonTransport::clan_desc_from_proto(clan);
+        assert_eq!(mapped.frame, 5);
     }
 
     #[test]

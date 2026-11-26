@@ -940,6 +940,7 @@ mod tests {
                     short_url: String::new(),
                     hashtags: Vec::new(),
                     pro_plan: false,
+                    frame: 0,
                 });
             });
             channels.update(cx, |channels, cx| {
