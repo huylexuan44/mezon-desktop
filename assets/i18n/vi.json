@@ -4037,7 +4037,7 @@
   "root.loading": "Đang tải...",
   "root.pageNotFound": "Không tìm thấy trang",
   "root.pageNotFoundDesc": "Đường dẫn này chưa được đăng ký trong router Mezon cục bộ.",
-  "root.reconnectingAttempt": "Đang kết nối lại… lần thử {{count}}",
+  "root.reconnectingAttempt": "Đang kết nối lại… lần thứ {{count}}",
   "screen.headerRight.addFriends": "Thêm bạn bè",
   "screen.headerTitle.Friends": "Bạn bè",
   "screen.headerTitle.addFriends": "Thêm bạn bè",
