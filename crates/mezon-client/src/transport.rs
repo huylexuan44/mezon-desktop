@@ -129,6 +129,7 @@ fn grpc_code_from_envelope_status(http_like_code: i32) -> u32 {
         401 => ApiStatusError::UNAUTHENTICATED,
         403 => ApiStatusError::PERMISSION_DENIED,
         404 => ApiStatusError::NOT_FOUND,
+        409 => ApiStatusError::ALREADY_EXISTS,
         429 => ApiStatusError::RESOURCE_EXHAUSTED,
         500 => ApiStatusError::INTERNAL,
         _ => 2,
@@ -4193,7 +4194,18 @@ pub fn strip_markdown(text: &str) -> StrippedContent {
     strip_markdown_protected(text, &[])
 }
 
-pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> StrippedContent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownSpan {
+    pub kind: &'static str,
+    pub start: usize,
+    pub end: usize,
+    pub marker: usize,
+}
+
+fn scan_markdown_protected(
+    text: &str,
+    protected_utf16: &[(i32, i32)],
+) -> (Vec<char>, Vec<i32>, Vec<MarkdownMatch>) {
     let chars: Vec<char> = text.chars().collect();
     let u16_at = utf16_prefix_offsets(&chars);
     let char_at = |u16_off: i32| -> usize {
@@ -4209,6 +4221,24 @@ pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> S
         .map(|&(s, e)| (char_at(s), char_at(e)))
         .collect();
     let matches = scan_markdown(&chars, &extra_protected);
+    (chars, u16_at, matches)
+}
+
+pub fn markdown_spans_protected(text: &str, protected_utf16: &[(i32, i32)]) -> Vec<MarkdownSpan> {
+    let (_, _, matches) = scan_markdown_protected(text, protected_utf16);
+    matches
+        .into_iter()
+        .map(|m| MarkdownSpan {
+            kind: m.kind,
+            start: m.start,
+            end: m.end,
+            marker: m.marker,
+        })
+        .collect()
+}
+
+pub fn strip_markdown_protected(text: &str, protected_utf16: &[(i32, i32)]) -> StrippedContent {
+    let (chars, u16_at, matches) = scan_markdown_protected(text, protected_utf16);
 
     let mut removed = vec![false; chars.len()];
     for m in &matches {
@@ -5696,6 +5726,8 @@ impl MezonTransport {
             "GetOverrideEveryoneChannel" => 218,
             "GetDMSetting" => 219,
             "UpdateDMSetting" => 220,
+            "RevokeAllSession" => 221,
+            "RedeemProPlanCoupon" => 222,
             _ => {
                 tracing::warn!("unknown API name: {api_name}");
                 return None;
@@ -8476,6 +8508,22 @@ impl MezonTransport {
         }
         let setting = api::DmSetting::decode(response.as_slice())?;
         Ok(setting.only_friends_dm)
+    }
+
+    pub async fn redeem_pro_plan_coupon(&self, code: &str, clan_id: i64) -> Result<()> {
+        let cid = self.generate_cid();
+        let body = api::RedeemProPlanCouponRequest {
+            code: code.to_string(),
+            clan_id,
+        }
+        .encode_to_vec();
+        let (status, _) = self
+            .send_api_request(cid, "RedeemProPlanCoupon", body)
+            .await?;
+        if status != 0 {
+            return Err(api_status_error(status));
+        }
+        Ok(())
     }
 
     /// Delete a channel or thread.
@@ -13192,6 +13240,55 @@ mod tests {
     }
 
     #[test]
+    fn markdown_spans_protected_returns_char_indices_and_marker_lengths() {
+        let text = "😀 **b** `c` ```pre``` https://a.com";
+        let spans = markdown_spans_protected(text, &[]);
+        assert_eq!(
+            spans,
+            vec![
+                MarkdownSpan {
+                    kind: "b",
+                    start: 2,
+                    end: 7,
+                    marker: 2,
+                },
+                MarkdownSpan {
+                    kind: "c",
+                    start: 8,
+                    end: 11,
+                    marker: 1,
+                },
+                MarkdownSpan {
+                    kind: "pre",
+                    start: 12,
+                    end: 21,
+                    marker: 3,
+                },
+                MarkdownSpan {
+                    kind: "lk",
+                    start: 22,
+                    end: 35,
+                    marker: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_spans_protected_respects_protected_ranges() {
+        let spans = markdown_spans_protected("_hi_ @_bob_", &[(5, 11)]);
+        assert_eq!(
+            spans,
+            vec![MarkdownSpan {
+                kind: "i",
+                start: 0,
+                end: 4,
+                marker: 1,
+            }]
+        );
+    }
+
+    #[test]
     fn strip_markdown_bounds_long_lines_and_deep_nesting() {
         let long_line = "*a ".repeat(7_000);
         assert!(long_line.len() > 20_000);
@@ -14436,6 +14533,8 @@ mod tests {
         assert_eq!(t.get_api_index("GetOverrideEveryoneChannel"), Some(218));
         assert_eq!(t.get_api_index("GetDMSetting"), Some(219));
         assert_eq!(t.get_api_index("UpdateDMSetting"), Some(220));
+        assert_eq!(t.get_api_index("RevokeAllSession"), Some(221));
+        assert_eq!(t.get_api_index("RedeemProPlanCoupon"), Some(222));
         assert_eq!(t.get_api_index("DefinitelyNotAnApi"), None);
     }
 
@@ -15022,6 +15121,10 @@ mod tests {
         assert_eq!(error.code, 403);
         assert_eq!(error.message, "Permission denied.");
         assert_eq!(grpc_code_from_envelope_status(error.code), 7);
+        assert_eq!(
+            grpc_code_from_envelope_status(409),
+            ApiStatusError::ALREADY_EXISTS
+        );
     }
 
     #[test]

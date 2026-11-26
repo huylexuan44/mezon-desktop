@@ -127,6 +127,7 @@ pub struct OpenViewerRequest {
     pub selected_url: Option<SharedString>,
     /// Fetch anchor (unix seconds, message create_time + 1 day) for message-click.
     pub anchor_before: Option<u32>,
+    pub paginate: bool,
 }
 
 struct GlobalImageViewer(WindowHandle<ImageViewer>);
@@ -534,7 +535,7 @@ impl ImageViewer {
         self.drop_video_player(Some(window), cx);
         self.video_sync_token = None;
         self.attachments = request.attachments;
-        self.has_more_before = true;
+        self.has_more_before = request.paginate;
         self.has_more_after = false;
         self.oldest_fetched = None;
 
@@ -884,7 +885,11 @@ impl ImageViewer {
             return;
         }
         let clan = self.clan_id;
-        let channel = self.channel_id;
+        let channel = if att.channel_id.is_zero() {
+            self.channel_id
+        } else {
+            att.channel_id
+        };
         let uploader_id = att.uploader_id;
         let message_id = att.message_id;
         let cfg = AppConfig::try_global(cx);
@@ -1122,8 +1127,19 @@ fn resolve_uploaders(
 ) {
     let cfg = AppConfig::try_global(cx);
     for att in attachments.iter_mut() {
-        let info =
-            resolve_attachment_uploader(clan, channel, att.uploader_id, att.message_id, cfg, cx);
+        let att_channel = if att.channel_id.is_zero() {
+            channel
+        } else {
+            att.channel_id
+        };
+        let info = resolve_attachment_uploader(
+            clan,
+            att_channel,
+            att.uploader_id,
+            att.message_id,
+            cfg,
+            cx,
+        );
         apply_uploader_info(att, info);
     }
 }

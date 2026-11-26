@@ -3,6 +3,8 @@ use mezon_store::{CallLog, CallLogType, Message};
 
 use super::content::{SelectableSectionCursor, SelectableTextContext};
 use super::context::RowCtx;
+use super::quick_reaction::mark_corner;
+use super::selection::CornerKind;
 use crate::chat::call_actions::call_current_dm;
 use crate::components::primitives::{Icon, IconName};
 
@@ -112,7 +114,7 @@ pub fn render_call_log_card(
         .mt_2()
         .rounded(px(8.))
         .text_color(theme.tokens.text_theme_primary)
-        .child(card)
+        .child(mark_corner(card, msg.id, CornerKind::Content, ctx))
         .into_any_element()
 }
 

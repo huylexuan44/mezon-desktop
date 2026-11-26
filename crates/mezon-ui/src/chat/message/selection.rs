@@ -5,12 +5,48 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Rgba, Window, fill,
+    LayoutId, Rgba, Window, fill, point,
 };
 use gpui::{Bounds, HighlightStyle, Hsla, Pixels, Point, SharedString, TextLayout};
 use mezon_store::MessageId;
 
 pub type SharedSelection = Rc<RefCell<MessageSelectionState>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrailingGeometry {
+    Inline {
+        end: Point<Pixels>,
+        line_height: Pixels,
+    },
+    Block(Bounds<Pixels>),
+}
+
+impl TrailingGeometry {
+    fn after_mark(self, mark: Option<Bounds<Pixels>>) -> Self {
+        match (self, mark) {
+            (Self::Inline { line_height, .. }, Some(mark)) => Self::Inline {
+                end: point(mark.right(), mark.center().y - line_height / 2.),
+                line_height,
+            },
+            _ => self,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrailingScope {
+    TextUpTo(usize),
+    Preview { text_up_to: usize },
+    AllContent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CornerKind {
+    Preview,
+    Content,
+}
+
+pub type BoundsCell = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SelPoint {
@@ -238,6 +274,31 @@ impl TextSegment {
     pub fn end(&self) -> usize {
         self.range.end
     }
+
+    fn trailing(&self) -> Option<TrailingGeometry> {
+        let bounds = self.bounds()?;
+        Some(match &self.geometry {
+            SegmentGeometry::Text { layout, .. } => {
+                text_layout_trailing(layout).unwrap_or(TrailingGeometry::Block(bounds))
+            }
+            SegmentGeometry::Bounds {
+                vertical: false, ..
+            } => TrailingGeometry::Inline {
+                end: point(bounds.right(), bounds.top()),
+                line_height: bounds.size.height,
+            },
+            SegmentGeometry::Bounds { vertical: true, .. } => TrailingGeometry::Block(bounds),
+        })
+    }
+}
+
+fn text_layout_trailing(layout: &TextLayout) -> Option<TrailingGeometry> {
+    layout.try_bounds()?;
+    let len = layout.try_len()?;
+    Some(TrailingGeometry::Inline {
+        end: layout.position_for_index(len)?,
+        line_height: layout.line_height(),
+    })
 }
 
 #[derive(Default)]
@@ -274,6 +335,8 @@ pub struct MessageSelectionState {
     pub registry: HashMap<MessageId, TextLayout>,
     pub segment_registry: HashMap<MessageId, MessageEntry>,
     segment_pool: HashMap<MessageId, MessageEntry>,
+    trailing_marks: HashMap<MessageId, BoundsCell>,
+    corner_marks: HashMap<MessageId, Vec<(CornerKind, BoundsCell)>>,
     pub order_map: HashMap<MessageId, usize>,
 }
 
@@ -295,6 +358,8 @@ impl MessageSelectionState {
     /// are recycled.
     pub fn begin_render(&mut self) {
         self.registry.clear();
+        self.trailing_marks.clear();
+        self.corner_marks.clear();
         self.segment_pool.clear();
         std::mem::swap(&mut self.segment_registry, &mut self.segment_pool);
     }
@@ -333,6 +398,87 @@ impl MessageSelectionState {
         } else {
             entry.segments.append(&mut segments);
         }
+    }
+
+    pub fn trailing_mark(&mut self, message_id: MessageId) -> BoundsCell {
+        self.trailing_marks
+            .entry(message_id)
+            .or_insert_with(|| Rc::new(Cell::new(None)))
+            .clone()
+    }
+
+    pub fn corner_mark(&mut self, message_id: MessageId, kind: CornerKind) -> BoundsCell {
+        let cell = Rc::new(Cell::new(None));
+        self.register_corner(message_id, kind, cell.clone());
+        cell
+    }
+
+    pub fn register_corner(&mut self, message_id: MessageId, kind: CornerKind, cell: BoundsCell) {
+        self.corner_marks
+            .entry(message_id)
+            .or_default()
+            .push((kind, cell));
+    }
+
+    pub fn trailing_geometry(
+        &self,
+        message_id: MessageId,
+        scope: TrailingScope,
+    ) -> Option<TrailingGeometry> {
+        match scope {
+            TrailingScope::TextUpTo(limit) => self.text_trailing(message_id, limit),
+            TrailingScope::Preview { text_up_to } => self
+                .last_corner(message_id, Some(CornerKind::Preview))
+                .map(TrailingGeometry::Block)
+                .or_else(|| self.text_trailing(message_id, text_up_to)),
+            TrailingScope::AllContent => self
+                .last_corner(message_id, None)
+                .map(TrailingGeometry::Block)
+                .or_else(|| self.content_union(message_id)),
+        }
+    }
+
+    fn last_corner(
+        &self,
+        message_id: MessageId,
+        kind: Option<CornerKind>,
+    ) -> Option<Bounds<Pixels>> {
+        self.corner_marks
+            .get(&message_id)?
+            .iter()
+            .rev()
+            .filter(|(mark_kind, _)| kind.is_none_or(|kind| *mark_kind == kind))
+            .find_map(|(_, cell)| cell.get())
+    }
+
+    fn content_union(&self, message_id: MessageId) -> Option<TrailingGeometry> {
+        let Some(entry) = self.segment_registry.get(&message_id) else {
+            return self.text_trailing(message_id, usize::MAX);
+        };
+        entry
+            .segments
+            .iter()
+            .filter_map(TextSegment::bounds)
+            .reduce(|all, bounds| all.union(&bounds))
+            .map(TrailingGeometry::Block)
+    }
+
+    fn text_trailing(&self, message_id: MessageId, limit: usize) -> Option<TrailingGeometry> {
+        let mark = self
+            .trailing_marks
+            .get(&message_id)
+            .and_then(|mark| mark.get());
+        let Some(entry) = self.segment_registry.get(&message_id) else {
+            let layout = self.registry.get(&message_id)?;
+            return text_layout_trailing(layout).map(|geometry| geometry.after_mark(mark));
+        };
+        entry
+            .segments
+            .iter()
+            .filter(|segment| segment.range.end <= limit)
+            .max_by_key(|segment| segment.range.end)?
+            .trailing()
+            .map(|geometry| geometry.after_mark(mark))
     }
 
     pub fn has_selection(&self) -> bool {
@@ -525,6 +671,249 @@ mod tests {
     use super::*;
     use gpui::{Bounds, hsla, point, px, size};
     use mezon_store::MessageId;
+
+    fn bounds_cell(x: f32, y: f32, w: f32, h: f32) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        Rc::new(Cell::new(Some(Bounds::new(
+            point(px(x), px(y)),
+            size(px(w), px(h)),
+        ))))
+    }
+
+    fn state_with(message_id: MessageId, segments: Vec<TextSegment>) -> MessageSelectionState {
+        let mut state = MessageSelectionState::default();
+        state.store_segment_buffer(message_id, SharedString::from("text"), segments);
+        state
+    }
+
+    #[test]
+    fn trailing_text_scope_picks_the_last_segment_inside_the_text() {
+        let id = MessageId(1);
+        let state = state_with(
+            id,
+            vec![
+                TextSegment::bounded(0..4, bounds_cell(10., 20., 16., 22.)),
+                TextSegment::bounded(4..8, bounds_cell(40., 20., 16., 22.)),
+                TextSegment::block(9..12, bounds_cell(0., 60., 200., 120.)),
+            ],
+        );
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::TextUpTo(8)),
+            Some(TrailingGeometry::Inline {
+                end: point(px(56.), px(20.)),
+                line_height: px(22.),
+            })
+        );
+    }
+
+    #[test]
+    fn trailing_text_scope_uses_the_corner_of_a_closing_block() {
+        let id = MessageId(1);
+        let block = Bounds::new(point(px(0.), px(30.)), size(px(300.), px(90.)));
+        let state = state_with(
+            id,
+            vec![
+                TextSegment::bounded(0..4, bounds_cell(10., 0., 16., 22.)),
+                TextSegment::block(5..20, Rc::new(Cell::new(Some(block)))),
+            ],
+        );
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::TextUpTo(usize::MAX)),
+            Some(TrailingGeometry::Block(block))
+        );
+    }
+
+    #[test]
+    fn trailing_content_scope_covers_every_segment() {
+        let id = MessageId(1);
+        let state = state_with(
+            id,
+            vec![
+                TextSegment::bounded(0..4, bounds_cell(10., 0., 16., 22.)),
+                TextSegment::block(5..9, bounds_cell(0., 30., 240., 160.)),
+            ],
+        );
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::AllContent),
+            Some(TrailingGeometry::Block(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(240.), px(190.)),
+            )))
+        );
+    }
+
+    #[test]
+    fn trailing_geometry_follows_the_edited_mark() {
+        let id = MessageId(1);
+        let mut state = state_with(
+            id,
+            vec![TextSegment::bounded(0..4, bounds_cell(10., 20., 16., 22.))],
+        );
+        state.trailing_mark(id).set(Some(Bounds::new(
+            point(px(30.), px(26.)),
+            size(px(36.), px(12.)),
+        )));
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::TextUpTo(usize::MAX)),
+            Some(TrailingGeometry::Inline {
+                end: point(px(66.), px(21.)),
+                line_height: px(22.),
+            })
+        );
+    }
+
+    #[test]
+    fn trailing_geometry_is_absent_without_painted_content() {
+        let id = MessageId(1);
+        let state = state_with(
+            id,
+            vec![TextSegment::bounded(0..4, Rc::new(Cell::new(None)))],
+        );
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::TextUpTo(usize::MAX)),
+            None
+        );
+        assert_eq!(state.trailing_geometry(id, TrailingScope::AllContent), None);
+        assert_eq!(
+            state.trailing_geometry(MessageId(2), TrailingScope::AllContent),
+            None
+        );
+    }
+
+    #[test]
+    fn trailing_text_scope_ignores_content_past_the_text() {
+        let id = MessageId(1);
+        let state = state_with(
+            id,
+            vec![TextSegment::block(9..12, bounds_cell(0., 60., 200., 120.))],
+        );
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::TextUpTo(8)),
+            None
+        );
+    }
+
+    fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn content_scope_uses_the_real_media_not_the_full_width_column() {
+        let id = MessageId(1);
+        let mut state = state_with(
+            id,
+            vec![TextSegment::block(0..5, bounds_cell(0., 0., 1000., 300.))],
+        );
+        let image = bounds(0., 0., 580., 300.);
+        state.corner_mark(id, CornerKind::Content).set(Some(image));
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::AllContent),
+            Some(TrailingGeometry::Block(image))
+        );
+    }
+
+    #[test]
+    fn content_scope_follows_the_last_visual_block() {
+        let id = MessageId(1);
+        let mut state = state_with(id, Vec::new());
+        state
+            .corner_mark(id, CornerKind::Content)
+            .set(Some(bounds(0., 0., 300., 200.)));
+        let audio = bounds(0., 210., 340., 40.);
+        state.corner_mark(id, CornerKind::Content).set(Some(audio));
+        state.corner_mark(id, CornerKind::Content);
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::AllContent),
+            Some(TrailingGeometry::Block(audio))
+        );
+    }
+
+    #[test]
+    fn preview_scope_picks_the_preview_card_over_later_media() {
+        let id = MessageId(1);
+        let mut state = state_with(
+            id,
+            vec![TextSegment::bounded(0..4, bounds_cell(10., 20., 16., 22.))],
+        );
+        let card = bounds(0., 50., 400., 300.);
+        state.corner_mark(id, CornerKind::Preview).set(Some(card));
+        state
+            .corner_mark(id, CornerKind::Content)
+            .set(Some(bounds(0., 360., 200., 100.)));
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::Preview { text_up_to: 4 }),
+            Some(TrailingGeometry::Block(card))
+        );
+    }
+
+    #[test]
+    fn preview_scope_falls_back_to_the_text_end_without_a_painted_card() {
+        let id = MessageId(1);
+        let mut state = state_with(
+            id,
+            vec![TextSegment::bounded(0..4, bounds_cell(10., 20., 16., 22.))],
+        );
+        state.corner_mark(id, CornerKind::Preview);
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::Preview { text_up_to: 4 }),
+            Some(TrailingGeometry::Inline {
+                end: point(px(26.), px(20.)),
+                line_height: px(22.),
+            })
+        );
+    }
+
+    #[test]
+    fn text_scope_ignores_corner_marks() {
+        let id = MessageId(1);
+        let mut state = state_with(
+            id,
+            vec![TextSegment::bounded(0..4, bounds_cell(10., 20., 16., 22.))],
+        );
+        state
+            .corner_mark(id, CornerKind::Content)
+            .set(Some(bounds(0., 50., 400., 300.)));
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::TextUpTo(4)),
+            Some(TrailingGeometry::Inline {
+                end: point(px(26.), px(20.)),
+                line_height: px(22.),
+            })
+        );
+    }
+
+    #[test]
+    fn begin_render_drops_the_previous_frame_corners() {
+        let id = MessageId(1);
+        let mut state = state_with(id, Vec::new());
+        state
+            .corner_mark(id, CornerKind::Content)
+            .set(Some(bounds(0., 0., 10., 10.)));
+        state.begin_render();
+        assert_eq!(state.trailing_geometry(id, TrailingScope::AllContent), None);
+    }
+
+    #[test]
+    fn begin_render_drops_the_previous_frame_marks() {
+        let id = MessageId(1);
+        let mut state = MessageSelectionState::default();
+        state.trailing_mark(id).set(Some(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1.), px(1.)),
+        )));
+        state.begin_render();
+        state.store_segment_buffer(
+            id,
+            SharedString::from("text"),
+            vec![TextSegment::bounded(0..4, bounds_cell(10., 20., 16., 22.))],
+        );
+        assert_eq!(
+            state.trailing_geometry(id, TrailingScope::TextUpTo(usize::MAX)),
+            Some(TrailingGeometry::Inline {
+                end: point(px(26.), px(20.)),
+                line_height: px(22.),
+            })
+        );
+    }
 
     fn bg() -> Hsla {
         hsla(0.6, 0.9, 0.6, 0.3)

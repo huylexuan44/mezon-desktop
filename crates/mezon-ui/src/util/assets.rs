@@ -25,6 +25,7 @@ pub const VTBG_BG5: &str = "images/vtbg/bg5.png";
 #[include = "icons/**/*.svg"]
 #[include = "images/**/*.png"]
 #[include = "images/**/*.svg"]
+#[include = "images/avatar_frames/*.webp"]
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -68,6 +69,8 @@ mod tests {
             VTBG_BG4,
             VTBG_BG5,
             "icons/gift.svg",
+            "images/avatar_frames/edu_1.png",
+            "images/avatar_frames/edu_1.webp",
         ] {
             let loaded = Assets
                 .load(path)

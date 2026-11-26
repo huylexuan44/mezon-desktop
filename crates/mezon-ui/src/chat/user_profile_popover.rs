@@ -13,14 +13,14 @@ use mezon_store::{
 use ui::{Clickable, PopoverMenu, Toggleable};
 
 use crate::app::shell::{FriendRemovalKind, Shell};
+use crate::chat::avatar_frames::default_frame_for_user;
 use crate::chat::call_actions::{CallTarget, call_user};
 use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
 };
 use crate::chat::message::{SendTokenModal, ShareContactModal, share_contact_subject};
 use crate::chat::profile_badges::{
-    ProPalette, active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow,
-    render_profile_badges,
+    active_pro_palette, avatar_decoration, pro_card_border, pro_card_glow, render_profile_badges,
 };
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
 use crate::image_cache::LruImageCache;
@@ -31,10 +31,6 @@ const BANNER_HEIGHT: f32 = 105.;
 const AVATAR_SIZE: f32 = 90.;
 const AVATAR_BORDER: f32 = 6.;
 const COLLAPSED_ROLE_CHIPS: usize = 6;
-
-fn popover_avatar_size(is_pro: bool) -> gpui::Pixels {
-    if is_pro { px(80.) } else { px(AVATAR_SIZE) }
-}
 
 pub(crate) fn role_is_assignable(
     current_level: Option<i32>,
@@ -86,6 +82,7 @@ pub struct UserProfilePopover {
     friend_menu_open: bool,
     sending_message: bool,
     embedded: bool,
+    avatar_frame: &'static str,
     _roles_sub: Option<gpui::Subscription>,
     _clan_members_sub: gpui::Subscription,
     _permissions_sub: Option<gpui::Subscription>,
@@ -261,6 +258,7 @@ impl UserProfilePopover {
             friend_menu_open: false,
             sending_message: false,
             embedded,
+            avatar_frame: default_frame_for_user(&user_id.0.to_string()),
             _roles_sub: roles_sub,
             _clan_members_sub: clan_members_sub,
             _permissions_sub: permissions_sub,
@@ -828,6 +826,7 @@ impl Render for UserProfilePopover {
 
         let profile_badges = resolve_profile_badges(self.user_id, cx);
         let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let icon_motion = self.settings.read(cx).icon_motion;
 
         let avatar_proxied = if avatar_raw.is_empty() {
             SharedString::default()
@@ -835,7 +834,7 @@ impl Render for UserProfilePopover {
             SharedString::from(crate::util::imgproxy::profile_url(cx, &avatar_raw))
         };
         let mut avatar = Avatar::new()
-            .size_px(popover_avatar_size(is_pro))
+            .size_px(px(AVATAR_SIZE))
             .image_cache(self.avatar_image_cache.clone());
         if !avatar_proxied.is_empty() {
             avatar = avatar
@@ -844,6 +843,17 @@ impl Render for UserProfilePopover {
         } else if !avatar_raw.is_empty() {
             avatar = avatar.src(SharedString::from(avatar_raw.clone()));
         }
+        let avatar: AnyElement = if is_pro {
+            avatar_decoration(
+                avatar,
+                px(AVATAR_SIZE),
+                self.avatar_frame,
+                icon_motion && !self.embedded,
+                self.avatar_image_cache.clone(),
+            )
+        } else {
+            avatar.into_any_element()
+        };
 
         let is_clan = matches!(self.context, ProfileContext::Clan(_));
         let is_dm = matches!(self.context, ProfileContext::Direct(_));
@@ -965,8 +975,6 @@ impl Render for UserProfilePopover {
                 } else {
                     theme.tokens.theme_setting_primary
                 },
-                is_pro,
-                pro_palette,
             ))
             .child(
                 div().px(px(16.)).child(
@@ -1576,13 +1584,11 @@ fn render_voice_button(
 }
 
 fn render_avatar_row(
-    avatar: Avatar,
+    avatar: AnyElement,
     status: Option<(mezon_store::UserPresence, gpui::Rgba)>,
     custom_status: String,
     theme: &Theme,
     avatar_ring_color: gpui::Rgba,
-    pro: bool,
-    pro_palette: ProPalette,
 ) -> AnyElement {
     div()
         .flex()
@@ -1597,21 +1603,11 @@ fn render_avatar_row(
                 .flex_shrink_0()
                 .child(
                     div()
-                        .border(px(AVATAR_BORDER))
-                        .border_color(avatar_ring_color)
+                        .size(px(AVATAR_SIZE + AVATAR_BORDER * 2.))
+                        .p(px(AVATAR_BORDER))
+                        .bg(avatar_ring_color)
                         .rounded_full()
-                        .child(if pro {
-                            pro_avatar_frame(
-                                avatar,
-                                px(3.),
-                                px(2.),
-                                avatar_ring_color,
-                                true,
-                                pro_palette,
-                            )
-                        } else {
-                            avatar.into_any_element()
-                        }),
+                        .child(avatar),
                 )
                 .when_some(status, |el, (presence, status_color)| {
                     el.child(div().absolute().bottom(px(4.)).right(px(8.)).child(
@@ -1801,21 +1797,4 @@ pub(crate) fn profile_popover_menu(
         })
         .anchor(Anchor::TopRight)
         .attach(Anchor::TopLeft)
-}
-
-#[cfg(test)]
-mod pro_avatar_tests {
-    use gpui::px;
-
-    use super::{AVATAR_SIZE, popover_avatar_size};
-
-    #[test]
-    fn popover_pro_avatar_matches_non_pro_outer_diameter() {
-        assert_eq!(popover_avatar_size(false), px(AVATAR_SIZE));
-        assert_eq!(popover_avatar_size(true), px(80.));
-        assert_eq!(
-            popover_avatar_size(true) + px(3.) * 2. + px(2.) * 2.,
-            px(AVATAR_SIZE)
-        );
-    }
 }

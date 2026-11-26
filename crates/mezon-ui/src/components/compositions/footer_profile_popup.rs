@@ -8,16 +8,17 @@ use gpui::{
 use mezon_store::{
     AccountStore, BadgeService, ClanMembersStore, DirectMessageBody, DirectMessageStore,
     ProPlanUnlockTarget, ProfileBadge, Settings, UserId, UserPresence, WalletStore,
-    current_user_status, pro_plan_purchase_ready, resolve_profile_badges,
+    current_user_status, resolve_profile_badges,
 };
 
 use crate::app::shell::Shell;
+use crate::chat::avatar_frames::default_frame_for_user;
 use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
 };
 use crate::chat::message::{CustomStatusModal, SendTokenModal, TransactionHistoryModal};
 use crate::chat::profile_badges::{
-    active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow, render_profile_badges,
+    active_pro_palette, avatar_decoration, pro_card_border, pro_card_glow, render_profile_badges,
 };
 use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
@@ -71,6 +72,7 @@ pub struct FooterProfilePopup {
     focus_handle: FocusHandle,
     locale: SharedString,
     user_id: String,
+    avatar_frame: (UserId, &'static str),
     display_name: SharedString,
     username: SharedString,
     avatar: SharedString,
@@ -186,6 +188,7 @@ impl FooterProfilePopup {
             focus_handle: cx.focus_handle(),
             locale,
             user_id,
+            avatar_frame: (UserId(0), default_frame_for_user("0")),
             display_name: SharedString::from(display_name),
             username: SharedString::from(username),
             avatar,
@@ -205,9 +208,21 @@ impl FooterProfilePopup {
             _clan_members_sub: clan_members_sub,
             _input_sub: input_sub,
         };
-        this.pro_plan = mezon_store::user_profile::is_pro_user(this.signed_in_user_id(cx), cx);
+        let signed_in_user_id = this.signed_in_user_id(cx);
+        this.avatar_frame = (
+            signed_in_user_id,
+            default_frame_for_user(&signed_in_user_id.0.to_string()),
+        );
+        this.pro_plan = mezon_store::user_profile::is_pro_user(signed_in_user_id, cx);
         this.sync_profile_banner(cx);
         this
+    }
+
+    fn avatar_frame_for(&mut self, user_id: UserId) -> &'static str {
+        if self.avatar_frame.0 != user_id {
+            self.avatar_frame = (user_id, default_frame_for_user(&user_id.0.to_string()));
+        }
+        self.avatar_frame.1
     }
 
     fn signed_in_user_id(&self, cx: &App) -> UserId {
@@ -570,9 +585,11 @@ impl Render for FooterProfilePopup {
             );
         });
         let signed_in_user_id = self.signed_in_user_id(cx);
+        let avatar_frame = self.avatar_frame_for(signed_in_user_id);
         let profile_badges = resolve_profile_badges(signed_in_user_id, cx);
         let is_pro = profile_badges.contains(&ProfileBadge::Pro);
         let pro_palette = active_pro_palette(cx);
+        let icon_motion = Settings::try_global(cx).is_none_or(|s| s.read(cx).icon_motion);
 
         let avatar_row = div().relative().flex().flex_row().mt(px(-50.)).child(
             div()
@@ -585,7 +602,7 @@ impl Render for FooterProfilePopup {
                 .bg(bg_card_surface)
                 .child({
                     let mut avatar = Avatar::new()
-                        .size_px(if is_pro { px(68.) } else { px(78.) })
+                        .size_px(px(78.))
                         .image_cache(self.avatar_image_cache.clone());
                     if !self.avatar.is_empty() {
                         avatar = avatar.src(self.avatar.clone());
@@ -596,7 +613,13 @@ impl Render for FooterProfilePopup {
                         avatar = avatar.src(self.avatar_raw.clone());
                     }
                     if is_pro {
-                        pro_avatar_frame(avatar, px(3.), px(2.), bg_card, true, pro_palette)
+                        avatar_decoration(
+                            avatar,
+                            px(78.),
+                            avatar_frame,
+                            icon_motion,
+                            self.avatar_image_cache.clone(),
+                        )
                     } else {
                         avatar.into_any_element()
                     }
@@ -987,11 +1010,15 @@ impl Render for FooterProfilePopup {
                 let user_pro_plan = AccountStore::try_global(cx)
                     .and_then(|a| a.read(cx).account.as_ref().map(|acct| acct.pro_plan))
                     .unwrap_or(false);
-                let purchase_ready = pro_plan_purchase_ready(ProPlanUnlockTarget::User, cx);
-                let enabled = !user_pro_plan && purchase_ready;
+                let enabled = !user_pro_plan;
+                let icon = if user_pro_plan {
+                    IconName::Lock
+                } else {
+                    IconName::Unlock
+                };
                 Self::pro_plan_action_row(
                     "footer-action-enable-pro-plan",
-                    IconName::Unlock,
+                    icon,
                     enable_label,
                     enabled,
                     |this, window, cx| {

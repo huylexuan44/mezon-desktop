@@ -817,7 +817,7 @@ async fn session_main(
                             let tx = cam_tx.clone();
                             let generation = camera_gen;
                             let device = camera_device_id.clone();
-                            let bg_mode = wanted_virtual_background;
+                            let bg_mode = wanted_virtual_background.clone();
                             camera_task = Some(runtime::runtime().spawn(async move {
                                 let result = start_camera_track(&factory, &identity, store, device, bg_mode).await;
                                 let _ = tx.send_async((generation, result)).await;
@@ -825,7 +825,7 @@ async fn session_main(
                         }
                     }
                     Ok(Command::SetVirtualBackground(mode)) => {
-                        wanted_virtual_background = mode;
+                        wanted_virtual_background = mode.clone();
                         if let Some(session) = &camera_session {
                             session.controller.set_background(mode);
                         }
@@ -966,7 +966,9 @@ async fn session_main(
                             camera_switch_pending = false;
                             session.controller.switch(camera_device_id.clone());
                         }
-                        session.controller.set_background(wanted_virtual_background);
+                        session
+                            .controller
+                            .set_background(wanted_virtual_background.clone());
                         engine.set_local_camera(Some(session.track.clone()));
                         engine.set_camera_active(true);
                         camera_session = Some(session);

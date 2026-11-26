@@ -1819,11 +1819,6 @@ impl ChatArea {
             return;
         }
         let switched = key != self.send_permission_key;
-        if let Some((_, previous_channel)) = self.send_permission_key {
-            BannedUsersStore::global(cx).update(cx, |store, cx| {
-                store.clear_send_refused(previous_channel, cx)
-            });
-        }
         self.send_permission_key = key;
         self.send_permission_live = live;
         if switched {
@@ -2394,14 +2389,7 @@ impl ChatArea {
         };
 
         let send_denied = !media_channel_view && self.send_denied();
-        let send_refused = !is_dm
-            && !media_channel_view
-            && channel_id.is_some_and(|channel_id| {
-                BannedUsersStore::global(cx)
-                    .read(cx)
-                    .send_refused(channel_id)
-            });
-        let no_permission_notice = if send_denied || send_refused {
+        let no_permission_notice = if send_denied {
             let label = match &self.no_permission_label {
                 Some((cached_locale, cached_dm_blocked, label))
                     if cached_locale.as_ref() == locale
@@ -2442,22 +2430,15 @@ impl ChatArea {
             && let Some(channel_id) = channel_id
         {
             let store = BannedUsersStore::global(cx);
-            let remaining = match self.send_permission_key {
-                Some((clan_id, key_channel)) if key_channel == channel_id => store
-                    .update(cx, |store, cx| {
-                        store.ensure_self_banned(clan_id, channel_id, cx)
-                    }),
-                _ => {
-                    store.update(cx, |store, cx| store.ensure_self_ban(channel_id, cx));
-                    store.read(cx).self_ban_remaining(channel_id)
-                }
-            };
-            remaining.map(|left| banned_notice(locale, left, cx))
+            store.update(cx, |store, cx| store.ensure_self_ban(channel_id, cx));
+            let remaining = store.read(cx).self_ban_remaining(channel_id);
+            remaining
+                .filter(|left| left.is_some() || self.can_send_message == Some(true))
+                .map(|left| banned_notice(locale, left, cx))
         } else {
             None
         };
         let banned = ban_notice.is_some();
-        let send_denied = send_denied || (send_refused && !banned);
 
         let onboarding_mission = if !is_dm && !media_channel_view && !send_denied && !banned {
             onboarding_mission_banner(locale, cx)

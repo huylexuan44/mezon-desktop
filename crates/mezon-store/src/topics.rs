@@ -47,6 +47,7 @@ pub enum TopicsEvent {
     Closed,
     ReplySent,
     ReplyTargetChanged,
+    RestoreUnsent(String),
 }
 
 #[derive(Debug, Clone)]
@@ -640,13 +641,20 @@ impl TopicsStore {
         self.compose.creating = false;
         let refused = mezon_client::api_status_from_error(error)
             .is_some_and(mezon_client::transport::ApiStatusError::is_permission_denied);
-        let parent = self.compose.parent_channel_id.map(ChannelId);
-        match (refused, parent, crate::BannedUsersStore::try_global(cx)) {
-            (true, Some(channel_id), Some(banned)) => {
-                self.compose.error = None;
-                banned.update(cx, |banned, cx| banned.note_send_refused(channel_id, cx));
-            }
-            _ => self.compose.error = Some(error.to_string()),
+        if !refused {
+            self.compose.error = Some(error.to_string());
+            return;
+        }
+        let locale = crate::Settings::try_global(cx)
+            .map(|settings| settings.read(cx).language.clone())
+            .unwrap_or_default();
+        self.compose.error =
+            Some(mezon_i18n::t(&locale, "common.noPermissionToSendMessage").to_string());
+        if let (Some(channel_id), Some(banned)) = (
+            self.compose.parent_channel_id.map(ChannelId),
+            crate::BannedUsersStore::try_global(cx),
+        ) {
+            banned.update(cx, |banned, cx| banned.recheck_self_ban(channel_id, cx));
         }
     }
 
@@ -1238,7 +1246,7 @@ impl TopicsStore {
                 )
             })
             .collect();
-        let reply_ref =
+        let mut reply_ref =
             self.reply_target
                 .take()
                 .map(|draft| mezon_client::transport::OutgoingReply {
@@ -1251,6 +1259,55 @@ impl TopicsStore {
                     message_sender_clan_nick: String::new(),
                     message_sender_display_name: draft.sender_name,
                 });
+
+        let mut leading_parts_raw = Vec::new();
+        let (content, content_tokens) = if existing_topic_id.is_some() && message_code == 0 {
+            let mut parts = crate::message_split::split_outgoing(
+                &content,
+                &content_tokens,
+                crate::message_split::viewer_message_char_limit(cx),
+                crate::message_split::MESSAGE_MAX_PART_BYTES,
+            );
+            match parts.pop() {
+                Some(last) => {
+                    leading_parts_raw = parts;
+                    (last.text, last.content)
+                }
+                None => (content, content_tokens),
+            }
+        } else {
+            (content, content_tokens)
+        };
+        let mut leading_reply_ref = if leading_parts_raw.is_empty() {
+            None
+        } else {
+            reply_ref.take()
+        };
+        let mut leading_parts = Vec::with_capacity(leading_parts_raw.len());
+        for part in leading_parts_raw {
+            let part_mentions: Vec<mezon_client::transport::OutgoingMention> = part
+                .content
+                .mentions
+                .into_iter()
+                .map(OutgoingMention::into_transport)
+                .collect();
+            let part_hashtags = crate::messages::outgoing_hashtags(
+                &part.text,
+                part.content
+                    .hashtags
+                    .into_iter()
+                    .map(OutgoingHashtag::into_transport)
+                    .collect(),
+                cx,
+            );
+            let part_emojis: Vec<mezon_client::transport::OutgoingEmoji> = part
+                .content
+                .emojis
+                .into_iter()
+                .map(OutgoingEmoji::into_transport)
+                .collect();
+            leading_parts.push((part.text, part_mentions, part_hashtags, part_emojis));
+        }
 
         let transport_mentions: Vec<mezon_client::transport::OutgoingMention> = content_tokens
             .mentions
@@ -1277,6 +1334,11 @@ impl TopicsStore {
         self.compose.error = None;
         cx.notify();
 
+        let leading_texts: Vec<String> = leading_parts
+            .iter()
+            .map(|(text, ..)| text.clone())
+            .collect();
+        let was_split = !leading_texts.is_empty();
         let generation = self.compose_generation;
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
@@ -1302,6 +1364,68 @@ impl TopicsStore {
                 },
             };
 
+            for (index, (part_text, part_mentions, part_hashtags, part_emojis)) in
+                leading_parts.into_iter().enumerate()
+            {
+                let part_reply = if index == 0 {
+                    leading_reply_ref.take()
+                } else {
+                    None
+                };
+                let part_ack = match api
+                    .send_topic_message(
+                        clan_id,
+                        parent_channel_id,
+                        &part_text,
+                        is_public,
+                        mode,
+                        topic_id,
+                        part_mentions,
+                        part_hashtags,
+                        part_emojis,
+                        part_reply,
+                        send_flags,
+                    )
+                    .await
+                {
+                    Ok(ack) => ack,
+                    Err(e) => {
+                        tracing::error!("submit_reply leading part send_topic_message failed: {e}");
+                        let unsent = leading_texts[index..]
+                            .iter()
+                            .map(String::as_str)
+                            .chain(std::iter::once(content.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let _ = this.update(cx, |this, cx| {
+                            this.finish_topic_create(origin_message_id);
+                            if this.compose_generation != generation {
+                                return;
+                            }
+                            this.fail_send(&e, cx);
+                            cx.emit(TopicsEvent::RestoreUnsent(unsent));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.compose_generation != generation {
+                        return;
+                    }
+                    this.append_sent_reply(
+                        topic_id,
+                        parent_channel_id,
+                        origin_message_id,
+                        false,
+                        part_ack,
+                        anonymous,
+                        Vec::new(),
+                        cx,
+                    );
+                });
+            }
+
             let mut upload_ctx = None;
             let mut uploaded_ctx = None;
             let ack = if has_attachments {
@@ -1313,12 +1437,16 @@ impl TopicsStore {
                     Ok(presigned) => presigned,
                     Err(e) => {
                         tracing::error!("submit_reply presign failed: {e}");
+                        let unsent = was_split.then(|| content.clone());
                         let _ = this.update(cx, |this, cx| {
                             this.finish_topic_create(origin_message_id);
                             if this.compose_generation != generation {
                                 return;
                             }
                             this.fail_send(&e, cx);
+                            if let Some(unsent) = unsent {
+                                cx.emit(TopicsEvent::RestoreUnsent(unsent));
+                            }
                             cx.notify();
                         });
                         return;
@@ -1336,12 +1464,16 @@ impl TopicsStore {
                 let deferred_presigned = if anonymous {
                     if let Err(e) = api.upload_presigned_all(presigned).await {
                         tracing::error!("submit_reply anonymous attachment upload failed: {e}");
+                        let unsent = was_split.then(|| content.clone());
                         let _ = this.update(cx, |this, cx| {
                             this.finish_topic_create(origin_message_id);
                             if this.compose_generation != generation {
                                 return;
                             }
                             this.fail_send(&e, cx);
+                            if let Some(unsent) = unsent {
+                                cx.emit(TopicsEvent::RestoreUnsent(unsent));
+                            }
                             cx.notify();
                         });
                         return;
@@ -1373,12 +1505,16 @@ impl TopicsStore {
                     Ok(sent) => sent,
                     Err(e) => {
                         tracing::error!("submit_reply send_topic_presigned_message failed: {e}");
+                        let unsent = was_split.then(|| content.clone());
                         let _ = this.update(cx, |this, cx| {
                             this.finish_topic_create(origin_message_id);
                             if this.compose_generation != generation {
                                 return;
                             }
                             this.fail_send(&e, cx);
+                            if let Some(unsent) = unsent {
+                                cx.emit(TopicsEvent::RestoreUnsent(unsent));
+                            }
                             cx.notify();
                         });
                         return;
@@ -1421,12 +1557,16 @@ impl TopicsStore {
                     Ok(ack) => ack,
                     Err(e) => {
                         tracing::error!("submit_reply send_topic_message failed: {e}");
+                        let unsent = was_split.then(|| content.clone());
                         let _ = this.update(cx, |this, cx| {
                             this.finish_topic_create(origin_message_id);
                             if this.compose_generation != generation {
                                 return;
                             }
                             this.fail_send(&e, cx);
+                            if let Some(unsent) = unsent {
+                                cx.emit(TopicsEvent::RestoreUnsent(unsent));
+                            }
                             cx.notify();
                         });
                         return;
@@ -1528,7 +1668,7 @@ impl TopicsStore {
         if existing_topic_id.is_none() && !self.begin_topic_create(origin_message_id) {
             return;
         }
-        let reply_ref =
+        let mut reply_ref =
             self.reply_target
                 .take()
                 .map(|draft| mezon_client::transport::OutgoingReply {
@@ -1541,25 +1681,49 @@ impl TopicsStore {
                     message_sender_clan_nick: String::new(),
                     message_sender_display_name: draft.sender_name,
                 });
-        let transport_mentions: Vec<mezon_client::transport::OutgoingMention> = content_tokens
-            .mentions
-            .into_iter()
-            .map(OutgoingMention::into_transport)
-            .collect();
-        let transport_hashtags = crate::messages::outgoing_hashtags(
+
+        let mut parts = crate::message_split::split_outgoing(
             &content,
-            content_tokens
-                .hashtags
-                .into_iter()
-                .map(OutgoingHashtag::into_transport)
-                .collect(),
-            cx,
+            &content_tokens,
+            crate::message_split::viewer_message_char_limit(cx),
+            crate::message_split::MESSAGE_MAX_PART_BYTES,
         );
-        let transport_emojis: Vec<mezon_client::transport::OutgoingEmoji> = content_tokens
-            .emojis
-            .into_iter()
-            .map(OutgoingEmoji::into_transport)
-            .collect();
+        if parts.is_empty() {
+            parts.push(crate::message_split::OutgoingPart {
+                text: content,
+                content: content_tokens,
+            });
+        }
+        let mut prepared_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            let transport_mentions: Vec<mezon_client::transport::OutgoingMention> = part
+                .content
+                .mentions
+                .into_iter()
+                .map(OutgoingMention::into_transport)
+                .collect();
+            let transport_hashtags = crate::messages::outgoing_hashtags(
+                &part.text,
+                part.content
+                    .hashtags
+                    .into_iter()
+                    .map(OutgoingHashtag::into_transport)
+                    .collect(),
+                cx,
+            );
+            let transport_emojis: Vec<mezon_client::transport::OutgoingEmoji> = part
+                .content
+                .emojis
+                .into_iter()
+                .map(OutgoingEmoji::into_transport)
+                .collect();
+            prepared_parts.push((
+                part.text,
+                transport_mentions,
+                transport_hashtags,
+                transport_emojis,
+            ));
+        }
 
         self.compose.submitting = true;
         self.compose.creating = existing_topic_id.is_none();
@@ -1616,37 +1780,48 @@ impl TopicsStore {
                     }
                 });
             });
-            let proto_attachments =
+            let mut proto_attachments =
                 match crate::messages::upload_attachments_now(&api, attachments, parent_channel_id)
                     .await
                 {
-                    Ok(attachments) => attachments,
+                    Ok(attachments) => Some(attachments),
                     Err(e) => {
                         tracing::error!("submit_ephemeral_reply attachments failed: {e}");
                         fail(&this, cx, e);
                         return;
                     }
                 };
-            if let Err(e) = api
-                .write_ephemeral_message(
-                    receiver_id,
-                    clan_id,
-                    parent_channel_id,
-                    &content,
-                    is_public,
-                    mode,
-                    transport_mentions,
-                    transport_hashtags,
-                    transport_emojis,
-                    proto_attachments,
-                    reply_ref,
-                    topic_id,
-                )
-                .await
+            let total = prepared_parts.len();
+            for (index, (part_text, part_mentions, part_hashtags, part_emojis)) in
+                prepared_parts.into_iter().enumerate()
             {
-                tracing::error!("submit_ephemeral_reply failed: {e}");
-                fail(&this, cx, e);
-                return;
+                let part_reply = if index == 0 { reply_ref.take() } else { None };
+                let part_attachments = if index + 1 == total {
+                    proto_attachments.take().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if let Err(e) = api
+                    .write_ephemeral_message(
+                        receiver_id,
+                        clan_id,
+                        parent_channel_id,
+                        &part_text,
+                        is_public,
+                        mode,
+                        part_mentions,
+                        part_hashtags,
+                        part_emojis,
+                        part_attachments,
+                        part_reply,
+                        topic_id,
+                    )
+                    .await
+                {
+                    tracing::error!("submit_ephemeral_reply failed: {e}");
+                    fail(&this, cx, e);
+                    return;
+                }
             }
             let _ = this.update(cx, |this, cx| {
                 if this.compose_generation != generation {
@@ -1694,6 +1869,30 @@ impl TopicsStore {
         }
         self.compose.submitting = false;
         self.compose.creating = false;
+        self.append_sent_reply(
+            topic_id,
+            parent_channel_id,
+            origin_message_id,
+            is_new_topic,
+            ack,
+            anonymous,
+            local_sources,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_sent_reply(
+        &mut self,
+        topic_id: i64,
+        parent_channel_id: i64,
+        origin_message_id: MessageId,
+        is_new_topic: bool,
+        ack: mezon_client::transport::ApiMessage,
+        anonymous: bool,
+        local_sources: Vec<(String, Option<std::path::PathBuf>)>,
+        cx: &mut Context<Self>,
+    ) {
         self.compose.active_topic_id = Some(topic_id);
         let creator_id = viewer_user_id(cx);
         let append = MessagesStore::global(cx).update(cx, |store, cx| {
@@ -2581,18 +2780,11 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_refused_topic_send_locks_the_parent_channel_instead_of_showing_the_raw_error(
+    fn a_refused_topic_send_shows_a_readable_error_instead_of_the_raw_one(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
             let (topics, _) = inbox_test_stores(cx);
-            let banned = crate::BannedUsersStore::init(
-                Arc::new(AppApi::new(
-                    Arc::new(mezon_client::TransportClient::new(String::new())),
-                    String::new(),
-                )),
-                cx,
-            );
             topics.update(cx, |store, cx| {
                 store.compose.parent_channel_id = Some(10);
                 store.compose.clan_id = Some(9);
@@ -2603,18 +2795,22 @@ mod tests {
                     }),
                     cx,
                 );
-                assert_eq!(store.create_error(), None);
+                assert_eq!(
+                    store.create_error(),
+                    Some(mezon_i18n::t("", "common.noPermissionToSendMessage"))
+                );
+                assert!(
+                    !store
+                        .create_error()
+                        .unwrap_or_default()
+                        .contains("code=403")
+                );
                 assert!(!store.is_submitting());
                 assert_eq!(store.compose_parent(), Some((ClanId(9), ChannelId(10))));
-            });
-            assert!(banned.read(cx).send_refused(ChannelId(10)));
 
-            topics.update(cx, |store, cx| {
-                store.compose.parent_channel_id = Some(12);
                 store.fail_send(&anyhow::anyhow!("network down"), cx);
                 assert_eq!(store.create_error(), Some("network down"));
             });
-            assert!(!banned.read(cx).send_refused(ChannelId(12)));
         });
     }
 
@@ -4165,5 +4361,101 @@ mod tests {
                 "{code:?} must allow a topic discussion"
             );
         }
+    }
+
+    #[gpui::test]
+    fn submit_reply_failure_emits_restore_unsent_only_when_split(cx: &mut gpui::TestAppContext) {
+        let topics = cx.update(|cx| {
+            let transport = Arc::new(mezon_client::TransportClient::new(String::new()));
+            transport.set_http_fallback(Some(mezon_client::HttpFallbackSession {
+                base_url: "http://127.0.0.1:1".to_string(),
+                token: String::new(),
+                expires_at: u64::MAX,
+                refresh_token: String::new(),
+                is_remember: false,
+                server_key: String::new(),
+            }));
+            let api = Arc::new(AppApi::new(transport, String::new()));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            crate::clan::ClanList::init(api.clone(), cx);
+            crate::channel::ChannelList::init(api.clone(), cx);
+            crate::account::AccountStore::init(api.clone(), cx);
+            crate::ClanMembersStore::init(api.clone(), cx);
+            let messages = MessagesStore::init(api.clone(), cx);
+            messages.update(cx, |store, _| store.seed_active_clan_for_test(ClanId(9)));
+            TopicsStore::init(api, cx)
+        });
+
+        let restored = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let restored_sub = restored.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&topics, move |_, event, _| {
+                if let TopicsEvent::RestoreUnsent(text) = event {
+                    restored_sub.borrow_mut().push(text.clone());
+                }
+            })
+        });
+
+        let p1 = "a".repeat(1500);
+        let p2 = "b".repeat(1500);
+        let long_text = format!("{p1}\n\n{p2}");
+
+        cx.update(|cx| {
+            topics.update(cx, |store, cx| {
+                store.compose.parent_channel_id = Some(10);
+                store.compose.clan_id = Some(9);
+                store.compose.origin_message_id = Some(MessageId(100));
+                store.compose.active_topic_id = Some(555);
+                store.compose.mode = 2;
+                store.compose.is_public = true;
+                store.submit_reply(long_text, OutgoingContent::default(), Vec::new(), cx);
+            });
+        });
+
+        cx.executor().allow_parking();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            let done = cx.read(|cx| !topics.read(cx).compose.submitting);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        cx.read(|cx| {
+            assert!(topics.read(cx).compose.error.is_some());
+        });
+        {
+            let events = restored.borrow();
+            assert_eq!(events.len(), 1);
+            assert!(events[0].contains(&p1));
+            assert!(events[0].contains(&p2));
+        }
+
+        restored.borrow_mut().clear();
+        cx.update(|cx| {
+            topics.update(cx, |store, cx| {
+                store.submit_reply(
+                    "short reply".to_string(),
+                    OutgoingContent::default(),
+                    Vec::new(),
+                    cx,
+                );
+            });
+        });
+
+        for _ in 0..100 {
+            cx.run_until_parked();
+            let done = cx.read(|cx| !topics.read(cx).compose.submitting);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        cx.read(|cx| {
+            assert!(topics.read(cx).compose.error.is_some());
+        });
+        assert!(restored.borrow().is_empty());
     }
 }

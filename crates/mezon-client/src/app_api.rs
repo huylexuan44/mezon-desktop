@@ -2197,6 +2197,10 @@ impl AppApi {
         self.transport.update_dm_setting(only_friends_dm).await
     }
 
+    pub async fn redeem_pro_plan_coupon(&self, code: &str, clan_id: i64) -> Result<()> {
+        self.transport.redeem_pro_plan_coupon(code, clan_id).await
+    }
+
     /// List the current user's friends, with relationship state preserved.
     pub async fn list_friends(&self) -> Result<Vec<ApiFriend>> {
         self.transport.list_friends().await

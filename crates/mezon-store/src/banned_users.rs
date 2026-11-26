@@ -86,7 +86,6 @@ pub struct BannedUsersStore {
     self_ban_asked: HashSet<ChannelId>,
     self_ban_failed_at: HashMap<ChannelId, Instant>,
     self_ban_unknown_deadline_at: HashMap<ChannelId, Instant>,
-    send_refused: HashSet<ChannelId>,
     self_ban_waking: bool,
     _self_ban_wake: Option<Task<()>>,
     mutation_epoch: u64,
@@ -116,7 +115,6 @@ impl BannedUsersStore {
             self_ban_asked: HashSet::new(),
             self_ban_failed_at: HashMap::new(),
             self_ban_unknown_deadline_at: HashMap::new(),
-            send_refused: HashSet::new(),
             self_ban_waking: false,
             _self_ban_wake: None,
             mutation_epoch: 0,
@@ -186,11 +184,6 @@ impl BannedUsersStore {
                 // somebody else in a channel this user is banned from.
                 this.self_ban_asked.remove(&channel_id);
                 this.self_ban_failed_at.remove(&channel_id);
-                if !banned
-                    && current_user_id(cx).is_some_and(|me| event.user_ids.contains(&me.get()))
-                {
-                    this.clear_send_refused(channel_id, cx);
-                }
                 for user_id in &event.user_ids {
                     this.apply_local(channel_id, UserId(*user_id), banned, cx);
                 }
@@ -242,14 +235,10 @@ impl BannedUsersStore {
                 let now = Instant::now();
                 let answer = self_ban_answer(response.is_banned, response.expired_ban_time, now);
                 let changed = this.self_ban.get(&channel_id).copied() != answer;
-                let lifted = answer.is_none() && this.self_ban.contains_key(&channel_id);
                 match answer {
                     Some(expires) => this.self_ban.insert(channel_id, expires),
                     None => this.self_ban.remove(&channel_id),
                 };
-                if lifted {
-                    this.send_refused.remove(&channel_id);
-                }
                 if response.is_banned && response.expired_ban_time == 0 {
                     this.self_ban_unknown_deadline_at.insert(channel_id, now);
                 } else {
@@ -268,38 +257,10 @@ impl BannedUsersStore {
         .detach();
     }
 
-    pub fn ensure_self_banned(
-        &mut self,
-        clan_id: ClanId,
-        channel_id: ChannelId,
-        cx: &mut Context<Self>,
-    ) -> Option<Option<i64>> {
-        self.ensure_self_ban(channel_id, cx);
-        self.ensure_loaded(clan_id, channel_id, cx);
-        let listed = current_user_id(cx).is_some_and(|me| self.is_banned(channel_id, me));
-        self_ban_or_listed(self.self_ban_remaining(channel_id), listed)
-    }
-
-    pub fn note_send_refused(&mut self, channel_id: ChannelId, cx: &mut Context<Self>) {
-        if channel_id.is_zero() {
-            return;
-        }
-        if self.send_refused.insert(channel_id) {
-            cx.notify();
-        }
+    pub fn recheck_self_ban(&mut self, channel_id: ChannelId, cx: &mut Context<Self>) {
         self.self_ban_asked.remove(&channel_id);
         self.self_ban_failed_at.remove(&channel_id);
         self.ensure_self_ban(channel_id, cx);
-    }
-
-    pub fn send_refused(&self, channel_id: ChannelId) -> bool {
-        self.send_refused.contains(&channel_id)
-    }
-
-    pub fn clear_send_refused(&mut self, channel_id: ChannelId, cx: &mut Context<Self>) {
-        if self.send_refused.remove(&channel_id) {
-            cx.notify();
-        }
     }
 
     /// `Some(None)` = banned with no expiry, `Some(Some(secs))` = seconds left, `None` = not
@@ -320,7 +281,6 @@ impl BannedUsersStore {
         for channel_id in &lapsed {
             self.self_ban.remove(channel_id);
             self.self_ban_asked.remove(channel_id);
-            self.send_refused.remove(channel_id);
         }
         !lapsed.is_empty()
     }
@@ -408,7 +368,6 @@ impl BannedUsersStore {
         self.self_ban_asked.clear();
         self.self_ban_failed_at.clear();
         self.self_ban_unknown_deadline_at.clear();
-        self.send_refused.clear();
         self.self_ban_waking = false;
         self._self_ban_wake = None;
     }
@@ -458,8 +417,6 @@ impl BannedUsersStore {
                     }
                     Err(error) => {
                         tracing::error!("list_banned_users failed for {channel_id}: {error}");
-                        let kept = this.cache.get(&channel_id).cloned().unwrap_or_default();
-                        this.cache.insert(channel_id, kept, None);
                     }
                 }
             });
@@ -596,16 +553,6 @@ fn self_ban_answer(
         (true, 0) => Some(None),
         (true, ttl) => Some(self_ban_deadline(ttl, now)),
     }
-}
-
-fn self_ban_or_listed(remaining: Option<Option<i64>>, listed: bool) -> Option<Option<i64>> {
-    remaining.or(listed.then_some(None))
-}
-
-fn current_user_id(cx: &App) -> Option<UserId> {
-    crate::BadgeService::try_global(cx)?
-        .read(cx)
-        .current_user_id(cx)
 }
 
 /// `Some(None)` = banned with no expiry, `Some(Some(secs))` = seconds left, `None` = not banned.
@@ -798,45 +745,19 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_refused_send_is_kept_per_channel_until_cleared(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            let store = test_store(cx);
-            store.update(cx, |store, cx| {
-                store.note_send_refused(ChannelId(10), cx);
-                assert!(store.send_refused(ChannelId(10)));
-                assert!(!store.send_refused(ChannelId(11)));
-                store.clear_send_refused(ChannelId(10), cx);
-                assert!(!store.send_refused(ChannelId(10)));
-                store.note_send_refused(ChannelId(0), cx);
-                assert!(!store.send_refused(ChannelId(0)));
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn a_timed_ban_running_out_lifts_the_refusal_it_caused(cx: &mut gpui::TestAppContext) {
+    fn a_recheck_asks_again_but_keeps_the_current_answer(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let store = test_store(cx);
             let channel = ChannelId(10);
             store.update(cx, |store, cx| {
-                let now = Instant::now();
-                store.note_send_refused(channel, cx);
-                store
-                    .self_ban
-                    .insert(channel, Some(now + Duration::from_secs(60)));
-                assert!(store.drop_lapsed_self_bans(now + Duration::from_secs(61)));
-                assert!(!store.send_refused(channel));
-                assert_eq!(store.self_ban_remaining(channel), None);
+                store.self_ban.insert(channel, None);
+                store.self_ban_asked.insert(channel);
+                store.self_ban_failed_at.insert(channel, Instant::now());
+                store.recheck_self_ban(channel, cx);
+                assert!(store.self_ban_asked.contains(&channel));
+                assert!(!store.self_ban_failed_at.contains_key(&channel));
+                assert_eq!(store.self_ban_remaining(channel), Some(None));
             });
         });
-    }
-
-    #[test]
-    fn the_ban_list_backs_up_an_unanswered_ban_check_without_hiding_its_countdown() {
-        assert_eq!(self_ban_or_listed(None, false), None);
-        assert_eq!(self_ban_or_listed(None, true), Some(None));
-        assert_eq!(self_ban_or_listed(Some(Some(840)), true), Some(Some(840)));
-        assert_eq!(self_ban_or_listed(Some(Some(840)), false), Some(Some(840)));
-        assert_eq!(self_ban_or_listed(Some(None), false), Some(None));
     }
 }

@@ -15,7 +15,8 @@ use super::content::{
 };
 use super::context::RowCtx;
 use super::poll_detail_modal::PollDetailModal;
-use super::selection::{SelectableRegion, TextSegment};
+use super::quick_reaction::mark_corner;
+use super::selection::{CornerKind, SelectableRegion, TextSegment};
 use crate::image_cache::LruImageCache;
 use crate::theme::Theme;
 
@@ -203,7 +204,7 @@ pub fn render_poll_card(
 
     div()
         .w_full()
-        .child(
+        .child(mark_corner(
             div()
                 .max_w(px(420.))
                 .rounded(px(4.))
@@ -215,7 +216,10 @@ pub fn render_poll_card(
                 .child(subtitle)
                 .child(answers_col)
                 .child(footer),
-        )
+            msg.id,
+            CornerKind::Content,
+            ctx,
+        ))
         .into_any_element()
 }
 

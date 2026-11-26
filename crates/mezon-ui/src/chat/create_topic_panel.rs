@@ -9,6 +9,7 @@ use mezon_store::{
     PERMISSION_SEND_MESSAGE, Settings, TopicsEvent, TopicsStore,
 };
 
+use crate::app::shell::Shell;
 use crate::app::window_controls::APP_HEADER_HEIGHT;
 use crate::chat::ReplyTarget;
 use crate::chat::area::{banned_notice, no_permission_notice};
@@ -102,6 +103,12 @@ impl TopicPanel {
             window,
             |this, store, event: &TopicsEvent, window, cx| {
                 this.sync_composer_target(window, cx);
+                if let TopicsEvent::RestoreUnsent(text) = event {
+                    this.mention_input.update(cx, |input, cx| {
+                        input.restore_unsent_text(text, window, cx);
+                    });
+                    return;
+                }
                 if !matches!(event, TopicsEvent::ReplyTargetChanged) {
                     return;
                 }
@@ -188,6 +195,25 @@ impl TopicPanel {
         if TopicsStore::global(cx).read(cx).is_submitting() {
             return;
         }
+        if TopicsStore::global(cx).read(cx).active_topic_id().is_none() {
+            let (content, content_tokens, _) = self.mention_input.read(cx).current_content(cx);
+            let limit = mezon_store::message_split::viewer_message_char_limit(cx);
+            let count = mezon_store::message_split::parsed_char_count(&content, &content_tokens);
+            if count > limit
+                && count
+                    <= limit
+                        .saturating_mul(mezon_store::message_split::MESSAGE_FILE_LIMIT_MULTIPLIER)
+            {
+                let locale = self.settings.read(cx).language.clone();
+                let toast = mezon_i18n::t(
+                    &locale,
+                    "channelTopbar.createThread.toast.messageLimitExceeded",
+                )
+                .replace("{{limit}}", &limit.to_string());
+                Shell::global(cx).update(cx, |shell, cx| shell.error(toast, cx));
+                return;
+            }
+        }
         let Some((content, content_tokens, attachments, _ogp)) = self
             .mention_input
             .update(cx, |input, cx| input.take_payload(window, cx))
@@ -260,20 +286,24 @@ impl Render for TopicPanel {
             })
         });
         let ban_remaining = match clan_parent {
-            Some((clan_id, channel_id)) if !permission_denied => BannedUsersStore::global(cx)
-                .update(cx, |store, cx| {
-                    store.ensure_self_banned(clan_id, channel_id, cx)
-                }),
+            Some((clan_id, channel_id)) if !permission_denied => {
+                let store = BannedUsersStore::global(cx);
+                store.update(cx, |store, cx| store.ensure_self_ban(channel_id, cx));
+                let can_send = ChannelPermissionsStore::try_global(cx).and_then(|permissions| {
+                    permissions.read(cx).permission_value(
+                        PERMISSION_SEND_MESSAGE,
+                        clan_id,
+                        channel_id,
+                    )
+                });
+                store
+                    .read(cx)
+                    .self_ban_remaining(channel_id)
+                    .filter(|left| left.is_some() || can_send == Some(true))
+            }
             _ => None,
         };
-        let send_refused = ban_remaining.is_none()
-            && parent.is_some_and(|(_, channel_id)| {
-                BannedUsersStore::global(cx)
-                    .read(cx)
-                    .send_refused(channel_id)
-            });
-        let send_denied = permission_denied || send_refused;
-        let composer_locked = ban_remaining.is_some() || send_denied;
+        let composer_locked = ban_remaining.is_some() || permission_denied;
 
         self.sync_composer_target(window, cx);
         self.typing.update(cx, |typing, cx| {
@@ -340,7 +370,7 @@ impl Render for TopicPanel {
                 .flex_shrink_0()
                 .pt_2()
                 .child(banned_notice(&locale, remaining, cx))
-        } else if send_denied {
+        } else if permission_denied {
             v_flex().flex_shrink_0().pt_2().child(no_permission_notice(
                 mezon_i18n::t(&locale, "common.noPermissionToSendMessage").into(),
                 cx,
