@@ -1,6 +1,7 @@
 use gpui::{
-    AnyElement, App, BoxShadow, Div, ElementId, Entity, Hsla, ImageSource, Pixels, Resource, Rgba,
-    SharedString, div, img, point, prelude::*, px,
+    AnyElement, AnyView, App, Background, BoxShadow, Div, ElementId, Entity, FontWeight, Hsla,
+    ImageSource, Pixels, Resource, Rgba, SharedString, div, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, white,
 };
 use mezon_store::ProfileBadge;
 use mezon_theme::tokens::ThemeTokens;
@@ -44,12 +45,19 @@ pub(crate) fn active_pro_palette(cx: &App) -> ProPalette {
     pro_palette(cx.theme().tokens.theme_name())
 }
 
-const PRO_BADGE_BG_ALPHA: f32 = 0.16;
-const PRO_BADGE_BORDER_ALPHA: f32 = 0.45;
-const PRO_BADGE_HOVER_BG_ALPHA: f32 = 0.30;
+const PRO_BADGE_LABEL: &str = "PRO";
+const PRO_BADGE_GRADIENT_ANGLE: f32 = 135.;
 const PRO_BADGE_HOVER_GLOW_ALPHA: f32 = 0.55;
 const PRO_CARD_BORDER_ALPHA: f32 = 0.55;
 const PRO_CARD_GLOW_ALPHA: f32 = 0.45;
+
+fn pro_gradient(angle: f32, palette: ProPalette) -> Background {
+    linear_gradient(
+        angle,
+        linear_color_stop(palette.start, 0.),
+        linear_color_stop(palette.end, 1.),
+    )
+}
 
 fn pro_tint(palette: ProPalette, alpha: f32) -> Rgba {
     let mut color = palette.accent;
@@ -87,7 +95,7 @@ pub(crate) fn pro_card_glow(palette: ProPalette) -> Vec<BoxShadow> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct BadgeVisual {
+struct IconBadgeVisual {
     icon: IconName,
     bg: Rgba,
     border: Rgba,
@@ -95,6 +103,20 @@ struct BadgeVisual {
     hover_bg: Rgba,
     hover_border: Rgba,
     hover_glow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ProPillVisual {
+    label: &'static str,
+    gradient_start: Rgba,
+    gradient_end: Rgba,
+    glow: Rgba,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BadgeVisual {
+    ProPill(ProPillVisual),
+    IconTile(IconBadgeVisual),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,16 +131,13 @@ enum BadgeTooltip {
 
 fn badge_visual(badge: &ProfileBadge, tokens: &ThemeTokens, palette: ProPalette) -> BadgeVisual {
     match badge {
-        ProfileBadge::Pro => BadgeVisual {
-            icon: IconName::Pro,
-            bg: pro_tint(palette, PRO_BADGE_BG_ALPHA),
-            border: pro_tint(palette, PRO_BADGE_BORDER_ALPHA),
-            icon_color: palette.accent,
-            hover_bg: pro_tint(palette, PRO_BADGE_HOVER_BG_ALPHA),
-            hover_border: palette.accent,
-            hover_glow: true,
-        },
-        ProfileBadge::Quest { .. } => BadgeVisual {
+        ProfileBadge::Pro => BadgeVisual::ProPill(ProPillVisual {
+            label: PRO_BADGE_LABEL,
+            gradient_start: palette.start,
+            gradient_end: palette.end,
+            glow: palette.accent,
+        }),
+        ProfileBadge::Quest { .. } => BadgeVisual::IconTile(IconBadgeVisual {
             icon: IconName::Target,
             bg: tokens.bg_mention_evryone,
             border: tokens.color_mention_evryone,
@@ -126,8 +145,8 @@ fn badge_visual(badge: &ProfileBadge, tokens: &ThemeTokens, palette: ProPalette)
             hover_bg: tokens.bg_mention_evryone,
             hover_border: tokens.color_mention_everyone_hover,
             hover_glow: false,
-        },
-        ProfileBadge::Clan { .. } => BadgeVisual {
+        }),
+        ProfileBadge::Clan { .. } => BadgeVisual::IconTile(IconBadgeVisual {
             icon: IconName::Shield,
             bg: tokens.bg_active_button,
             border: tokens.border_primary,
@@ -135,7 +154,7 @@ fn badge_visual(badge: &ProfileBadge, tokens: &ThemeTokens, palette: ProPalette)
             hover_bg: tokens.bg_active_button,
             hover_border: tokens.text_secondary,
             hover_glow: false,
-        },
+        }),
     }
 }
 
@@ -210,12 +229,60 @@ pub(crate) fn avatar_decoration(
     avatar_decoration_div(avatar, avatar_size, frame_id, animated, image_cache).into_any_element()
 }
 
+fn build_badge_tooltip(tooltip: &BadgeTooltip, cx: &mut App) -> AnyView {
+    match tooltip {
+        BadgeTooltip::Static(title) => ui::Tooltip::simple(SharedString::new_static(title), cx),
+        BadgeTooltip::Simple(title) => ui::Tooltip::simple(title.clone(), cx),
+        BadgeTooltip::WithMeta { title, meta } => {
+            ui::Tooltip::with_meta(title.clone(), None, meta.clone(), cx)
+        }
+    }
+}
+
+fn pro_badge_pill(
+    id: impl Into<ElementId>,
+    visual: ProPillVisual,
+    tooltip: BadgeTooltip,
+    palette: ProPalette,
+) -> AnyElement {
+    div()
+        .id(id)
+        .h(px(18.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .bg(pro_gradient(PRO_BADGE_GRADIENT_ANGLE, palette))
+        .text_color(white())
+        .text_size(px(10.))
+        .line_height(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .hover(move |s| {
+            s.shadow(vec![BoxShadow {
+                color: hsla_with_alpha(visual.glow, PRO_BADGE_HOVER_GLOW_ALPHA),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(10.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+        })
+        .child(SharedString::new_static(visual.label))
+        .tooltip(move |_, cx| build_badge_tooltip(&tooltip, cx))
+        .into_any_element()
+}
+
 fn badge_tile(
     id: impl Into<ElementId>,
     visual: BadgeVisual,
     tooltip: BadgeTooltip,
     palette: ProPalette,
 ) -> AnyElement {
+    let visual = match visual {
+        BadgeVisual::ProPill(pill) => return pro_badge_pill(id, pill, tooltip, palette),
+        BadgeVisual::IconTile(tile) => tile,
+    };
     let tile = div()
         .id(id)
         .size(px(22.))
@@ -245,13 +312,7 @@ fn badge_tile(
                 .size(px(14.))
                 .text_color(visual.icon_color),
         )
-        .tooltip(move |_, cx| match &tooltip {
-            BadgeTooltip::Static(title) => ui::Tooltip::simple(SharedString::new_static(title), cx),
-            BadgeTooltip::Simple(title) => ui::Tooltip::simple(title.clone(), cx),
-            BadgeTooltip::WithMeta { title, meta } => {
-                ui::Tooltip::with_meta(title.clone(), None, meta.clone(), cx)
-            }
-        });
+        .tooltip(move |_, cx| build_badge_tooltip(&tooltip, cx));
     Icon::motion_scope(tile, true).into_any_element()
 }
 
@@ -352,17 +413,20 @@ mod tests {
         for theme_name in ["dark", "light", "redDark"] {
             let tokens = ThemeTokens::for_theme(theme_name);
             let palette = pro_palette(theme_name);
-            let pro_v = badge_visual(&pro, &tokens, palette);
-            let quest_v = badge_visual(&quest, &tokens, palette);
-            let clan_v = badge_visual(&clan, &tokens, palette);
+            let BadgeVisual::ProPill(pro_v) = badge_visual(&pro, &tokens, palette) else {
+                panic!("expected ProPill visual");
+            };
+            let BadgeVisual::IconTile(quest_v) = badge_visual(&quest, &tokens, palette) else {
+                panic!("expected IconTile visual for quest");
+            };
+            let BadgeVisual::IconTile(clan_v) = badge_visual(&clan, &tokens, palette) else {
+                panic!("expected IconTile visual for clan");
+            };
 
-            assert_eq!(pro_v.icon, IconName::Pro);
-            assert_eq!(pro_v.icon_color, palette.accent);
-            assert_eq!(pro_v.bg, pro_tint(palette, PRO_BADGE_BG_ALPHA));
-            assert_eq!(pro_v.border, pro_tint(palette, PRO_BADGE_BORDER_ALPHA));
-            assert_eq!(pro_v.hover_bg, pro_tint(palette, PRO_BADGE_HOVER_BG_ALPHA));
-            assert_eq!(pro_v.hover_border, palette.accent);
-            assert!(pro_v.hover_glow);
+            assert_eq!(pro_v.label, "PRO");
+            assert_eq!(pro_v.gradient_start, palette.start);
+            assert_eq!(pro_v.gradient_end, palette.end);
+            assert_eq!(pro_v.glow, palette.accent);
             assert_eq!(quest_v.icon, IconName::Target);
             assert_eq!(quest_v.hover_bg, quest_v.bg);
             assert_eq!(quest_v.hover_border, quest_v.icon_color);
@@ -372,11 +436,7 @@ mod tests {
             assert_eq!(clan_v.hover_border, tokens.text_secondary);
             assert!(!clan_v.hover_glow);
 
-            assert_ne!(pro_v.bg, quest_v.bg);
-            assert_ne!(pro_v.bg, clan_v.bg);
             assert_ne!(quest_v.bg, clan_v.bg);
-            assert_ne!(pro_v.icon_color, quest_v.icon_color);
-            assert_ne!(pro_v.icon_color, clan_v.icon_color);
             assert_ne!(quest_v.icon_color, clan_v.icon_color);
         }
 
@@ -385,9 +445,8 @@ mod tests {
                 &pro,
                 &ThemeTokens::for_theme("redDark"),
                 pro_palette("redDark")
-            )
-            .icon_color,
-            badge_visual(&pro, &ThemeTokens::for_theme("dark"), pro_palette("dark")).icon_color,
+            ),
+            badge_visual(&pro, &ThemeTokens::for_theme("dark"), pro_palette("dark")),
         );
     }
 
@@ -472,6 +531,65 @@ mod tests {
             ];
             assert!(render_profile_badges("profile-popover-badge", &badges, "en", cx).is_some());
         });
+    }
+
+    #[test]
+    fn pro_badges_render_pill_for_user_and_clan() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        let mut app = gpui::TestApp::with_text_system_and_assets(
+            Arc::new(gpui::NoopTextSystem),
+            Arc::new(crate::util::assets::Assets),
+        );
+        app.update(|cx| {
+            crate::theme::set_theme(crate::theme::resolve_theme("dark"), cx);
+        });
+        let captured: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>> = Rc::new(RefCell::new(None));
+
+        struct Preview {
+            captured: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>>,
+        }
+
+        impl gpui::Render for Preview {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let slot = self.captured.clone();
+                let user_pro =
+                    render_profile_badges("profile-popover-badge", &[ProfileBadge::Pro], "en", cx)
+                        .expect("user pro badge renders");
+                let clan_pro = render_clan_pro_badge("en", cx);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(user_pro)
+                    .child(clan_pro)
+                    .on_children_prepainted(move |bounds, _, _| {
+                        *slot.borrow_mut() = Some(bounds);
+                    })
+            }
+        }
+
+        let captured_for_view = captured.clone();
+        let mut window = app.open_window(|_, _| Preview {
+            captured: captured_for_view,
+        });
+        window.draw();
+
+        let children = captured.borrow().clone().expect("badges were prepainted");
+        assert_eq!(children.len(), 2);
+        for bounds in children {
+            assert_eq!(bounds.size.height, px(18.));
+            assert!(bounds.size.width > px(12.));
+        }
+
+        drop(window);
+        app.update(|cx| cx.shutdown());
     }
 
     #[test]
