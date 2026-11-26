@@ -1451,6 +1451,8 @@ pub struct ApiClanDesc {
     pub hashtags: String,
     #[serde(default)]
     pub pro_plan: bool,
+    #[serde(default)]
+    pub join_mode: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5405,6 +5407,7 @@ impl MezonTransport {
             short_url: clan.short_url,
             hashtags: clan.hashtags,
             pro_plan: clan.pro_plan,
+            join_mode: clan.join_mode,
         }
     }
 
@@ -5728,6 +5731,11 @@ impl MezonTransport {
             "UpdateDMSetting" => 220,
             "RevokeAllSession" => 221,
             "RedeemProPlanCoupon" => 222,
+<<<<<<< Updated upstream
+=======
+            "ListJoinPending" => 223,
+            "ReviewJoinPending" => 224,
+>>>>>>> Stashed changes
             _ => {
                 tracing::warn!("unknown API name: {api_name}");
                 return None;
@@ -8856,6 +8864,50 @@ impl MezonTransport {
             return Err(api_status_error(code));
         }
         Ok(())
+    }
+
+    /// List pending join requests for a clan (clan owner only).
+    pub async fn list_join_pending(
+        &self,
+        clan_id: i64,
+        limit: i32,
+        cursor: String,
+    ) -> Result<api::ListJoinPendingResponse> {
+        let cid = self.generate_cid();
+        let body = api::ListJoinPendingRequest {
+            clan_id,
+            limit,
+            cursor,
+        }
+        .encode_to_vec();
+        let (code, response) = self.send_api_request(cid, "ListJoinPending", body).await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        Ok(api::ListJoinPendingResponse::decode(response.as_slice())?)
+    }
+
+    /// Approve or reject a pending clan join request (clan owner only).
+    pub async fn review_join_pending(
+        &self,
+        clan_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<api::ReviewJoinPendingResponse> {
+        let cid = self.generate_cid();
+        let body = api::ReviewJoinPendingRequest {
+            clan_id,
+            user_id,
+            approve,
+        }
+        .encode_to_vec();
+        let (code, response) = self
+            .send_api_request(cid, "ReviewJoinPending", body)
+            .await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        Ok(api::ReviewJoinPendingResponse::decode(response.as_slice())?)
     }
 
     /// Delete clan.
@@ -14535,6 +14587,11 @@ mod tests {
         assert_eq!(t.get_api_index("UpdateDMSetting"), Some(220));
         assert_eq!(t.get_api_index("RevokeAllSession"), Some(221));
         assert_eq!(t.get_api_index("RedeemProPlanCoupon"), Some(222));
+<<<<<<< Updated upstream
+=======
+        assert_eq!(t.get_api_index("ListJoinPending"), Some(223));
+        assert_eq!(t.get_api_index("ReviewJoinPending"), Some(224));
+>>>>>>> Stashed changes
         assert_eq!(t.get_api_index("DefinitelyNotAnApi"), None);
     }
 

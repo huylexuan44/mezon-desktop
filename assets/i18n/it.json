@@ -5054,5 +5054,10 @@
   "common.updateUsername.errorGeneric": "Impossibile aggiornare il nome utente. Riprova.",
   "common.updateUsername.customLabel": "Nome utente",
   "common.updateUsername.customPlaceholder": "Inserisci un nuovo nome utente...",
-  "common.updateUsername.customHelper": "Usa 1–32 lettere, numeri o . _ - +"
+  "common.updateUsername.customHelper": "Usa 1–32 lettere, numeri o . _ - +",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve."
 }

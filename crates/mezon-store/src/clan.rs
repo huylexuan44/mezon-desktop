@@ -196,6 +196,9 @@ fn sniffed_clan_image_type(bytes: &[u8]) -> Result<ClanImageMimeType, String> {
     }
 }
 
+pub const CLAN_JOIN_MODE_INSTANT: i32 = 0;
+pub const CLAN_JOIN_MODE_REQUEST_APPROVAL: i32 = 1;
+
 #[derive(Debug, Clone)]
 pub struct Clan {
     pub id: ClanId,
@@ -217,6 +220,7 @@ pub struct Clan {
     pub short_url: String,
     pub hashtags: Vec<String>,
     pub pro_plan: bool,
+    pub join_mode: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -477,6 +481,7 @@ pub struct ClanOverviewDraft {
     pub banner: String,
     pub welcome_channel_id: Option<ChannelId>,
     pub prevent_anonymous: bool,
+    pub join_mode: i32,
 }
 
 impl ClanOverviewDraft {
@@ -495,6 +500,7 @@ impl ClanOverviewDraft {
             welcome_channel_id: proto_channel_id(
                 self.welcome_channel_id.or(clan.welcome_channel_id),
             ),
+            join_mode: (self.join_mode != saved.join_mode).then_some(self.join_mode),
             ..Default::default()
         }
     }
@@ -509,6 +515,7 @@ impl ClanOverviewDraft {
             is_onboarding: clan.is_onboarding,
             is_community: clan.is_community,
             prevent_anonymous: self.prevent_anonymous,
+            join_mode: self.join_mode,
             // Overview save must not wipe community profile fields.
             community: None,
         }
@@ -586,6 +593,7 @@ impl From<ApiClanDesc> for Clan {
             short_url: c.short_url,
             hashtags: parse_community_hashtags(&c.hashtags),
             pro_plan: c.pro_plan,
+            join_mode: c.join_mode,
         }
     }
 }
@@ -1748,6 +1756,7 @@ struct ClanUpdate {
     is_onboarding: bool,
     is_community: bool,
     prevent_anonymous: bool,
+    join_mode: i32,
     community: Option<CommunityDraft>,
 }
 
@@ -1767,6 +1776,7 @@ fn update_clan(clans: &mut [Clan], clan_id: ClanId, update: ClanUpdate) -> bool 
     clan.is_onboarding = update.is_onboarding;
     clan.is_community = update.is_community;
     clan.prevent_anonymous = update.prevent_anonymous;
+    clan.join_mode = update.join_mode;
     if let Some(community) = update.community {
         clan.community_banner = community.community_banner;
         clan.about = community.about;
@@ -1861,6 +1871,7 @@ mod tests {
             short_url: String::new(),
             hashtags: Vec::new(),
             pro_plan: false,
+            join_mode: 0,
         }
     }
 
@@ -1874,6 +1885,7 @@ mod tests {
             is_onboarding: false,
             is_community: false,
             prevent_anonymous: false,
+            join_mode: 0,
             community: None,
         }
     }
@@ -1990,6 +2002,7 @@ mod tests {
             is_onboarding: true,
             is_community: true,
             prevent_anonymous: true,
+            join_mode: CLAN_JOIN_MODE_REQUEST_APPROVAL,
             community: Some(CommunityDraft {
                 community_banner: "https://cdn.example/community.png".into(),
                 about: "about".into(),
@@ -2007,6 +2020,7 @@ mod tests {
         assert!(c[0].is_onboarding);
         assert!(c[0].is_community);
         assert!(c[0].prevent_anonymous);
+        assert_eq!(c[0].join_mode, CLAN_JOIN_MODE_REQUEST_APPROVAL);
         assert_eq!(c[0].community_banner, "https://cdn.example/community.png");
         assert_eq!(c[0].about, "about");
         assert_eq!(c[0].description, "desc");
@@ -2024,6 +2038,7 @@ mod tests {
             banner: banner.into(),
             welcome_channel_id: None,
             prevent_anonymous: false,
+            join_mode: 0,
         }
     }
 

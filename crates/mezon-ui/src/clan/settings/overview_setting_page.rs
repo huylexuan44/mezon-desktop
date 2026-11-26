@@ -159,8 +159,13 @@ impl OverviewSettingPage {
                     return;
                 };
                 let prevent_anonymous = clan.prevent_anonymous;
-                if sync_prevent_anonymous(&mut this.draft, &mut this.saved_draft, prevent_anonymous)
-                {
+                let join_mode = clan.join_mode;
+                let changed = sync_prevent_anonymous(
+                    &mut this.draft,
+                    &mut this.saved_draft,
+                    prevent_anonymous,
+                ) | sync_join_mode(&mut this.draft, &mut this.saved_draft, join_mode);
+                if changed {
                     cx.notify();
                 }
             }),
@@ -226,6 +231,7 @@ impl OverviewSettingPage {
             banner: clan.and_then(|c| c.banner_url.clone()).unwrap_or_default(),
             welcome_channel_id: clan.and_then(|c| c.welcome_channel_id),
             prevent_anonymous: clan.map(|c| c.prevent_anonymous).unwrap_or(false),
+            join_mode: clan.map(|c| c.join_mode).unwrap_or(0),
         };
         let selected = None;
         (draft.clone(), draft, selected)
@@ -344,6 +350,7 @@ impl OverviewSettingPage {
             || self.draft.logo != self.saved_draft.logo
             || self.draft.banner != self.saved_draft.banner
             || self.draft.prevent_anonymous != self.saved_draft.prevent_anonymous
+            || self.draft.join_mode != self.saved_draft.join_mode
             || self.draft.welcome_channel_id != self.saved_draft.welcome_channel_id
     }
 
@@ -1051,6 +1058,87 @@ impl OverviewSettingPage {
             )
             .child(Switch::new(id).checked(checked).on_click(on_toggle))
     }
+
+    fn render_join_mode_option(
+        &self,
+        id: &'static str,
+        mode: i32,
+        title: SharedString,
+        description: SharedString,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.draft.join_mode == mode;
+        let indicator_border = if selected {
+            theme.text_primary
+        } else {
+            theme.border
+        };
+        let card_bg = if selected {
+            theme.bg_hover
+        } else {
+            theme.tokens.theme_setting_nav
+        };
+        let card_border = if selected {
+            theme.text_primary
+        } else {
+            theme.border
+        };
+
+        h_flex()
+            .id(id)
+            .w_full()
+            .items_start()
+            .gap_3()
+            .p(px(12.0))
+            .rounded_md()
+            .border_1()
+            .border_color(card_border)
+            .bg(card_bg)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.bg_hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.draft.join_mode != mode {
+                    this.draft.join_mode = mode;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(indicator_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected, |el| {
+                        el.child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(theme.text_primary),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    )
+                    .child(body_text(description, theme)),
+            )
+    }
 }
 
 impl Render for OverviewSettingPage {
@@ -1241,6 +1329,32 @@ impl Render for OverviewSettingPage {
                         )),
                 ),
             )
+            .child(
+                section_divider(div(), &theme).child(
+                    v_flex()
+                        .gap_2()
+                        .child(section_heading_sm(
+                            mezon_i18n::t(&locale, "clanSettings.joinMode.title"),
+                            &theme,
+                        ))
+                        .child(self.render_join_mode_option(
+                            "join-mode-instant",
+                            0,
+                            mezon_i18n::t(&locale, "clanSettings.joinMode.instantTitle").into(),
+                            mezon_i18n::t(&locale, "clanSettings.joinMode.instantDesc").into(),
+                            &theme,
+                            cx,
+                        ))
+                        .child(self.render_join_mode_option(
+                            "join-mode-request-approval",
+                            1,
+                            mezon_i18n::t(&locale, "clanSettings.joinMode.requestTitle").into(),
+                            mezon_i18n::t(&locale, "clanSettings.joinMode.requestDesc").into(),
+                            &theme,
+                            cx,
+                        )),
+                ),
+            )
     }
 }
 
@@ -1280,6 +1394,21 @@ fn sync_prevent_anonymous(
         draft.prevent_anonymous = prevent_anonymous;
     }
     saved.prevent_anonymous = prevent_anonymous;
+    true
+}
+
+fn sync_join_mode(
+    draft: &mut ClanOverviewDraft,
+    saved: &mut ClanOverviewDraft,
+    join_mode: i32,
+) -> bool {
+    if saved.join_mode == join_mode {
+        return false;
+    }
+    if draft.join_mode == saved.join_mode {
+        draft.join_mode = join_mode;
+    }
+    saved.join_mode = join_mode;
     true
 }
 
@@ -1346,7 +1475,9 @@ pub fn render_clan_overview_save_bar(
 mod save_outcome_tests {
     use mezon_store::{ChannelId, ClanOverviewDraft, ClanSaveError, ClanSystemMessage};
 
-    use super::{NAME_TAKEN_KEY, merge_system_message, save_outcome, sync_prevent_anonymous};
+    use super::{
+        NAME_TAKEN_KEY, merge_system_message, save_outcome, sync_join_mode, sync_prevent_anonymous,
+    };
 
     #[test]
     fn realtime_system_toggles_merge_without_losing_local_edits() {
@@ -1387,7 +1518,23 @@ mod save_outcome_tests {
             banner: String::new(),
             welcome_channel_id: None,
             prevent_anonymous,
+            join_mode: 0,
         }
+    }
+
+    #[test]
+    fn realtime_join_mode_changes_update_clean_draft_and_preserve_dirty_draft() {
+        let mut saved = draft(false);
+        let mut current = saved.clone();
+        assert!(sync_join_mode(&mut current, &mut saved, 1));
+        assert_eq!(current.join_mode, 1);
+        assert_eq!(saved.join_mode, 1);
+
+        current.join_mode = 0;
+        assert!(!sync_join_mode(&mut current, &mut saved, 1));
+        assert_eq!(current.join_mode, 0);
+        assert!(sync_join_mode(&mut current, &mut saved, 0));
+        assert_eq!(current, saved);
     }
 
     #[test]

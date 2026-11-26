@@ -5053,5 +5053,10 @@
   "common.updateUsername.errorGeneric": "Je gebruikersnaam kon niet worden bijgewerkt. Probeer het opnieuw.",
   "common.updateUsername.customLabel": "Gebruikersnaam",
   "common.updateUsername.customPlaceholder": "Voer een nieuwe gebruikersnaam in...",
-  "common.updateUsername.customHelper": "Gebruik 1–32 letters, cijfers of . _ - +"
+  "common.updateUsername.customHelper": "Gebruik 1–32 letters, cijfers of . _ - +",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve."
 }

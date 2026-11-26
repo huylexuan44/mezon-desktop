@@ -5053,5 +5053,10 @@
   "common.updateUsername.errorGeneric": "Не ўдалося абнавіць імя карыстальніка. Паспрабуйце яшчэ раз.",
   "common.updateUsername.customLabel": "Імя карыстальніка",
   "common.updateUsername.customPlaceholder": "Увядзіце новае імя карыстальніка...",
-  "common.updateUsername.customHelper": "Выкарыстоўвайце 1–32 літары, лічбы або . _ - +"
+  "common.updateUsername.customHelper": "Выкарыстоўвайце 1–32 літары, лічбы або . _ - +",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve."
 }

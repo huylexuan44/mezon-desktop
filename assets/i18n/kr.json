@@ -5054,5 +5054,10 @@
   "common.updateUsername.errorGeneric": "사용자 이름을 업데이트하지 못했습니다. 다시 시도해 주세요.",
   "common.updateUsername.customLabel": "사용자 이름",
   "common.updateUsername.customPlaceholder": "새 사용자 이름 입력...",
-  "common.updateUsername.customHelper": "1–32자의 영문자, 숫자 또는 . _ - + 사용"
+  "common.updateUsername.customHelper": "1–32자의 영문자, 숫자 또는 . _ - + 사용",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve."
 }

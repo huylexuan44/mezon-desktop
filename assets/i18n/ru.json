@@ -5296,5 +5296,10 @@
   "common.updateUsername.errorGeneric": "Не удалось обновить имя пользователя. Попробуйте еще раз.",
   "common.updateUsername.customLabel": "Имя пользователя",
   "common.updateUsername.customPlaceholder": "Введите новое имя пользователя...",
-  "common.updateUsername.customHelper": "Используйте 1–32 буквы, цифры или . _ - +"
+  "common.updateUsername.customHelper": "Используйте 1–32 буквы, цифры или . _ - +",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve."
 }

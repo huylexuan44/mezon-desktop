@@ -5066,5 +5066,10 @@
   "common.updateUsername.errorGeneric": "Кулланучы исемен яңартып булмады. Кабат тырышып карагыз.",
   "common.updateUsername.customLabel": "Кулланучы исеме",
   "common.updateUsername.customPlaceholder": "Яңа кулланучы исемен кертегез...",
-  "common.updateUsername.customHelper": "1–32 хәреф, сан яки . _ - + кулланыгыз"
+  "common.updateUsername.customHelper": "1–32 хәреф, сан яки . _ - + кулланыгыз",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve."
 }

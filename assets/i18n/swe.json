@@ -5054,5 +5054,10 @@
   "common.updateUsername.errorGeneric": "Det gick inte att uppdatera ditt användarnamn. Försök igen.",
   "common.updateUsername.customLabel": "Användarnamn",
   "common.updateUsername.customPlaceholder": "Ange ett nytt användarnamn...",
-  "common.updateUsername.customHelper": "Använd 1–32 bokstäver, siffror eller . _ - +"
+  "common.updateUsername.customHelper": "Använd 1–32 bokstäver, siffror eller . _ - +",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve."
 }
