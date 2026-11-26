@@ -505,9 +505,10 @@ fn render_footer(
     let mut left = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_1()
-        .flex_1()
+        .flex_grow_1()
         .min_w_0()
         .text_xs()
         .text_color(theme.tokens.text_theme_primary)
@@ -535,7 +536,7 @@ fn render_footer(
         )));
     }
 
-    let mut buttons = div().flex().flex_row().flex_shrink_0().gap_2();
+    let mut buttons = div().flex().flex_row().flex_shrink_0().ml_auto().gap_2();
     if !has_voted && !is_closed && !is_expired {
         let selection = ctx.selection.clone();
         let toggle_key = if show_results {
@@ -626,6 +627,7 @@ fn render_footer(
     div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_start()
         .justify_between()
         .gap_2()
