@@ -1,11 +1,13 @@
 use gpui::{
-    AnyElement, App, Background, BoxShadow, ElementId, Hsla, Pixels, Rgba, SharedString, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px,
+    AnyElement, App, BoxShadow, Div, ElementId, Entity, Hsla, ImageSource, Pixels, Resource, Rgba,
+    SharedString, div, img, point, prelude::*, px,
 };
 use mezon_store::ProfileBadge;
 use mezon_theme::tokens::ThemeTokens;
 
+use crate::chat::avatar_frames::{frame_png, frame_webp};
 use crate::components::primitives::{Icon, IconName};
+use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,18 +42,6 @@ pub(crate) fn pro_palette(theme_name: &str) -> ProPalette {
 
 pub(crate) fn active_pro_palette(cx: &App) -> ProPalette {
     pro_palette(cx.theme().tokens.theme_name())
-}
-
-pub(crate) fn pro_gradient(angle: f32, palette: ProPalette) -> Background {
-    linear_gradient(
-        angle,
-        linear_color_stop(palette.start, 0.),
-        linear_color_stop(palette.end, 1.),
-    )
-}
-
-fn pro_glow_color(palette: ProPalette) -> Hsla {
-    hsla_with_alpha(palette.accent, 0.45)
 }
 
 const PRO_BADGE_BG_ALPHA: f32 = 0.16;
@@ -169,43 +159,55 @@ fn badge_tooltip(badge: &ProfileBadge, locale: &str) -> BadgeTooltip {
     }
 }
 
-pub(crate) fn pro_avatar_frame(
+fn avatar_decoration_div(
     avatar: impl IntoElement,
-    ring: Pixels,
-    gap: Pixels,
-    gap_color: Rgba,
-    glow: bool,
-    palette: ProPalette,
-) -> AnyElement {
-    let mut frame = div()
-        .flex()
-        .items_center()
-        .justify_center()
+    avatar_size: Pixels,
+    frame_id: &str,
+    animated: bool,
+    image_cache: Entity<LruImageCache>,
+) -> Div {
+    let frame_size = avatar_size * 1.25;
+    let offset = -avatar_size * 0.125;
+    let overlay: AnyElement = if animated {
+        let path = frame_webp(frame_id);
+        img(ImageSource::Resource(Resource::Embedded(path.clone())))
+            .image_cache(&image_cache)
+            .id((
+                ElementId::Name(SharedString::new_static("avatar-frame")),
+                path,
+            ))
+            .absolute()
+            .left(offset)
+            .top(offset)
+            .size(frame_size)
+            .into_any_element()
+    } else {
+        img(ImageSource::Resource(Resource::Embedded(frame_png(
+            frame_id,
+        ))))
+        .image_cache(&image_cache)
+        .absolute()
+        .left(offset)
+        .top(offset)
+        .size(frame_size)
+        .into_any_element()
+    };
+    div()
+        .relative()
+        .size(avatar_size)
         .flex_shrink_0()
-        .rounded_full()
-        .p(ring)
-        .bg(pro_gradient(135., palette))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(gap_color)
-                .border(gap)
-                .border_color(gap_color)
-                .child(avatar),
-        );
-    if glow {
-        frame = frame.shadow(vec![BoxShadow {
-            color: pro_glow_color(palette),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(14.),
-            spread_radius: px(0.),
-            inset: false,
-        }]);
-    }
-    frame.into_any_element()
+        .child(avatar)
+        .child(overlay)
+}
+
+pub(crate) fn avatar_decoration(
+    avatar: impl IntoElement,
+    avatar_size: Pixels,
+    frame_id: &str,
+    animated: bool,
+    image_cache: Entity<LruImageCache>,
+) -> AnyElement {
+    avatar_decoration_div(avatar, avatar_size, frame_id, animated, image_cache).into_any_element()
 }
 
 fn badge_tile(
@@ -294,7 +296,6 @@ pub(crate) fn render_profile_badges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::size;
 
     impl BadgeTooltip {
         fn parts(&self) -> (&str, Option<&str>) {
@@ -473,29 +474,108 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn pro_avatar_frame_builds_with_and_without_glow(cx: &mut gpui::TestAppContext) {
-        let cx = cx.add_empty_window();
-        cx.draw(point(px(0.), px(0.)), size(px(120.), px(120.)), |_, _| {
-            pro_avatar_frame(
-                div().size(px(32.)),
-                px(3.),
-                px(2.),
-                gpui::rgb(0x1e1f22),
-                true,
-                pro_palette("dark"),
-            )
+    #[test]
+    fn avatar_decoration_renders_frame_at_125_percent_centered_and_cached() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        let mut app = gpui::TestApp::with_text_system_and_assets(
+            Arc::new(gpui::NoopTextSystem),
+            Arc::new(crate::util::assets::Assets),
+        );
+        let cache = app.update(crate::image_cache::shared_avatar_cache);
+        let static_bounds: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>> =
+            Rc::new(RefCell::new(None));
+        let animated_bounds: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>> =
+            Rc::new(RefCell::new(None));
+
+        struct Preview {
+            cache: Entity<LruImageCache>,
+            static_bounds: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>>,
+            animated_bounds: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>>,
+        }
+
+        impl gpui::Render for Preview {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let static_slot = self.static_bounds.clone();
+                let animated_slot = self.animated_bounds.clone();
+                div()
+                    .p(px(24.))
+                    .flex()
+                    .gap(px(40.))
+                    .child(
+                        avatar_decoration_div(
+                            div().size(px(32.)),
+                            px(32.),
+                            "edu_1",
+                            false,
+                            self.cache.clone(),
+                        )
+                        .on_children_prepainted(move |bounds, _, _| {
+                            *static_slot.borrow_mut() = Some(bounds);
+                        }),
+                    )
+                    .child(
+                        avatar_decoration_div(
+                            div().size(px(96.)),
+                            px(96.),
+                            "mascot_2",
+                            true,
+                            self.cache.clone(),
+                        )
+                        .on_children_prepainted(move |bounds, _, _| {
+                            *animated_slot.borrow_mut() = Some(bounds);
+                        }),
+                    )
+            }
+        }
+
+        let cache_for_view = cache.clone();
+        let static_for_view = static_bounds.clone();
+        let animated_for_view = animated_bounds.clone();
+        let mut window = app.open_window(|_, _| Preview {
+            cache: cache_for_view,
+            static_bounds: static_for_view,
+            animated_bounds: animated_for_view,
         });
-        cx.draw(point(px(0.), px(0.)), size(px(120.), px(120.)), |_, _| {
-            pro_avatar_frame(
-                div().size(px(32.)),
-                px(2.),
-                px(1.),
-                gpui::rgb(0x1e1f22),
-                false,
-                pro_palette("redDark"),
-            )
+        window.draw();
+        app.run_until_parked();
+        window.draw();
+
+        for (slot, expected_avatar) in [(static_bounds, 32.0f32), (animated_bounds, 96.0f32)] {
+            let children = slot.borrow().clone().expect("children were prepainted");
+            assert_eq!(children.len(), 2);
+            let avatar = children[0];
+            let frame = children[1];
+            assert_eq!(
+                avatar.size,
+                gpui::size(px(expected_avatar), px(expected_avatar))
+            );
+            assert_eq!(
+                frame.size,
+                gpui::size(px(expected_avatar * 1.25), px(expected_avatar * 1.25))
+            );
+            assert_eq!(frame.center(), avatar.center());
+        }
+
+        app.read_entity(&cache, |cache, _| {
+            let png = cache
+                .ready_render_image(&Resource::Embedded(frame_png("edu_1")))
+                .expect("static PNG frame decoded into cache");
+            assert_eq!(png.frame_count(), 1);
+            let webp = cache
+                .ready_render_image(&Resource::Embedded(frame_webp("mascot_2")))
+                .expect("animated WebP frame decoded into cache");
+            assert!(webp.frame_count() > 1);
         });
+
+        drop(window);
+        app.update(|cx| cx.shutdown());
     }
 
     #[test]
