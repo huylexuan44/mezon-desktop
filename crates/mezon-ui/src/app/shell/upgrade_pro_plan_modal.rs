@@ -433,12 +433,11 @@ impl Render for UpgradeProPlanModal {
         let balance = wallet_state.as_ref().and_then(|store| store.balance());
         let user_current = user_pro;
         let clan_current = clan_pro;
-        let user_enabled =
-            pay_button_enabled(!user_current, user_ready, balance.as_deref(), user_price);
+        let user_enabled = pay_button_enabled(!user_current, user_ready, balance, user_price);
         let clan_enabled = pay_button_enabled(
             clan_id.is_some() && is_owner && !clan_current,
             clan_ready,
-            balance.as_deref(),
+            balance,
             clan_price,
         );
         let clan_target_id = clan_id.map(|id| id.0);
