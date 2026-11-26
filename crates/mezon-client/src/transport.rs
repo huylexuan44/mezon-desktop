@@ -6852,10 +6852,18 @@ impl MezonTransport {
 
     /// List user's friends, preserving relationship state and initiator id.
     pub async fn list_friends(&self) -> Result<Vec<ApiFriend>> {
+        self.list_friends_with(false).await
+    }
+
+    pub async fn list_friends_with(&self, sort_by_last_sent: bool) -> Result<Vec<ApiFriend>> {
         let cid = self.generate_cid();
 
         let api_name = "ListFriends";
-        let body = api::ListFriendsRequest::default().encode_to_vec();
+        let body = api::ListFriendsRequest {
+            sort_by_last_sent,
+            ..Default::default()
+        }
+        .encode_to_vec();
 
         let (code, response) = self.send_api_request(cid, api_name, body).await?;
 
@@ -14207,7 +14215,10 @@ mod tests {
         t.connected_tx.send(true).unwrap();
         t.set_http_fallback(Some(expired_fallback(port)));
 
-        let error = t.list_channel_messages(1, 2, 0, 3, 50, 0).await.unwrap_err();
+        let error = t
+            .list_channel_messages(1, 2, 0, 3, 50, 0)
+            .await
+            .unwrap_err();
 
         assert!(error.to_string().contains("mock send failed"));
         assert!(hits.lock().is_empty());

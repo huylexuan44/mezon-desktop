@@ -92,6 +92,11 @@ pub enum FriendEvent {
     },
 }
 
+fn note_recently_added(recently_added: &mut Vec<UserId>, id: UserId) {
+    recently_added.retain(|added| *added != id);
+    recently_added.insert(0, id);
+}
+
 fn friend_from_api(f: ApiFriend, me: UserId) -> Friend {
     let account_id = UserId(f.account.user_id);
     let source_id = UserId(f.source_id);
@@ -264,6 +269,8 @@ pub struct FriendStore {
     adding: bool,
     freshness: Freshness,
     reset_generation: u64,
+    sort_by_last_sent: bool,
+    recently_added: Vec<UserId>,
     api: Arc<AppApi>,
     _conn_watch: Task<()>,
 }
@@ -295,6 +302,8 @@ impl FriendStore {
             adding: false,
             freshness: Freshness::new(),
             reset_generation: 0,
+            sort_by_last_sent: true,
+            recently_added: Vec::new(),
             api,
             _conn_watch: conn_watch,
         }
@@ -306,6 +315,7 @@ impl FriendStore {
         self.loading = false;
         self.pending_refetch = false;
         self.adding = false;
+        self.recently_added.clear();
         self.freshness.mark_stale();
         cx.emit(FriendEvent::Changed);
         cx.notify();
@@ -358,6 +368,19 @@ impl FriendStore {
 
     pub fn friends(&self) -> &[Friend] {
         &self.friends
+    }
+
+    pub fn recently_added(&self) -> &[UserId] {
+        &self.recently_added
+    }
+
+    pub fn set_sort_by_last_sent(&mut self, sort_by_last_sent: bool, cx: &mut Context<Self>) {
+        if self.sort_by_last_sent == sort_by_last_sent {
+            return;
+        }
+        self.sort_by_last_sent = sort_by_last_sent;
+        self.freshness.mark_stale();
+        self.fetch(cx);
     }
 
     pub fn is_adding(&self) -> bool {
@@ -418,14 +441,16 @@ impl FriendStore {
         self.loading = true;
         let api = self.api.clone();
         let generation = self.reset_generation;
+        let sort_by_last_sent = self.sort_by_last_sent;
         cx.spawn(async move |this, cx| {
-            let result = api.list_friends().await;
+            let result = api.list_friends_with(sort_by_last_sent).await;
             let _ = this.update(cx, |this, cx| {
                 if this.reset_generation != generation {
                     return;
                 }
                 this.loading = false;
                 match result {
+                    Ok(_) if this.sort_by_last_sent != sort_by_last_sent => {}
                     Ok(list) => {
                         let me = this.current_user_id(cx);
                         this.friends = list.into_iter().map(|f| friend_from_api(f, me)).collect();
@@ -447,12 +472,18 @@ impl FriendStore {
     fn handle_event(&mut self, event: &RealtimeEvent, cx: &mut Context<Self>) {
         let me = self.current_user_id(cx);
         let changed = match event {
-            RealtimeEvent::AddFriend(e) => apply_add_friend(&mut self.friends, e),
+            RealtimeEvent::AddFriend(e) => {
+                note_recently_added(&mut self.recently_added, UserId(e.user_id));
+                apply_add_friend(&mut self.friends, e);
+                true
+            }
             RealtimeEvent::FriendStateUpdated(e) => {
                 apply_friend_state_updated(&mut self.friends, e, me)
             }
             RealtimeEvent::RemoveFriend(e) => {
-                apply_remove_friend(&mut self.friends, UserId(e.user_id))
+                let id = UserId(e.user_id);
+                self.recently_added.retain(|added| *added != id);
+                apply_remove_friend(&mut self.friends, id)
             }
             RealtimeEvent::BlockFriend(e) => {
                 let target = UserId(e.user_id);
@@ -634,6 +665,7 @@ impl FriendStore {
 
     /// Accept an incoming friend request (React accept). Optimistically flips to `Friend`.
     pub fn accept_friend(&mut self, friend_id: UserId, cx: &mut Context<Self>) {
+        note_recently_added(&mut self.recently_added, friend_id);
         if !self.set_state(friend_id, FriendState::Friend, cx) {
             return;
         }
@@ -667,6 +699,7 @@ impl FriendStore {
     /// Remove / cancel / reject a friend relationship (all map to DeleteFriends).
     /// Optimistically removes the row.
     pub fn delete_friend(&mut self, friend_id: UserId, cx: &mut Context<Self>) {
+        self.recently_added.retain(|added| *added != friend_id);
         if !apply_remove_friend(&mut self.friends, friend_id) {
             return;
         }
@@ -866,6 +899,16 @@ mod tests {
         assert!(f.username.is_empty());
         assert!(f.display_name.is_empty());
         assert!(f.avatar_url.is_empty());
+    }
+
+    #[test]
+    fn note_recently_added_puts_the_newest_friend_first_without_duplicates() {
+        let mut recent = Vec::new();
+        note_recently_added(&mut recent, UserId(1));
+        note_recently_added(&mut recent, UserId(2));
+        assert_eq!(recent, vec![UserId(2), UserId(1)]);
+        note_recently_added(&mut recent, UserId(1));
+        assert_eq!(recent, vec![UserId(1), UserId(2)]);
     }
 
     #[test]

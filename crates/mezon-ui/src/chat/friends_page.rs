@@ -2,9 +2,10 @@ use std::collections::HashMap;
 
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, Context, CursorStyle, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels,
-    Point, SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
-    WeakEntity, Window, div, point, prelude::*, px, relative, rgb, uniform_list,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, ListAlignment, ListState,
+    MouseDownEvent, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, WeakEntity, Window, div, list, point, prelude::*, px,
+    relative, rgb, uniform_list,
 };
 use mezon_store::activity::{ACTIVITY_TYPE_LIVE, ACTIVITY_TYPE_PLAY, ACTIVITY_TYPE_WORK};
 use mezon_store::{
@@ -29,6 +30,8 @@ use crate::util::imgproxy;
 
 const COLOR_DANGER: u32 = 0xDA373C;
 const ROW_HEIGHT: f32 = 64.;
+const SECTION_HEADER_HEIGHT: f32 = 44.;
+const FRIEND_LIST_OVERDRAW: f32 = 256.;
 const ACTIVITY_WIDTH: f32 = 416.;
 const AVATAR_SIZE: f32 = 32.;
 const MAX_USERNAME_LEN: usize = 40;
@@ -39,6 +42,7 @@ const SEARCH_CLEAR_INSET: f32 = 48.;
 const SEARCH_CLEAR_WIDTH: f32 = 32.;
 const SEARCH_BAR_HEIGHT: f32 = 44.;
 const SORT_MENU_OFFSET_Y: f32 = 8.;
+const RECENT_FRIENDS_LIMIT: usize = 5;
 /// The clear button is painted over the input and wins the hit test, so the text
 /// region has to stop before it or clicks meant for the caret wipe the query.
 const SEARCH_INPUT_PADDING_RIGHT: f32 =
@@ -82,46 +86,44 @@ impl FriendsTab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FriendSort {
     RecentInteraction,
-    LeastInteraction,
+    NameAscending,
+    NameDescending,
 }
 
 impl FriendSort {
-    const ALL: [FriendSort; 2] = [FriendSort::RecentInteraction, FriendSort::LeastInteraction];
+    const ALL: [FriendSort; 3] = [
+        FriendSort::RecentInteraction,
+        FriendSort::NameAscending,
+        FriendSort::NameDescending,
+    ];
 
     fn elem_id(self) -> &'static str {
         match self {
             FriendSort::RecentInteraction => "friend-sort-recent",
-            FriendSort::LeastInteraction => "friend-sort-least",
+            FriendSort::NameAscending => "friend-sort-name-asc",
+            FriendSort::NameDescending => "friend-sort-name-desc",
         }
     }
 
     fn radio_id(self) -> &'static str {
         match self {
             FriendSort::RecentInteraction => "friend-sort-recent-radio",
-            FriendSort::LeastInteraction => "friend-sort-least-radio",
+            FriendSort::NameAscending => "friend-sort-name-asc-radio",
+            FriendSort::NameDescending => "friend-sort-name-desc-radio",
         }
     }
 
     fn title_key(self) -> &'static str {
         match self {
             FriendSort::RecentInteraction => "friendsPage.sort.recentInteraction",
-            FriendSort::LeastInteraction => "friendsPage.sort.leastInteraction",
+            FriendSort::NameAscending => "friendsPage.sort.nameAscending",
+            FriendSort::NameDescending => "friendsPage.sort.nameDescending",
         }
     }
-}
 
-fn last_dm_times(channels: &[DirectChannel]) -> HashMap<UserId, i64> {
-    let mut times = HashMap::new();
-    for channel in channels
-        .iter()
-        .filter(|c| c.kind == DirectKind::Dm && c.last_sent_timestamp > 0)
-    {
-        if let Some(peer) = channel.peer_user_id {
-            let latest = times.entry(peer).or_insert(0);
-            *latest = (*latest).max(channel.last_sent_timestamp);
-        }
+    fn uses_last_sent(self) -> bool {
+        self == FriendSort::RecentInteraction
     }
-    times
 }
 
 #[derive(IntoElement)]
@@ -273,34 +275,92 @@ impl Render for FriendSortMenu {
     }
 }
 
-fn dm_resort_needed(
-    tab: FriendsTab,
-    add_friend_open: bool,
-    peer_listed: bool,
-    last_sent: i64,
-    known_last_sent: i64,
-) -> bool {
-    tab != FriendsTab::Pending && !add_friend_open && peer_listed && last_sent > known_last_sent
+fn order_friends(friends: &mut [&Friend], sort: FriendSort) {
+    match sort {
+        FriendSort::RecentInteraction => {}
+        FriendSort::NameAscending => friends.sort_by_cached_key(|f| f.label().to_lowercase()),
+        FriendSort::NameDescending => {
+            friends.sort_by_cached_key(|f| std::cmp::Reverse(f.label().to_lowercase()))
+        }
+    }
 }
 
-fn sort_by_interaction(
-    friends: &mut [&Friend],
-    sort: FriendSort,
-    last_dm: impl Fn(UserId) -> Option<i64>,
-) {
-    match sort {
-        FriendSort::RecentInteraction => friends.sort_by_cached_key(|f| {
-            let t = last_dm(f.id);
-            (
-                t.is_none(),
-                std::cmp::Reverse(t.unwrap_or(0)),
-                f.label().to_lowercase(),
-            )
-        }),
-        FriendSort::LeastInteraction => friends.sort_by_cached_key(|f| {
-            let t = last_dm(f.id);
-            (t.is_some(), t.unwrap_or(0), f.label().to_lowercase())
-        }),
+fn shows_recent_section(tab: FriendsTab, sort: FriendSort) -> bool {
+    sort == FriendSort::RecentInteraction && matches!(tab, FriendsTab::All | FriendsTab::Online)
+}
+
+fn recent_dm_peers(channels: &[DirectChannel]) -> Vec<UserId> {
+    let mut peers = Vec::new();
+    for peer in channels
+        .iter()
+        .filter(|c| c.kind == DirectKind::Dm)
+        .filter_map(|c| c.peer_user_id)
+    {
+        if !peers.contains(&peer) {
+            peers.push(peer);
+        }
+    }
+    peers
+}
+
+fn recent_friend_ids(
+    recently_added: &[UserId],
+    dm_peers: &[UserId],
+    listed: impl Fn(UserId) -> bool,
+) -> Vec<UserId> {
+    let mut recent = Vec::with_capacity(RECENT_FRIENDS_LIMIT);
+    for &id in recently_added.iter().chain(dm_peers) {
+        if recent.len() == RECENT_FRIENDS_LIMIT {
+            break;
+        }
+        if listed(id) && !recent.contains(&id) {
+            recent.push(id);
+        }
+    }
+    recent
+}
+
+fn move_to_front<'a>(friends: &mut Vec<&'a Friend>, ids: &[UserId]) -> usize {
+    let mut front: Vec<&'a Friend> = ids
+        .iter()
+        .filter_map(|id| friends.iter().find(|f| f.id == *id).copied())
+        .collect();
+    let count = front.len();
+    friends.retain(|f| !ids.contains(&f.id));
+    front.append(friends);
+    *friends = front;
+    count
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListEntry {
+    RecentHeader,
+    OtherHeader,
+    Row(usize),
+}
+
+fn list_len(recent_count: usize, row_count: usize) -> usize {
+    if recent_count == 0 {
+        row_count
+    } else if row_count > recent_count {
+        row_count + 2
+    } else {
+        row_count + 1
+    }
+}
+
+fn list_entry(ix: usize, recent_count: usize, row_count: usize) -> Option<ListEntry> {
+    if ix >= list_len(recent_count, row_count) {
+        return None;
+    }
+    if recent_count == 0 {
+        return Some(ListEntry::Row(ix));
+    }
+    match ix {
+        0 => Some(ListEntry::RecentHeader),
+        ix if ix <= recent_count => Some(ListEntry::Row(ix - 1)),
+        ix if ix == recent_count + 1 => Some(ListEntry::OtherHeader),
+        ix => Some(ListEntry::Row(ix - 2)),
     }
 }
 
@@ -349,12 +409,14 @@ pub struct FriendsPage {
     activity_rows: Vec<ActivityRow>,
     pending_count: usize,
     list_header: SharedString,
-    list_scroll: UniformListScrollHandle,
+    recent_count: usize,
+    recent_header: SharedString,
+    other_header: SharedString,
+    list_state: ListState,
     activity_scroll: UniformListScrollHandle,
     avatar_cache: Entity<LruImageCache>,
     open_menu: Option<(UserId, Point<Pixels>)>,
     sort: FriendSort,
-    last_dm: HashMap<UserId, i64>,
     cached_locale: SharedString,
     _subs: Vec<Subscription>,
 }
@@ -450,22 +512,11 @@ impl FriendsPage {
         ));
         subs.push(
             cx.subscribe(&DirectMessageStore::global(cx), |this, _, event, cx| {
-                if !on_friends_route(cx) {
-                    return;
-                }
-                match *event {
-                    DirectEvent::Changed { channel_id: None } => {
-                        this.rebuild_activity_rows(cx);
-                        this.rebuild_friend_rows(cx);
-                    }
-                    DirectEvent::Changed {
-                        channel_id: Some(channel_id),
-                    } => {
-                        if this.friend_dm_moved(channel_id, cx) {
-                            this.rebuild_friend_rows(cx);
-                        }
-                    }
-                    DirectEvent::Removed { .. } => this.rebuild_friend_rows(cx),
+                if matches!(event, DirectEvent::Changed { channel_id: None })
+                    && on_friends_route(cx)
+                {
+                    this.rebuild_activity_rows(cx);
+                    this.rebuild_friend_rows(cx);
                 }
             }),
         );
@@ -487,7 +538,10 @@ impl FriendsPage {
             }
         }));
 
-        FriendStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
+        FriendStore::global(cx).update(cx, |store, cx| {
+            store.set_sort_by_last_sent(FriendSort::RecentInteraction.uses_last_sent(), cx);
+            store.ensure_loaded(cx);
+        });
         ActivityStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
 
         let initial_locale = settings.read(cx).language.clone();
@@ -502,12 +556,14 @@ impl FriendsPage {
             activity_rows: Vec::new(),
             pending_count: 0,
             list_header: SharedString::default(),
-            list_scroll: UniformListScrollHandle::new(),
+            recent_count: 0,
+            recent_header: SharedString::default(),
+            other_header: SharedString::default(),
+            list_state: ListState::new(0, ListAlignment::Top, px(FRIEND_LIST_OVERDRAW)),
             activity_scroll: UniformListScrollHandle::new(),
             avatar_cache,
             open_menu: None,
             sort: FriendSort::RecentInteraction,
-            last_dm: HashMap::new(),
             cached_locale: SharedString::from(initial_locale),
             _subs: subs,
         };
@@ -633,7 +689,6 @@ impl FriendsPage {
         let friends = store.read(cx);
         let presence = presence.read(cx);
         let pending = friends.pending_incoming_count();
-        let last_dm = last_dm_times(DirectMessageStore::global(cx).read(cx).channels());
 
         let mut filtered: Vec<&Friend> = friends
             .friends()
@@ -653,10 +708,17 @@ impl FriendsPage {
             })
             .collect();
 
+        let mut recent_count = 0;
         if tab == FriendsTab::Pending {
             filtered.sort_by_key(|f| std::cmp::Reverse(pending_rank(f.state)));
+        } else if shows_recent_section(tab, self.sort) {
+            let dm_peers = recent_dm_peers(DirectMessageStore::global(cx).read(cx).channels());
+            let recent = recent_friend_ids(friends.recently_added(), &dm_peers, |id| {
+                filtered.iter().any(|f| f.id == id)
+            });
+            recent_count = move_to_front(&mut filtered, &recent);
         } else {
-            sort_by_interaction(&mut filtered, self.sort, |id| last_dm.get(&id).copied());
+            order_friends(&mut filtered, self.sort);
         }
 
         let own_presence = current_user_presence(cx);
@@ -678,8 +740,20 @@ impl FriendsPage {
             })
             .collect();
 
-        self.last_dm = last_dm;
         self.pending_count = pending;
+        self.recent_count = recent_count;
+        let scroll_top = self.list_state.logical_scroll_top();
+        self.list_state.splice(
+            0..self.list_state.item_count(),
+            list_len(recent_count, self.rows.len()),
+        );
+        self.list_state.scroll_to(scroll_top);
+        self.recent_header = SharedString::from(
+            mezon_i18n::t(&locale, "friendsPage.sections.recent").to_uppercase(),
+        );
+        self.other_header = SharedString::from(
+            mezon_i18n::t(&locale, "friendsPage.sections.otherFriends").to_uppercase(),
+        );
         self.list_header = SharedString::from(format!(
             "{} - {}",
             mezon_i18n::t(&locale, tab.title_key()).to_uppercase(),
@@ -707,27 +781,10 @@ impl FriendsPage {
             return;
         }
         self.sort = sort;
+        FriendStore::global(cx).update(cx, |store, cx| {
+            store.set_sort_by_last_sent(sort.uses_last_sent(), cx)
+        });
         self.rebuild_friend_rows(cx);
-    }
-
-    fn friend_dm_moved(&self, channel_id: ChannelId, cx: &App) -> bool {
-        let dms = DirectMessageStore::global(cx);
-        let Some(channel) = dms.read(cx).find(channel_id) else {
-            return false;
-        };
-        if channel.kind != DirectKind::Dm {
-            return false;
-        }
-        let Some(peer) = channel.peer_user_id else {
-            return false;
-        };
-        dm_resort_needed(
-            self.selected_tab,
-            self.add_friend_open,
-            self.rows.iter().any(|row| row.id == peer),
-            channel.last_sent_timestamp,
-            self.last_dm.get(&peer).copied().unwrap_or(0),
-        )
     }
 
     fn select_tab(&mut self, tab: FriendsTab, cx: &mut Context<Self>) {
@@ -1388,22 +1445,27 @@ impl FriendsPage {
 
         let entity = cx.entity();
         let theme = cx.theme().clone();
-        let count = self.rows.len();
         let avatar_cache = self.avatar_cache.clone();
         let locale = SharedString::from(locale.to_string());
-        let list = uniform_list("friends-list", count, move |range, _window, cx| {
-            let rows = &entity.read(cx).rows;
-            range
-                .map(|ix| match rows.get(ix) {
+        let list = list(self.list_state.clone(), move |ix, _window, cx| {
+            let page = entity.read(cx);
+            let rows = &page.rows;
+            match list_entry(ix, page.recent_count, rows.len()) {
+                Some(ListEntry::RecentHeader) => {
+                    render_section_header(&theme, page.recent_header.clone())
+                }
+                Some(ListEntry::OtherHeader) => {
+                    render_section_header(&theme, page.other_header.clone())
+                }
+                Some(ListEntry::Row(row_ix)) => match rows.get(row_ix) {
                     Some(row) => {
                         render_friend_row(&theme, row, &avatar_cache, entity.clone(), &locale)
                     }
                     None => div().into_any_element(),
-                })
-                .collect::<Vec<_>>()
+                },
+                None => div().into_any_element(),
+            }
         })
-        .suppress_hover_while_scrolling()
-        .track_scroll(&self.list_scroll)
         .flex_1()
         .min_h_0();
 
@@ -1632,6 +1694,21 @@ impl FriendsPage {
                     ),
             )
     }
+}
+
+fn render_section_header(theme: &Theme, label: SharedString) -> AnyElement {
+    div()
+        .h(px(SECTION_HEADER_HEIGHT))
+        .w_full()
+        .flex()
+        .items_end()
+        .px(px(14.))
+        .pb_2()
+        .text_size(px(12.))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(theme.tokens.text_secondary)
+        .child(label)
+        .into_any_element()
 }
 
 fn render_friend_row(
@@ -2085,113 +2162,175 @@ mod tests {
         }
     }
 
-    fn sorted_ids(sort: FriendSort, dms: &[DirectChannel]) -> Vec<i64> {
-        let all = [
-            friend(1, "Delta"),
-            friend(2, "alpha"),
+    fn ordered_ids(sort: FriendSort) -> Vec<i64> {
+        let api_order = [
             friend(3, "Charlie"),
+            friend(1, "Delta"),
             friend(4, "bravo"),
+            friend(2, "alpha"),
         ];
-        let last_dm = last_dm_times(dms);
-        let mut list: Vec<&Friend> = all.iter().collect();
-        sort_by_interaction(&mut list, sort, |id| last_dm.get(&id).copied());
+        let mut list: Vec<&Friend> = api_order.iter().collect();
+        order_friends(&mut list, sort);
         list.iter().map(|f| f.id.0).collect()
     }
 
-    fn dm_at(id: i64, kind: DirectKind, peer: Option<i64>, last_sent: i64) -> DirectChannel {
-        DirectChannel {
-            last_sent_timestamp: last_sent,
-            ..conversation(id, kind, peer, "dm")
+    #[test]
+    fn recent_interaction_keeps_the_server_order() {
+        assert_eq!(ordered_ids(FriendSort::RecentInteraction), vec![3, 1, 4, 2]);
+    }
+
+    #[test]
+    fn name_ascending_sorts_a_to_z_ignoring_case() {
+        assert_eq!(ordered_ids(FriendSort::NameAscending), vec![2, 4, 3, 1]);
+    }
+
+    #[test]
+    fn name_descending_sorts_z_to_a_ignoring_case() {
+        assert_eq!(ordered_ids(FriendSort::NameDescending), vec![1, 3, 4, 2]);
+    }
+
+    #[test]
+    fn name_sort_uses_the_username_when_the_display_name_is_empty() {
+        let all = [friend(7, "zed"), friend(8, "")];
+        let mut list: Vec<&Friend> = all.iter().collect();
+        order_friends(&mut list, FriendSort::NameAscending);
+        assert_eq!(list.iter().map(|f| f.id.0).collect::<Vec<_>>(), vec![8, 7]);
+    }
+
+    #[test]
+    fn ordering_an_empty_list_is_a_no_op() {
+        for sort in FriendSort::ALL {
+            let mut list: Vec<&Friend> = Vec::new();
+            order_friends(&mut list, sort);
+            assert!(list.is_empty());
         }
     }
 
     #[test]
-    fn recent_interaction_puts_latest_dm_first_and_unmessaged_last() {
+    fn every_sort_option_has_a_unique_id_and_an_english_title() {
+        let mut ids = std::collections::HashSet::new();
+        for sort in FriendSort::ALL {
+            assert!(ids.insert(sort.elem_id()));
+            assert!(ids.insert(sort.radio_id()));
+            assert_ne!(mezon_i18n::t("en", sort.title_key()), sort.title_key());
+        }
+    }
+
+    #[test]
+    fn recent_sort_uses_last_sent_and_name_sorts_do_not() {
+        assert!(FriendSort::RecentInteraction.uses_last_sent());
+        assert!(!FriendSort::NameAscending.uses_last_sent());
+        assert!(!FriendSort::NameDescending.uses_last_sent());
+    }
+
+    #[test]
+    fn recent_section_only_shows_for_recent_sort_on_all_and_online() {
+        assert!(shows_recent_section(
+            FriendsTab::All,
+            FriendSort::RecentInteraction
+        ));
+        assert!(shows_recent_section(
+            FriendsTab::Online,
+            FriendSort::RecentInteraction
+        ));
+        assert!(!shows_recent_section(
+            FriendsTab::Pending,
+            FriendSort::RecentInteraction
+        ));
+        assert!(!shows_recent_section(
+            FriendsTab::Block,
+            FriendSort::RecentInteraction
+        ));
+        assert!(!shows_recent_section(
+            FriendsTab::All,
+            FriendSort::NameAscending
+        ));
+    }
+
+    #[test]
+    fn recent_dm_peers_keeps_one_to_one_order_and_drops_groups_and_duplicates() {
         let dms = [
-            dm_at(10, DirectKind::Dm, Some(1), 100),
-            dm_at(11, DirectKind::Dm, Some(3), 200),
+            conversation(10, DirectKind::Dm, Some(5), "e"),
+            conversation(11, DirectKind::Group, Some(6), "group"),
+            conversation(12, DirectKind::Dm, None, "no peer"),
+            conversation(13, DirectKind::Dm, Some(7), "g"),
+            conversation(14, DirectKind::Dm, Some(5), "e again"),
         ];
+        assert_eq!(recent_dm_peers(&dms), vec![UserId(5), UserId(7)]);
+    }
+
+    #[test]
+    fn recent_friends_put_new_friends_first_then_dm_peers_capped_at_five() {
+        let added = [UserId(9)];
+        let dm_peers: Vec<UserId> = (1..=8).map(UserId).collect();
+        let recent = recent_friend_ids(&added, &dm_peers, |_| true);
         assert_eq!(
-            sorted_ids(FriendSort::RecentInteraction, &dms),
+            recent,
+            vec![UserId(9), UserId(1), UserId(2), UserId(3), UserId(4)]
+        );
+    }
+
+    #[test]
+    fn recent_friends_skip_people_missing_from_the_list_and_duplicates() {
+        let added = [UserId(2), UserId(42)];
+        let dm_peers = [UserId(42), UserId(2), UserId(3), UserId(4)];
+        let recent = recent_friend_ids(&added, &dm_peers, |id| id != UserId(42));
+        assert_eq!(recent, vec![UserId(2), UserId(3), UserId(4)]);
+    }
+
+    #[test]
+    fn move_to_front_puts_recent_first_and_keeps_the_rest_in_server_order() {
+        let api_order = [
+            friend(1, "a"),
+            friend(2, "b"),
+            friend(3, "c"),
+            friend(4, "d"),
+        ];
+        let mut list: Vec<&Friend> = api_order.iter().collect();
+        let count = move_to_front(&mut list, &[UserId(3), UserId(1)]);
+        assert_eq!(count, 2);
+        assert_eq!(
+            list.iter().map(|f| f.id.0).collect::<Vec<_>>(),
             vec![3, 1, 2, 4]
         );
     }
 
     #[test]
-    fn least_interaction_puts_unmessaged_first_then_oldest_dm() {
-        let dms = [
-            dm_at(10, DirectKind::Dm, Some(1), 100),
-            dm_at(11, DirectKind::Dm, Some(3), 200),
-        ];
-        assert_eq!(
-            sorted_ids(FriendSort::LeastInteraction, &dms),
-            vec![2, 4, 1, 3]
-        );
+    fn list_without_recent_section_is_just_the_rows() {
+        assert_eq!(list_len(0, 3), 3);
+        assert_eq!(list_entry(0, 0, 3), Some(ListEntry::Row(0)));
+        assert_eq!(list_entry(2, 0, 3), Some(ListEntry::Row(2)));
+        assert_eq!(list_entry(3, 0, 3), None);
     }
 
     #[test]
-    fn without_any_dm_both_orders_fall_back_to_the_label() {
-        assert_eq!(
-            sorted_ids(FriendSort::RecentInteraction, &[]),
-            vec![2, 4, 3, 1]
-        );
-        assert_eq!(
-            sorted_ids(FriendSort::LeastInteraction, &[]),
-            vec![2, 4, 3, 1]
-        );
+    fn list_with_recent_and_other_friends_has_two_headers() {
+        assert_eq!(list_len(2, 5), 7);
+        assert_eq!(list_entry(0, 2, 5), Some(ListEntry::RecentHeader));
+        assert_eq!(list_entry(1, 2, 5), Some(ListEntry::Row(0)));
+        assert_eq!(list_entry(2, 2, 5), Some(ListEntry::Row(1)));
+        assert_eq!(list_entry(3, 2, 5), Some(ListEntry::OtherHeader));
+        assert_eq!(list_entry(4, 2, 5), Some(ListEntry::Row(2)));
+        assert_eq!(list_entry(6, 2, 5), Some(ListEntry::Row(4)));
+        assert_eq!(list_entry(7, 2, 5), None);
     }
 
     #[test]
-    fn last_dm_times_keeps_the_latest_one_to_one_dm_per_peer() {
-        let dms = [
-            dm_at(10, DirectKind::Dm, Some(1), 100),
-            dm_at(11, DirectKind::Dm, Some(1), 300),
-            dm_at(12, DirectKind::Dm, Some(2), 50),
-        ];
-        let times = last_dm_times(&dms);
-        assert_eq!(times.get(&UserId(1)), Some(&300));
-        assert_eq!(times.get(&UserId(2)), Some(&50));
-        assert_eq!(times.len(), 2);
+    fn list_with_only_recent_friends_has_no_other_header() {
+        assert_eq!(list_len(2, 2), 3);
+        assert_eq!(list_entry(0, 2, 2), Some(ListEntry::RecentHeader));
+        assert_eq!(list_entry(2, 2, 2), Some(ListEntry::Row(1)));
+        assert_eq!(list_entry(3, 2, 2), None);
     }
 
     #[test]
-    fn last_dm_times_ignores_groups_missing_peers_and_empty_timestamps() {
-        let dms = [
-            dm_at(10, DirectKind::Group, Some(1), 500),
-            dm_at(11, DirectKind::Dm, None, 400),
-            dm_at(12, DirectKind::Dm, Some(2), 0),
-        ];
-        assert!(last_dm_times(&dms).is_empty());
-    }
-
-    #[test]
-    fn newer_dm_from_a_listed_friend_resorts_the_list() {
-        assert!(dm_resort_needed(FriendsTab::All, false, true, 200, 100));
-        assert!(dm_resort_needed(FriendsTab::Online, false, true, 200, 0));
-        assert!(dm_resort_needed(FriendsTab::Block, false, true, 200, 100));
-    }
-
-    #[test]
-    fn dm_from_someone_not_listed_does_not_resort() {
-        assert!(!dm_resort_needed(FriendsTab::All, false, false, 200, 100));
-    }
-
-    #[test]
-    fn dm_on_the_pending_tab_or_add_friend_form_does_not_resort() {
-        assert!(!dm_resort_needed(
-            FriendsTab::Pending,
-            false,
-            true,
-            200,
-            100
-        ));
-        assert!(!dm_resort_needed(FriendsTab::All, true, true, 200, 100));
-    }
-
-    #[test]
-    fn dm_that_is_not_newer_does_not_resort() {
-        assert!(!dm_resort_needed(FriendsTab::All, false, true, 100, 100));
-        assert!(!dm_resort_needed(FriendsTab::All, false, true, 50, 100));
+    fn section_titles_have_english_translations() {
+        for key in [
+            "friendsPage.sections.recent",
+            "friendsPage.sections.otherFriends",
+        ] {
+            assert_ne!(mezon_i18n::t("en", key), key);
+        }
     }
 
     fn conversation(id: i64, kind: DirectKind, peer: Option<i64>, label: &str) -> DirectChannel {
