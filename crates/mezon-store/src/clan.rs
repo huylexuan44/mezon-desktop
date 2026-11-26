@@ -500,7 +500,6 @@ pub struct ClanOverviewDraft {
     pub banner: String,
     pub welcome_channel_id: Option<ChannelId>,
     pub prevent_anonymous: bool,
-    pub join_mode: i32,
 }
 
 impl ClanOverviewDraft {
@@ -519,7 +518,6 @@ impl ClanOverviewDraft {
             welcome_channel_id: proto_channel_id(
                 self.welcome_channel_id.or(clan.welcome_channel_id),
             ),
-            join_mode: (self.join_mode != saved.join_mode).then_some(self.join_mode),
             ..Default::default()
         }
     }
@@ -534,7 +532,7 @@ impl ClanOverviewDraft {
             is_onboarding: clan.is_onboarding,
             is_community: clan.is_community,
             prevent_anonymous: self.prevent_anonymous,
-            join_mode: self.join_mode,
+            join_mode: clan.join_mode,
             // Overview save must not wipe community profile fields.
             community: None,
         }
@@ -1062,6 +1060,40 @@ impl ClanList {
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(res.approved)
+        })
+    }
+
+    pub fn update_join_mode(
+        &mut self,
+        clan_id: ClanId,
+        join_mode: i32,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(clan) = self.clan_by_id(clan_id).cloned() else {
+            return Task::ready(Err("clan not found".to_string()));
+        };
+        let request = UpdateClanDescRequest {
+            clan_id: clan_id.get(),
+            clan_name: clan.name.clone(),
+            welcome_channel_id: proto_channel_id(clan.welcome_channel_id),
+            prevent_anonymous: clan.prevent_anonymous,
+            join_mode: Some(join_mode),
+            ..Default::default()
+        };
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            api.update_clan_desc(request)
+                .await
+                .map_err(|e| e.to_string())?;
+            this.update(cx, |this, cx| {
+                if let Some(c) = this.clans.iter_mut().find(|c| c.id == clan_id) {
+                    c.join_mode = join_mode;
+                }
+                cx.emit(ClanEvent::Updated(clan_id));
+                cx.notify();
+            })
+            .map_err(|_| "store dropped".to_string())?;
+            Ok(())
         })
     }
 
@@ -2108,7 +2140,6 @@ mod tests {
             banner: banner.into(),
             welcome_channel_id: None,
             prevent_anonymous: false,
-            join_mode: 0,
         }
     }
 

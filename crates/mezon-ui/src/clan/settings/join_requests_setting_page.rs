@@ -1,7 +1,11 @@
 use gpui::{
-    Context, Entity, FontWeight, Render, SharedString, Task, Window, div, prelude::*, px,
+    Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, prelude::*,
+    px,
 };
-use mezon_store::{ClanId, ClanList, JoinPendingItem, Settings, UserId};
+use mezon_store::{
+    CLAN_JOIN_MODE_INSTANT, CLAN_JOIN_MODE_REQUEST_APPROVAL, ClanId, ClanList, JoinPendingItem,
+    Settings, UserId,
+};
 use ui::utils::{DateTimeType, format_distance_from_now};
 
 use crate::app::shell::Shell;
@@ -16,12 +20,16 @@ pub struct JoinRequestsSettingPage {
     clan_id: ClanId,
     clan_list: Entity<ClanList>,
     settings: Entity<Settings>,
+    join_mode: i32,
+    saving_join_mode: bool,
     items: Vec<JoinPendingItem>,
     cursor: String,
     loading: bool,
     loading_more: bool,
     fetch_failed: bool,
     reviewing_user: Option<UserId>,
+    _clan_sub: Subscription,
+    _join_mode_task: Option<Task<()>>,
     _fetch_task: Option<Task<()>>,
     _review_task: Option<Task<()>>,
 }
@@ -33,16 +41,36 @@ impl JoinRequestsSettingPage {
         settings: Entity<Settings>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let join_mode = clan_list
+            .read(cx)
+            .clan_by_id(clan_id)
+            .map(|c| c.join_mode)
+            .unwrap_or(CLAN_JOIN_MODE_INSTANT);
+        let clan_sub = cx.observe(&clan_list, move |this, list, cx| {
+            if this.saving_join_mode {
+                return;
+            }
+            if let Some(clan) = list.read(cx).clan_by_id(clan_id)
+                && this.join_mode != clan.join_mode
+            {
+                this.join_mode = clan.join_mode;
+                cx.notify();
+            }
+        });
         let mut this = Self {
             clan_id,
             clan_list,
             settings,
+            join_mode,
+            saving_join_mode: false,
             items: Vec::new(),
             cursor: String::new(),
             loading: true,
             loading_more: false,
             fetch_failed: false,
             reviewing_user: None,
+            _clan_sub: clan_sub,
+            _join_mode_task: None,
             _fetch_task: None,
             _review_task: None,
         };
@@ -51,8 +79,54 @@ impl JoinRequestsSettingPage {
     }
 
     pub fn release(&mut self) {
+        self._join_mode_task.take();
         self._fetch_task.take();
         self._review_task.take();
+    }
+
+    fn set_join_mode(&mut self, next_mode: i32, cx: &mut Context<Self>) {
+        if self.saving_join_mode || self.join_mode == next_mode {
+            return;
+        }
+        let prev_mode = self.join_mode;
+        self.join_mode = next_mode;
+        self.saving_join_mode = true;
+        cx.notify();
+
+        let clan_id = self.clan_id;
+        let locale = self.settings.read(cx).language.clone();
+        self._join_mode_task = Some(cx.spawn(async move |this, cx| {
+            let task = this
+                .update(cx, |this, cx| {
+                    this.clan_list.update(cx, |store, cx| {
+                        store.update_join_mode(clan_id, next_mode, cx)
+                    })
+                })
+                .ok();
+            let Some(task) = task else {
+                return;
+            };
+            let result = task.await;
+            let failed = result.is_err();
+            let _ = this.update(cx, |this, cx| {
+                this.saving_join_mode = false;
+                if let Err(err) = &result {
+                    tracing::error!("update join_mode failed: {err}");
+                    this.join_mode = prev_mode;
+                }
+                cx.notify();
+            });
+            if failed {
+                cx.update(|cx| {
+                    Shell::global(cx).update(cx, |shell, cx| {
+                        let message =
+                            mezon_i18n::t(&locale, "clanOverviewSetting.toast.saveError")
+                                .to_string();
+                        shell.error(message, cx);
+                    });
+                });
+            }
+        }));
     }
 
     fn fetch_requests(&mut self, next_cursor: String, append: bool, cx: &mut Context<Self>) {
@@ -191,6 +265,93 @@ impl JoinRequestsSettingPage {
         Some(format!("{prefix} {time_ago}").into())
     }
 
+    fn render_join_mode_option(
+        &self,
+        id: &'static str,
+        mode: i32,
+        title: SharedString,
+        description: SharedString,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.join_mode == mode;
+        let disabled = self.saving_join_mode;
+        let indicator_border = if selected {
+            theme.text_primary
+        } else {
+            theme.border
+        };
+        let card_bg = if selected {
+            theme.bg_hover
+        } else {
+            theme.tokens.theme_setting_nav
+        };
+        let card_border = if selected {
+            theme.text_primary
+        } else {
+            theme.border
+        };
+
+        h_flex()
+            .id(id)
+            .w_full()
+            .items_start()
+            .gap_3()
+            .p(px(12.0))
+            .rounded_md()
+            .border_1()
+            .border_color(card_border)
+            .bg(card_bg)
+            .when(disabled, |el| el.opacity(0.6))
+            .when(!disabled, |el| {
+                el.cursor_pointer().hover(|s| s.bg(theme.bg_hover))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_join_mode(mode, cx);
+            }))
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(indicator_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected, |el| {
+                        el.child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(theme.text_primary),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(theme.text_secondary)
+                            .child(description),
+                    ),
+            )
+    }
+
     fn render_row(
         &self,
         index: usize,
@@ -310,6 +471,37 @@ impl Render for JoinRequestsSettingPage {
         let locale = self.settings.read(cx).language.clone();
         let next_cursor = self.cursor.clone();
 
+        let join_mode_section = v_flex()
+            .w_full()
+            .gap_2()
+            .mb(px(28.0))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.text_primary)
+                    .mb(px(4.0))
+                    .child(
+                        mezon_i18n::t(&locale, "clanSettings.joinMode.title").to_uppercase(),
+                    ),
+            )
+            .child(self.render_join_mode_option(
+                "join-mode-instant",
+                CLAN_JOIN_MODE_INSTANT,
+                mezon_i18n::t(&locale, "clanSettings.joinMode.instantTitle").into(),
+                mezon_i18n::t(&locale, "clanSettings.joinMode.instantDesc").into(),
+                &theme,
+                cx,
+            ))
+            .child(self.render_join_mode_option(
+                "join-mode-request-approval",
+                CLAN_JOIN_MODE_REQUEST_APPROVAL,
+                mezon_i18n::t(&locale, "clanSettings.joinMode.requestTitle").into(),
+                mezon_i18n::t(&locale, "clanSettings.joinMode.requestDesc").into(),
+                &theme,
+                cx,
+            ));
+
         let header = h_flex()
             .w_full()
             .items_start()
@@ -420,6 +612,18 @@ impl Render for JoinRequestsSettingPage {
             list.into_any_element()
         };
 
-        v_flex().w_full().pb(px(32.0)).child(header).child(body)
+        v_flex()
+            .w_full()
+            .pb(px(32.0))
+            .child(join_mode_section)
+            .child(
+                v_flex()
+                    .w_full()
+                    .pt(px(24.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(header)
+                    .child(body),
+            )
     }
 }
