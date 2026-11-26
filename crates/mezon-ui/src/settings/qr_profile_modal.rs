@@ -269,6 +269,7 @@ impl ProfileCardImage {
             seal_x = verified_left + 10.,
             tick_x = verified_left + 6.,
             accent = Self::color(self.theme.brand),
+            name_fill = Self::color(self.theme.tokens.text_theme_primary),
             ink = Self::color(paper.text_primary),
             divider = Self::color(paper.border),
             badge_fill = Self::color(paper.tokens.bg_item_hover),
