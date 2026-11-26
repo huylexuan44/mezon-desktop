@@ -1,11 +1,14 @@
 use gpui::{
-    AnyElement, App, Background, BoxShadow, ElementId, Hsla, Pixels, Rgba, SharedString, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px,
+    AnyElement, AnyView, App, Background, BoxShadow, Div, ElementId, Entity, FontWeight, Hsla,
+    ImageSource, Pixels, Resource, Rgba, SharedString, div, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, white,
 };
 use mezon_store::ProfileBadge;
 use mezon_theme::tokens::ThemeTokens;
 
+use crate::chat::avatar_frames::{frame_png, frame_webp};
 use crate::components::primitives::{Icon, IconName};
+use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,24 +45,19 @@ pub(crate) fn active_pro_palette(cx: &App) -> ProPalette {
     pro_palette(cx.theme().tokens.theme_name())
 }
 
-pub(crate) fn pro_gradient(angle: f32, palette: ProPalette) -> Background {
+const PRO_BADGE_LABEL: &str = "PRO";
+const PRO_BADGE_GRADIENT_ANGLE: f32 = 135.;
+const PRO_BADGE_HOVER_GLOW_ALPHA: f32 = 0.55;
+const PRO_CARD_BORDER_ALPHA: f32 = 0.55;
+const PRO_CARD_GLOW_ALPHA: f32 = 0.45;
+
+fn pro_gradient(angle: f32, palette: ProPalette) -> Background {
     linear_gradient(
         angle,
         linear_color_stop(palette.start, 0.),
         linear_color_stop(palette.end, 1.),
     )
 }
-
-fn pro_glow_color(palette: ProPalette) -> Hsla {
-    hsla_with_alpha(palette.accent, 0.45)
-}
-
-const PRO_BADGE_BG_ALPHA: f32 = 0.16;
-const PRO_BADGE_BORDER_ALPHA: f32 = 0.45;
-const PRO_BADGE_HOVER_BG_ALPHA: f32 = 0.30;
-const PRO_BADGE_HOVER_GLOW_ALPHA: f32 = 0.55;
-const PRO_CARD_BORDER_ALPHA: f32 = 0.55;
-const PRO_CARD_GLOW_ALPHA: f32 = 0.45;
 
 fn pro_tint(palette: ProPalette, alpha: f32) -> Rgba {
     let mut color = palette.accent;
@@ -97,7 +95,7 @@ pub(crate) fn pro_card_glow(palette: ProPalette) -> Vec<BoxShadow> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct BadgeVisual {
+struct IconBadgeVisual {
     icon: IconName,
     bg: Rgba,
     border: Rgba,
@@ -105,6 +103,20 @@ struct BadgeVisual {
     hover_bg: Rgba,
     hover_border: Rgba,
     hover_glow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ProPillVisual {
+    label: &'static str,
+    gradient_start: Rgba,
+    gradient_end: Rgba,
+    glow: Rgba,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BadgeVisual {
+    ProPill(ProPillVisual),
+    IconTile(IconBadgeVisual),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,16 +131,13 @@ enum BadgeTooltip {
 
 fn badge_visual(badge: &ProfileBadge, tokens: &ThemeTokens, palette: ProPalette) -> BadgeVisual {
     match badge {
-        ProfileBadge::Pro => BadgeVisual {
-            icon: IconName::Pro,
-            bg: pro_tint(palette, PRO_BADGE_BG_ALPHA),
-            border: pro_tint(palette, PRO_BADGE_BORDER_ALPHA),
-            icon_color: palette.accent,
-            hover_bg: pro_tint(palette, PRO_BADGE_HOVER_BG_ALPHA),
-            hover_border: palette.accent,
-            hover_glow: true,
-        },
-        ProfileBadge::Quest { .. } => BadgeVisual {
+        ProfileBadge::Pro => BadgeVisual::ProPill(ProPillVisual {
+            label: PRO_BADGE_LABEL,
+            gradient_start: palette.start,
+            gradient_end: palette.end,
+            glow: palette.accent,
+        }),
+        ProfileBadge::Quest { .. } => BadgeVisual::IconTile(IconBadgeVisual {
             icon: IconName::Target,
             bg: tokens.bg_mention_evryone,
             border: tokens.color_mention_evryone,
@@ -136,8 +145,8 @@ fn badge_visual(badge: &ProfileBadge, tokens: &ThemeTokens, palette: ProPalette)
             hover_bg: tokens.bg_mention_evryone,
             hover_border: tokens.color_mention_everyone_hover,
             hover_glow: false,
-        },
-        ProfileBadge::Clan { .. } => BadgeVisual {
+        }),
+        ProfileBadge::Clan { .. } => BadgeVisual::IconTile(IconBadgeVisual {
             icon: IconName::Shield,
             bg: tokens.bg_active_button,
             border: tokens.border_primary,
@@ -145,7 +154,7 @@ fn badge_visual(badge: &ProfileBadge, tokens: &ThemeTokens, palette: ProPalette)
             hover_bg: tokens.bg_active_button,
             hover_border: tokens.text_secondary,
             hover_glow: false,
-        },
+        }),
     }
 }
 
@@ -169,43 +178,99 @@ fn badge_tooltip(badge: &ProfileBadge, locale: &str) -> BadgeTooltip {
     }
 }
 
-pub(crate) fn pro_avatar_frame(
+fn avatar_decoration_div(
     avatar: impl IntoElement,
-    ring: Pixels,
-    gap: Pixels,
-    gap_color: Rgba,
-    glow: bool,
+    avatar_size: Pixels,
+    frame_id: &str,
+    animated: bool,
+    image_cache: Entity<LruImageCache>,
+) -> Div {
+    let frame_size = avatar_size * 1.25;
+    let offset = -avatar_size * 0.125;
+    let overlay: AnyElement = if animated {
+        let path = frame_webp(frame_id);
+        img(ImageSource::Resource(Resource::Embedded(path.clone())))
+            .image_cache(&image_cache)
+            .id((
+                ElementId::Name(SharedString::new_static("avatar-frame")),
+                path,
+            ))
+            .absolute()
+            .left(offset)
+            .top(offset)
+            .size(frame_size)
+            .into_any_element()
+    } else {
+        img(ImageSource::Resource(Resource::Embedded(frame_png(
+            frame_id,
+        ))))
+        .image_cache(&image_cache)
+        .absolute()
+        .left(offset)
+        .top(offset)
+        .size(frame_size)
+        .into_any_element()
+    };
+    div()
+        .relative()
+        .size(avatar_size)
+        .flex_shrink_0()
+        .child(avatar)
+        .child(overlay)
+}
+
+pub(crate) fn avatar_decoration(
+    avatar: impl IntoElement,
+    avatar_size: Pixels,
+    frame_id: &str,
+    animated: bool,
+    image_cache: Entity<LruImageCache>,
+) -> AnyElement {
+    avatar_decoration_div(avatar, avatar_size, frame_id, animated, image_cache).into_any_element()
+}
+
+fn build_badge_tooltip(tooltip: &BadgeTooltip, cx: &mut App) -> AnyView {
+    match tooltip {
+        BadgeTooltip::Static(title) => ui::Tooltip::simple(SharedString::new_static(title), cx),
+        BadgeTooltip::Simple(title) => ui::Tooltip::simple(title.clone(), cx),
+        BadgeTooltip::WithMeta { title, meta } => {
+            ui::Tooltip::with_meta(title.clone(), None, meta.clone(), cx)
+        }
+    }
+}
+
+fn pro_badge_pill(
+    id: impl Into<ElementId>,
+    visual: ProPillVisual,
+    tooltip: BadgeTooltip,
     palette: ProPalette,
 ) -> AnyElement {
-    let mut frame = div()
+    div()
+        .id(id)
+        .h(px(18.))
+        .px(px(6.))
+        .rounded(px(5.))
         .flex()
+        .flex_shrink_0()
         .items_center()
         .justify_center()
-        .flex_shrink_0()
-        .rounded_full()
-        .p(ring)
-        .bg(pro_gradient(135., palette))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(gap_color)
-                .border(gap)
-                .border_color(gap_color)
-                .child(avatar),
-        );
-    if glow {
-        frame = frame.shadow(vec![BoxShadow {
-            color: pro_glow_color(palette),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(14.),
-            spread_radius: px(0.),
-            inset: false,
-        }]);
-    }
-    frame.into_any_element()
+        .bg(pro_gradient(PRO_BADGE_GRADIENT_ANGLE, palette))
+        .text_color(white())
+        .text_size(px(10.))
+        .line_height(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .hover(move |s| {
+            s.shadow(vec![BoxShadow {
+                color: hsla_with_alpha(visual.glow, PRO_BADGE_HOVER_GLOW_ALPHA),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(10.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+        })
+        .child(SharedString::new_static(visual.label))
+        .tooltip(move |_, cx| build_badge_tooltip(&tooltip, cx))
+        .into_any_element()
 }
 
 fn badge_tile(
@@ -214,6 +279,10 @@ fn badge_tile(
     tooltip: BadgeTooltip,
     palette: ProPalette,
 ) -> AnyElement {
+    let visual = match visual {
+        BadgeVisual::ProPill(pill) => return pro_badge_pill(id, pill, tooltip, palette),
+        BadgeVisual::IconTile(tile) => tile,
+    };
     let tile = div()
         .id(id)
         .size(px(22.))
@@ -243,13 +312,7 @@ fn badge_tile(
                 .size(px(14.))
                 .text_color(visual.icon_color),
         )
-        .tooltip(move |_, cx| match &tooltip {
-            BadgeTooltip::Static(title) => ui::Tooltip::simple(SharedString::new_static(title), cx),
-            BadgeTooltip::Simple(title) => ui::Tooltip::simple(title.clone(), cx),
-            BadgeTooltip::WithMeta { title, meta } => {
-                ui::Tooltip::with_meta(title.clone(), None, meta.clone(), cx)
-            }
-        });
+        .tooltip(move |_, cx| build_badge_tooltip(&tooltip, cx));
     Icon::motion_scope(tile, true).into_any_element()
 }
 
@@ -294,7 +357,6 @@ pub(crate) fn render_profile_badges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::size;
 
     impl BadgeTooltip {
         fn parts(&self) -> (&str, Option<&str>) {
@@ -351,17 +413,20 @@ mod tests {
         for theme_name in ["dark", "light", "redDark"] {
             let tokens = ThemeTokens::for_theme(theme_name);
             let palette = pro_palette(theme_name);
-            let pro_v = badge_visual(&pro, &tokens, palette);
-            let quest_v = badge_visual(&quest, &tokens, palette);
-            let clan_v = badge_visual(&clan, &tokens, palette);
+            let BadgeVisual::ProPill(pro_v) = badge_visual(&pro, &tokens, palette) else {
+                panic!("expected ProPill visual");
+            };
+            let BadgeVisual::IconTile(quest_v) = badge_visual(&quest, &tokens, palette) else {
+                panic!("expected IconTile visual for quest");
+            };
+            let BadgeVisual::IconTile(clan_v) = badge_visual(&clan, &tokens, palette) else {
+                panic!("expected IconTile visual for clan");
+            };
 
-            assert_eq!(pro_v.icon, IconName::Pro);
-            assert_eq!(pro_v.icon_color, palette.accent);
-            assert_eq!(pro_v.bg, pro_tint(palette, PRO_BADGE_BG_ALPHA));
-            assert_eq!(pro_v.border, pro_tint(palette, PRO_BADGE_BORDER_ALPHA));
-            assert_eq!(pro_v.hover_bg, pro_tint(palette, PRO_BADGE_HOVER_BG_ALPHA));
-            assert_eq!(pro_v.hover_border, palette.accent);
-            assert!(pro_v.hover_glow);
+            assert_eq!(pro_v.label, "PRO");
+            assert_eq!(pro_v.gradient_start, palette.start);
+            assert_eq!(pro_v.gradient_end, palette.end);
+            assert_eq!(pro_v.glow, palette.accent);
             assert_eq!(quest_v.icon, IconName::Target);
             assert_eq!(quest_v.hover_bg, quest_v.bg);
             assert_eq!(quest_v.hover_border, quest_v.icon_color);
@@ -371,11 +436,7 @@ mod tests {
             assert_eq!(clan_v.hover_border, tokens.text_secondary);
             assert!(!clan_v.hover_glow);
 
-            assert_ne!(pro_v.bg, quest_v.bg);
-            assert_ne!(pro_v.bg, clan_v.bg);
             assert_ne!(quest_v.bg, clan_v.bg);
-            assert_ne!(pro_v.icon_color, quest_v.icon_color);
-            assert_ne!(pro_v.icon_color, clan_v.icon_color);
             assert_ne!(quest_v.icon_color, clan_v.icon_color);
         }
 
@@ -384,9 +445,8 @@ mod tests {
                 &pro,
                 &ThemeTokens::for_theme("redDark"),
                 pro_palette("redDark")
-            )
-            .icon_color,
-            badge_visual(&pro, &ThemeTokens::for_theme("dark"), pro_palette("dark")).icon_color,
+            ),
+            badge_visual(&pro, &ThemeTokens::for_theme("dark"), pro_palette("dark")),
         );
     }
 
@@ -473,29 +533,167 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn pro_avatar_frame_builds_with_and_without_glow(cx: &mut gpui::TestAppContext) {
-        let cx = cx.add_empty_window();
-        cx.draw(point(px(0.), px(0.)), size(px(120.), px(120.)), |_, _| {
-            pro_avatar_frame(
-                div().size(px(32.)),
-                px(3.),
-                px(2.),
-                gpui::rgb(0x1e1f22),
-                true,
-                pro_palette("dark"),
-            )
+    #[test]
+    fn pro_badges_render_pill_for_user_and_clan() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        let mut app = gpui::TestApp::with_text_system_and_assets(
+            Arc::new(gpui::NoopTextSystem),
+            Arc::new(crate::util::assets::Assets),
+        );
+        app.update(|cx| {
+            crate::theme::set_theme(crate::theme::resolve_theme("dark"), cx);
         });
-        cx.draw(point(px(0.), px(0.)), size(px(120.), px(120.)), |_, _| {
-            pro_avatar_frame(
-                div().size(px(32.)),
-                px(2.),
-                px(1.),
-                gpui::rgb(0x1e1f22),
-                false,
-                pro_palette("redDark"),
-            )
+        let captured: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>> = Rc::new(RefCell::new(None));
+
+        struct Preview {
+            captured: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>>,
+        }
+
+        impl gpui::Render for Preview {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let slot = self.captured.clone();
+                let user_pro =
+                    render_profile_badges("profile-popover-badge", &[ProfileBadge::Pro], "en", cx)
+                        .expect("user pro badge renders");
+                let clan_pro = render_clan_pro_badge("en", cx);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(user_pro)
+                    .child(clan_pro)
+                    .on_children_prepainted(move |bounds, _, _| {
+                        *slot.borrow_mut() = Some(bounds);
+                    })
+            }
+        }
+
+        let captured_for_view = captured.clone();
+        let mut window = app.open_window(|_, _| Preview {
+            captured: captured_for_view,
         });
+        window.draw();
+
+        let children = captured.borrow().clone().expect("badges were prepainted");
+        assert_eq!(children.len(), 2);
+        for bounds in children {
+            assert_eq!(bounds.size.height, px(18.));
+            assert!(bounds.size.width > px(12.));
+        }
+
+        drop(window);
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn avatar_decoration_renders_frame_at_125_percent_centered_and_cached() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        let mut app = gpui::TestApp::with_text_system_and_assets(
+            Arc::new(gpui::NoopTextSystem),
+            Arc::new(crate::util::assets::Assets),
+        );
+        let cache = app.update(crate::image_cache::shared_avatar_cache);
+        let static_bounds: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>> =
+            Rc::new(RefCell::new(None));
+        let animated_bounds: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>> =
+            Rc::new(RefCell::new(None));
+
+        struct Preview {
+            cache: Entity<LruImageCache>,
+            static_bounds: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>>,
+            animated_bounds: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>>,
+        }
+
+        impl gpui::Render for Preview {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let static_slot = self.static_bounds.clone();
+                let animated_slot = self.animated_bounds.clone();
+                div()
+                    .p(px(24.))
+                    .flex()
+                    .gap(px(40.))
+                    .child(
+                        avatar_decoration_div(
+                            div().size(px(32.)),
+                            px(32.),
+                            "edu_1",
+                            false,
+                            self.cache.clone(),
+                        )
+                        .on_children_prepainted(move |bounds, _, _| {
+                            *static_slot.borrow_mut() = Some(bounds);
+                        }),
+                    )
+                    .child(
+                        avatar_decoration_div(
+                            div().size(px(96.)),
+                            px(96.),
+                            "mascot_2",
+                            true,
+                            self.cache.clone(),
+                        )
+                        .on_children_prepainted(move |bounds, _, _| {
+                            *animated_slot.borrow_mut() = Some(bounds);
+                        }),
+                    )
+            }
+        }
+
+        let cache_for_view = cache.clone();
+        let static_for_view = static_bounds.clone();
+        let animated_for_view = animated_bounds.clone();
+        let mut window = app.open_window(|_, _| Preview {
+            cache: cache_for_view,
+            static_bounds: static_for_view,
+            animated_bounds: animated_for_view,
+        });
+        window.draw();
+        app.run_until_parked();
+        window.draw();
+
+        for (slot, expected_avatar) in [(static_bounds, 32.0f32), (animated_bounds, 96.0f32)] {
+            let children = slot.borrow().clone().expect("children were prepainted");
+            assert_eq!(children.len(), 2);
+            let avatar = children[0];
+            let frame = children[1];
+            assert_eq!(
+                avatar.size,
+                gpui::size(px(expected_avatar), px(expected_avatar))
+            );
+            assert_eq!(
+                frame.size,
+                gpui::size(px(expected_avatar * 1.25), px(expected_avatar * 1.25))
+            );
+            assert_eq!(frame.center(), avatar.center());
+        }
+
+        app.read_entity(&cache, |cache, _| {
+            let png = cache
+                .ready_render_image(&Resource::Embedded(frame_png("edu_1")))
+                .expect("static PNG frame decoded into cache");
+            assert_eq!(png.frame_count(), 1);
+            let webp = cache
+                .ready_render_image(&Resource::Embedded(frame_webp("mascot_2")))
+                .expect("animated WebP frame decoded into cache");
+            assert!(webp.frame_count() > 1);
+        });
+
+        drop(window);
+        app.update(|cx| cx.shutdown());
     }
 
     #[test]

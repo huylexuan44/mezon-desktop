@@ -1,6 +1,7 @@
 pub mod add_members_to_group_modal;
 pub mod age_restricted;
 pub mod area;
+pub mod avatar_frames;
 pub use mezon_canvas::{CanvasPopoverPanel, CanvasView, canvas_popover_on_open};
 pub mod call_actions;
 pub mod call_window;

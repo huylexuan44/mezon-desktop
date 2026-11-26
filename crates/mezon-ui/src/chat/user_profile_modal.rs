@@ -1,7 +1,8 @@
 use crate::app::shell::{FriendRemovalKind, Shell};
+use crate::chat::avatar_frames::default_frame_for_user;
 use crate::chat::message::{SendTokenModal, ShareContactModal, share_contact_subject};
 use crate::chat::profile_badges::{
-    active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow, render_profile_badges,
+    active_pro_palette, avatar_decoration, pro_card_border, pro_card_glow, render_profile_badges,
 };
 use crate::chat::user_profile_popover::{
     accept_friend_icon, add_person_icon, banner_icon_shell, format_member_since, friend_icon,
@@ -27,6 +28,7 @@ use mezon_store::{
 pub struct UserProfileModal {
     focus_handle: FocusHandle,
     user_id: UserId,
+    avatar_frame: &'static str,
     clan_id: ClanId,
     direct_id: Option<ChannelId>,
     settings: Entity<Settings>,
@@ -152,6 +154,7 @@ impl UserProfileModal {
         let mut modal = Self {
             focus_handle: cx.focus_handle(),
             user_id,
+            avatar_frame: default_frame_for_user(&user_id.0.to_string()),
             clan_id,
             direct_id,
             settings,
@@ -349,6 +352,7 @@ impl Render for UserProfileModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
+        let icon_motion = self.settings.read(cx).icon_motion;
         let (display_name, username, raw_avatar, about_me, created_at) = self.identity(cx);
         let avatar = crate::util::imgproxy::profile_url(cx, &raw_avatar);
         let is_self = self.is_self;
@@ -379,7 +383,7 @@ impl Render for UserProfileModal {
 
         let member_since = format_member_since(created_at);
         let mut avatar_view = Avatar::new()
-            .size_px(if is_pro { px(82.) } else { px(96.) })
+            .size_px(px(96.))
             .image_cache(self.avatar_image_cache.clone());
         if !avatar.is_empty() {
             avatar_view = avatar_view.src(avatar.clone());
@@ -567,13 +571,12 @@ impl Render for UserProfileModal {
                             .bg(theme.bg_floating)
                             .p(px(6.))
                             .child(if is_pro {
-                                pro_avatar_frame(
+                                avatar_decoration(
                                     avatar_view,
-                                    px(4.),
-                                    px(3.),
-                                    theme.bg_floating,
-                                    true,
-                                    pro_palette,
+                                    px(96.),
+                                    self.avatar_frame,
+                                    icon_motion,
+                                    self.avatar_image_cache.clone(),
                                 )
                             } else {
                                 avatar_view.into_any_element()

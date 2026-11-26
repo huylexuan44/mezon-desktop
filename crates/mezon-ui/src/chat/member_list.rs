@@ -19,10 +19,11 @@ use mezon_store::{
 };
 
 use crate::app::shell::{FriendRemovalKind, Shell};
+use crate::chat::avatar_frames::default_frame_for_user;
 use crate::chat::friends_page::open_dm_with_user;
 use crate::chat::member_row_element::{MemberRowElement, RowDot};
 use crate::chat::message::{ShareContactModal, share_contact_subject};
-use crate::chat::profile_badges::{ProPalette, active_pro_palette, pro_avatar_frame};
+use crate::chat::profile_badges::avatar_decoration;
 use crate::chat::role_style::{role_color_in, role_fallback_color};
 use crate::chat::user_profile_modal::UserProfileModal;
 use crate::chat::user_profile_popover::UserProfilePopover;
@@ -69,6 +70,7 @@ struct MemberRow {
     avatar_src: SharedString,
     avatar_raw: SharedString,
     pro: bool,
+    avatar_frame: Option<&'static str>,
     online: bool,
     presence: DmAvatarPresence,
     user_status: SharedString,
@@ -1267,6 +1269,7 @@ fn make_member_row(cx: &App, raw: RawMember, owner_id: Option<UserId>) -> Row {
         avatar_src,
         avatar_raw: raw.avatar_raw.into(),
         pro: raw.pro,
+        avatar_frame: raw.pro.then(|| default_frame_for_user(&id.to_string())),
         online: raw.online,
         presence: raw.presence,
         user_status: single_line(raw.user_status).into(),
@@ -1325,7 +1328,6 @@ fn render_member_skeleton(theme: &Theme, ix: usize) -> AnyElement {
 
 fn render_member(
     theme: &Theme,
-    pro_palette: ProPalette,
     member: &MemberRow,
     in_voice_label: &SharedString,
     share_screen_label: &SharedString,
@@ -1335,23 +1337,21 @@ fn render_member(
     settings: &Entity<Settings>,
     panel: WeakEntity<MemberListPanel>,
 ) -> AnyElement {
-    let avatar_size = if member.pro { px(26.) } else { px(32.) };
     let mut avatar = Avatar::new()
-        .size_px(avatar_size)
+        .size_px(px(32.))
         .image_cache(small_avatar_image_cache.clone());
     if !member.avatar_src.is_empty() {
         avatar = avatar
             .src(member.avatar_src.clone())
             .fallback_src(member.avatar_raw.clone());
     }
-    let avatar: AnyElement = if member.pro {
-        pro_avatar_frame(
+    let avatar: AnyElement = if let Some(frame_id) = member.avatar_frame {
+        avatar_decoration(
             avatar,
-            px(2.),
-            px(1.),
-            theme.tokens.bg_theme_direct_message,
+            px(32.),
+            frame_id,
             false,
-            pro_palette,
+            small_avatar_image_cache.clone(),
         )
     } else {
         avatar.into_any_element()
@@ -1505,7 +1505,6 @@ impl Render for MemberListPanel {
             mezon_i18n::t(&locale, "memberPage.shareScreen").into();
         let list = uniform_list("member-list", count, move |range, _window, cx| {
             let theme = cx.theme().clone();
-            let pro_palette = active_pro_palette(cx);
             let locale = locale.clone();
             let rows = entity.read(cx).rows.get();
             range
@@ -1515,7 +1514,6 @@ impl Render for MemberListPanel {
                     }
                     Some(Row::Member(member)) => render_member(
                         &theme,
-                        pro_palette,
                         member,
                         &in_voice_label,
                         &share_screen_label,
@@ -2485,7 +2483,12 @@ mod pro_row_tests {
                 panic!("expected member row");
             };
             assert!(pro_row.pro);
+            assert_eq!(
+                pro_row.avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user("101"))
+            );
             assert!(!free_row.pro);
+            assert!(free_row.avatar_frame.is_none());
         });
     }
 
