@@ -869,7 +869,8 @@ impl Render for UserProfilePopover {
             && !self.sending_message
             && (!is_self || self.embedded);
 
-        let voice_info = (!is_dm && !is_self)
+        let not_found = username.is_empty();
+        let voice_info = (!is_dm && !is_self && !not_found)
             .then(|| {
                 ChannelList::global(cx)
                     .read(cx)
@@ -877,7 +878,7 @@ impl Render for UserProfilePopover {
             })
             .flatten();
 
-        let banner_actions = if !is_self && !is_blocked {
+        let banner_actions = if !is_self && !is_blocked && !not_found {
             render_banner_actions(self, friend_state, show_share_contact, locale.clone(), cx)
         } else {
             Vec::new()
@@ -1075,7 +1076,7 @@ impl Render for UserProfilePopover {
                                 ),
                             )
                         })
-                        .when(username.is_empty() && !is_self && !is_blocked, |d| {
+                        .when(not_found && !is_self && !is_blocked, |d| {
                             d.child(
                                 div()
                                     .mt_2()
