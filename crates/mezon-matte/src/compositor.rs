@@ -55,8 +55,15 @@ pub struct EffectOptions {
     pub temporal_stability: f32,
     /// Sensitivity of temporal filter to pixel luminance motion (higher = faster release on motion)
     pub motion_sensitivity: f32,
-    /// Enable fast luminance Guided Filter refinement (useful for ultra-low-res `lite` 256x144 models)
+    /// Enable fast 3-channel RGB Guided Filter refinement (useful for ultra-low-res `lite` 256x144 models)
     pub enable_guided_filter: bool,
+    /// Enable conservative online static-room background prior to suppress low/mid-confidence
+    /// chair-headrest and wall leaks on stationary desktop webcams (zero-cost reset on camera switch)
+    pub enable_static_bg_suppress: bool,
+    /// Enable fast connected-component distractor filter (V2.3): removes stationary detached
+    /// background objects (draped jackets on side chairs, hanging wall lanyards) while preserving
+    /// moving hands/limbs and secondary people.
+    pub enable_distractor_filter: bool,
 }
 
 impl Default for EffectOptions {
@@ -70,13 +77,16 @@ impl Default for EffectOptions {
             temporal_stability: 0.65,
             motion_sensitivity: 24.0,
             enable_guided_filter: false,
+            enable_static_bg_suppress: true,
+            enable_distractor_filter: true,
         }
     }
 }
 
 /// Motion-adaptive temporal EMA filter running at model output resolution (<0.25 ms via rayon).
-/// Uses planar SoA RGB history and a 7x7 separable max-dilated RGB pixel motion map
-/// (NOT neural alpha jumps), so:
+/// Uses planar SoA RGB history, global exposure-gain compensation (prevents webcam auto-exposure
+/// spikes from falsely disabling smoothing across static walls), and a 7x7 separable max-dilated
+/// RGB pixel motion map (NOT neural alpha jumps), so:
 ///   - Static background objects (e.g., ergonomic chair headrests/bolsters) stay rock-solid
 ///     even if raw neural alpha flickers.
 ///   - Fast-moving limbs never leave 1-pixel zero-crossing ghost ribbons where foreground and
@@ -91,6 +101,7 @@ pub struct TemporalAlphaFilter {
     prev_alpha: Vec<f32>,
     motion_raw: Vec<f32>,
     motion_tmp: Vec<f32>,
+    prev_luma: f32,
     initialized: bool,
 }
 
@@ -106,6 +117,7 @@ impl TemporalAlphaFilter {
             prev_alpha: vec![0.0; n],
             motion_raw: vec![0.0; n],
             motion_tmp: vec![0.0; n],
+            prev_luma: 0.30,
             initialized: false,
         }
     }
@@ -117,10 +129,11 @@ impl TemporalAlphaFilter {
         self.prev_alpha.fill(0.0);
         self.motion_raw.fill(0.0);
         self.motion_tmp.fill(0.0);
+        self.prev_luma = 0.30;
         self.initialized = false;
     }
 
-    /// Filters `raw_alpha` using 7x7 max-dilated planar CHW RGB `[3 * W * H]` pixel motion.
+    /// Filters `raw_alpha` using exposure-compensated 7x7 max-dilated planar CHW RGB `[3 * W * H]` motion.
     pub fn apply(
         &mut self,
         src_chw: &[f32],
@@ -140,12 +153,25 @@ impl TemporalAlphaFilter {
         let g_plane = &src_chw[n..2 * n];
         let b_plane = &src_chw[2 * n..3 * n];
 
+        // Subsampled frame mean luminance for exposure-compensated motion detection (<0.02 ms)
+        let step = (n / 2048).max(1);
+        let mut luma_sum = 0.0f32;
+        let mut luma_cnt = 0usize;
+        let mut idx = 0;
+        while idx < n {
+            luma_sum += r_plane[idx] + g_plane[idx] + b_plane[idx];
+            luma_cnt += 1;
+            idx += step;
+        }
+        let cur_luma = (luma_sum / (3.0 * luma_cnt.max(1) as f32)).clamp(0.01, 1.0);
+
         if !self.initialized || stability <= 0.001 {
             out_alpha.copy_from_slice(raw_alpha);
             self.prev_alpha.copy_from_slice(raw_alpha);
             self.prev_r.copy_from_slice(r_plane);
             self.prev_g.copy_from_slice(g_plane);
             self.prev_b.copy_from_slice(b_plane);
+            self.prev_luma = cur_luma;
             self.initialized = true;
             return;
         }
@@ -157,7 +183,12 @@ impl TemporalAlphaFilter {
         const NOISE_FLOOR: f32 = 0.025;
         const DILATE_R: usize = 3;
 
-        // Pass 1: planar SoA per-pixel max-channel RGB motion + 2-frame RGB EMA update
+        // Global auto-exposure gain compensation + dark-scene sensitivity boost
+        let ae_gain = ((cur_luma + 0.05) / (self.prev_luma + 0.05)).clamp(0.45, 2.50);
+        let norm_scale = (0.30 / (cur_luma + 0.08)).clamp(0.65, 1.85);
+        self.prev_luma = 0.5 * (self.prev_luma + cur_luma);
+
+        // Pass 1: planar SoA exposure-compensated per-pixel max-channel RGB motion + 2-frame RGB EMA
         // (SIMD-vectorizable contiguous slices!)
         let chunk = (PAR_MIN_ROWS * w).max(4096);
         self.motion_raw
@@ -176,7 +207,10 @@ impl TemporalAlphaFilter {
                     let or = pr[i];
                     let og = pg[i];
                     let ob = pb[i];
-                    m_out[i] = (r - or).abs().max((g - og).abs()).max((b - ob).abs());
+                    let dr = (r - or * ae_gain).abs();
+                    let dg = (g - og * ae_gain).abs();
+                    let db = (b - ob * ae_gain).abs();
+                    m_out[i] = dr.max(dg).max(db) * norm_scale;
                     pr[i] = 0.5 * (or + r);
                     pg[i] = 0.5 * (og + g);
                     pb[i] = 0.5 * (ob + b);
@@ -290,23 +324,36 @@ impl TemporalAlphaFilter {
     }
 }
 
-/// Fast O(N) Separable Box-Filter Guided Filter in Rust for ultra-light `lite` (256x144) models.
+/// Fast O(N) 3-Channel RGB Color-Line Separable Box-Filter Guided Filter (He et al.).
+/// Preserves chromatic edge contrast (e.g. dark hair vs dark wood, colored clothing vs gray chair)
+/// that 1-channel luminance guided filtering collapses, with analytic 3x3 SPD inversion.
 /// Uses a cache-friendly row-major sliding-column-sum vertical pass (L1 contiguous & vectorizable).
 #[derive(Default)]
 pub struct FastGuidedFilter {
-    guide: Vec<f32>,
-    ip: Vec<f32>,
-    ii: Vec<f32>,
     scratch: Vec<f32>,
     col_sum: Vec<f32>,
-    mean_i: Vec<f32>,
-    mean_p: Vec<f32>,
-    mean_ip: Vec<f32>,
-    mean_ii: Vec<f32>,
-    a_buf: Vec<f32>,
-    b_buf: Vec<f32>,
-    mean_a: Vec<f32>,
+    mean_r: Vec<f32>,
+    mean_g: Vec<f32>,
     mean_b: Vec<f32>,
+    mean_p: Vec<f32>,
+    tmp_prod: Vec<f32>,
+    cov_rp: Vec<f32>,
+    cov_gp: Vec<f32>,
+    cov_bp: Vec<f32>,
+    var_rr: Vec<f32>,
+    var_rg: Vec<f32>,
+    var_rb: Vec<f32>,
+    var_gg: Vec<f32>,
+    var_gb: Vec<f32>,
+    var_bb: Vec<f32>,
+    a_r: Vec<f32>,
+    a_g: Vec<f32>,
+    a_b: Vec<f32>,
+    b_buf: Vec<f32>,
+    mean_ar: Vec<f32>,
+    mean_ag: Vec<f32>,
+    mean_ab: Vec<f32>,
+    mean_bias: Vec<f32>,
 }
 
 impl FastGuidedFilter {
@@ -378,7 +425,7 @@ impl FastGuidedFilter {
         }
     }
 
-    /// Refines `alpha` (`w * h`) guided by planar CHW RGB luminance (`3 * w * h`).
+    /// Refines `alpha` (`w * h`) guided by full 3-channel planar CHW RGB (`3 * w * h`).
     pub fn apply(
         &mut self,
         src_chw: &[f32],
@@ -389,19 +436,33 @@ impl FastGuidedFilter {
         eps: f32,
     ) {
         let n = w * h;
+        if n == 0 {
+            return;
+        }
         for buf in [
-            &mut self.guide,
-            &mut self.ip,
-            &mut self.ii,
             &mut self.scratch,
-            &mut self.mean_i,
-            &mut self.mean_p,
-            &mut self.mean_ip,
-            &mut self.mean_ii,
-            &mut self.a_buf,
-            &mut self.b_buf,
-            &mut self.mean_a,
+            &mut self.mean_r,
+            &mut self.mean_g,
             &mut self.mean_b,
+            &mut self.mean_p,
+            &mut self.tmp_prod,
+            &mut self.cov_rp,
+            &mut self.cov_gp,
+            &mut self.cov_bp,
+            &mut self.var_rr,
+            &mut self.var_rg,
+            &mut self.var_rb,
+            &mut self.var_gg,
+            &mut self.var_gb,
+            &mut self.var_bb,
+            &mut self.a_r,
+            &mut self.a_g,
+            &mut self.a_b,
+            &mut self.b_buf,
+            &mut self.mean_ar,
+            &mut self.mean_ag,
+            &mut self.mean_ab,
+            &mut self.mean_bias,
         ] {
             if buf.len() != n {
                 buf.resize(n, 0.0);
@@ -415,21 +476,33 @@ impl FastGuidedFilter {
         let g_plane = &src_chw[n..2 * n];
         let b_plane = &src_chw[2 * n..3 * n];
 
-        for i in 0..n {
-            let lum = 0.299 * r_plane[i] + 0.587 * g_plane[i] + 0.114 * b_plane[i];
-            self.guide[i] = lum;
-            self.ip[i] = lum * alpha[i];
-            self.ii[i] = lum * lum;
-        }
-
+        // 1. Local RGB and alpha means
         Self::box_filter_separable(
-            &self.guide,
+            r_plane,
             w,
             h,
             radius,
             &mut self.scratch,
             &mut self.col_sum,
-            &mut self.mean_i,
+            &mut self.mean_r,
+        );
+        Self::box_filter_separable(
+            g_plane,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.mean_g,
+        );
+        Self::box_filter_separable(
+            b_plane,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.mean_b,
         );
         Self::box_filter_separable(
             alpha,
@@ -440,41 +513,194 @@ impl FastGuidedFilter {
             &mut self.col_sum,
             &mut self.mean_p,
         );
-        Self::box_filter_separable(
-            &self.ip,
-            w,
-            h,
-            radius,
-            &mut self.scratch,
-            &mut self.col_sum,
-            &mut self.mean_ip,
-        );
-        Self::box_filter_separable(
-            &self.ii,
-            w,
-            h,
-            radius,
-            &mut self.scratch,
-            &mut self.col_sum,
-            &mut self.mean_ii,
-        );
 
+        // 2. Exact local RGB-alpha covariances: Cov(I_c, p) = mean(I_c * p) - mean(I_c) * mean(p)
         for i in 0..n {
-            let var_i = (self.mean_ii[i] - self.mean_i[i] * self.mean_i[i]).max(0.0);
-            let cov_ip = self.mean_ip[i] - self.mean_i[i] * self.mean_p[i];
-            let a = cov_ip / (var_i + eps);
-            self.a_buf[i] = a;
-            self.b_buf[i] = self.mean_p[i] - a * self.mean_i[i];
+            self.tmp_prod[i] = r_plane[i] * alpha[i];
+        }
+        Self::box_filter_separable(
+            &self.tmp_prod,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.cov_rp,
+        );
+        for i in 0..n {
+            self.cov_rp[i] -= self.mean_r[i] * self.mean_p[i];
+            self.tmp_prod[i] = g_plane[i] * alpha[i];
+        }
+        Self::box_filter_separable(
+            &self.tmp_prod,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.cov_gp,
+        );
+        for i in 0..n {
+            self.cov_gp[i] -= self.mean_g[i] * self.mean_p[i];
+            self.tmp_prod[i] = b_plane[i] * alpha[i];
+        }
+        Self::box_filter_separable(
+            &self.tmp_prod,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.cov_bp,
+        );
+        for i in 0..n {
+            self.cov_bp[i] -= self.mean_b[i] * self.mean_p[i];
         }
 
+        // 3. Exact 3x3 symmetric RGB covariance matrix: Cov(I_a, I_b) = mean(I_a * I_b) - mean(I_a) * mean(I_b)
+        for (dst, &r) in self.tmp_prod.iter_mut().zip(r_plane.iter()) {
+            *dst = r * r;
+        }
         Self::box_filter_separable(
-            &self.a_buf,
+            &self.tmp_prod,
             w,
             h,
             radius,
             &mut self.scratch,
             &mut self.col_sum,
-            &mut self.mean_a,
+            &mut self.var_rr,
+        );
+        for i in 0..n {
+            self.var_rr[i] = (self.var_rr[i] - self.mean_r[i] * self.mean_r[i]).max(0.0);
+            self.tmp_prod[i] = r_plane[i] * g_plane[i];
+        }
+        Self::box_filter_separable(
+            &self.tmp_prod,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.var_rg,
+        );
+        for i in 0..n {
+            self.var_rg[i] -= self.mean_r[i] * self.mean_g[i];
+            self.tmp_prod[i] = r_plane[i] * b_plane[i];
+        }
+        Self::box_filter_separable(
+            &self.tmp_prod,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.var_rb,
+        );
+        for (i, &g) in g_plane.iter().enumerate() {
+            self.var_rb[i] -= self.mean_r[i] * self.mean_b[i];
+            self.tmp_prod[i] = g * g;
+        }
+        Self::box_filter_separable(
+            &self.tmp_prod,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.var_gg,
+        );
+        for i in 0..n {
+            self.var_gg[i] = (self.var_gg[i] - self.mean_g[i] * self.mean_g[i]).max(0.0);
+            self.tmp_prod[i] = g_plane[i] * b_plane[i];
+        }
+        Self::box_filter_separable(
+            &self.tmp_prod,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.var_gb,
+        );
+        for (i, &b) in b_plane.iter().enumerate() {
+            self.var_gb[i] -= self.mean_g[i] * self.mean_b[i];
+            self.tmp_prod[i] = b * b;
+        }
+        Self::box_filter_separable(
+            &self.tmp_prod,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.var_bb,
+        );
+        for i in 0..n {
+            self.var_bb[i] = (self.var_bb[i] - self.mean_b[i] * self.mean_b[i]).max(0.0);
+        }
+
+        // 4. Analytic 3x3 SPD inverse via symmetric cofactors
+        let eps_safe = eps.max(1e-5);
+        for i in 0..n {
+            let vrr = self.var_rr[i] + eps_safe;
+            let vrg = self.var_rg[i];
+            let vrb = self.var_rb[i];
+            let vgg = self.var_gg[i] + eps_safe;
+            let vgb = self.var_gb[i];
+            let vbb = self.var_bb[i] + eps_safe;
+
+            let c_rr = vgg * vbb - vgb * vgb;
+            let c_rg = vrb * vgb - vrg * vbb;
+            let c_rb = vrg * vgb - vrb * vgg;
+            let c_gg = vrr * vbb - vrb * vrb;
+            let c_gb = vrg * vrb - vrr * vgb;
+            let c_bb = vrr * vgg - vrg * vrg;
+
+            let det = (vrr * c_rr + vrg * c_rg + vrb * c_rb).max(1e-8);
+            let inv_det = 1.0 / det;
+
+            let crp = self.cov_rp[i];
+            let cgp = self.cov_gp[i];
+            let cbp = self.cov_bp[i];
+
+            let ar = (c_rr * crp + c_rg * cgp + c_rb * cbp) * inv_det;
+            let ag = (c_rg * crp + c_gg * cgp + c_gb * cbp) * inv_det;
+            let ab = (c_rb * crp + c_gb * cgp + c_bb * cbp) * inv_det;
+
+            self.a_r[i] = ar;
+            self.a_g[i] = ag;
+            self.a_b[i] = ab;
+            self.b_buf[i] =
+                self.mean_p[i] - (ar * self.mean_r[i] + ag * self.mean_g[i] + ab * self.mean_b[i]);
+        }
+
+        // 5. Average linear coefficients and reconstruct RGB-guided alpha
+        Self::box_filter_separable(
+            &self.a_r,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.mean_ar,
+        );
+        Self::box_filter_separable(
+            &self.a_g,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.mean_ag,
+        );
+        Self::box_filter_separable(
+            &self.a_b,
+            w,
+            h,
+            radius,
+            &mut self.scratch,
+            &mut self.col_sum,
+            &mut self.mean_ab,
         );
         Self::box_filter_separable(
             &self.b_buf,
@@ -483,11 +709,15 @@ impl FastGuidedFilter {
             radius,
             &mut self.scratch,
             &mut self.col_sum,
-            &mut self.mean_b,
+            &mut self.mean_bias,
         );
 
         for (i, dst_alpha) in alpha.iter_mut().enumerate().take(n) {
-            *dst_alpha = (self.mean_a[i] * self.guide[i] + self.mean_b[i]).clamp(0.0, 1.0);
+            let q = self.mean_ar[i] * r_plane[i]
+                + self.mean_ag[i] * g_plane[i]
+                + self.mean_ab[i] * b_plane[i]
+                + self.mean_bias[i];
+            *dst_alpha = q.clamp(0.0, 1.0);
         }
     }
 }
@@ -1062,6 +1292,7 @@ impl Compositor {
     fn blend_boundary_pixel(
         in_fg: &[u8],
         in_bg: &[u8],
+        wrap_bg: &[u8],
         in_px_idx: usize,
         row_out: &mut [u8],
         px_idx: usize,
@@ -1092,10 +1323,15 @@ impl Compositor {
         let bg_b = in_bg[in_px_idx + b_idx] as f32;
 
         if wrap_coeff > 0.001 {
+            // Sample soft ambient color from blurred virtual background (prevents sharp BG lines
+            // such as window mullions or shelves from imprinting onto hair edges).
+            let wr = wrap_bg[in_px_idx + r_idx] as f32;
+            let wg = wrap_bg[in_px_idx + 1] as f32;
+            let wb = wrap_bg[in_px_idx + b_idx] as f32;
             let wrap_bleed = (4.0 * alpha * inv_alpha) * wrap_coeff * 0.4;
-            fg_r += (bg_r - fg_r) * wrap_bleed;
-            fg_g += (bg_g - fg_g) * wrap_bleed;
-            fg_b += (bg_b - fg_b) * wrap_bleed;
+            fg_r += (wr - fg_r) * wrap_bleed;
+            fg_g += (wg - fg_g) * wrap_bleed;
+            fg_b += (wb - fg_b) * wrap_bleed;
         }
 
         row_out[px_idx + r_idx] = (fg_r * alpha + bg_r * inv_alpha + 0.5).clamp(0.0, 255.0) as u8;
@@ -1128,9 +1364,10 @@ impl Compositor {
             && active_rect.h == mh;
 
         if is_exact_1to1 {
-            Self::composite_1to1(
+            Self::composite_1to1_with_wrap(
                 in_fg,
                 in_bg,
+                None,
                 alpha_matte,
                 fgr_chw,
                 width,
@@ -1144,9 +1381,10 @@ impl Compositor {
 
         let mut x_lut = Vec::with_capacity(width);
         Self::build_x_lut(width, mw, active_rect, &mut x_lut);
-        Self::composite_with_lut(
+        Self::composite_with_lut_and_wrap(
             in_fg,
             in_bg,
+            None,
             alpha_matte,
             fgr_chw,
             mw,
@@ -1173,6 +1411,34 @@ impl Compositor {
         opts: &EffectOptions,
         out_pixels: &mut [u8],
     ) {
+        Self::composite_1to1_with_wrap(
+            in_fg,
+            in_bg,
+            None,
+            alpha_matte,
+            fgr_chw,
+            width,
+            height,
+            format,
+            opts,
+            out_pixels,
+        );
+    }
+
+    /// Zero-interpolation 1:1 direct compositing fast path with optional pre-blurred light-wrap source.
+    pub fn composite_1to1_with_wrap(
+        in_fg: &[u8],
+        in_bg: &[u8],
+        wrap_bg: Option<&[u8]>,
+        alpha_matte: &[f32],
+        fgr_chw: Option<&[f32]>,
+        width: usize,
+        height: usize,
+        format: PixelFormat,
+        opts: &EffectOptions,
+        out_pixels: &mut [u8],
+    ) {
+        let wrap_src = wrap_bg.filter(|w| w.len() == in_bg.len()).unwrap_or(in_bg);
         let inv_range = 1.0 / (opts.solid_threshold - opts.background_cut).max(0.01);
         let wrap_coeff = opts.light_wrap.clamp(0.0, 0.5);
         let plane_len = width * height;
@@ -1217,8 +1483,8 @@ impl Compositor {
                     });
 
                     Self::blend_boundary_pixel(
-                        in_fg, in_bg, in_px_idx, row_out, px_idx, r_idx, b_idx, raw_alpha, opts,
-                        inv_range, wrap_coeff, neural_rgb,
+                        in_fg, in_bg, wrap_src, in_px_idx, row_out, px_idx, r_idx, b_idx,
+                        raw_alpha, opts, inv_range, wrap_coeff, neural_rgb,
                     );
                 }
             });
@@ -1241,6 +1507,43 @@ impl Compositor {
         opts: &EffectOptions,
         out_pixels: &mut [u8],
     ) {
+        Self::composite_with_lut_and_wrap(
+            in_fg,
+            in_bg,
+            None,
+            alpha_matte,
+            fgr_chw,
+            mw,
+            mh,
+            active_rect,
+            x_lut,
+            width,
+            height,
+            format,
+            opts,
+            out_pixels,
+        );
+    }
+
+    /// Scaled/letterboxed compositing using a precomputed X-axis LUT and optional pre-blurred
+    /// light-wrap source for sharp virtual background images.
+    pub fn composite_with_lut_and_wrap(
+        in_fg: &[u8],
+        in_bg: &[u8],
+        wrap_bg: Option<&[u8]>,
+        alpha_matte: &[f32],
+        fgr_chw: Option<&[f32]>,
+        mw: usize,
+        mh: usize,
+        active_rect: RegionRect,
+        x_lut: &[BilinearTap],
+        width: usize,
+        height: usize,
+        format: PixelFormat,
+        opts: &EffectOptions,
+        out_pixels: &mut [u8],
+    ) {
+        let wrap_src = wrap_bg.filter(|w| w.len() == in_bg.len()).unwrap_or(in_bg);
         let inv_range = 1.0 / (opts.solid_threshold - opts.background_cut).max(0.01);
         let wrap_coeff = opts.light_wrap.clamp(0.0, 0.5);
         let plane_len = mw * mh;
@@ -1325,8 +1628,8 @@ impl Compositor {
                     });
 
                     Self::blend_boundary_pixel(
-                        in_fg, in_bg, in_px_idx, row_out, px_idx, r_idx, b_idx, raw_alpha, opts,
-                        inv_range, wrap_coeff, neural_rgb,
+                        in_fg, in_bg, wrap_src, in_px_idx, row_out, px_idx, r_idx, b_idx,
+                        raw_alpha, opts, inv_range, wrap_coeff, neural_rgb,
                     );
                 }
             });
