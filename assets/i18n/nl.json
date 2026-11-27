@@ -5090,5 +5090,12 @@
   "channelVoice.waiting.wantsToJoin": "Wants to join this voice channel",
   "channelVoice.waiting.admit": "Admit",
   "channelVoice.waiting.decline": "Decline",
-  "channelVoice.waiting.declined": "Your request to join the voice channel was declined."
+  "channelVoice.waiting.declined": "Your request to join the voice channel was declined.",
+  "setting.profile.proFrame.title": "Pro-avatarlijst",
+  "setting.profile.proFrame.description": "Kies een decoratieve lijst om rond je avatar weer te geven.",
+  "setting.profile.proFrame.noFrame": "Geen lijst",
+  "setting.profile.proFrame.automatic": "Automatisch",
+  "setting.profile.proFrame.notPro": "Avatarlijsten zijn beschikbaar voor Mezon Pro-gebruikers.",
+  "setting.profile.proFrame.saveSuccess": "Avatarlijst opgeslagen.",
+  "setting.profile.proFrame.saveFailed": "Opslaan van avatarlijst mislukt."
 }

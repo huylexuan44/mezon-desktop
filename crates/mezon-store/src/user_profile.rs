@@ -314,6 +314,21 @@ pub fn is_pro_user(user_id: UserId, cx: &App) -> bool {
     ClanMembersStore::try_global(cx).is_some_and(|store| store.read(cx).user_has_pro_plan(user_id))
 }
 
+pub fn user_frame(user_id: UserId, cx: &App) -> i32 {
+    if user_id.is_zero() {
+        return 0;
+    }
+    if let Some(store) = AccountStore::try_global(cx)
+        && let Some(account) = store.read(cx).account.as_ref()
+        && account.user_id == user_id.get()
+    {
+        return account.frame;
+    }
+    ClanMembersStore::try_global(cx)
+        .map(|store| store.read(cx).user_frame(user_id))
+        .unwrap_or(0)
+}
+
 pub fn resolve_profile_badges(user_id: UserId, cx: &App) -> Vec<ProfileBadge> {
     if is_pro_user(user_id, cx) {
         vec![ProfileBadge::Pro]
@@ -478,6 +493,7 @@ mod tests {
             create_time_seconds: 1_700_000_000,
             join_time_seconds: 1_700_000_100,
             pro_plan: false,
+            frame: 0,
         }
     }
 
@@ -532,6 +548,7 @@ mod tests {
             dob_seconds: 0,
             create_time_seconds: 1_700_000_000,
             pro_plan: false,
+            frame: 0,
         };
         let view = UserProfileView::from_account(UserId(1), &account, true);
         assert_eq!(view.display_name, "Hello Me");
@@ -597,6 +614,7 @@ mod tests {
                     dob_seconds: 0,
                     create_time_seconds: 0,
                     pro_plan: true,
+                    frame: 0,
                 });
             });
 
@@ -673,6 +691,7 @@ mod tests {
                     dob_seconds: 0,
                     create_time_seconds: 0,
                     pro_plan: false,
+                    frame: 0,
                 });
             });
 
@@ -743,6 +762,73 @@ mod tests {
                 super::resolve_profile_badges(UserId(1), cx),
                 vec![super::ProfileBadge::Pro]
             );
+        });
+    }
+
+    #[gpui::test]
+    fn user_frame_prefers_own_account_over_stale_clan_cache(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = std::sync::Arc::new(mezon_client::AppApi::new(
+                std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let account_store = crate::account::AccountStore::init(api.clone(), cx);
+            let members_store = crate::clan_members::ClanMembersStore::init(api, cx);
+
+            account_store.update(cx, |store, _| {
+                store.account = Some(crate::account::UserAccount {
+                    user_id: 1,
+                    username: "me".into(),
+                    frame: -1,
+                    ..Default::default()
+                });
+            });
+
+            members_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    crate::ids::ClanId(10),
+                    vec![
+                        ClanMember {
+                            user: User {
+                                id: UserId(1),
+                                username: "me".into(),
+                                frame: 5,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ClanMember {
+                            user: User {
+                                id: UserId(2),
+                                username: "framed".into(),
+                                frame: 7,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ClanMember {
+                            user: User {
+                                id: UserId(3),
+                                username: "hidden".into(),
+                                frame: -1,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                );
+            });
+
+            assert_eq!(super::user_frame(UserId(1), cx), -1);
+            account_store.update(cx, |store, _| {
+                store.account.as_mut().unwrap().frame = 0;
+            });
+            assert_eq!(super::user_frame(UserId(1), cx), 0);
+            assert_eq!(super::user_frame(UserId(2), cx), 7);
+            assert_eq!(super::user_frame(UserId(3), cx), -1);
+            assert_eq!(super::user_frame(UserId(99), cx), 0);
+            assert_eq!(super::user_frame(UserId(0), cx), 0);
         });
     }
 }

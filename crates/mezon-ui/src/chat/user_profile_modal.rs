@@ -1,5 +1,5 @@
 use crate::app::shell::{FriendRemovalKind, Shell};
-use crate::chat::avatar_frames::default_frame_for_user;
+use crate::chat::avatar_frames::user_frame_id;
 use crate::chat::message::{SendTokenModal, ShareContactModal, share_contact_subject};
 use crate::chat::profile_badges::{
     active_pro_palette, avatar_decoration, pro_card_border, pro_card_glow, render_profile_badges,
@@ -28,7 +28,7 @@ use mezon_store::{
 pub struct UserProfileModal {
     focus_handle: FocusHandle,
     user_id: UserId,
-    avatar_frame: &'static str,
+    avatar_frame: Option<&'static str>,
     clan_id: ClanId,
     direct_id: Option<ChannelId>,
     settings: Entity<Settings>,
@@ -119,7 +119,7 @@ impl UserProfileModal {
         let members_sub = cx.observe(&ClanMembersStore::global(cx), |this, _, cx| {
             this.sync_identity(cx);
             this.refresh_banner_source(cx);
-            this.pro_plan = mezon_store::user_profile::is_pro_user(this.user_id, cx);
+            this.sync_pro_plan(cx);
             cx.notify();
         });
         let presence_sub = cx.observe(&PresenceStore::global(cx), |this, _, cx| {
@@ -151,10 +151,12 @@ impl UserProfileModal {
                 })
             });
 
+        let pro_plan = mezon_store::user_profile::is_pro_user(user_id, cx);
+        let avatar_frame = Self::resolve_avatar_frame(user_id, pro_plan, cx);
         let mut modal = Self {
             focus_handle: cx.focus_handle(),
             user_id,
-            avatar_frame: default_frame_for_user(&user_id.0.to_string()),
+            avatar_frame,
             clan_id,
             direct_id,
             settings,
@@ -166,7 +168,7 @@ impl UserProfileModal {
             is_self,
             edit_options_open: false,
             friend_menu_open: false,
-            pro_plan: mezon_store::user_profile::is_pro_user(user_id, cx),
+            pro_plan,
             live_status,
             live_custom_status,
             custom_status_bubble: cx.new(|_| CustomStatusBubble::new()),
@@ -328,12 +330,19 @@ impl UserProfileModal {
         );
     }
 
+    fn resolve_avatar_frame(user_id: UserId, pro_plan: bool, cx: &App) -> Option<&'static str> {
+        let frame = mezon_store::user_profile::user_frame(user_id, cx);
+        user_frame_id(pro_plan, frame, &user_id.0.to_string())
+    }
+
     fn sync_pro_plan(&mut self, cx: &App) -> bool {
         let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
-        if self.pro_plan == is_pro {
+        let avatar_frame = Self::resolve_avatar_frame(self.user_id, is_pro, cx);
+        if self.pro_plan == is_pro && self.avatar_frame == avatar_frame {
             return false;
         }
         self.pro_plan = is_pro;
+        self.avatar_frame = avatar_frame;
         true
     }
 
@@ -570,11 +579,11 @@ impl Render for UserProfileModal {
                             .rounded_full()
                             .bg(theme.bg_floating)
                             .p(px(6.))
-                            .child(if is_pro {
+                            .child(if let Some(frame_id) = self.avatar_frame {
                                 avatar_decoration(
                                     avatar_view,
                                     px(96.),
-                                    self.avatar_frame,
+                                    frame_id,
                                     icon_motion,
                                     self.avatar_image_cache.clone(),
                                 )
@@ -1046,6 +1055,7 @@ mod pro_observer_tests {
                     dob_seconds: 0,
                     create_time_seconds: 0,
                     pro_plan: false,
+                    frame: 0,
                 });
             });
             let settings = cx.new(|_| Settings::default());
@@ -1090,5 +1100,79 @@ mod pro_observer_tests {
         cx.run_until_parked();
         assert_eq!(notifications.load(Ordering::SeqCst), 2);
         cx.update(|cx| assert!(!modal.read(cx).pro_plan));
+    }
+
+    #[gpui::test]
+    fn profile_modal_updates_avatar_frame_when_account_frame_changes(cx: &mut TestAppContext) {
+        let (account_store, modal, notifications, _sub) = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let auth = cx.new(|_| AuthState::NotAuthenticated);
+            BadgeService::init(auth, cx);
+            ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            let account_store = AccountStore::init(api.clone(), cx);
+            ClanMembersStore::init(api.clone(), cx);
+            PresenceStore::init(api.clone(), cx);
+            FriendStore::init(api.clone(), cx);
+            UsersByUserStore::init(api, cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id: 1,
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    pro_plan: true,
+                    frame: 0,
+                    ..Default::default()
+                });
+            });
+            let settings = cx.new(|_| Settings::default());
+            let cache = crate::image_cache::shared_avatar_cache(cx);
+            let modal =
+                cx.new(|cx| UserProfileModal::new(UserId(1), ClanId(10), settings, cache, cx));
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let sink = notifications.clone();
+            let sub = cx.observe(&modal, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            (account_store, modal, notifications, sub)
+        });
+        cx.run_until_parked();
+        notifications.store(0, Ordering::SeqCst);
+
+        cx.update(|cx| {
+            assert_eq!(
+                modal.read(cx).avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user("1"))
+            );
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().frame = 1;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        cx.update(|cx| assert_eq!(modal.read(cx).avatar_frame, Some("edu_1")));
+
+        cx.update(|cx| {
+            account_store.update(cx, |_, cx| {
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        cx.update(|cx| {
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().frame = -1;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        cx.update(|cx| assert_eq!(modal.read(cx).avatar_frame, None));
     }
 }

@@ -12,7 +12,7 @@ use mezon_store::{
 };
 
 use crate::app::shell::Shell;
-use crate::chat::avatar_frames::default_frame_for_user;
+use crate::chat::avatar_frames::user_frame_id;
 use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
 };
@@ -72,7 +72,7 @@ pub struct FooterProfilePopup {
     focus_handle: FocusHandle,
     locale: SharedString,
     user_id: String,
-    avatar_frame: (UserId, &'static str),
+    avatar_frame: Option<&'static str>,
     display_name: SharedString,
     username: SharedString,
     avatar: SharedString,
@@ -188,7 +188,7 @@ impl FooterProfilePopup {
             focus_handle: cx.focus_handle(),
             locale,
             user_id,
-            avatar_frame: (UserId(0), default_frame_for_user("0")),
+            avatar_frame: None,
             display_name: SharedString::from(display_name),
             username: SharedString::from(username),
             avatar,
@@ -209,20 +209,12 @@ impl FooterProfilePopup {
             _input_sub: input_sub,
         };
         let signed_in_user_id = this.signed_in_user_id(cx);
-        this.avatar_frame = (
-            signed_in_user_id,
-            default_frame_for_user(&signed_in_user_id.0.to_string()),
-        );
-        this.pro_plan = mezon_store::user_profile::is_pro_user(signed_in_user_id, cx);
+        let is_pro = mezon_store::user_profile::is_pro_user(signed_in_user_id, cx);
+        let frame = mezon_store::user_profile::user_frame(signed_in_user_id, cx);
+        this.pro_plan = is_pro;
+        this.avatar_frame = user_frame_id(is_pro, frame, &signed_in_user_id.0.to_string());
         this.sync_profile_banner(cx);
         this
-    }
-
-    fn avatar_frame_for(&mut self, user_id: UserId) -> &'static str {
-        if self.avatar_frame.0 != user_id {
-            self.avatar_frame = (user_id, default_frame_for_user(&user_id.0.to_string()));
-        }
-        self.avatar_frame.1
     }
 
     fn signed_in_user_id(&self, cx: &App) -> UserId {
@@ -245,9 +237,13 @@ impl FooterProfilePopup {
     }
 
     fn sync_pro_plan(&mut self, cx: &mut Context<Self>) {
-        let is_pro = mezon_store::user_profile::is_pro_user(self.signed_in_user_id(cx), cx);
-        if self.pro_plan != is_pro {
+        let user_id = self.signed_in_user_id(cx);
+        let is_pro = mezon_store::user_profile::is_pro_user(user_id, cx);
+        let frame = mezon_store::user_profile::user_frame(user_id, cx);
+        let avatar_frame = user_frame_id(is_pro, frame, &user_id.0.to_string());
+        if self.pro_plan != is_pro || self.avatar_frame != avatar_frame {
             self.pro_plan = is_pro;
+            self.avatar_frame = avatar_frame;
             cx.notify();
         }
     }
@@ -585,7 +581,6 @@ impl Render for FooterProfilePopup {
             );
         });
         let signed_in_user_id = self.signed_in_user_id(cx);
-        let avatar_frame = self.avatar_frame_for(signed_in_user_id);
         let profile_badges = resolve_profile_badges(signed_in_user_id, cx);
         let is_pro = profile_badges.contains(&ProfileBadge::Pro);
         let pro_palette = active_pro_palette(cx);
@@ -612,11 +607,11 @@ impl Render for FooterProfilePopup {
                     } else if !self.avatar_raw.is_empty() {
                         avatar = avatar.src(self.avatar_raw.clone());
                     }
-                    if is_pro {
+                    if let Some(frame_id) = self.avatar_frame {
                         avatar_decoration(
                             avatar,
                             px(78.),
-                            avatar_frame,
+                            frame_id,
                             icon_motion,
                             self.avatar_image_cache.clone(),
                         )
@@ -1166,6 +1161,7 @@ mod pro_observer_tests {
                     dob_seconds: 0,
                     create_time_seconds: 0,
                     pro_plan: false,
+                    frame: 0,
                 });
             });
             account_store
@@ -1209,5 +1205,75 @@ mod pro_observer_tests {
         window.run_until_parked();
         assert_eq!(notifications.load(Ordering::SeqCst), 2);
         window.read(|cx| assert!(!popup.read(cx).pro_plan));
+    }
+
+    #[gpui::test]
+    fn footer_popup_updates_avatar_frame_when_account_frame_changes(cx: &mut TestAppContext) {
+        let account_store = cx.update(|cx| {
+            crate::theme::set_theme(crate::theme::resolve_theme("dark"), cx);
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let account_store = AccountStore::init(api.clone(), cx);
+            ClanMembersStore::init(api, cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id: 1,
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    pro_plan: true,
+                    frame: 0,
+                    ..Default::default()
+                });
+            });
+            account_store
+        });
+        let (popup, window) = cx.add_window_view(FooterProfilePopup::new);
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let sink = notifications.clone();
+        let _sub = window.update(|_, cx| {
+            cx.observe(&popup, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        window.run_until_parked();
+        notifications.store(0, Ordering::SeqCst);
+
+        window.read(|cx| {
+            assert_eq!(
+                popup.read(cx).avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user("1"))
+            );
+        });
+
+        window.update(|_, cx| {
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().frame = 1;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        window.read(|cx| assert_eq!(popup.read(cx).avatar_frame, Some("edu_1")));
+
+        window.update(|_, cx| {
+            account_store.update(cx, |_, cx| {
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        window.update(|_, cx| {
+            account_store.update(cx, |store, cx| {
+                store.account.as_mut().unwrap().frame = -1;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        window.read(|cx| assert_eq!(popup.read(cx).avatar_frame, None));
     }
 }

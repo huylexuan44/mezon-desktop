@@ -23,6 +23,7 @@ pub(crate) struct ProfileUpdate {
     avatar: String,
     about_me: String,
     banner: String,
+    frame: Option<i32>,
 }
 
 impl From<&mezon_proto::realtime::UserProfileUpdatedEvent> for ProfileUpdate {
@@ -32,6 +33,7 @@ impl From<&mezon_proto::realtime::UserProfileUpdatedEvent> for ProfileUpdate {
             avatar: event.avatar.clone(),
             about_me: event.about_me.clone(),
             banner: event.banner.clone(),
+            frame: event.frame,
         }
     }
 }
@@ -756,6 +758,7 @@ impl UsersByUserStore {
                 create_time_seconds: redis.create_time_second,
                 join_time_seconds: 0,
                 pro_plan: false,
+                frame: 0,
             };
             if self.confirmed_profiles.contains(&user.id) {
                 return;
@@ -1274,6 +1277,7 @@ mod tests {
                         create_time_seconds: 42,
                         join_time_seconds: 43,
                         pro_plan: false,
+                        frame: 0,
                     },
                 );
                 store.merge_users("token".into(), vec![hit(7, "token-bot", "Token Bot")], cx);
@@ -1398,5 +1402,29 @@ mod tests {
                 assert_eq!(store.count(), 1);
             });
         });
+    }
+
+    #[test]
+    fn profile_update_distinguishes_frame_only_events() {
+        let make = |clan_id, frame| {
+            ProfileUpdate::from(&mezon_proto::realtime::UserProfileUpdatedEvent {
+                user_id: 7,
+                clan_id,
+                frame,
+                ..Default::default()
+            })
+        };
+        let frame_3 = make(1, Some(3));
+        let frame_4 = make(1, Some(4));
+        let frame_3_other_clan = make(2, Some(3));
+        let no_frame = make(1, None);
+        let hidden = make(1, Some(-1));
+        let auto = make(1, Some(0));
+
+        assert!(frame_3 != frame_4);
+        assert!(frame_3 == frame_3_other_clan);
+        assert!(frame_3 != no_frame);
+        assert!(hidden != auto);
+        assert!(hidden != no_frame);
     }
 }

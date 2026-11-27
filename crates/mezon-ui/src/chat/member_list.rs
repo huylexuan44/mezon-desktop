@@ -19,7 +19,7 @@ use mezon_store::{
 };
 
 use crate::app::shell::{FriendRemovalKind, Shell};
-use crate::chat::avatar_frames::default_frame_for_user;
+use crate::chat::avatar_frames::user_frame_id;
 use crate::chat::friends_page::open_dm_with_user;
 use crate::chat::member_row_element::{MemberRowElement, RowDot};
 use crate::chat::message::{ShareContactModal, share_contact_subject};
@@ -85,6 +85,7 @@ struct RawMember {
     name: String,
     avatar_raw: String,
     pro: bool,
+    frame: i32,
     online: bool,
     presence: DmAvatarPresence,
     user_status: String,
@@ -741,6 +742,13 @@ fn clan_row_pro(member: &ClanMember, own_account_pro: Option<(UserId, bool)>) ->
     }
 }
 
+fn clan_row_frame(member: &ClanMember, own_account_frame: Option<(UserId, i32)>) -> i32 {
+    match own_account_frame {
+        Some((own_id, frame)) if own_id == member.id() => frame,
+        _ => member.user.frame,
+    }
+}
+
 fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<RawMember>) {
     let presence = PresenceStore::global(cx);
     let presence = presence.read(cx);
@@ -760,40 +768,47 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
     };
     let own = current_user_status(cx);
     let own_presence = current_user_presence(cx);
-    let own_account_pro = AccountStore::try_global(cx).and_then(|store| {
+    let own_account = AccountStore::try_global(cx).and_then(|store| {
         store
             .read(cx)
             .account
             .as_ref()
             .filter(|account| account.user_id != 0)
-            .map(|account| (UserId(account.user_id), account.pro_plan))
+            .map(|account| (UserId(account.user_id), account.pro_plan, account.frame))
     });
+    let own_account_pro = own_account.map(|(id, pro_plan, _)| (id, pro_plan));
+    let own_account_frame = own_account.map(|(id, _, frame)| (id, frame));
     let (online_ids, offline_ids) = split_members_by_status(
         &pool,
         online,
         own.as_ref().map(|(id, status)| (*id, status.online)),
     );
-    let raw_for =
-        |user_id: UserId, name: String, avatar_raw: String, is_online: bool, pro: bool| {
-            let own_status = own
-                .as_ref()
-                .filter(|(id, _)| *id == user_id)
-                .map(|(_, status)| status);
-            RawMember {
-                user_id,
-                name,
-                avatar_raw,
-                online: is_online,
-                presence: presence.member_presence(user_id, own_presence),
-                user_status: own_status.map_or_else(
-                    || presence.user_status(user_id).unwrap_or("").to_string(),
-                    |status| status.custom_status.clone(),
-                ),
-                voice_badge: member_voice_badge(is_online, channels.in_voice_status(user_id)),
-                role_color: Some(role_color_in(roles, ctx.clan_id, user_id)),
-                pro,
-            }
-        };
+    let raw_for = |user_id: UserId,
+                   name: String,
+                   avatar_raw: String,
+                   is_online: bool,
+                   pro: bool,
+                   frame: i32| {
+        let own_status = own
+            .as_ref()
+            .filter(|(id, _)| *id == user_id)
+            .map(|(_, status)| status);
+        RawMember {
+            user_id,
+            name,
+            avatar_raw,
+            online: is_online,
+            presence: presence.member_presence(user_id, own_presence),
+            user_status: own_status.map_or_else(
+                || presence.user_status(user_id).unwrap_or("").to_string(),
+                |status| status.custom_status.clone(),
+            ),
+            voice_badge: member_voice_badge(is_online, channels.in_voice_status(user_id)),
+            role_color: Some(role_color_in(roles, ctx.clan_id, user_id)),
+            pro,
+            frame,
+        }
+    };
     let to_raw = |ids: &[UserId], is_online: bool| -> Vec<RawMember> {
         ids.iter()
             .filter_map(|id| store.member(ctx.clan_id, *id))
@@ -804,6 +819,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     member.avatar().to_string(),
                     is_online,
                     clan_row_pro(member, own_account_pro),
+                    clan_row_frame(member, own_account_frame),
                 )
             })
             .collect()
@@ -834,6 +850,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     fallback.avatar_raw,
                     is_online,
                     mezon_store::user_profile::is_pro_user(fallback.user_id, cx),
+                    mezon_store::user_profile::user_frame(fallback.user_id, cx),
                 );
                 if is_online {
                     online_raw.push(row);
@@ -1025,6 +1042,7 @@ fn group_raw_members(cx: &App, direct_id: ChannelId) -> Vec<RawMember> {
                 name: member.name().to_string(),
                 avatar_raw: member.avatar().to_string(),
                 pro: mezon_store::user_profile::is_pro_user(member.id(), cx),
+                frame: mezon_store::user_profile::user_frame(member.id(), cx),
                 online,
                 presence: if online {
                     presence.member_presence(member.id(), own_presence)
@@ -1269,7 +1287,7 @@ fn make_member_row(cx: &App, raw: RawMember, owner_id: Option<UserId>) -> Row {
         avatar_src,
         avatar_raw: raw.avatar_raw.into(),
         pro: raw.pro,
-        avatar_frame: raw.pro.then(|| default_frame_for_user(&id.to_string())),
+        avatar_frame: user_frame_id(raw.pro, raw.frame, &id.to_string()),
         online: raw.online,
         presence: raw.presence,
         user_status: single_line(raw.user_status).into(),
@@ -2455,7 +2473,7 @@ mod pro_row_tests {
     use gpui::TestAppContext;
     use mezon_store::{ClanMember, DmAvatarPresence, User, UserId};
 
-    use super::{RawMember, Row, clan_row_pro, make_member_row};
+    use super::{RawMember, Row, clan_row_frame, clan_row_pro, make_member_row};
 
     fn raw_member(id: i64, pro: bool) -> RawMember {
         RawMember {
@@ -2463,6 +2481,7 @@ mod pro_row_tests {
             name: format!("User {id}"),
             avatar_raw: String::new(),
             pro,
+            frame: 0,
             online: true,
             presence: DmAvatarPresence::Online,
             user_status: String::new(),
@@ -2508,5 +2527,47 @@ mod pro_row_tests {
         assert!(clan_row_pro(&member(2, true), Some((UserId(1), false))));
         assert!(!clan_row_pro(&member(2, false), Some((UserId(1), true))));
         assert!(clan_row_pro(&member(2, true), None));
+    }
+
+    #[gpui::test]
+    fn make_member_row_resolves_explicit_and_hidden_user_frame(cx: &mut TestAppContext) {
+        let mut explicit = raw_member(101, true);
+        explicit.frame = 1;
+        let mut hidden = raw_member(101, true);
+        hidden.frame = -1;
+        let mut free_with_frame = raw_member(101, false);
+        free_with_frame.frame = 1;
+
+        cx.update(|cx| {
+            let Row::Member(explicit_row) = make_member_row(cx, explicit, None) else {
+                panic!("expected member row");
+            };
+            let Row::Member(hidden_row) = make_member_row(cx, hidden, None) else {
+                panic!("expected member row");
+            };
+            let Row::Member(free_row) = make_member_row(cx, free_with_frame, None) else {
+                panic!("expected member row");
+            };
+            assert_eq!(explicit_row.avatar_frame, Some("edu_1"));
+            assert_eq!(hidden_row.avatar_frame, None);
+            assert_eq!(free_row.avatar_frame, None);
+        });
+    }
+
+    #[test]
+    fn clan_row_frame_uses_own_account_for_self_only() {
+        let member = |id: i64, frame: i32| ClanMember {
+            user: User {
+                id: UserId(id),
+                frame,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(clan_row_frame(&member(1, 5), Some((UserId(1), -1))), -1);
+        assert_eq!(clan_row_frame(&member(1, 5), Some((UserId(1), 0))), 0);
+        assert_eq!(clan_row_frame(&member(2, 7), Some((UserId(1), -1))), 7);
+        assert_eq!(clan_row_frame(&member(2, 7), None), 7);
     }
 }

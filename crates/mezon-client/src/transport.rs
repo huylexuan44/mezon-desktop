@@ -1277,6 +1277,8 @@ pub struct ApiAccount {
     pub create_time_seconds: u32,
     #[serde(default)]
     pub pro_plan: bool,
+    #[serde(default)]
+    pub frame: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5298,6 +5300,7 @@ impl MezonTransport {
             dob_seconds: user.dob_seconds,
             create_time_seconds: user.create_time_seconds,
             pro_plan: user.pro_plan,
+            frame: user.frame,
         }
     }
 
@@ -11422,6 +11425,7 @@ impl MezonTransport {
         logo: Option<&str>,
         dob_seconds: Option<u32>,
         banner: Option<&str>,
+        frame: Option<i32>,
     ) -> Result<()> {
         let cid = self.generate_cid();
 
@@ -11434,6 +11438,7 @@ impl MezonTransport {
             logo: logo.map(str::to_string),
             banner: banner.map(str::to_string),
             dob_seconds: dob_seconds.unwrap_or_default(),
+            frame,
             ..Default::default()
         }
         .encode_to_vec();
@@ -11976,6 +11981,29 @@ mod tests {
                     .unwrap()
                     .pro_plan,
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn account_from_proto_copies_frame() {
+        for frame in [-1, 0, 5, 18] {
+            let response = super::api::Account {
+                user: Some(super::api::User {
+                    id: 7,
+                    frame,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let bytes = prost::Message::encode_to_vec(&response);
+            let decoded =
+                <super::api::Account as prost::Message>::decode(bytes.as_slice()).unwrap();
+            assert_eq!(
+                super::MezonTransport::account_from_proto(decoded)
+                    .unwrap()
+                    .frame,
+                frame
             );
         }
     }

@@ -1,12 +1,12 @@
 use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::{
     Avatar, Button as GpuiButton, ButtonVariants, FocusCycle, Icon, IconName, Input, InputEvent,
-    InputState, Label, TextArea, TextAreaEvent, TextAreaField, h_flex, v_flex,
+    InputState, Label, TextArea, TextAreaEvent, TextAreaField, UnsavedChangesBar, h_flex, v_flex,
 };
 use gpui::{
-    Context, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent, PathPromptOptions, Pixels,
-    Point, Rgba, SharedString, Subscription, Task, Window, anchored, deferred, div, img,
-    prelude::*, px,
+    AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    PathPromptOptions, Pixels, Point, Rgba, SharedString, Subscription, Task, Window, anchored,
+    deferred, div, img, prelude::*, px,
 };
 use mezon_store::{
     AccountEvent, AccountStore, AppConfig, ClanList, LoginStore, Settings, UserAccount,
@@ -16,11 +16,19 @@ use mezon_store::{
 use super::clan_profile_section::ClanProfileSection;
 use super::edit_avatar::EditAvatar;
 use crate::app::shell::Shell;
+use crate::chat::avatar_frames::{FRAMES, default_frame_for_user, user_frame_id};
+use crate::chat::profile_badges::avatar_decoration;
 use crate::theme::{ActiveTheme, Theme};
 use crate::{
     image_cache::LruImageCache,
     util::avatar_color::{spawn_banner_color_task, spawn_local_banner_color_task},
 };
+
+const FRAME_HIDDEN: i32 = -1;
+const FRAME_AUTO: i32 = 0;
+const FRAME_PREVIEW_AVATAR_PX: f32 = 80.0;
+const FRAME_TILE_AVATAR_PX: f32 = 48.0;
+const FRAME_TILE_SIZE_PX: f32 = 104.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileTab {
@@ -115,6 +123,15 @@ pub struct ProfilePage {
     custom_status_bubble: Entity<CustomStatusBubble>,
     #[allow(dead_code)]
     show_delete_confirm: bool,
+    frame_user_id: i64,
+    frame_saved: i32,
+    frame_draft: i32,
+    frame_pro_plan: bool,
+    frame_default_id: &'static str,
+    frame_preview_id: Option<&'static str>,
+    frame_saving: bool,
+    frame_error: Option<SharedString>,
+    frame_save_task: Option<Task<()>>,
 }
 
 impl ProfilePage {
@@ -150,6 +167,7 @@ impl ProfilePage {
                     this.avatar_local_preview = None;
                     this.account_loaded = false;
                 }
+                let frame_changed = this.sync_frame_from_account(account);
 
                 if !this.account_loaded {
                     this.account_loaded = true;
@@ -180,14 +198,23 @@ impl ProfilePage {
                         }
                         this.refresh_banner_color(cx);
                         cx.notify();
+                    } else if frame_changed {
+                        cx.notify();
                     }
-                } else if let Some(profile) = &mut this.profile
-                    && (profile.status.as_ref() != account.status
-                        || profile.custom_status.as_ref() != account.user_status)
-                {
-                    profile.status = account.status.clone().into();
-                    profile.custom_status = account.user_status.clone().into();
-                    cx.notify();
+                } else {
+                    let status_changed = if let Some(profile) = &mut this.profile
+                        && (profile.status.as_ref() != account.status
+                            || profile.custom_status.as_ref() != account.user_status)
+                    {
+                        profile.status = account.status.clone().into();
+                        profile.custom_status = account.user_status.clone().into();
+                        true
+                    } else {
+                        false
+                    };
+                    if status_changed || frame_changed {
+                        cx.notify();
+                    }
                 }
             }
             if store.read(cx).account.is_none() {
@@ -197,6 +224,7 @@ impl ProfilePage {
                 this.display_name_input = None;
                 this.about_me_input = None;
                 this._subscriptions.clear();
+                this.reset_frame_state();
                 cx.notify();
             }
             this.refresh_banner_color(cx);
@@ -206,16 +234,19 @@ impl ProfilePage {
             &AccountStore::global(cx),
             |this, store, event, cx| match event {
                 AccountEvent::AccountLoaded => {
-                    if !this.is_dirty()
-                        && let Some(account) = store.read(cx).account.as_ref()
-                    {
-                        this.profile = Some(ProfileState::from_account(account));
-                        this.display_name_input = None;
-                        this.about_me_input = None;
-                        this._subscriptions.clear();
-                        this.avatar_local_preview = None;
-                        this.refresh_banner_color(cx);
-                        cx.notify();
+                    if let Some(account) = store.read(cx).account.as_ref() {
+                        let frame_changed = this.sync_frame_from_account(account);
+                        if !this.is_dirty() {
+                            this.profile = Some(ProfileState::from_account(account));
+                            this.display_name_input = None;
+                            this.about_me_input = None;
+                            this._subscriptions.clear();
+                            this.avatar_local_preview = None;
+                            this.refresh_banner_color(cx);
+                            cx.notify();
+                        } else if frame_changed {
+                            cx.notify();
+                        }
                     }
                 }
                 AccountEvent::AccountLoadFailed => {
@@ -292,10 +323,20 @@ impl ProfilePage {
         AccountStore::global(cx).update(cx, |store, cx| store.ensure_account(cx));
 
         let account_store = AccountStore::global(cx);
-        let (profile, account_loaded) = match account_store.read(cx).account.as_ref() {
+        let account_ref = account_store.read(cx);
+        let (profile, account_loaded) = match account_ref.account.as_ref() {
             Some(account) => (Some(ProfileState::from_account(account)), true),
             None => (None, false),
         };
+        let (frame_user_id, frame_saved, frame_pro_plan) = account_ref
+            .account
+            .as_ref()
+            .map_or((0, 0, false), |account| {
+                (account.user_id, account.frame, account.pro_plan)
+            });
+        let frame_user_id_str = frame_user_id.to_string();
+        let frame_default_id = default_frame_for_user(&frame_user_id_str);
+        let frame_preview_id = user_frame_id(frame_pro_plan, frame_saved, &frame_user_id_str);
 
         let mut this = Self {
             settings,
@@ -321,6 +362,15 @@ impl ProfilePage {
             discard_on_next_render: false,
             custom_status_bubble: cx.new(|_| CustomStatusBubble::new()),
             show_delete_confirm: false,
+            frame_user_id,
+            frame_saved,
+            frame_draft: frame_saved,
+            frame_pro_plan,
+            frame_default_id,
+            frame_preview_id,
+            frame_saving: false,
+            frame_error: None,
+            frame_save_task: None,
         };
         this.refresh_banner_color(cx);
         this
@@ -515,6 +565,9 @@ impl ProfilePage {
             state.banner = state.original_banner.clone();
         }
         self.avatar_local_preview = None;
+        self.frame_draft = self.frame_saved;
+        self.frame_error = None;
+        self.refresh_frame_preview();
         self.refresh_banner_color(cx);
 
         if let Some((display_name, about_me, _, _)) = original {
@@ -712,18 +765,492 @@ impl ProfilePage {
         let preview = self.render_preview(
             theme,
             &locale,
+            avatar_display.clone(),
+            avatar_raw.clone(),
+            self.avatar_local_preview.clone(),
+        );
+        let top_row = h_flex()
+            .gap_8()
+            .items_start()
+            .child(div().min_w_0().flex_1().flex_basis(px(0.)).child(form))
+            .child(div().min_w_0().flex_1().flex_basis(px(0.)).child(preview));
+        let pro_frame_section = self.render_pro_frame_section(
+            theme,
+            &locale,
             avatar_display,
             avatar_raw,
             self.avatar_local_preview.clone(),
+            cx,
         );
-        v_flex().gap_6().child(
-            h_flex()
-                .gap_8()
-                .items_start()
-                .child(div().min_w_0().flex_1().flex_basis(px(0.)).child(form))
-                .child(div().min_w_0().flex_1().flex_basis(px(0.)).child(preview)),
-        )
+        v_flex().gap_6().child(top_row).child(pro_frame_section)
     }
+
+    fn reset_frame_state(&mut self) {
+        self.frame_user_id = 0;
+        self.frame_saved = 0;
+        self.frame_draft = 0;
+        self.frame_pro_plan = false;
+        self.frame_default_id = default_frame_for_user("0");
+        self.frame_preview_id = None;
+        self.frame_saving = false;
+        self.frame_error = None;
+        self.frame_save_task = None;
+    }
+
+    fn refresh_frame_preview(&mut self) {
+        self.frame_preview_id = user_frame_id(
+            self.frame_pro_plan,
+            self.frame_draft,
+            &self.frame_user_id.to_string(),
+        );
+    }
+
+    fn sync_frame_from_account(&mut self, account: &UserAccount) -> bool {
+        if self.frame_user_id != account.user_id {
+            self.frame_user_id = account.user_id;
+            self.frame_saved = account.frame;
+            self.frame_draft = account.frame;
+            self.frame_pro_plan = account.pro_plan;
+            self.frame_default_id = default_frame_for_user(&account.user_id.to_string());
+            self.frame_saving = false;
+            self.frame_error = None;
+            self.frame_save_task = None;
+            self.refresh_frame_preview();
+            return true;
+        }
+        let changed = sync_user_frame(
+            &mut self.frame_draft,
+            &mut self.frame_saved,
+            &mut self.frame_pro_plan,
+            account.frame,
+            account.pro_plan,
+        );
+        if changed {
+            self.refresh_frame_preview();
+        }
+        changed
+    }
+
+    fn select_user_frame(&mut self, frame: i32, cx: &mut Context<Self>) {
+        if self.frame_saving
+            || !can_select_user_frame(self.frame_pro_plan, self.frame_saved, frame)
+            || self.frame_draft == frame
+        {
+            return;
+        }
+        self.frame_draft = frame;
+        self.frame_error = None;
+        self.refresh_frame_preview();
+        cx.notify();
+    }
+
+    fn reset_user_frame(&mut self, cx: &mut Context<Self>) {
+        if self.frame_saving || self.frame_draft == self.frame_saved {
+            return;
+        }
+        self.frame_draft = self.frame_saved;
+        self.frame_error = None;
+        self.refresh_frame_preview();
+        cx.notify();
+    }
+
+    fn save_user_frame(&mut self, cx: &mut Context<Self>) {
+        if !can_save_user_frame(
+            self.frame_pro_plan,
+            self.frame_saved,
+            self.frame_draft,
+            self.frame_saving,
+        ) {
+            return;
+        }
+        self.frame_saving = true;
+        self.frame_error = None;
+        cx.notify();
+
+        let locale = self.settings.read(cx).language.clone();
+        let target_frame = self.frame_draft;
+        let account_store = AccountStore::global(cx);
+        let save_task =
+            account_store.update(cx, |store, cx| store.save_user_frame(target_frame, cx));
+        self.frame_save_task = Some(cx.spawn(async move |this, cx| {
+            let result = save_task.await;
+            match result {
+                Ok(()) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.frame_saving = false;
+                        this.frame_save_task = None;
+                        this.frame_saved = target_frame;
+                        this.frame_error = None;
+                        this.refresh_frame_preview();
+                        cx.notify();
+                    });
+                    cx.update(|cx| {
+                        Shell::global(cx).update(cx, |shell, cx| {
+                            shell.success(
+                                mezon_i18n::t(&locale, "setting.profile.proFrame.saveSuccess")
+                                    .to_string(),
+                                cx,
+                            );
+                        });
+                    });
+                }
+                Err(err) => {
+                    tracing::error!("save user frame failed: {err}");
+                    account_store.update(cx, |store, cx| store.fetch_account(cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.frame_saving = false;
+                        this.frame_save_task = None;
+                        this.frame_error = Some(
+                            mezon_i18n::t(&locale, "setting.profile.proFrame.saveFailed").into(),
+                        );
+                        cx.notify();
+                    });
+                }
+            }
+        }));
+    }
+
+    fn render_frame_avatar(
+        &self,
+        size: Pixels,
+        avatar_display: Option<&SharedString>,
+        avatar_raw: Option<&SharedString>,
+        avatar_local_preview: Option<&std::path::PathBuf>,
+    ) -> AnyElement {
+        if let Some(path) = avatar_local_preview {
+            div()
+                .size(size)
+                .rounded_full()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .child(
+                    img(path.clone())
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
+                .into_any_element()
+        } else {
+            let mut avatar = Avatar::new()
+                .size_px(size)
+                .image_cache(self.avatar_image_cache.clone());
+            if let Some(url) = avatar_display {
+                avatar = avatar.src(url.clone());
+                if let Some(raw) = avatar_raw
+                    && raw != url
+                {
+                    avatar = avatar.fallback_src(raw.clone());
+                }
+            }
+            avatar.into_any_element()
+        }
+    }
+
+    fn render_pro_frame_section(
+        &self,
+        theme: &Theme,
+        locale: &str,
+        avatar_display: Option<SharedString>,
+        avatar_raw: Option<SharedString>,
+        avatar_local_preview: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = theme.tokens;
+        let hover_bg = tokens.bg_hover;
+        let icon_motion = self.settings.read(cx).icon_motion;
+        let preview_avatar = self.render_frame_avatar(
+            px(FRAME_PREVIEW_AVATAR_PX),
+            avatar_display.as_ref(),
+            avatar_raw.as_ref(),
+            avatar_local_preview.as_ref(),
+        );
+        let preview_el = match self.frame_preview_id {
+            Some(frame_id) => avatar_decoration(
+                preview_avatar,
+                px(FRAME_PREVIEW_AVATAR_PX),
+                frame_id,
+                icon_motion,
+                self.avatar_image_cache.clone(),
+            ),
+            None => preview_avatar,
+        };
+
+        let no_frame_selected = self.frame_draft == FRAME_HIDDEN;
+        let no_frame_enabled =
+            can_select_user_frame(self.frame_pro_plan, self.frame_saved, FRAME_HIDDEN);
+        let no_frame_tile = div()
+            .w(px(FRAME_TILE_SIZE_PX))
+            .h(px(FRAME_TILE_SIZE_PX))
+            .rounded(px(8.0))
+            .bg(tokens.theme_setting_nav)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .when(no_frame_selected, |el| {
+                el.border_2().border_color(tokens.text_theme_primary)
+            })
+            .when(!no_frame_selected, |el| {
+                el.border_1().border_color(tokens.border_primary)
+            })
+            .child(self.render_frame_avatar(
+                px(FRAME_TILE_AVATAR_PX),
+                avatar_display.as_ref(),
+                avatar_raw.as_ref(),
+                avatar_local_preview.as_ref(),
+            ))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .truncate()
+                    .child(mezon_i18n::t(locale, "setting.profile.proFrame.noFrame")),
+            );
+        let no_frame_tile: AnyElement = if no_frame_enabled {
+            no_frame_tile
+                .id("user-pro-frame-none")
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _, _, cx| this.select_user_frame(FRAME_HIDDEN, cx)))
+                .into_any_element()
+        } else {
+            no_frame_tile.opacity(0.45).into_any_element()
+        };
+
+        let auto_selected = self.frame_draft == FRAME_AUTO;
+        let auto_enabled = can_select_user_frame(self.frame_pro_plan, self.frame_saved, FRAME_AUTO);
+        let auto_avatar = self.render_frame_avatar(
+            px(FRAME_TILE_AVATAR_PX),
+            avatar_display.as_ref(),
+            avatar_raw.as_ref(),
+            avatar_local_preview.as_ref(),
+        );
+        let auto_decorated = avatar_decoration(
+            auto_avatar,
+            px(FRAME_TILE_AVATAR_PX),
+            self.frame_default_id,
+            false,
+            self.avatar_image_cache.clone(),
+        );
+        let auto_tile = div()
+            .w(px(FRAME_TILE_SIZE_PX))
+            .h(px(FRAME_TILE_SIZE_PX))
+            .rounded(px(8.0))
+            .bg(tokens.theme_setting_nav)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .when(auto_selected, |el| {
+                el.border_2().border_color(tokens.text_theme_primary)
+            })
+            .when(!auto_selected, |el| {
+                el.border_1().border_color(tokens.border_primary)
+            })
+            .child(auto_decorated)
+            .child(
+                div()
+                    .px(px(6.0))
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .truncate()
+                    .child(mezon_i18n::t(locale, "setting.profile.proFrame.automatic")),
+            );
+        let auto_tile: AnyElement = if auto_enabled {
+            auto_tile
+                .id("user-pro-frame-auto")
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _, _, cx| this.select_user_frame(FRAME_AUTO, cx)))
+                .into_any_element()
+        } else {
+            auto_tile.opacity(0.45).into_any_element()
+        };
+
+        let frame_tiles = FRAMES.iter().enumerate().map(|(index, &frame_id)| {
+            let frame_num = (index + 1) as i32;
+            let selected = self.frame_draft == frame_num;
+            let enabled = can_select_user_frame(self.frame_pro_plan, self.frame_saved, frame_num);
+            let avatar = self.render_frame_avatar(
+                px(FRAME_TILE_AVATAR_PX),
+                avatar_display.as_ref(),
+                avatar_raw.as_ref(),
+                avatar_local_preview.as_ref(),
+            );
+            let decorated = avatar_decoration(
+                avatar,
+                px(FRAME_TILE_AVATAR_PX),
+                frame_id,
+                false,
+                self.avatar_image_cache.clone(),
+            );
+            let tile = div()
+                .w(px(FRAME_TILE_SIZE_PX))
+                .h(px(FRAME_TILE_SIZE_PX))
+                .rounded(px(8.0))
+                .bg(tokens.theme_setting_nav)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |el| {
+                    el.border_2().border_color(tokens.text_theme_primary)
+                })
+                .when(!selected, |el| {
+                    el.border_1().border_color(tokens.border_primary)
+                })
+                .child(decorated);
+            if enabled {
+                tile.id(("user-pro-frame", index + 1))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.select_user_frame(frame_num, cx)),
+                    )
+                    .into_any_element()
+            } else {
+                tile.opacity(0.45).into_any_element()
+            }
+        });
+
+        let show_bar =
+            should_show_frame_save_bar(self.frame_saved, self.frame_draft) || self.frame_saving;
+
+        v_flex()
+            .image_cache(self.avatar_image_cache.clone())
+            .w_full()
+            .pt_6()
+            .border_t_1()
+            .border_color(theme.border)
+            .gap(px(16.0))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.text_theme_primary)
+                            .child(mezon_i18n::t(locale, "setting.profile.proFrame.title")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(tokens.text_secondary)
+                            .child(mezon_i18n::t(
+                                locale,
+                                "setting.profile.proFrame.description",
+                            )),
+                    ),
+            )
+            .when(!self.frame_pro_plan, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(tokens.border_primary)
+                        .bg(tokens.theme_setting_nav)
+                        .text_sm()
+                        .text_color(tokens.text_secondary)
+                        .child(mezon_i18n::t(locale, "setting.profile.proFrame.notPro")),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .p(px(24.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(tokens.border_primary)
+                    .bg(tokens.theme_setting_nav)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(preview_el),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(12.0))
+                    .child(no_frame_tile)
+                    .child(auto_tile)
+                    .children(frame_tiles),
+            )
+            .when_some(self.frame_error.as_ref(), |el, error| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.danger_text)
+                        .child(error.clone()),
+                )
+            })
+            .when(show_bar, |el| {
+                el.child(UnsavedChangesBar::new(
+                    mezon_i18n::t(locale, "setting.profile.unsavedWarning"),
+                    GpuiButton::new("user-pro-frame-reset")
+                        .label(mezon_i18n::t(locale, "profileSetting.reset"))
+                        .ghost()
+                        .disabled(self.frame_saving)
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_user_frame(cx))),
+                    GpuiButton::new("user-pro-frame-save")
+                        .label(if self.frame_saving {
+                            mezon_i18n::t(locale, "setting.profile.saving")
+                        } else {
+                            mezon_i18n::t(locale, "setting.profile.saveChanges")
+                        })
+                        .primary()
+                        .disabled(self.frame_saving)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_user_frame(cx))),
+                ))
+            })
+    }
+}
+
+fn can_select_user_frame(pro_plan: bool, saved_frame: i32, frame: i32) -> bool {
+    if pro_plan {
+        frame == FRAME_HIDDEN || frame == FRAME_AUTO || (1..=FRAMES.len() as i32).contains(&frame)
+    } else {
+        saved_frame > 0 && (frame == FRAME_HIDDEN || frame == FRAME_AUTO)
+    }
+}
+
+fn can_save_user_frame(pro_plan: bool, saved_frame: i32, draft_frame: i32, saving: bool) -> bool {
+    !saving
+        && draft_frame != saved_frame
+        && can_select_user_frame(pro_plan, saved_frame, draft_frame)
+}
+
+fn should_show_frame_save_bar(saved_frame: i32, draft_frame: i32) -> bool {
+    draft_frame != saved_frame
+}
+
+fn sync_user_frame(
+    draft: &mut i32,
+    saved: &mut i32,
+    pro_plan: &mut bool,
+    incoming_frame: i32,
+    incoming_pro: bool,
+) -> bool {
+    if *saved == incoming_frame && *pro_plan == incoming_pro {
+        return false;
+    }
+    if *draft == *saved {
+        *draft = incoming_frame;
+    }
+    *saved = incoming_frame;
+    *pro_plan = incoming_pro;
+    if !*pro_plan && *draft != *saved && !can_select_user_frame(*pro_plan, *saved, *draft) {
+        *draft = *saved;
+    }
+    true
 }
 
 impl Render for ProfilePage {
@@ -1719,5 +2246,68 @@ mod cover_tests {
             assert!(!profile.can_remove_cover(false));
             assert!(!profile.remove_cover(false));
         }
+    }
+}
+
+#[cfg(test)]
+mod pro_frame_tests {
+    use super::{
+        FRAME_AUTO, FRAME_HIDDEN, can_save_user_frame, can_select_user_frame,
+        should_show_frame_save_bar, sync_user_frame,
+    };
+
+    #[test]
+    fn can_select_user_frame_enforces_pro_and_stale_clear_rules() {
+        assert!(can_select_user_frame(true, 0, FRAME_HIDDEN));
+        assert!(can_select_user_frame(true, 0, FRAME_AUTO));
+        assert!(can_select_user_frame(true, 0, 1));
+        assert!(can_select_user_frame(true, 0, 18));
+        assert!(!can_select_user_frame(true, 0, 19));
+        assert!(!can_select_user_frame(true, 0, -2));
+
+        assert!(!can_select_user_frame(false, 0, FRAME_HIDDEN));
+        assert!(!can_select_user_frame(false, 0, FRAME_AUTO));
+        assert!(!can_select_user_frame(false, 0, 1));
+        assert!(!can_select_user_frame(false, -1, FRAME_AUTO));
+        assert!(!can_select_user_frame(false, -1, FRAME_HIDDEN));
+
+        assert!(can_select_user_frame(false, 5, FRAME_HIDDEN));
+        assert!(can_select_user_frame(false, 5, FRAME_AUTO));
+        assert!(!can_select_user_frame(false, 5, 1));
+        assert!(!can_select_user_frame(false, 5, 6));
+    }
+
+    #[test]
+    fn can_save_user_frame_requires_change_and_valid_selection() {
+        assert!(!should_show_frame_save_bar(0, 0));
+        assert!(should_show_frame_save_bar(0, 1));
+        assert!(should_show_frame_save_bar(0, -1));
+
+        assert!(!can_save_user_frame(true, 0, 0, false));
+        assert!(can_save_user_frame(true, 0, 1, false));
+        assert!(can_save_user_frame(true, 0, -1, false));
+        assert!(!can_save_user_frame(true, 0, 1, true));
+        assert!(!can_save_user_frame(false, 0, -1, false));
+        assert!(can_save_user_frame(false, 5, -1, false));
+        assert!(can_save_user_frame(false, 5, 0, false));
+        assert!(!can_save_user_frame(false, 5, 3, false));
+    }
+
+    #[test]
+    fn sync_user_frame_preserves_valid_draft_and_clears_invalid_on_downgrade() {
+        let mut draft = 0;
+        let mut saved = 0;
+        let mut pro = true;
+        assert!(sync_user_frame(&mut draft, &mut saved, &mut pro, 4, true));
+        assert_eq!((draft, saved, pro), (4, 4, true));
+
+        draft = 7;
+        assert!(sync_user_frame(&mut draft, &mut saved, &mut pro, 4, false));
+        assert_eq!((draft, saved, pro), (4, 4, false));
+
+        draft = -1;
+        assert!(!sync_user_frame(&mut draft, &mut saved, &mut pro, 4, false));
+        assert!(sync_user_frame(&mut draft, &mut saved, &mut pro, 5, false));
+        assert_eq!((draft, saved, pro), (-1, 5, false));
     }
 }

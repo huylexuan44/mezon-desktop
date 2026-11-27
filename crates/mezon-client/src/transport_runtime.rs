@@ -3808,6 +3808,7 @@ impl TransportClient {
         logo: Option<&str>,
         dob_seconds: Option<u32>,
         banner: Option<&str>,
+        frame: Option<i32>,
     ) -> Result<()> {
         tracing::debug!("TransportClient::update_account() called");
 
@@ -3828,6 +3829,7 @@ impl TransportClient {
                         logo.as_deref(),
                         dob_seconds,
                         banner.as_deref(),
+                        frame,
                     )
                     .await
             })

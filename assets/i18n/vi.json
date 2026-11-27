@@ -5091,5 +5091,12 @@
   "channelVoice.waiting.wantsToJoin": "Muốn tham gia kênh thoại này",
   "channelVoice.waiting.admit": "Chấp nhận",
   "channelVoice.waiting.decline": "Từ chối",
-  "channelVoice.waiting.declined": "Yêu cầu tham gia kênh thoại của bạn đã bị từ chối."
+  "channelVoice.waiting.declined": "Yêu cầu tham gia kênh thoại của bạn đã bị từ chối.",
+  "setting.profile.proFrame.title": "Khung ảnh đại diện Pro",
+  "setting.profile.proFrame.description": "Chọn khung trang trí hiển thị quanh ảnh đại diện của bạn.",
+  "setting.profile.proFrame.noFrame": "Không khung",
+  "setting.profile.proFrame.automatic": "Tự động",
+  "setting.profile.proFrame.notPro": "Khung ảnh đại diện chỉ dành cho người dùng Mezon Pro.",
+  "setting.profile.proFrame.saveSuccess": "Đã lưu khung ảnh đại diện.",
+  "setting.profile.proFrame.saveFailed": "Không thể lưu khung ảnh đại diện."
 }

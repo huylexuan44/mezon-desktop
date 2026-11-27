@@ -3234,6 +3234,7 @@ impl AppApi {
         logo: Option<&str>,
         dob_seconds: Option<u32>,
         banner: Option<&str>,
+        frame: Option<i32>,
     ) -> Result<()> {
         self.transport
             .update_account(
@@ -3243,6 +3244,7 @@ impl AppApi {
                 logo,
                 dob_seconds,
                 banner,
+                frame,
             )
             .await
     }

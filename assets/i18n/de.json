@@ -5091,5 +5091,12 @@
   "channelVoice.waiting.wantsToJoin": "Wants to join this voice channel",
   "channelVoice.waiting.admit": "Admit",
   "channelVoice.waiting.decline": "Decline",
-  "channelVoice.waiting.declined": "Your request to join the voice channel was declined."
+  "channelVoice.waiting.declined": "Your request to join the voice channel was declined.",
+  "setting.profile.proFrame.title": "Pro-Avatarrahmen",
+  "setting.profile.proFrame.description": "Wähle einen dekorativen Rahmen für deinen Avatar.",
+  "setting.profile.proFrame.noFrame": "Kein Rahmen",
+  "setting.profile.proFrame.automatic": "Automatisch",
+  "setting.profile.proFrame.notPro": "Avatarrahmen sind für Mezon-Pro-Nutzer verfügbar.",
+  "setting.profile.proFrame.saveSuccess": "Avatarrahmen gespeichert.",
+  "setting.profile.proFrame.saveFailed": "Avatarrahmen konnte nicht gespeichert werden."
 }

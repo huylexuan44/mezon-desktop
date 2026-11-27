@@ -42,6 +42,20 @@ pub(crate) fn clan_frame_id(pro_plan: bool, frame: i32) -> Option<&'static str> 
     FRAMES.get(index).copied()
 }
 
+pub(crate) fn user_frame_id(pro_plan: bool, frame: i32, user_id: &str) -> Option<&'static str> {
+    if !pro_plan || frame < 0 {
+        return None;
+    }
+    if let Some(index) = usize::try_from(frame)
+        .ok()
+        .and_then(|value| value.checked_sub(1))
+        && let Some(&id) = FRAMES.get(index)
+    {
+        return Some(id);
+    }
+    Some(default_frame_for_user(user_id))
+}
+
 pub(crate) fn frame_png(id: &str) -> SharedString {
     match id {
         "edu_1" => SharedString::new_static("images/avatar_frames/edu_1.png"),
@@ -119,6 +133,18 @@ mod tests {
         assert_eq!(clan_frame_id(true, 18), Some("food_2"));
         assert_eq!(clan_frame_id(true, 19), None);
         assert_eq!(clan_frame_id(true, -1), None);
+    }
+
+    #[test]
+    fn user_frame_id_enforces_pro_plan_hidden_explicit_and_automatic_fallback() {
+        let default = default_frame_for_user("1");
+        assert_eq!(user_frame_id(false, 5, "1"), None);
+        assert_eq!(user_frame_id(true, -1, "1"), None);
+        assert_eq!(user_frame_id(true, -5, "1"), None);
+        assert_eq!(user_frame_id(true, 0, "1"), Some(default));
+        assert_eq!(user_frame_id(true, 1, "1"), Some("edu_1"));
+        assert_eq!(user_frame_id(true, 18, "1"), Some("food_2"));
+        assert_eq!(user_frame_id(true, 99, "1"), Some(default));
     }
 
     #[test]
