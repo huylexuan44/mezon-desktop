@@ -1202,10 +1202,8 @@ fn set_setting(
             let Some(theme) = value.as_str() else {
                 anyhow::bail!("theme must be a string");
             };
-            let entity = settings.clone();
             settings.update(cx, |settings, cx| {
                 settings.theme = theme.to_string();
-                mezon_store::schedule_settings_save(&entity, cx);
                 cx.notify();
             });
         }
@@ -1213,10 +1211,8 @@ fn set_setting(
             let Some(language) = value.as_str() else {
                 anyhow::bail!("language must be a string");
             };
-            let entity = settings.clone();
             settings.update(cx, |settings, cx| {
                 settings.language = language.to_string();
-                mezon_store::schedule_settings_save(&entity, cx);
                 cx.notify();
             });
         }
@@ -1224,10 +1220,8 @@ fn set_setting(
             let Some(zoom) = value.as_f64() else {
                 anyhow::bail!("zoom_factor must be a number");
             };
-            let entity = settings.clone();
             settings.update(cx, |settings, cx| {
                 settings.zoom_factor = zoom as f32;
-                mezon_store::schedule_settings_save(&entity, cx);
                 cx.notify();
             });
         }
@@ -1235,19 +1229,18 @@ fn set_setting(
             let Some(enabled) = value.as_bool() else {
                 anyhow::bail!("{key} must be a boolean");
             };
-            let entity = settings.clone();
             settings.update(cx, |settings, cx| {
                 if key == "notifications_enabled" {
                     settings.notifications_enabled = enabled;
                 } else {
                     settings.activity_tracking = enabled;
                 }
-                mezon_store::schedule_settings_save(&entity, cx);
                 cx.notify();
             });
         }
         other => anyhow::bail!("unsupported setting key: {other}"),
     }
+    mezon_store::schedule_settings_save(settings, cx);
     Ok(())
 }
 
@@ -1258,5 +1251,42 @@ fn set_cli_enabled(enabled: bool) -> anyhow::Result<bool> {
     } else {
         mezon_native::cli_install::uninstall()?;
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn set_setting_updates_every_key_without_a_settings_double_lease(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings = cx.new(|_| Settings::default());
+        cx.update(|cx| {
+            set_setting(cx, &settings, "theme", json!("light")).unwrap();
+            set_setting(cx, &settings, "language", json!("vi")).unwrap();
+            set_setting(cx, &settings, "zoom_factor", json!(1.25)).unwrap();
+            set_setting(cx, &settings, "notifications_enabled", json!(false)).unwrap();
+            set_setting(cx, &settings, "activity_tracking", json!(false)).unwrap();
+        });
+        settings.read_with(cx, |settings, _| {
+            assert_eq!(settings.theme, "light");
+            assert_eq!(settings.language, "vi");
+            assert_eq!(settings.zoom_factor, 1.25);
+            assert!(!settings.notifications_enabled);
+            assert!(!settings.activity_tracking);
+        });
+    }
+
+    #[gpui::test]
+    fn set_setting_rejects_a_bad_value_without_touching_settings(cx: &mut gpui::TestAppContext) {
+        let settings = cx.new(|_| Settings::default());
+        let before = settings.read_with(cx, |settings, _| settings.theme.clone());
+        let result = cx.update(|cx| set_setting(cx, &settings, "theme", json!(1)));
+        assert!(result.is_err());
+        let unsupported = cx.update(|cx| set_setting(cx, &settings, "mcp_enabled", json!(true)));
+        assert!(unsupported.is_err());
+        settings.read_with(cx, |settings, _| assert_eq!(settings.theme, before));
     }
 }
