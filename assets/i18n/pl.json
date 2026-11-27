@@ -5097,5 +5097,7 @@
   "setting.profile.proFrame.automatic": "Automatycznie",
   "setting.profile.proFrame.notPro": "Ramki awatarów są dostępne dla użytkowników Mezon Pro.",
   "setting.profile.proFrame.saveSuccess": "Zapisano ramkę awatara.",
-  "setting.profile.proFrame.saveFailed": "Nie udało się zapisać ramki awatara."
+  "setting.profile.proFrame.saveFailed": "Nie udało się zapisać ramki awatara.",
+  "setting.profile.proFrame.rateLimited": "Poczekaj kilka sekund i spróbuj ponownie.",
+  "setting.profile.proFrame.notAvailable": "Ramki awatarów nie są jeszcze dostępne."
 }

@@ -9,8 +9,8 @@ use gpui::{
     deferred, div, img, prelude::*, px,
 };
 use mezon_store::{
-    AccountEvent, AccountStore, AppConfig, ClanList, DecorationStore, LoginStore, Settings,
-    UserAccount, UserId, prepare_display_name_for_update,
+    AccountEvent, AccountStore, AppConfig, ClanList, DecorationEvent, DecorationStore, LoginStore,
+    Settings, UserAccount, UserId, prepare_display_name_for_update,
 };
 
 use super::clan_profile_section::ClanProfileSection;
@@ -132,6 +132,7 @@ pub struct ProfilePage {
     frame_saving: bool,
     frame_error: Option<SharedString>,
     frame_save_task: Option<Task<()>>,
+    _decoration_sub: Option<Subscription>,
 }
 
 impl ProfilePage {
@@ -154,6 +155,7 @@ impl ProfilePage {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         cx.observe(&clan_list, |_, _, cx| cx.notify()).detach();
         cx.observe(&AccountStore::global(cx), |this, store, cx| {
+            let prev_frame_user_id = this.frame_user_id;
             if let Some(account) = store.read(cx).account.as_ref() {
                 if this
                     .profile
@@ -227,6 +229,12 @@ impl ProfilePage {
                 this.reset_frame_state();
                 cx.notify();
             }
+            if this.frame_user_id > 0 && this.frame_user_id != prev_frame_user_id {
+                let own_id = UserId(this.frame_user_id);
+                if let Some(deco) = DecorationStore::try_global(cx) {
+                    deco.update(cx, |deco, cx| deco.ensure([own_id], cx));
+                }
+            }
             this.refresh_banner_color(cx);
         })
         .detach();
@@ -234,6 +242,7 @@ impl ProfilePage {
             &AccountStore::global(cx),
             |this, store, event, cx| match event {
                 AccountEvent::AccountLoaded => {
+                    let prev_frame_user_id = this.frame_user_id;
                     if let Some(account) = store.read(cx).account.as_ref() {
                         let frame_changed = this.sync_frame_from_account(account, cx);
                         if !this.is_dirty() {
@@ -246,6 +255,12 @@ impl ProfilePage {
                             cx.notify();
                         } else if frame_changed {
                             cx.notify();
+                        }
+                    }
+                    if this.frame_user_id > 0 && this.frame_user_id != prev_frame_user_id {
+                        let own_id = UserId(this.frame_user_id);
+                        if let Some(deco) = DecorationStore::try_global(cx) {
+                            deco.update(cx, |deco, cx| deco.ensure([own_id], cx));
                         }
                     }
                 }
@@ -338,6 +353,41 @@ impl ProfilePage {
         let frame_user_id_str = frame_user_id.to_string();
         let frame_default_id = default_frame_for_user(&frame_user_id_str);
         let frame_preview_id = user_frame_id(frame_pro_plan, frame_saved, &frame_user_id_str);
+        let decoration_sub = DecorationStore::try_global(cx).map(|store| {
+            if frame_user_id > 0 {
+                store.update(cx, |store, cx| store.ensure([UserId(frame_user_id)], cx));
+            }
+            cx.subscribe(&store, |this, store, event, cx| match event {
+                DecorationEvent::Changed { user_ids } => {
+                    if this.frame_user_id <= 0 {
+                        return;
+                    }
+                    let own_id = UserId(this.frame_user_id);
+                    if !user_ids.contains(&own_id) {
+                        return;
+                    }
+                    let incoming = store.read(cx).frame(own_id).unwrap_or(0);
+                    let pro_plan = this.frame_pro_plan;
+                    let changed = sync_user_frame(
+                        &mut this.frame_draft,
+                        &mut this.frame_saved,
+                        &mut this.frame_pro_plan,
+                        incoming,
+                        pro_plan,
+                    );
+                    if changed {
+                        this.refresh_frame_preview();
+                        cx.notify();
+                    }
+                }
+                DecorationEvent::Invalidated => {
+                    if this.frame_user_id > 0 {
+                        let own_id = UserId(this.frame_user_id);
+                        store.update(cx, |store, cx| store.ensure([own_id], cx));
+                    }
+                }
+            })
+        });
 
         let mut this = Self {
             settings,
@@ -372,6 +422,7 @@ impl ProfilePage {
             frame_saving: false,
             frame_error: None,
             frame_save_task: None,
+            _decoration_sub: decoration_sub,
         };
         this.refresh_banner_color(cx);
         this
@@ -882,7 +933,6 @@ impl ProfilePage {
 
         let locale = self.settings.read(cx).language.clone();
         let target_frame = self.frame_draft;
-        let account_store = AccountStore::global(cx);
         let save_task =
             DecorationStore::global(cx).update(cx, |store, cx| store.save(target_frame, cx));
         self.frame_save_task = Some(cx.spawn(async move |this, cx| {
@@ -912,12 +962,10 @@ impl ProfilePage {
                 }
                 Err(err) => {
                     tracing::error!("save user frame failed: {err}");
-                    account_store.update(cx, |store, cx| store.fetch_account(cx));
+                    let error_key = user_frame_save_error_key(&err);
                     let _ = this.update(cx, |this, cx| {
                         this.frame_saving = false;
-                        this.frame_error = Some(
-                            mezon_i18n::t(&locale, "setting.profile.proFrame.saveFailed").into(),
-                        );
+                        this.frame_error = Some(mezon_i18n::t(&locale, error_key).into());
                         cx.notify();
                         this.frame_save_task = None;
                     });
@@ -992,8 +1040,12 @@ impl ProfilePage {
         };
 
         let no_frame_selected = self.frame_draft == FRAME_HIDDEN;
-        let no_frame_enabled =
-            can_select_user_frame(self.frame_pro_plan, self.frame_saved, FRAME_HIDDEN);
+        let no_frame_enabled = is_frame_tile_enabled(
+            self.frame_pro_plan,
+            self.frame_saved,
+            FRAME_HIDDEN,
+            self.frame_saving,
+        );
         let no_frame_tile = div()
             .w(px(FRAME_TILE_SIZE_PX))
             .h(px(FRAME_TILE_SIZE_PX))
@@ -1036,7 +1088,12 @@ impl ProfilePage {
         };
 
         let auto_selected = self.frame_draft == FRAME_AUTO;
-        let auto_enabled = can_select_user_frame(self.frame_pro_plan, self.frame_saved, FRAME_AUTO);
+        let auto_enabled = is_frame_tile_enabled(
+            self.frame_pro_plan,
+            self.frame_saved,
+            FRAME_AUTO,
+            self.frame_saving,
+        );
         let auto_avatar = self.render_frame_avatar(
             px(FRAME_TILE_AVATAR_PX),
             avatar_display.as_ref(),
@@ -1089,7 +1146,12 @@ impl ProfilePage {
         let frame_tiles = FRAMES.iter().enumerate().map(|(index, &frame_id)| {
             let frame_num = (index + 1) as i32;
             let selected = self.frame_draft == frame_num;
-            let enabled = can_select_user_frame(self.frame_pro_plan, self.frame_saved, frame_num);
+            let enabled = is_frame_tile_enabled(
+                self.frame_pro_plan,
+                self.frame_saved,
+                frame_num,
+                self.frame_saving,
+            );
             let avatar = self.render_frame_avatar(
                 px(FRAME_TILE_AVATAR_PX),
                 avatar_display.as_ref(),
@@ -1236,6 +1298,28 @@ fn can_select_user_frame(pro_plan: bool, saved_frame: i32, frame: i32) -> bool {
     } else {
         saved_frame > 0 && (frame == FRAME_HIDDEN || frame == FRAME_AUTO)
     }
+}
+
+fn is_frame_tile_enabled(pro_plan: bool, saved_frame: i32, frame: i32, saving: bool) -> bool {
+    !saving && can_select_user_frame(pro_plan, saved_frame, frame)
+}
+
+fn user_frame_save_error_key(err: &anyhow::Error) -> &'static str {
+    if mezon_client::is_unknown_api_error(err) {
+        return "setting.profile.proFrame.notAvailable";
+    }
+    if let Some(status) = mezon_client::api_status_from_error(err) {
+        if status.is_failed_precondition() {
+            return "setting.profile.proFrame.notPro";
+        }
+        if status.is_resource_exhausted() {
+            return "setting.profile.proFrame.rateLimited";
+        }
+        if status.code == mezon_client::ApiStatusError::NOT_FOUND {
+            return "setting.profile.proFrame.notAvailable";
+        }
+    }
+    "setting.profile.proFrame.saveFailed"
 }
 
 fn can_save_user_frame(pro_plan: bool, saved_frame: i32, draft_frame: i32, saving: bool) -> bool {
@@ -2277,7 +2361,8 @@ mod cover_tests {
 mod pro_frame_tests {
     use super::{
         FRAME_AUTO, FRAME_HIDDEN, can_save_user_frame, can_select_user_frame, discard_user_frame,
-        should_show_frame_save_bar, sync_user_frame,
+        is_frame_tile_enabled, should_show_frame_save_bar, sync_user_frame,
+        user_frame_save_error_key,
     };
 
     #[test]
@@ -2342,5 +2427,86 @@ mod pro_frame_tests {
         assert_eq!(draft, 5);
         assert!(discard_user_frame(&mut draft, 0, false));
         assert_eq!(draft, 0);
+    }
+
+    #[test]
+    fn is_frame_tile_enabled_disables_tiles_while_saving() {
+        assert!(is_frame_tile_enabled(true, 0, FRAME_HIDDEN, false));
+        assert!(is_frame_tile_enabled(true, 0, FRAME_AUTO, false));
+        assert!(is_frame_tile_enabled(true, 0, 1, false));
+        assert!(!is_frame_tile_enabled(true, 0, FRAME_HIDDEN, true));
+        assert!(!is_frame_tile_enabled(true, 0, FRAME_AUTO, true));
+        assert!(!is_frame_tile_enabled(true, 0, 1, true));
+        assert!(is_frame_tile_enabled(false, 5, FRAME_HIDDEN, false));
+        assert!(!is_frame_tile_enabled(false, 5, FRAME_HIDDEN, true));
+    }
+
+    #[test]
+    fn user_frame_save_error_key_maps_status_codes_and_fallback() {
+        use mezon_client::ApiStatusError;
+
+        let not_pro: anyhow::Error = ApiStatusError {
+            code: ApiStatusError::FAILED_PRECONDITION,
+        }
+        .into();
+        let rate_limited: anyhow::Error = ApiStatusError {
+            code: ApiStatusError::RESOURCE_EXHAUSTED,
+        }
+        .into();
+        let not_found: anyhow::Error = ApiStatusError {
+            code: ApiStatusError::NOT_FOUND,
+        }
+        .into();
+        let wrapped_not_found = anyhow::Error::new(ApiStatusError {
+            code: ApiStatusError::NOT_FOUND,
+        })
+        .context("404");
+        let invalid_arg: anyhow::Error = ApiStatusError {
+            code: ApiStatusError::INVALID_ARGUMENT,
+        }
+        .into();
+        let internal: anyhow::Error = ApiStatusError {
+            code: ApiStatusError::INTERNAL,
+        }
+        .into();
+        let generic = anyhow::anyhow!("offline");
+
+        assert_eq!(
+            user_frame_save_error_key(&not_pro),
+            "setting.profile.proFrame.notPro"
+        );
+        assert_eq!(
+            user_frame_save_error_key(&rate_limited),
+            "setting.profile.proFrame.rateLimited"
+        );
+        assert_eq!(
+            user_frame_save_error_key(&not_found),
+            "setting.profile.proFrame.notAvailable"
+        );
+        assert_eq!(
+            user_frame_save_error_key(&wrapped_not_found),
+            "setting.profile.proFrame.notAvailable"
+        );
+        assert_eq!(
+            user_frame_save_error_key(&invalid_arg),
+            "setting.profile.proFrame.saveFailed"
+        );
+        assert_eq!(
+            user_frame_save_error_key(&internal),
+            "setting.profile.proFrame.saveFailed"
+        );
+        assert_eq!(
+            user_frame_save_error_key(&generic),
+            "setting.profile.proFrame.saveFailed"
+        );
+
+        for key in [
+            "setting.profile.proFrame.notPro",
+            "setting.profile.proFrame.rateLimited",
+            "setting.profile.proFrame.notAvailable",
+            "setting.profile.proFrame.saveFailed",
+        ] {
+            assert_ne!(mezon_i18n::t("en", key), key);
+        }
     }
 }

@@ -5097,5 +5097,7 @@
   "setting.profile.proFrame.automatic": "Автоматично",
   "setting.profile.proFrame.notPro": "Рамки аватара доступні користувачам Mezon Pro.",
   "setting.profile.proFrame.saveSuccess": "Рамку аватара збережено.",
-  "setting.profile.proFrame.saveFailed": "Не вдалося зберегти рамку аватара."
+  "setting.profile.proFrame.saveFailed": "Не вдалося зберегти рамку аватара.",
+  "setting.profile.proFrame.rateLimited": "Зачекайте кілька секунд і спробуйте знову.",
+  "setting.profile.proFrame.notAvailable": "Рамки аватара поки недоступні."
 }

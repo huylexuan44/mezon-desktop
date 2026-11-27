@@ -5097,5 +5097,7 @@
   "setting.profile.proFrame.automatic": "Automatique",
   "setting.profile.proFrame.notPro": "Les cadres d'avatar sont réservés aux utilisateurs Mezon Pro.",
   "setting.profile.proFrame.saveSuccess": "Cadre d'avatar enregistré.",
-  "setting.profile.proFrame.saveFailed": "Échec de l'enregistrement du cadre d'avatar."
+  "setting.profile.proFrame.saveFailed": "Échec de l'enregistrement du cadre d'avatar.",
+  "setting.profile.proFrame.rateLimited": "Veuillez patienter quelques secondes et réessayer.",
+  "setting.profile.proFrame.notAvailable": "Les cadres d'avatar ne sont pas encore disponibles."
 }

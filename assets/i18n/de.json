@@ -5098,5 +5098,7 @@
   "setting.profile.proFrame.automatic": "Automatisch",
   "setting.profile.proFrame.notPro": "Avatarrahmen sind für Mezon-Pro-Nutzer verfügbar.",
   "setting.profile.proFrame.saveSuccess": "Avatarrahmen gespeichert.",
-  "setting.profile.proFrame.saveFailed": "Avatarrahmen konnte nicht gespeichert werden."
+  "setting.profile.proFrame.saveFailed": "Avatarrahmen konnte nicht gespeichert werden.",
+  "setting.profile.proFrame.rateLimited": "Bitte warte ein paar Sekunden und versuche es erneut.",
+  "setting.profile.proFrame.notAvailable": "Avatarrahmen sind noch nicht verfügbar."
 }

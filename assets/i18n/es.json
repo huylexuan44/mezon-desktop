@@ -5136,5 +5136,7 @@
   "setting.profile.proFrame.automatic": "Automático",
   "setting.profile.proFrame.notPro": "Los marcos de avatar están disponibles para usuarios de Mezon Pro.",
   "setting.profile.proFrame.saveSuccess": "Marco de avatar guardado.",
-  "setting.profile.proFrame.saveFailed": "Error al guardar el marco de avatar."
+  "setting.profile.proFrame.saveFailed": "Error al guardar el marco de avatar.",
+  "setting.profile.proFrame.rateLimited": "Espera unos segundos e inténtalo de nuevo.",
+  "setting.profile.proFrame.notAvailable": "Los marcos de avatar aún no están disponibles."
 }

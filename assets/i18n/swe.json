@@ -5098,5 +5098,7 @@
   "setting.profile.proFrame.automatic": "Automatisk",
   "setting.profile.proFrame.notPro": "Avatarramar är tillgängliga för Mezon Pro-användare.",
   "setting.profile.proFrame.saveSuccess": "Avatarram sparad.",
-  "setting.profile.proFrame.saveFailed": "Kunde inte spara avatarramen."
+  "setting.profile.proFrame.saveFailed": "Kunde inte spara avatarramen.",
+  "setting.profile.proFrame.rateLimited": "Vänta några sekunder och försök igen.",
+  "setting.profile.proFrame.notAvailable": "Avatarramar är inte tillgängliga ännu."
 }

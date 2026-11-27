@@ -5098,5 +5098,7 @@
   "setting.profile.proFrame.automatic": "Automatico",
   "setting.profile.proFrame.notPro": "Le cornici avatar sono disponibili per gli utenti Mezon Pro.",
   "setting.profile.proFrame.saveSuccess": "Cornice avatar salvata.",
-  "setting.profile.proFrame.saveFailed": "Impossibile salvare la cornice avatar."
+  "setting.profile.proFrame.saveFailed": "Impossibile salvare la cornice avatar.",
+  "setting.profile.proFrame.rateLimited": "Attendi qualche secondo e riprova.",
+  "setting.profile.proFrame.notAvailable": "Le cornici avatar non sono ancora disponibili."
 }

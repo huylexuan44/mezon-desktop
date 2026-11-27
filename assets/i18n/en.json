@@ -5098,5 +5098,7 @@
   "setting.profile.proFrame.automatic": "Automatic",
   "setting.profile.proFrame.notPro": "Avatar frames are available for Mezon Pro users.",
   "setting.profile.proFrame.saveSuccess": "Avatar frame saved.",
-  "setting.profile.proFrame.saveFailed": "Failed to save avatar frame."
+  "setting.profile.proFrame.saveFailed": "Failed to save avatar frame.",
+  "setting.profile.proFrame.rateLimited": "Please wait a few seconds and try again.",
+  "setting.profile.proFrame.notAvailable": "Avatar frames are not available yet."
 }

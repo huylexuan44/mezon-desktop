@@ -5098,5 +5098,7 @@
   "setting.profile.proFrame.automatic": "Automático",
   "setting.profile.proFrame.notPro": "As molduras de avatar estão disponíveis para usuários Mezon Pro.",
   "setting.profile.proFrame.saveSuccess": "Moldura de avatar salva.",
-  "setting.profile.proFrame.saveFailed": "Falha ao salvar a moldura de avatar."
+  "setting.profile.proFrame.saveFailed": "Falha ao salvar a moldura de avatar.",
+  "setting.profile.proFrame.rateLimited": "Aguarde alguns segundos e tente novamente.",
+  "setting.profile.proFrame.notAvailable": "As molduras de avatar ainda não estão disponíveis."
 }

@@ -5110,5 +5110,7 @@
   "setting.profile.proFrame.automatic": "Автоматик",
   "setting.profile.proFrame.notPro": "Аватар рамкалары Mezon Pro кулланучылары өчен генә ачык.",
   "setting.profile.proFrame.saveSuccess": "Аватар рамкасы сакланды.",
-  "setting.profile.proFrame.saveFailed": "Аватар рамкасын саклап булмады."
+  "setting.profile.proFrame.saveFailed": "Аватар рамкасын саклап булмады.",
+  "setting.profile.proFrame.rateLimited": "Берничә секунд көтегез һәм кабат сынап карагыз.",
+  "setting.profile.proFrame.notAvailable": "Аватар рамкалары әлегә куллануга ачык түгел."
 }

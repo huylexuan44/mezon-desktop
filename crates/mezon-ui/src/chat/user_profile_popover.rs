@@ -5,10 +5,11 @@ use gpui::{
     prelude::*, px,
 };
 use mezon_store::{
-    AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DirectMessageBody,
-    DirectMessageStore, FriendState, FriendStore, PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN,
-    PermissionStore, PresenceStore, ProfileBadge, ProfileContext, RoleId, RolesStore, Settings,
-    UserId, UsersByUserStore, current_user_status, resolve_profile_badges, resolve_user_profile,
+    AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DecorationEvent,
+    DecorationStore, DirectMessageBody, DirectMessageStore, FriendState, FriendStore,
+    PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN, PermissionStore, PresenceStore, ProfileBadge,
+    ProfileContext, RoleId, RolesStore, Settings, UserId, UsersByUserStore, current_user_status,
+    resolve_profile_badges, resolve_user_profile,
 };
 use ui::{Clickable, PopoverMenu, Toggleable};
 
@@ -83,6 +84,7 @@ pub struct UserProfilePopover {
     sending_message: bool,
     embedded: bool,
     avatar_frame: Option<&'static str>,
+    _decoration_sub: Option<gpui::Subscription>,
     _roles_sub: Option<gpui::Subscription>,
     _clan_members_sub: gpui::Subscription,
     _permissions_sub: Option<gpui::Subscription>,
@@ -237,6 +239,20 @@ impl UserProfilePopover {
         } else {
             None
         };
+        let decoration_sub = DecorationStore::try_global(cx).map(|store| {
+            store.update(cx, |store, cx| store.ensure([user_id], cx));
+            cx.subscribe(&store, |this, store, event, cx| match event {
+                DecorationEvent::Changed { user_ids } => {
+                    if user_ids.contains(&this.user_id) && this.sync_avatar_frame(cx) {
+                        cx.notify();
+                    }
+                }
+                DecorationEvent::Invalidated => {
+                    let user_id = this.user_id;
+                    store.update(cx, |store, cx| store.ensure([user_id], cx));
+                }
+            })
+        });
         let mut this = Self {
             banner_url: None,
             banner_color: None,
@@ -261,6 +277,7 @@ impl UserProfilePopover {
             sending_message: false,
             embedded,
             avatar_frame: None,
+            _decoration_sub: decoration_sub,
             _roles_sub: roles_sub,
             _clan_members_sub: clan_members_sub,
             _permissions_sub: permissions_sub,
@@ -276,12 +293,17 @@ impl UserProfilePopover {
         this
     }
 
-    fn sync_avatar_frame(&mut self, cx: &App) {
+    fn sync_avatar_frame(&mut self, cx: &App) -> bool {
         let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
-        let frame = mezon_store::DecorationStore::try_global(cx)
+        let frame = DecorationStore::try_global(cx)
             .and_then(|store| store.read(cx).frame(self.user_id))
             .unwrap_or(0);
-        self.avatar_frame = user_frame_id(is_pro, frame, &self.user_id.0.to_string());
+        let avatar_frame = user_frame_id(is_pro, frame, &self.user_id.0.to_string());
+        if self.avatar_frame == avatar_frame {
+            return false;
+        }
+        self.avatar_frame = avatar_frame;
+        true
     }
 
     fn refresh_profile_banner(&mut self, cx: &mut Context<Self>) {

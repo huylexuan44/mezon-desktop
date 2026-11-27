@@ -5100,5 +5100,7 @@
   "setting.profile.proFrame.automatic": "自動",
   "setting.profile.proFrame.notPro": "アバターフレームはMezon Proユーザー向けです。",
   "setting.profile.proFrame.saveSuccess": "アバターフレームを保存しました。",
-  "setting.profile.proFrame.saveFailed": "アバターフレームの保存に失敗しました。"
+  "setting.profile.proFrame.saveFailed": "アバターフレームの保存に失敗しました。",
+  "setting.profile.proFrame.rateLimited": "数秒待ってからもう一度お試しください。",
+  "setting.profile.proFrame.notAvailable": "アバターフレームはまだ利用できません。"
 }
