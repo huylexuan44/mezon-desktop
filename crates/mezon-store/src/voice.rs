@@ -1725,7 +1725,7 @@ impl VoiceStore {
         }
         let me = crate::BadgeService::try_global(cx)
             .and_then(|badges| badges.read(cx).current_user_id(cx));
-        let is_self = me.is_some_and(|id| id == ev.user_id);
+        let is_self = me.is_some_and(|id| id == UserId(ev.user_id));
         if !is_self {
             return;
         }

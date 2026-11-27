@@ -5065,37 +5065,25 @@
   "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
   "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
   "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve.",
-  "clanSettings": {
-    "sidebar": {
-      "items": {
-        "joinRequests": "Join Requests",
-        "voiceAccess": "Голосовий доступ"
-      }
-    },
-    "joinRequests": {
-      "description": "Review pending requests from users who tried to join this clan via an invite link.",
-      "emptyState": "No pending join requests.",
-      "fetchError": "Failed to load pending join requests.",
-      "retry": "Retry",
-      "refresh": "Refresh",
-      "loadMore": "Load more",
-      "loading": "Loading...",
-      "requested": "Requested",
-      "approve": "Approve",
-      "reject": "Reject",
-      "approveSuccess": "Member approved and added to the clan.",
-      "rejectSuccess": "Join request rejected.",
-      "reviewError": "Failed to update join request."
-    },
-    "joinMode": {
-      "communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately."
-    },
-    "voiceAccess": {
-      "directVoiceAccessTitle": "Прямий голосовий доступ",
-      "directVoiceAccessDesc": "Дозволити учасникам клану приєднуватися до голосових каналів напряму без очікування. Коли вимкнено, користувачі повинні дочекатися допуску від учасника. Перший учасник заходить одразу.",
-      "updateError": "Не вдалося оновити налаштування прямого голосового доступу."
-    }
-  },
+  "clanSettings.sidebar.items.joinRequests": "Join Requests",
+  "clanSettings.sidebar.items.voiceAccess": "Голосовий доступ",
+  "clanSettings.joinRequests.description": "Review pending requests from users who tried to join this clan via an invite link.",
+  "clanSettings.joinRequests.emptyState": "No pending join requests.",
+  "clanSettings.joinRequests.fetchError": "Failed to load pending join requests.",
+  "clanSettings.joinRequests.retry": "Retry",
+  "clanSettings.joinRequests.refresh": "Refresh",
+  "clanSettings.joinRequests.loadMore": "Load more",
+  "clanSettings.joinRequests.loading": "Loading...",
+  "clanSettings.joinRequests.requested": "Requested",
+  "clanSettings.joinRequests.approve": "Approve",
+  "clanSettings.joinRequests.reject": "Reject",
+  "clanSettings.joinRequests.approveSuccess": "Member approved and added to the clan.",
+  "clanSettings.joinRequests.rejectSuccess": "Join request rejected.",
+  "clanSettings.joinRequests.reviewError": "Failed to update join request.",
+  "clanSettings.joinMode.communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately.",
+  "clanSettings.voiceAccess.directVoiceAccessTitle": "Прямий голосовий доступ",
+  "clanSettings.voiceAccess.directVoiceAccessDesc": "Дозволити учасникам клану приєднуватися до голосових каналів напряму без очікування. Коли вимкнено, користувачі повинні дочекатися допуску від учасника. Перший учасник заходить одразу.",
+  "clanSettings.voiceAccess.updateError": "Не вдалося оновити налаштування прямого голосового доступу.",
   "channelVoice.waiting.title": "Waiting for admission...",
   "channelVoice.waiting.subtitle": "Someone in the voice channel needs to admit you before you can join.",
   "channelVoice.waiting.cancel": "Cancel",

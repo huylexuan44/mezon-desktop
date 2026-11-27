@@ -1349,7 +1349,11 @@ fn render_pre_join(
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(Spinner::new().with_size(Size::Small).color(theme.accent))
+                    .child(
+                        Spinner::new()
+                            .with_size(Size::Small)
+                            .color(theme.brand.into()),
+                    )
                     .child(
                         div()
                             .text_base()
