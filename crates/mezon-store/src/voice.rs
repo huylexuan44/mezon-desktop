@@ -876,6 +876,27 @@ struct CachedRenderFrame {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceWaitingUser {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub avatar: String,
+    pub create_time_seconds: i64,
+}
+
+#[derive(Debug, Clone)]
+struct VoiceWaitingJoin {
+    channel_id: String,
+    clan_id: String,
+    channel_label: String,
+    role: SfuRole,
+    ws_url: String,
+    input_device_id: Option<String>,
+    output_device_id: Option<String>,
+    camera_device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceConnection {
     Idle,
     Connecting { channel_id: String, clan_id: String },
@@ -1082,6 +1103,10 @@ pub struct VoiceStore {
     recording_elapsed: Duration,
     recording_stalled: bool,
     member_strip_visible: bool,
+    waiting_join: Option<VoiceWaitingJoin>,
+    waiting_users: Vec<VoiceWaitingUser>,
+    waiting_reviewing_user: Option<i64>,
+    _waiting_review_task: Option<Task<()>>,
     recording_avatars: HashMap<String, RecordingAvatar>,
     #[cfg(debug_assertions)]
     simulated_participants: Vec<VoiceParticipant>,
@@ -1541,6 +1566,10 @@ impl VoiceStore {
             recording_elapsed: Duration::ZERO,
             recording_stalled: false,
             member_strip_visible: true,
+            waiting_join: None,
+            waiting_users: Vec::new(),
+            waiting_reviewing_user: None,
+            _waiting_review_task: None,
             recording_avatars: HashMap::new(),
             #[cfg(debug_assertions)]
             simulated_participants: Vec::new(),
@@ -1607,6 +1636,144 @@ impl VoiceStore {
 
     pub fn connection(&self) -> &VoiceConnection {
         &self.connection
+    }
+
+    pub fn is_waiting_for(&self, channel_id: &str) -> bool {
+        self.waiting_join
+            .as_ref()
+            .is_some_and(|w| w.channel_id == channel_id)
+    }
+
+    pub fn waiting_users(&self) -> &[VoiceWaitingUser] {
+        &self.waiting_users
+    }
+
+    pub fn waiting_reviewing_user(&self) -> Option<i64> {
+        self.waiting_reviewing_user
+    }
+
+    pub fn cancel_waiting_join(&mut self, cx: &mut Context<Self>) {
+        if self.waiting_join.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn review_waiting_user(&mut self, user_id: i64, approve: bool, cx: &mut Context<Self>) {
+        if self.waiting_reviewing_user.is_some() {
+            return;
+        }
+        let Some(channel_id_str) = self.connection.active_channel_id().map(str::to_owned) else {
+            return;
+        };
+        let Ok(channel_id) = channel_id_str.parse::<i64>() else {
+            return;
+        };
+        self.waiting_reviewing_user = Some(user_id);
+        cx.notify();
+
+        let api = self.api.clone();
+        self._waiting_review_task = Some(cx.spawn(async move |this, cx| {
+            let res = api.review_voice_join(channel_id, user_id, approve).await;
+            let _ = this.update(cx, |this, cx| {
+                this.waiting_reviewing_user = None;
+                match res {
+                    Ok(_) => {
+                        this.waiting_users.retain(|u| u.user_id != user_id);
+                    }
+                    Err(err) => {
+                        tracing::error!("review_voice_join failed: {err:#}");
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn handle_voice_join_waiting(&mut self, event: &RealtimeEvent, cx: &mut Context<Self>) {
+        let RealtimeEvent::VoiceJoinWaiting(ev) = event else {
+            return;
+        };
+        if self.external_meeting.is_some() {
+            return;
+        }
+        let channel_id = ev.channel_id.to_string();
+        if self.connection.active_channel_id() != Some(channel_id.as_str()) {
+            return;
+        }
+        self.waiting_users.retain(|u| u.user_id != ev.user_id);
+        self.waiting_users.push(VoiceWaitingUser {
+            user_id: ev.user_id,
+            username: ev.username.clone(),
+            display_name: ev.display_name.clone(),
+            avatar: ev.avatar.clone(),
+            create_time_seconds: ev.create_time_seconds,
+        });
+        cx.notify();
+    }
+
+    fn handle_voice_join_reviewed(&mut self, event: &RealtimeEvent, cx: &mut Context<Self>) {
+        let RealtimeEvent::VoiceJoinReviewed(ev) = event else {
+            return;
+        };
+        let channel_id = ev.channel_id.to_string();
+        if self.connection.active_channel_id() == Some(channel_id.as_str()) {
+            let before = self.waiting_users.len();
+            self.waiting_users.retain(|u| u.user_id != ev.user_id);
+            if self.waiting_users.len() != before {
+                cx.notify();
+            }
+        }
+        let me = crate::BadgeService::try_global(cx)
+            .and_then(|badges| badges.read(cx).current_user_id(cx));
+        let is_self = me.is_some_and(|id| id == ev.user_id);
+        if !is_self {
+            return;
+        }
+        let matches_waiting = self
+            .waiting_join
+            .as_ref()
+            .is_some_and(|w| w.channel_id == channel_id);
+        if !matches_waiting {
+            return;
+        }
+        let Some(waiting) = self.waiting_join.take() else {
+            return;
+        };
+        if ev.approved && !ev.token.is_empty() {
+            self.channel_label = waiting.channel_label;
+            self.role = waiting.role;
+            self.connection = VoiceConnection::Connecting {
+                channel_id: waiting.channel_id.clone(),
+                clan_id: waiting.clan_id,
+            };
+            self.call_status = VoiceCallStatus::Stable;
+            self.mic_enabled = false;
+            self.replace_participants(Vec::new());
+            self.join_ranks.clear();
+            self.speak_ranks.clear();
+            cx.notify();
+            let token = mezon_proto::api::GenerateMeetTokenResponse {
+                token: ev.token.clone(),
+                url: ev.url.clone(),
+            };
+            self.start_session(
+                waiting.ws_url,
+                token,
+                waiting.channel_id,
+                false,
+                waiting.input_device_id,
+                waiting.output_device_id,
+                waiting.camera_device_id,
+                cx,
+            );
+        } else if !ev.approved {
+            let locale = current_locale(cx);
+            self.connection = VoiceConnection::Failed {
+                channel_id: waiting.channel_id,
+                message: mezon_i18n::t(&locale, "channelVoice.waiting.declined").to_string(),
+            };
+            cx.notify();
+        }
     }
 
     pub fn external_meeting(&self) -> Option<&ExternalMeeting> {
@@ -2305,6 +2472,14 @@ impl VoiceStore {
             dispatch.on(RealtimeKind::SfuBreakoutRoom, &entity, |this, event, cx| {
                 this.handle_breakout_room(event, cx)
             });
+            dispatch.on(RealtimeKind::VoiceJoinWaiting, &entity, |this, event, cx| {
+                this.handle_voice_join_waiting(event, cx)
+            });
+            dispatch.on(
+                RealtimeKind::VoiceJoinReviewed,
+                &entity,
+                |this, event, cx| this.handle_voice_join_reviewed(event, cx),
+            );
         });
     }
 
@@ -4803,6 +4978,13 @@ impl VoiceStore {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .waiting_join
+            .as_ref()
+            .is_some_and(|w| w.channel_id != channel_id)
+        {
+            self.cancel_waiting_join(cx);
+        }
         self.teardown(Some(window), cx);
         self.breakout_parents.retain(|parent| {
             breakout_room
@@ -4847,7 +5029,30 @@ impl VoiceStore {
         cx.spawn(async move |this, cx| {
             let token = source.fetch(&metadata).await;
             let _ = this.update(cx, |this, cx| match token {
+                Ok(token) if token.token.trim().is_empty() => {
+                    if this.connection.active_channel_id() != Some(channel_id.as_str()) {
+                        return;
+                    }
+                    let waiting_ws_url = if !token.url.trim().is_empty() {
+                        token.url
+                    } else {
+                        ws_url
+                    };
+                    this.connection = VoiceConnection::Idle;
+                    this.waiting_join = Some(VoiceWaitingJoin {
+                        channel_id,
+                        clan_id,
+                        channel_label: this.channel_label.clone(),
+                        role: this.role,
+                        ws_url: waiting_ws_url,
+                        input_device_id,
+                        output_device_id,
+                        camera_device_id,
+                    });
+                    cx.notify();
+                }
                 Ok(token) => {
+                    this.waiting_join = None;
                     this.start_session(
                         ws_url,
                         token,
@@ -5614,6 +5819,7 @@ impl VoiceStore {
     }
 
     pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_waiting_join(cx);
         self.teardown(Some(window), cx);
         cx.notify();
     }
@@ -6768,6 +6974,9 @@ impl VoiceStore {
         self.pending_kick = None;
         self.pending_removals.clear();
         self.moderation_error = None;
+        self.waiting_users.clear();
+        self.waiting_reviewing_user = None;
+        self._waiting_review_task = None;
         self.agent_pending = false;
         self.replace_participants(Vec::new());
         self.join_ranks.clear();

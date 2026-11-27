@@ -2681,12 +2681,27 @@ mod header_search_bar_tests {
         }
     }
 
-    struct LinkHost(Box<dyn Fn() -> gpui::AnyElement>);
+    struct LinkHost {
+        width: gpui::Pixels,
+        content: Box<dyn Fn() -> gpui::AnyElement>,
+    }
 
     impl Render for LinkHost {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            (self.0)()
+            div().w(self.width).child((self.content)())
         }
+    }
+
+    fn show_link_content(
+        host: &gpui::Entity<LinkHost>,
+        content: impl Fn() -> gpui::AnyElement + 'static,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        host.update(cx, |host, cx| {
+            host.content = Box::new(content);
+            cx.notify();
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]
@@ -2704,8 +2719,10 @@ mod header_search_bar_tests {
                 cx,
             );
         });
-        let cx = cx.add_empty_window();
-        let host = cx.update(|_, cx| cx.new(|_| LinkHost(Box::new(|| div().into_any_element()))));
+        let (host, cx) = cx.add_window_view(|_, _| LinkHost {
+            width: px(300.),
+            content: Box::new(|| div().into_any_element()),
+        });
         for (label, url) in [
             ("Tài liệu 📎", "https://example.com/first"),
             ("Tài liệu 📎", "https://example.com/second"),
@@ -2720,35 +2737,26 @@ mod header_search_bar_tests {
                 .into(),
                 content_tokens: None,
             };
-            cx.update(|_, cx| {
-                host.update(cx, |host, cx| {
-                    host.0 = Box::new(move || {
-                        super::render_rich_search_content(
-                            &layout,
-                            &["Tài".to_string()],
-                            &Theme::dark(),
-                        )
-                    });
-                    cx.notify();
-                });
-            });
-            cx.draw(point(px(0.), px(0.)), size(px(300.), px(80.)), |_, _| {
-                host.clone().into_any_element()
-            });
+            show_link_content(
+                &host,
+                move || {
+                    super::render_rich_search_content(&layout, &["Tài".to_string()], &Theme::dark())
+                },
+                cx,
+            );
             cx.simulate_click(point(px(5.), px(8.)), Modifiers::none());
         }
-        cx.draw(point(px(0.), px(0.)), size(px(300.), px(80.)), |_, cx| {
-            cx.new(|_| {
-                LinkHost(Box::new(|| {
-                    super::render_search_styled_plain(
-                        "https://example.com/plain",
-                        &["example".to_string()],
-                        &Theme::dark(),
-                    )
-                }))
-            })
-            .into_any_element()
-        });
+        show_link_content(
+            &host,
+            || {
+                super::render_search_styled_plain(
+                    "https://example.com/plain",
+                    &["example".to_string()],
+                    &Theme::dark(),
+                )
+            },
+            cx,
+        );
         cx.simulate_click(point(px(5.), px(8.)), Modifiers::none());
         assert_eq!(
             *opened.lock().unwrap(),
@@ -2758,14 +2766,11 @@ mod header_search_bar_tests {
                 "https://example.com/plain"
             ]
         );
-        cx.draw(point(px(0.), px(0.)), size(px(300.), px(80.)), |_, cx| {
-            cx.new(|_| {
-                LinkHost(Box::new(|| {
-                    super::render_search_styled_plain("Văn bản thường", &[], &Theme::dark())
-                }))
-            })
-            .into_any_element()
-        });
+        show_link_content(
+            &host,
+            || super::render_search_styled_plain("Văn bản thường", &[], &Theme::dark()),
+            cx,
+        );
         cx.simulate_click(point(px(5.), px(8.)), Modifiers::none());
         assert_eq!(opened.lock().unwrap().len(), 3);
     }

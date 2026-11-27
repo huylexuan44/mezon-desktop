@@ -14,6 +14,7 @@ use super::clan_pro_setting_page::{ClanProSettingPage, render_clan_pro_save_bar}
 use super::community_setting_page::{CommunitySettingPage, render_community_save_bar};
 use super::emoji_setting_page::EmojiSettingPage;
 use super::integration_setting_page::IntegrationSettingPage;
+use super::join_requests_setting_page::JoinRequestsSettingPage;
 use super::onboarding_setting_page::{
     OnboardingSettingPage, render_onboarding_editor_modal, render_onboarding_save_bar,
 };
@@ -22,6 +23,7 @@ use super::role_icon_picker::render_role_icon_picker_modal;
 use super::role_setting_page::{RoleSettingPage, render_role_save_bar};
 use super::sound_setting_page::SoundSettingPage;
 use super::sticker_setting_page::StickerSettingPage;
+use super::voice_access_setting_page::VoiceAccessSettingPage;
 use crate::theme::{ActiveTheme, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,6 +38,8 @@ pub enum ClanSettingsPage {
     VoiceStickers,
     Integrations,
     AuditLog,
+    JoinRequests,
+    VoiceAccess,
     Onboarding,
     ClanCommunity,
 }
@@ -53,6 +57,8 @@ impl ClanSettingsPage {
             "voice-stickers" => Self::VoiceStickers,
             "integrations" => Self::Integrations,
             "audit-log" => Self::AuditLog,
+            "join-requests" => Self::JoinRequests,
+            "voice-access" => Self::VoiceAccess,
             "onboarding" => Self::Onboarding,
             "clan-community" => Self::ClanCommunity,
             _ => return None,
@@ -71,6 +77,8 @@ impl ClanSettingsPage {
             Self::VoiceStickers => "voice-stickers",
             Self::Integrations => "integrations",
             Self::AuditLog => "audit-log",
+            Self::JoinRequests => "join-requests",
+            Self::VoiceAccess => "voice-access",
             Self::Onboarding => "onboarding",
             Self::ClanCommunity => "clan-community",
         }
@@ -88,6 +96,8 @@ impl ClanSettingsPage {
             Self::VoiceStickers => "clanSettings.sidebar.items.voiceStickers",
             Self::Integrations => "clanSettings.sidebar.items.integrations",
             Self::AuditLog => "clanSettings.sidebar.items.auditLog",
+            Self::JoinRequests => "clanSettings.sidebar.items.joinRequests",
+            Self::VoiceAccess => "clanSettings.sidebar.items.voiceAccess",
             Self::Onboarding => "clanSettings.sidebar.items.onboarding",
             Self::ClanCommunity => "clanSettings.sidebar.items.clanCommunity",
         }
@@ -107,6 +117,8 @@ impl ClanSettingsPage {
             Self::ArchivedChannels => {
                 perms.has_manage_clan || perms.has_administrator || perms.is_clan_owner
             }
+            Self::JoinRequests => perms.is_clan_owner,
+            Self::VoiceAccess => perms.is_clan_owner || perms.has_administrator,
             Self::ClanPro => perms.is_clan_owner || perms.has_administrator,
             Self::Overview
             | Self::Roles
@@ -159,7 +171,11 @@ const SIDEBAR_SECTIONS: &[SidebarSection] = &[
     },
     SidebarSection {
         title_key: Some("clanSettings.sidebar.sectionTitles.moderation"),
-        pages: &[ClanSettingsPage::AuditLog],
+        pages: &[
+            ClanSettingsPage::AuditLog,
+            ClanSettingsPage::JoinRequests,
+            ClanSettingsPage::VoiceAccess,
+        ],
     },
     SidebarSection {
         title_key: None,
@@ -181,6 +197,8 @@ pub struct ClanSettingScreen {
     category_sort_page: Option<Entity<CategorySortPage>>,
     archived_channel_page: Option<Entity<ArchivedChannelPage>>,
     audit_log_page: Option<Entity<AuditLogSettingPage>>,
+    join_requests_page: Option<Entity<JoinRequestsSettingPage>>,
+    voice_access_page: Option<Entity<VoiceAccessSettingPage>>,
     emoji_page: Option<Entity<EmojiSettingPage>>,
     sticker_page: Option<Entity<StickerSettingPage>>,
     sound_page: Option<Entity<SoundSettingPage>>,
@@ -221,6 +239,8 @@ impl ClanSettingScreen {
             category_sort_page: None,
             archived_channel_page: None,
             audit_log_page: None,
+            join_requests_page: None,
+            voice_access_page: None,
             emoji_page: None,
             sticker_page: None,
             sound_page: None,
@@ -310,6 +330,8 @@ impl ClanSettingScreen {
                 self.release_page(ClanSettingsPage::CategoryOrder, cx);
                 self.release_page(ClanSettingsPage::ArchivedChannels, cx);
                 self.release_page(ClanSettingsPage::AuditLog, cx);
+                self.release_page(ClanSettingsPage::JoinRequests, cx);
+                self.release_page(ClanSettingsPage::VoiceAccess, cx);
                 self.release_page(ClanSettingsPage::Emoji, cx);
                 self.release_page(ClanSettingsPage::ImageStickers, cx);
                 self.release_page(ClanSettingsPage::VoiceStickers, cx);
@@ -351,6 +373,16 @@ impl ClanSettingScreen {
             ClanSettingsPage::AuditLog => {
                 if let Some(entity) = self.audit_log_page.take() {
                     entity.update(cx, |page, cx| page.release(cx));
+                }
+            }
+            ClanSettingsPage::JoinRequests => {
+                if let Some(entity) = self.join_requests_page.take() {
+                    entity.update(cx, |page, _| page.release());
+                }
+            }
+            ClanSettingsPage::VoiceAccess => {
+                if let Some(entity) = self.voice_access_page.take() {
+                    entity.update(cx, |page, _| page.release());
                 }
             }
             ClanSettingsPage::Emoji => {
@@ -440,6 +472,24 @@ impl ClanSettingScreen {
                     Some(cx.new(|cx| AuditLogSettingPage::new(clan_id, settings, cx)));
                 if let Some(audit_log) = &self.audit_log_page {
                     cx.observe(audit_log, |_, _, cx| cx.notify()).detach();
+                }
+            }
+            ClanSettingsPage::JoinRequests if self.join_requests_page.is_none() => {
+                let clan_list = self.clan_list.clone();
+                self.join_requests_page = Some(cx.new(|cx| {
+                    JoinRequestsSettingPage::new(clan_id, clan_list, settings, cx)
+                }));
+                if let Some(join_requests) = &self.join_requests_page {
+                    cx.observe(join_requests, |_, _, cx| cx.notify()).detach();
+                }
+            }
+            ClanSettingsPage::VoiceAccess if self.voice_access_page.is_none() => {
+                let clan_list = self.clan_list.clone();
+                self.voice_access_page = Some(cx.new(|cx| {
+                    VoiceAccessSettingPage::new(clan_id, clan_list, settings, cx)
+                }));
+                if let Some(voice_access) = &self.voice_access_page {
+                    cx.observe(voice_access, |_, _, cx| cx.notify()).detach();
                 }
             }
             ClanSettingsPage::Emoji if self.emoji_page.is_none() => {
@@ -534,6 +584,14 @@ impl ClanSettingScreen {
                 .map(|p| p.clone().into_any_element()),
             ClanSettingsPage::AuditLog => self
                 .audit_log_page
+                .as_ref()
+                .map(|p| p.clone().into_any_element()),
+            ClanSettingsPage::JoinRequests => self
+                .join_requests_page
+                .as_ref()
+                .map(|p| p.clone().into_any_element()),
+            ClanSettingsPage::VoiceAccess => self
+                .voice_access_page
                 .as_ref()
                 .map(|p| p.clone().into_any_element()),
             ClanSettingsPage::Emoji => self

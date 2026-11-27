@@ -236,7 +236,8 @@ fn plan_audio(tracks: &[TrackEntry]) -> Option<TrackPlan> {
         .find_map(|track| {
             let id = codec_id(track);
             let audio = track.audio()?;
-            let sample_rate = audio.sampling_frequency().round() as u32;
+            let sampling_frequency = audio.sampling_frequency();
+            let sample_rate = sampling_frequency.round() as u32;
             let channels = u16::try_from(audio.channels().get()).unwrap_or(2);
             let (codec, private) = match id {
                 "A_OPUS" => (AudioCodec::Opus, track.codec_private()?.to_vec()),
@@ -254,21 +255,34 @@ fn plan_audio(tracks: &[TrackEntry]) -> Option<TrackPlan> {
                     return None;
                 }
             };
+            let Some(sample_rate) = audio_timescale(codec, sampling_frequency) else {
+                tracing::info!(
+                    target: "mezon_video",
+                    sampling_frequency,
+                    "matroska audio track has no usable sampling frequency; playing video without it"
+                );
+                return None;
+            };
             Some(TrackPlan {
                 number: track.track_number().get(),
                 strip_prefix: strip_prefix(track)?,
                 kind: TrackKind::Audio {
                     codec,
                     channels,
-                    sample_rate: if codec == AudioCodec::Opus {
-                        48_000
-                    } else {
-                        sample_rate
-                    },
+                    sample_rate,
                     private,
                 },
             })
         })
+}
+
+fn audio_timescale(codec: AudioCodec, sampling_frequency: f64) -> Option<u32> {
+    if codec == AudioCodec::Opus {
+        return Some(48_000);
+    }
+    let rounded = sampling_frequency.round();
+    (rounded.is_finite() && rounded >= 1.0 && rounded <= f64::from(u32::MAX))
+        .then_some(rounded as u32)
 }
 
 fn legacy_aac_config(codec_id: &str, sample_rate: u32, channels: u16) -> Option<Vec<u8>> {
@@ -1009,6 +1023,17 @@ mod tests {
         assert_eq!(vp9_level(1280, 720), 31);
         assert_eq!(vp9_level(1920, 1080), 40);
         assert_eq!(vp9_level(7680, 4320), 60);
+    }
+
+    #[test]
+    fn an_aac_track_without_a_usable_sampling_frequency_is_dropped() {
+        for broken in [0.0, 0.4, -8000.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(audio_timescale(AudioCodec::Aac, broken), None, "{broken}");
+        }
+        assert_eq!(audio_timescale(AudioCodec::Aac, 44_100.0), Some(44_100));
+        assert_eq!(audio_timescale(AudioCodec::Aac, 47_999.6), Some(48_000));
+        assert_eq!(audio_timescale(AudioCodec::Opus, 0.0), Some(48_000));
+        assert_eq!(audio_timescale(AudioCodec::Opus, f64::NAN), Some(48_000));
     }
 
     #[test]

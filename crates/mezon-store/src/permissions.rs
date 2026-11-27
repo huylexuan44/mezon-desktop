@@ -436,6 +436,8 @@ mod tests {
             short_url: String::new(),
             hashtags: Vec::new(),
             pro_plan: false,
+            join_mode: 0,
+            direct_voice_access: true,
             frame: 0,
         }
     }

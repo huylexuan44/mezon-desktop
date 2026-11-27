@@ -25,6 +25,7 @@ const BAN_ACTION_BANNED: i32 = 1;
 /// How long to wait before asking `IsBanned` again after a failed attempt. Without it the chat
 /// render loop would re-arm the request every frame for as long as the call keeps failing.
 const SELF_BAN_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const SELF_BAN_UNKNOWN_DEADLINE_RECHECK: Duration = Duration::from_secs(60);
 
 /// Floor on a scheduled wake, so a deadline that is already up cannot spin the timer.
 const SELF_BAN_MIN_WAKE: Duration = Duration::from_millis(250);
@@ -84,6 +85,7 @@ pub struct BannedUsersStore {
     self_ban: HashMap<ChannelId, Option<Instant>>,
     self_ban_asked: HashSet<ChannelId>,
     self_ban_failed_at: HashMap<ChannelId, Instant>,
+    self_ban_unknown_deadline_at: HashMap<ChannelId, Instant>,
     self_ban_waking: bool,
     _self_ban_wake: Option<Task<()>>,
     mutation_epoch: u64,
@@ -112,6 +114,7 @@ impl BannedUsersStore {
             self_ban: HashMap::new(),
             self_ban_asked: HashSet::new(),
             self_ban_failed_at: HashMap::new(),
+            self_ban_unknown_deadline_at: HashMap::new(),
             self_ban_waking: false,
             _self_ban_wake: None,
             mutation_epoch: 0,
@@ -229,14 +232,18 @@ impl BannedUsersStore {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                let answer = response
-                    .is_banned
-                    .then(|| self_ban_deadline(response.expired_ban_time, Instant::now()));
+                let now = Instant::now();
+                let answer = self_ban_answer(response.is_banned, response.expired_ban_time, now);
                 let changed = this.self_ban.get(&channel_id).copied() != answer;
                 match answer {
                     Some(expires) => this.self_ban.insert(channel_id, expires),
                     None => this.self_ban.remove(&channel_id),
                 };
+                if response.is_banned && response.expired_ban_time == 0 {
+                    this.self_ban_unknown_deadline_at.insert(channel_id, now);
+                } else {
+                    this.self_ban_unknown_deadline_at.remove(&channel_id);
+                }
                 this.self_ban_failed_at.remove(&channel_id);
                 this.schedule_self_ban_wake(cx);
                 // "Still not banned" is the answer for almost every channel anybody opens, and
@@ -248,6 +255,12 @@ impl BannedUsersStore {
             });
         })
         .detach();
+    }
+
+    pub fn recheck_self_ban(&mut self, channel_id: ChannelId, cx: &mut Context<Self>) {
+        self.self_ban_asked.remove(&channel_id);
+        self.self_ban_failed_at.remove(&channel_id);
+        self.ensure_self_ban(channel_id, cx);
     }
 
     /// `Some(None)` = banned with no expiry, `Some(Some(secs))` = seconds left, `None` = not
@@ -288,7 +301,11 @@ impl BannedUsersStore {
             .self_ban_failed_at
             .values()
             .map(|at| *at + SELF_BAN_RETRY_BACKOFF);
-        labels.chain(retries).min()
+        let rechecks = self
+            .self_ban_unknown_deadline_at
+            .values()
+            .map(|at| *at + SELF_BAN_UNKNOWN_DEADLINE_RECHECK);
+        labels.chain(retries).chain(rechecks).min()
     }
 
     /// Keep a wake running while a ban is counting down or a retry is owed. The notice is only
@@ -318,6 +335,7 @@ impl BannedUsersStore {
                     this.self_ban_failed_at.retain(|_, at| {
                         now.saturating_duration_since(*at) < SELF_BAN_RETRY_BACKOFF
                     });
+                    this.release_due_unknown_deadline_rechecks(now);
                     cx.notify();
                 });
                 if woke.is_err() {
@@ -328,12 +346,28 @@ impl BannedUsersStore {
         }));
     }
 
+    fn release_due_unknown_deadline_rechecks(&mut self, now: Instant) {
+        let due: Vec<ChannelId> = self
+            .self_ban_unknown_deadline_at
+            .iter()
+            .filter(|(_, at)| {
+                now.saturating_duration_since(**at) >= SELF_BAN_UNKNOWN_DEADLINE_RECHECK
+            })
+            .map(|(channel_id, _)| *channel_id)
+            .collect();
+        for channel_id in due {
+            self.self_ban_unknown_deadline_at.remove(&channel_id);
+            self.self_ban_asked.remove(&channel_id);
+        }
+    }
+
     /// Forget every `IsBanned` answer, so the next render asks again. Used when the socket has
     /// been away long enough that a ban could have been handed out or lifted unseen.
     fn forget_self_bans(&mut self) {
         self.self_ban.clear();
         self.self_ban_asked.clear();
         self.self_ban_failed_at.clear();
+        self.self_ban_unknown_deadline_at.clear();
         self.self_ban_waking = false;
         self._self_ban_wake = None;
     }
@@ -509,6 +543,18 @@ fn self_ban_deadline(expired_ban_time: i32, now: Instant) -> Option<Instant> {
     (expired_ban_time >= 0).then(|| now + Duration::from_secs(expired_ban_time as u64))
 }
 
+fn self_ban_answer(
+    is_banned: bool,
+    expired_ban_time: i32,
+    now: Instant,
+) -> Option<Option<Instant>> {
+    match (is_banned, expired_ban_time) {
+        (false, _) => None,
+        (true, 0) => Some(None),
+        (true, ttl) => Some(self_ban_deadline(ttl, now)),
+    }
+}
+
 /// `Some(None)` = banned with no expiry, `Some(Some(secs))` = seconds left, `None` = not banned.
 ///
 /// A timed ban lapses in the server's cache without any event, so an elapsed deadline means the
@@ -641,5 +687,77 @@ mod tests {
         assert!(apply_ban_state(&mut bucket, UserId(1), false));
         assert!(!apply_ban_state(&mut bucket, UserId(1), false));
         assert!(bucket.is_empty());
+    }
+
+    fn test_store(cx: &mut App) -> Entity<BannedUsersStore> {
+        let api = Arc::new(AppApi::new(
+            Arc::new(mezon_client::TransportClient::new(String::new())),
+            String::new(),
+        ));
+        crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+        BannedUsersStore::init(api, cx)
+    }
+
+    #[test]
+    fn a_ban_answered_without_a_deadline_stays_banned() {
+        let now = Instant::now();
+        assert_eq!(self_ban_answer(false, 0, now), None);
+        assert_eq!(self_ban_answer(false, 900, now), None);
+        assert_eq!(self_ban_answer(true, 0, now), Some(None));
+        assert_eq!(self_ban_answer(true, -1, now), Some(None));
+        assert_eq!(
+            self_ban_answer(true, 900, now),
+            Some(Some(now + Duration::from_secs(900)))
+        );
+        assert_eq!(
+            self_ban_remaining_at(self_ban_answer(true, 0, now).as_ref(), now),
+            Some(None)
+        );
+    }
+
+    #[gpui::test]
+    fn a_ban_without_a_deadline_is_asked_again_on_the_recheck_not_every_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = test_store(cx);
+            let channel = ChannelId(10);
+            store.update(cx, |store, _| {
+                let now = Instant::now();
+                store.self_ban.insert(channel, None);
+                store.self_ban_asked.insert(channel);
+                store.self_ban_unknown_deadline_at.insert(channel, now);
+                assert!(!store.drop_lapsed_self_bans(now + Duration::from_secs(3600)));
+                assert_eq!(
+                    store.next_self_ban_wake(now),
+                    Some(now + SELF_BAN_UNKNOWN_DEADLINE_RECHECK)
+                );
+
+                store.release_due_unknown_deadline_rechecks(now + Duration::from_secs(1));
+                assert!(store.self_ban_asked.contains(&channel));
+
+                store
+                    .release_due_unknown_deadline_rechecks(now + SELF_BAN_UNKNOWN_DEADLINE_RECHECK);
+                assert!(!store.self_ban_asked.contains(&channel));
+                assert_eq!(store.self_ban_remaining(channel), Some(None));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_recheck_asks_again_but_keeps_the_current_answer(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = test_store(cx);
+            let channel = ChannelId(10);
+            store.update(cx, |store, cx| {
+                store.self_ban.insert(channel, None);
+                store.self_ban_asked.insert(channel);
+                store.self_ban_failed_at.insert(channel, Instant::now());
+                store.recheck_self_ban(channel, cx);
+                assert!(store.self_ban_asked.contains(&channel));
+                assert!(!store.self_ban_failed_at.contains_key(&channel));
+                assert_eq!(store.self_ban_remaining(channel), Some(None));
+            });
+        });
     }
 }

@@ -4,11 +4,15 @@ use gpui::{
     AnyView, App, ClickEvent, Context, Entity, ExternalPaths, FontWeight, KeyDownEvent,
     SharedString, StyleRefinement, Subscription, Window, div, prelude::*, px, rgb, rgba,
 };
-use mezon_store::{ChannelId, MessageId, MessagesStore, Settings, TopicsEvent, TopicsStore};
+use mezon_store::{
+    BannedUsersStore, ChannelId, ChannelPermissionsStore, MessageId, MessagesStore,
+    PERMISSION_SEND_MESSAGE, Settings, TopicsEvent, TopicsStore,
+};
 
 use crate::app::shell::Shell;
 use crate::app::window_controls::APP_HEADER_HEIGHT;
 use crate::chat::ReplyTarget;
+use crate::chat::area::{banned_notice, no_permission_notice};
 use crate::chat::channel_typing::ChannelTyping;
 use crate::chat::input_bar::{InputBar, ReplyClearSource};
 use crate::chat::mention_input::{
@@ -84,6 +88,10 @@ impl TopicPanel {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&MessagesStore::global(cx), |_, _, cx| cx.notify()));
+        subs.push(cx.observe(&BannedUsersStore::global(cx), |_, _, cx| cx.notify()));
+        if let Some(permissions) = ChannelPermissionsStore::try_global(cx) {
+            subs.push(cx.observe(&permissions, |_, _, cx| cx.notify()));
+        }
         subs.push(cx.observe(&TopicsStore::global(cx), |this, store, cx| {
             if store.read(cx).reply_target().is_none() {
                 this.reply_target_id = None;
@@ -260,13 +268,42 @@ impl TopicPanel {
 
 impl Render for TopicPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (topic_id, error) = {
+        let (topic_id, error, parent) = {
             let topics = TopicsStore::global(cx).read(cx);
             (
                 topics.active_topic_id(),
                 topics.create_error().map(str::to_string),
+                topics.compose_parent(),
             )
         };
+        let clan_parent = parent.filter(|(clan_id, _)| clan_id.is_real_clan());
+        let permission_denied = clan_parent.is_some_and(|(clan_id, channel_id)| {
+            ChannelPermissionsStore::try_global(cx).is_some_and(|permissions| {
+                permissions
+                    .read(cx)
+                    .permission_value(PERMISSION_SEND_MESSAGE, clan_id, channel_id)
+                    == Some(false)
+            })
+        });
+        let ban_remaining = match clan_parent {
+            Some((clan_id, channel_id)) if !permission_denied => {
+                let store = BannedUsersStore::global(cx);
+                store.update(cx, |store, cx| store.ensure_self_ban(channel_id, cx));
+                let can_send = ChannelPermissionsStore::try_global(cx).and_then(|permissions| {
+                    permissions.read(cx).permission_value(
+                        PERMISSION_SEND_MESSAGE,
+                        clan_id,
+                        channel_id,
+                    )
+                });
+                store
+                    .read(cx)
+                    .self_ban_remaining(channel_id)
+                    .filter(|left| left.is_some() || can_send == Some(true))
+            }
+            _ => None,
+        };
+        let composer_locked = ban_remaining.is_some() || permission_denied;
 
         self.sync_composer_target(window, cx);
         self.typing.update(cx, |typing, cx| {
@@ -328,19 +365,31 @@ impl Render for TopicPanel {
                     })),
             );
 
-        let composer = v_flex()
-            .flex_shrink_0()
-            .when_some(error, |this, err| {
-                this.px_3().pt_2().child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.danger_text)
-                        .child(err),
-                )
-            })
-            .child(self.input_bar.clone())
-            .child(self.typing.clone());
+        let composer = if let Some(remaining) = ban_remaining {
+            v_flex()
+                .flex_shrink_0()
+                .pt_2()
+                .child(banned_notice(&locale, remaining, cx))
+        } else if permission_denied {
+            v_flex().flex_shrink_0().pt_2().child(no_permission_notice(
+                mezon_i18n::t(&locale, "common.noPermissionToSendMessage").into(),
+                cx,
+            ))
+        } else {
+            v_flex()
+                .flex_shrink_0()
+                .when_some(error, |this, err| {
+                    this.px_3().pt_2().child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger_text)
+                            .child(err),
+                    )
+                })
+                .child(self.input_bar.clone())
+                .child(self.typing.clone())
+        };
 
         let drop_title: SharedString =
             mezon_i18n::t(&locale, "common.dropFilesToUploadToTopic").into();
@@ -383,6 +432,9 @@ impl Render for TopicPanel {
             .overflow_hidden()
             .on_drop(
                 move |paths: &ExternalPaths, window: &mut Window, cx: &mut App| {
+                    if composer_locked {
+                        return;
+                    }
                     let dropped: Vec<PathBuf> = paths.paths().to_vec();
                     mention_input.update(cx, |input, cx| {
                         input.focus_input(window, cx);

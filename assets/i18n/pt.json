@@ -5060,5 +5060,48 @@
   "common.updateUsername.errorGeneric": "Não foi possível atualizar seu nome de usuário. Tente novamente.",
   "common.updateUsername.customLabel": "Nome de usuário",
   "common.updateUsername.customPlaceholder": "Digite um novo nome de usuário...",
-  "common.updateUsername.customHelper": "Use 1–32 letras, números ou . _ - +"
+  "common.updateUsername.customHelper": "Use 1–32 letras, números ou . _ - +",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve.",
+  "clanSettings": {
+    "sidebar": {
+      "items": {
+        "joinRequests": "Join Requests",
+        "voiceAccess": "Acesso de voz"
+      }
+    },
+    "joinRequests": {
+      "description": "Review pending requests from users who tried to join this clan via an invite link.",
+      "emptyState": "No pending join requests.",
+      "fetchError": "Failed to load pending join requests.",
+      "retry": "Retry",
+      "refresh": "Refresh",
+      "loadMore": "Load more",
+      "loading": "Loading...",
+      "requested": "Requested",
+      "approve": "Approve",
+      "reject": "Reject",
+      "approveSuccess": "Member approved and added to the clan.",
+      "rejectSuccess": "Join request rejected.",
+      "reviewError": "Failed to update join request."
+    },
+    "joinMode": {
+      "communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately."
+    },
+    "voiceAccess": {
+      "directVoiceAccessTitle": "Acesso direto à voz",
+      "directVoiceAccessDesc": "Permite que membros do clã entrem diretamente nos canais de voz sem esperar. Quando desativado, quem entra em um canal ativo precisa aguardar um participante admiti-lo. A primeira pessoa entra imediatamente.",
+      "updateError": "Falha ao atualizar a configuração de acesso direto à voz."
+    }
+  },
+  "channelVoice.waiting.title": "Waiting for admission...",
+  "channelVoice.waiting.subtitle": "Someone in the voice channel needs to admit you before you can join.",
+  "channelVoice.waiting.cancel": "Cancel",
+  "channelVoice.waiting.wantsToJoin": "Wants to join this voice channel",
+  "channelVoice.waiting.admit": "Admit",
+  "channelVoice.waiting.decline": "Decline",
+  "channelVoice.waiting.declined": "Your request to join the voice channel was declined."
 }
