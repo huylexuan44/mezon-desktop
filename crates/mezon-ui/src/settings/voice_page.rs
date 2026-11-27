@@ -52,8 +52,9 @@ impl VoicePage {
             &mic_slider,
             move |_this, _slider: Entity<SliderState>, event: &SliderEvent, cx| {
                 let SliderEvent::Change(value) = event;
-                mic_settings.update(cx, |s, _| {
+                mic_settings.update(cx, |s, cx| {
                     s.mic_volume = value.end();
+                    cx.notify();
                 });
                 mezon_store::schedule_settings_save(&mic_settings, cx);
             },
@@ -64,8 +65,9 @@ impl VoicePage {
             &speaker_slider,
             move |_this, _slider: Entity<SliderState>, event: &SliderEvent, cx| {
                 let SliderEvent::Change(value) = event;
-                speaker_settings.update(cx, |s, _| {
+                speaker_settings.update(cx, |s, cx| {
                     s.speaker_volume = value.end();
+                    cx.notify();
                 });
                 mezon_store::schedule_settings_save(&speaker_settings, cx);
             },
@@ -156,6 +158,22 @@ impl Render for VoicePage {
             .clone()
             .filter(|id| output_devices.iter().any(|device| &device.id == id));
 
+        let (default_input_name, default_output_name) = AudioStore::try_global(cx)
+            .map(|store| {
+                let store = store.read(cx);
+                (
+                    store.default_input_name.clone(),
+                    store.default_output_name.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let default_label = |name: Option<String>| match name {
+            Some(name) => format!("Default - {name}"),
+            None => mezon_i18n::t(&locale, "channelVoice.device.systemDefault").to_string(),
+        };
+        let default_input_label = default_label(default_input_name);
+        let default_output_label = default_label(default_output_name);
+
         let is_testing = self.is_testing;
         let mic_level = self.mic_level;
         v_flex()
@@ -188,6 +206,7 @@ impl Render for VoicePage {
                                             &selected_input_id,
                                             self.input_dropdown_open,
                                             mezon_i18n::t(&locale, "setting.voice.noInputDevices"),
+                                            default_input_label,
                                             theme,
                                             this_handle.clone(),
                                             settings.clone(),
@@ -238,6 +257,7 @@ impl Render for VoicePage {
                                             &selected_output_id,
                                             self.output_dropdown_open,
                                             mezon_i18n::t(&locale, "setting.voice.noOutputDevices"),
+                                            default_output_label,
                                             theme,
                                             this_handle.clone(),
                                             settings.clone(),
@@ -390,17 +410,22 @@ impl VoicePage {
         selected_id: &Option<String>,
         is_open: bool,
         empty_label: &'static str,
+        default_label: String,
         theme: &Theme,
         entity: Entity<VoicePage>,
         settings: Entity<Settings>,
         is_input: bool,
     ) -> impl IntoElement {
         let is_empty = devices.is_empty();
-        let selected_name = selected_id
-            .as_ref()
-            .and_then(|id| devices.iter().find(|d| d.id == *id))
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| empty_label.to_string());
+        let selected_name = if is_empty {
+            empty_label.to_string()
+        } else {
+            selected_id
+                .as_ref()
+                .and_then(|id| devices.iter().find(|d| d.id == *id))
+                .map(|d| d.name.clone())
+                .unwrap_or(default_label)
+        };
 
         div()
             .relative()
@@ -441,12 +466,8 @@ impl VoicePage {
                     .when(!is_empty, |el| {
                         let entity = entity.clone();
                         el.on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            entity.update(cx, |this, _| {
-                                if is_input {
-                                    this.toggle_dropdown(true);
-                                } else {
-                                    this.toggle_dropdown(false);
-                                }
+                            entity.update(cx, |this, cx| {
+                                this.toggle_dropdown(is_input, cx);
                             });
                         })
                     }),
@@ -503,7 +524,7 @@ impl VoicePage {
             })
     }
 
-    fn toggle_dropdown(&mut self, is_input: bool) {
+    fn toggle_dropdown(&mut self, is_input: bool, cx: &mut Context<Self>) {
         if is_input {
             self.input_dropdown_open = !self.input_dropdown_open;
             self.output_dropdown_open = false;
@@ -511,6 +532,7 @@ impl VoicePage {
             self.output_dropdown_open = !self.output_dropdown_open;
             self.input_dropdown_open = false;
         }
+        cx.notify();
     }
 
     fn select_input_device(
@@ -521,15 +543,18 @@ impl VoicePage {
     ) {
         self.selected_input_id = Some(id.clone());
         self.input_dropdown_open = false;
-        settings.update(cx, |s, _| {
+        settings.update(cx, |s, cx| {
             s.input_device_id = Some(id);
+            cx.notify();
         });
         mezon_store::schedule_settings_save(&settings, cx);
+        cx.notify();
     }
 
     fn select_output_device(&mut self, id: String, cx: &mut Context<Self>) {
         self.output_dropdown_open = false;
         mezon_store::set_output_device(Some(id), cx);
+        cx.notify();
     }
 
     fn stop_mic_test(&mut self, cx: &mut Context<Self>) {
@@ -548,14 +573,7 @@ impl VoicePage {
         if self.is_testing {
             self.stop_mic_test(cx);
         } else {
-            let device_id = match &self.selected_input_id {
-                Some(id) => id.clone(),
-                None => {
-                    self.error_text = Some("No input device selected.".to_string());
-                    cx.notify();
-                    return;
-                }
-            };
+            let device_id = self.selected_input_id.clone().unwrap_or_default();
 
             let (tx, rx) = flume::bounded(8);
 

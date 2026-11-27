@@ -1132,18 +1132,23 @@ impl MicCapture {
     pub fn start(device_id: &str, sender: Sender<f32>) -> Result<Self, MicCaptureError> {
         let host = cpal::default_host();
 
-        #[cfg(target_os = "windows")]
-        let resolved_device_id = resolve_input_device_id(device_id)
-            .map_err(|error| MicCaptureError::DeviceNotFound(error.to_string()))?;
-        #[cfg(target_os = "windows")]
-        let device_id = resolved_device_id.as_str();
+        let device = if device_id.is_empty() {
+            host.default_input_device()
+                .ok_or_else(|| MicCaptureError::DeviceNotFound("default".to_string()))?
+        } else {
+            #[cfg(target_os = "windows")]
+            let resolved_device_id = resolve_input_device_id(device_id)
+                .map_err(|error| MicCaptureError::DeviceNotFound(error.to_string()))?;
+            #[cfg(target_os = "windows")]
+            let device_id = resolved_device_id.as_str();
 
-        let mut devices = host
-            .input_devices()
-            .map_err(MicCaptureError::EnumerationFailed)?;
-        let device = devices
-            .find(|d| matches!(d.id(), Ok(id) if id.to_string() == device_id))
-            .ok_or_else(|| MicCaptureError::DeviceNotFound(device_id.to_string()))?;
+            let mut devices = host
+                .input_devices()
+                .map_err(MicCaptureError::EnumerationFailed)?;
+            devices
+                .find(|d| matches!(d.id(), Ok(id) if id.to_string() == device_id))
+                .ok_or_else(|| MicCaptureError::DeviceNotFound(device_id.to_string()))?
+        };
 
         let config =
             device
