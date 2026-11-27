@@ -165,6 +165,14 @@ fn api_status_error(code: u32) -> anyhow::Error {
     ApiStatusError { code }.into()
 }
 
+fn user_decoration_from_body(body: &[u8]) -> Result<api::UserDecoration> {
+    let saved = api::UserDecoration::decode(body)?;
+    if saved.user_id <= 0 {
+        return Err(api_status_error(ApiStatusError::NOT_FOUND));
+    }
+    Ok(saved)
+}
+
 #[derive(Debug)]
 struct EnvelopeStatus {
     api_name: String,
@@ -8943,7 +8951,7 @@ impl MezonTransport {
         if code != 0 {
             return Err(api_status_error(code));
         }
-        Ok(api::UserDecoration::decode(response.as_slice())?)
+        user_decoration_from_body(&response)
     }
 
     /// Approve or reject a pending clan join request (clan owner only).
@@ -15233,6 +15241,22 @@ mod tests {
     fn meet_token_empty_success_body_is_rejected() {
         let err = meet_token_from_raw_body(0, &[]).unwrap_err();
         assert!(err.to_string().contains("empty body"));
+    }
+
+    #[test]
+    fn user_decoration_empty_success_body_reads_as_not_found() {
+        let err = user_decoration_from_body(&[]).unwrap_err();
+        assert!(
+            err.downcast_ref::<ApiStatusError>()
+                .is_some_and(|status| status.code == ApiStatusError::NOT_FOUND)
+        );
+        let body = api::UserDecoration {
+            user_id: 7,
+            frame: -1,
+        }
+        .encode_to_vec();
+        let saved = user_decoration_from_body(&body).unwrap();
+        assert_eq!((saved.user_id, saved.frame), (7, -1));
     }
 
     #[test]

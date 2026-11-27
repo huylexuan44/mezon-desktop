@@ -119,6 +119,7 @@ pub struct MemberListPanel {
     small_avatar_image_cache: Entity<LruImageCache>,
     active_context: Option<ProfileContext>,
     route_key: RouteKey,
+    decorations_route_pending: bool,
     open_menu: Option<MemberMenuState>,
     open_profile: Option<ProfilePopoverState>,
     rebuild_pending: bool,
@@ -283,6 +284,7 @@ impl MemberListPanel {
             let key = route_key(this.source, cx);
             if key != this.route_key {
                 this.route_key = key;
+                this.decorations_route_pending = true;
                 if this.open_menu.take().is_some() {
                     cx.notify();
                 }
@@ -423,6 +425,7 @@ impl MemberListPanel {
             avatar_image_cache,
             active_context: None,
             route_key: route_key(source, cx),
+            decorations_route_pending: true,
             open_menu: None,
             open_profile: None,
             rebuild_pending: false,
@@ -477,6 +480,20 @@ impl MemberListPanel {
         };
         let rows = compute_rows(self.source, cx);
         self.rows.set(rows, cx);
+        if self.decorations_route_pending {
+            self.decorations_route_pending = false;
+            self.ensure_route_decorations(cx);
+        }
+    }
+
+    fn ensure_route_decorations(&self, cx: &mut Context<Self>) {
+        let ids = self.decoration_ensure_ids();
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(decorations) = DecorationStore::try_global(cx) {
+            decorations.update(cx, |store, cx| store.ensure(ids, cx));
+        }
     }
 
     fn arm_skeleton_timer(&mut self, channel_id: ChannelId, cx: &mut Context<Self>) {

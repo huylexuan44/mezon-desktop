@@ -229,11 +229,8 @@ impl ProfilePage {
                 this.reset_frame_state();
                 cx.notify();
             }
-            if this.frame_user_id > 0 && this.frame_user_id != prev_frame_user_id {
-                let own_id = UserId(this.frame_user_id);
-                if let Some(deco) = DecorationStore::try_global(cx) {
-                    deco.update(cx, |deco, cx| deco.ensure([own_id], cx));
-                }
+            if this.frame_user_id != prev_frame_user_id {
+                this.ensure_own_frame(cx);
             }
             this.refresh_banner_color(cx);
         })
@@ -257,11 +254,8 @@ impl ProfilePage {
                             cx.notify();
                         }
                     }
-                    if this.frame_user_id > 0 && this.frame_user_id != prev_frame_user_id {
-                        let own_id = UserId(this.frame_user_id);
-                        if let Some(deco) = DecorationStore::try_global(cx) {
-                            deco.update(cx, |deco, cx| deco.ensure([own_id], cx));
-                        }
+                    if this.frame_user_id != prev_frame_user_id {
+                        this.ensure_own_frame(cx);
                     }
                 }
                 AccountEvent::AccountLoadFailed => {
@@ -864,6 +858,16 @@ impl ProfilePage {
             self.frame_draft,
             &self.frame_user_id.to_string(),
         );
+    }
+
+    pub fn ensure_own_frame(&self, cx: &mut Context<Self>) {
+        if self.frame_user_id <= 0 {
+            return;
+        }
+        let own_id = UserId(self.frame_user_id);
+        if let Some(deco) = DecorationStore::try_global(cx) {
+            deco.update(cx, |deco, cx| deco.ensure([own_id], cx));
+        }
     }
 
     fn sync_frame_from_account(&mut self, account: &UserAccount, cx: &gpui::App) -> bool {

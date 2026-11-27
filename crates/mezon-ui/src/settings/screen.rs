@@ -176,7 +176,9 @@ impl SettingsScreen {
                 }
             }
             SettingsPage::Profile => {
-                if self.profile_page.is_none() {
+                if let Some(page) = self.profile_page.as_ref() {
+                    page.update(cx, |page, cx| page.ensure_own_frame(cx));
+                } else {
                     let s = self.settings.clone();
                     let cl = self.clan_list.clone();
                     self.profile_page = Some(cx.new(|cx| ProfilePage::new(s, cl, cx)));

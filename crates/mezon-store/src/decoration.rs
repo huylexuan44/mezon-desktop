@@ -381,7 +381,7 @@ impl DecorationStore {
             return false;
         }
         self.cache.insert(user_id, frame, own_id);
-        prev.unwrap_or(0) != frame
+        true
     }
 
     fn upsert_single(&mut self, user_id: UserId, frame: i32, cx: &mut Context<Self>) {
@@ -713,7 +713,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn ensure_stores_missing_ids_as_zero(cx: &mut TestAppContext) {
+    fn ensure_stores_missing_ids_as_zero_and_reports_first_values(cx: &mut TestAppContext) {
         let h = Harness::new(cx);
 
         h.store.update(cx, |store, cx| {
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(
             h.take_events(),
             vec![DecorationEvent::Changed {
-                user_ids: vec![UserId(1)],
+                user_ids: vec![UserId(1), UserId(2)],
             }]
         );
 
@@ -739,6 +739,28 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(h.server.borrow().list_calls.len(), 1);
+    }
+
+    #[gpui::test]
+    fn first_realtime_value_is_reported_even_when_zero(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 8,
+                frame: 0,
+            },
+        ));
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(8)), Some(0));
+        });
+        assert_eq!(
+            h.take_events(),
+            vec![DecorationEvent::Changed {
+                user_ids: vec![UserId(8)],
+            }]
+        );
     }
 
     #[gpui::test]
@@ -833,7 +855,7 @@ mod tests {
         assert_eq!(
             h.take_events(),
             vec![DecorationEvent::Changed {
-                user_ids: vec![UserId(2), UserId(4)],
+                user_ids: vec![UserId(2), UserId(3), UserId(4)],
             }]
         );
     }
