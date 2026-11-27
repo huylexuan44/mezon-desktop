@@ -8736,6 +8736,9 @@ impl MessagesStore {
         if is_send_permission_denied(err) {
             self.pending_send_payloads.remove(&temp_id);
             self.remove_local_row(channel_id, temp_id, cx);
+            if let Some(banned) = crate::BannedUsersStore::try_global(cx) {
+                banned.update(cx, |banned, cx| banned.recheck_self_ban(channel_id, cx));
+            }
             cx.emit(MessagesEvent::SendPermissionDenied);
             return;
         }

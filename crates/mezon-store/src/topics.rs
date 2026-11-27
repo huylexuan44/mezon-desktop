@@ -629,6 +629,35 @@ impl TopicsStore {
         self.compose.error.as_deref()
     }
 
+    pub fn compose_parent(&self) -> Option<(ClanId, ChannelId)> {
+        Some((
+            ClanId(self.compose.clan_id?),
+            ChannelId(self.compose.parent_channel_id?),
+        ))
+    }
+
+    fn fail_send(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.compose.submitting = false;
+        self.compose.creating = false;
+        let refused = mezon_client::api_status_from_error(error)
+            .is_some_and(mezon_client::transport::ApiStatusError::is_permission_denied);
+        if !refused {
+            self.compose.error = Some(error.to_string());
+            return;
+        }
+        let locale = crate::Settings::try_global(cx)
+            .map(|settings| settings.read(cx).language.clone())
+            .unwrap_or_default();
+        self.compose.error =
+            Some(mezon_i18n::t(&locale, "common.noPermissionToSendMessage").to_string());
+        if let (Some(channel_id), Some(banned)) = (
+            self.compose.parent_channel_id.map(ChannelId),
+            crate::BannedUsersStore::try_global(cx),
+        ) {
+            banned.update(cx, |banned, cx| banned.recheck_self_ban(channel_id, cx));
+        }
+    }
+
     pub fn topic_meta_for_topic(&self, topic_id: ChannelId) -> Option<&TopicMessageMeta> {
         self.data.topic_meta(&topic_id.to_string())
     }
@@ -1327,9 +1356,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.notify();
                         });
                         return;
@@ -1375,9 +1402,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.emit(TopicsEvent::RestoreUnsent(unsent));
                             cx.notify();
                         });
@@ -1418,9 +1443,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             if let Some(unsent) = unsent {
                                 cx.emit(TopicsEvent::RestoreUnsent(unsent));
                             }
@@ -1447,9 +1470,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             if let Some(unsent) = unsent {
                                 cx.emit(TopicsEvent::RestoreUnsent(unsent));
                             }
@@ -1490,9 +1511,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             if let Some(unsent) = unsent {
                                 cx.emit(TopicsEvent::RestoreUnsent(unsent));
                             }
@@ -1544,9 +1563,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             if let Some(unsent) = unsent {
                                 cx.emit(TopicsEvent::RestoreUnsent(unsent));
                             }
@@ -1724,9 +1741,7 @@ impl TopicsStore {
                         if this.compose_generation != generation {
                             return;
                         }
-                        this.compose.submitting = false;
-                        this.compose.creating = false;
-                        this.compose.error = Some(e.to_string());
+                        this.fail_send(&e, cx);
                         cx.notify();
                     });
                 };
@@ -1979,9 +1994,7 @@ impl TopicsStore {
                             if this.compose_generation != generation {
                                 return;
                             }
-                            this.compose.submitting = false;
-                            this.compose.creating = false;
-                            this.compose.error = Some(e.to_string());
+                            this.fail_send(&e, cx);
                             cx.notify();
                         });
                         return;
@@ -2013,9 +2026,7 @@ impl TopicsStore {
                         if this.compose_generation != generation {
                             return;
                         }
-                        this.compose.submitting = false;
-                        this.compose.creating = false;
-                        this.compose.error = Some(e.to_string());
+                        this.fail_send(&e, cx);
                         cx.notify();
                     });
                     return;
@@ -2766,6 +2777,41 @@ mod tests {
         let topics = TopicsStore::init(api, cx);
         topics.update(cx, |store, _| store.clan_id = Some("9".into()));
         (topics, messages)
+    }
+
+    #[gpui::test]
+    fn a_refused_topic_send_shows_a_readable_error_instead_of_the_raw_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let (topics, _) = inbox_test_stores(cx);
+            topics.update(cx, |store, cx| {
+                store.compose.parent_channel_id = Some(10);
+                store.compose.clan_id = Some(9);
+                store.compose.submitting = true;
+                store.fail_send(
+                    &anyhow::Error::new(mezon_client::transport::ApiStatusError {
+                        code: mezon_client::transport::ApiStatusError::PERMISSION_DENIED,
+                    }),
+                    cx,
+                );
+                assert_eq!(
+                    store.create_error(),
+                    Some(mezon_i18n::t("", "common.noPermissionToSendMessage"))
+                );
+                assert!(
+                    !store
+                        .create_error()
+                        .unwrap_or_default()
+                        .contains("code=403")
+                );
+                assert!(!store.is_submitting());
+                assert_eq!(store.compose_parent(), Some((ClanId(9), ChannelId(10))));
+
+                store.fail_send(&anyhow::anyhow!("network down"), cx);
+                assert_eq!(store.create_error(), Some("network down"));
+            });
+        });
     }
 
     #[gpui::test]
