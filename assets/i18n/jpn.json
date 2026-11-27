@@ -5068,37 +5068,25 @@
   "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
   "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
   "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve.",
-  "clanSettings": {
-    "sidebar": {
-      "items": {
-        "joinRequests": "Join Requests",
-        "voiceAccess": "ボイスアクセス"
-      }
-    },
-    "joinRequests": {
-      "description": "Review pending requests from users who tried to join this clan via an invite link.",
-      "emptyState": "No pending join requests.",
-      "fetchError": "Failed to load pending join requests.",
-      "retry": "Retry",
-      "refresh": "Refresh",
-      "loadMore": "Load more",
-      "loading": "Loading...",
-      "requested": "Requested",
-      "approve": "Approve",
-      "reject": "Reject",
-      "approveSuccess": "Member approved and added to the clan.",
-      "rejectSuccess": "Join request rejected.",
-      "reviewError": "Failed to update join request."
-    },
-    "joinMode": {
-      "communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately."
-    },
-    "voiceAccess": {
-      "directVoiceAccessTitle": "ダイレクトボイスアクセス",
-      "directVoiceAccessDesc": "クランメンバーが待機なしで直接ボイスチャンネルに参加できるようにします。オフにすると、参加者がいるチャンネルに入る際に既存の参加者からの承認が必要になります。最初の参加者はすぐに入室できます。",
-      "updateError": "ダイレクトボイスアクセス設定の更新に失敗しました。"
-    }
-  },
+  "clanSettings.sidebar.items.joinRequests": "Join Requests",
+  "clanSettings.sidebar.items.voiceAccess": "ボイスアクセス",
+  "clanSettings.joinRequests.description": "Review pending requests from users who tried to join this clan via an invite link.",
+  "clanSettings.joinRequests.emptyState": "No pending join requests.",
+  "clanSettings.joinRequests.fetchError": "Failed to load pending join requests.",
+  "clanSettings.joinRequests.retry": "Retry",
+  "clanSettings.joinRequests.refresh": "Refresh",
+  "clanSettings.joinRequests.loadMore": "Load more",
+  "clanSettings.joinRequests.loading": "Loading...",
+  "clanSettings.joinRequests.requested": "Requested",
+  "clanSettings.joinRequests.approve": "Approve",
+  "clanSettings.joinRequests.reject": "Reject",
+  "clanSettings.joinRequests.approveSuccess": "Member approved and added to the clan.",
+  "clanSettings.joinRequests.rejectSuccess": "Join request rejected.",
+  "clanSettings.joinRequests.reviewError": "Failed to update join request.",
+  "clanSettings.joinMode.communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately.",
+  "clanSettings.voiceAccess.directVoiceAccessTitle": "ダイレクトボイスアクセス",
+  "clanSettings.voiceAccess.directVoiceAccessDesc": "クランメンバーが待機なしで直接ボイスチャンネルに参加できるようにします。オフにすると、参加者がいるチャンネルに入る際に既存の参加者からの承認が必要になります。最初の参加者はすぐに入室できます。",
+  "clanSettings.voiceAccess.updateError": "ダイレクトボイスアクセス設定の更新に失敗しました。",
   "channelVoice.waiting.title": "Waiting for admission...",
   "channelVoice.waiting.subtitle": "Someone in the voice channel needs to admit you before you can join.",
   "channelVoice.waiting.cancel": "Cancel",
