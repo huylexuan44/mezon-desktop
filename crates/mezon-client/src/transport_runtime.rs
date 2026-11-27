@@ -703,10 +703,13 @@ impl TransportClient {
         self.inner.credential_rejected()
     }
 
-    pub async fn renew_fallback_token(&self) -> Result<crate::transport::RenewedTokens> {
+    pub async fn renew_fallback_token(
+        &self,
+        seen_token: String,
+    ) -> Result<crate::transport::RenewedTokens> {
         let transport = self.inner.clone();
         runtime()
-            .spawn(async move { transport.renew_fallback_token().await })
+            .spawn(async move { transport.renew_fallback_token(&seen_token).await })
             .await
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }

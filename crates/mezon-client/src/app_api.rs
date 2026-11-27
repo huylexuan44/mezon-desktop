@@ -492,8 +492,11 @@ impl AppApi {
         self.transport.set_http_fallback(fallback);
     }
 
-    pub async fn renew_fallback_token(&self) -> Result<crate::transport::RenewedTokens> {
-        self.transport.renew_fallback_token().await
+    pub async fn renew_fallback_token(
+        &self,
+        seen_token: String,
+    ) -> Result<crate::transport::RenewedTokens> {
+        self.transport.renew_fallback_token(seen_token).await
     }
 
     pub fn renewed_tokens(

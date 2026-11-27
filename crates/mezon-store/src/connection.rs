@@ -984,9 +984,10 @@ impl ConnectionStore {
                     // the rotation below runs, or `ListChannelMessages` has nothing to fall back to.
                     if !refreshed_this_run && refresh_token_needs_rotation(&session, now_secs()) {
                         refreshed_this_run = true;
-                        let (renewed, _) =
+                        let (renewed, verdict) =
                             refresh_jwt_for_fallback(&api, &auth_state, session.clone(), cx).await;
                         session = renewed;
+                        refresh_pacer.record(verdict, Instant::now());
                     }
                     api.set_http_fallback(http_fallback_session(
                         &session,
@@ -1369,7 +1370,7 @@ async fn refresh_jwt_for_fallback(
     }
 
     tracing::info!("Rotating the session token pair to keep the refresh token alive");
-    let renewed = match api.renew_fallback_token().await {
+    let renewed = match api.renew_fallback_token(session.token.clone()).await {
         Ok(renewed) => renewed,
         Err(e) => {
             // A throttle is the server rationing this route, not a verdict on the session. It has
