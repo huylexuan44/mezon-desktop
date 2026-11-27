@@ -788,7 +788,6 @@ mod tests {
             dob_seconds: 0,
             create_time_seconds: 0,
             pro_plan: false,
-            frame: 0,
         }
     }
 

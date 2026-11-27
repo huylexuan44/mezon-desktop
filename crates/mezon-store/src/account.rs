@@ -33,7 +33,6 @@ pub struct UserAccount {
     /// Epoch seconds the account was created. Zero when the server did not send one.
     pub create_time_seconds: u32,
     pub pro_plan: bool,
-    pub frame: i32,
 }
 
 impl UserAccount {
@@ -95,7 +94,6 @@ pub enum AccountEvent {
     ClanProfileSaveFailed(ClanProfileSaveError),
     NicknameDuplicateChecked(bool),
     StatusUpdated,
-    FrameUpdated,
     AccountDeleted,
     AccountDeleteFailed,
     PhoneOtpSent(String),
@@ -245,25 +243,6 @@ impl AccountStore {
                 .is_some_and(|account| account.user_id == e.user_id)
             {
                 let update = crate::users_by_user::ProfileUpdate::from(e);
-                if crate::users_by_user::is_frame_only_profile_event(e) {
-                    if self.last_profile_update.as_ref() == Some(&update) {
-                        return;
-                    }
-                    self.last_profile_update = Some(update);
-                    if let Some(frame) = e.frame
-                        && let Some(account) = self.account.as_mut()
-                        && account.frame != frame
-                    {
-                        account.frame = frame;
-                        Self::spawn_persist_cache(account, cx);
-                        if self.account_loading {
-                            self.profile_refresh_pending = true;
-                        }
-                        cx.emit(AccountEvent::FrameUpdated);
-                        cx.notify();
-                    }
-                    return;
-                }
                 if self.last_profile_update.as_ref() == Some(&update) {
                     self.profile_refresh_pending = true;
                     return;
@@ -271,20 +250,11 @@ impl AccountStore {
                 self.last_profile_update = Some(update);
                 self.realtime_display_name =
                     (!e.display_name.is_empty()).then(|| e.display_name.clone());
-                let mut changed = false;
-                if let Some(account) = self.account.as_mut() {
-                    if !e.display_name.is_empty() && account.display_name != e.display_name {
-                        account.display_name.clone_from(&e.display_name);
-                        changed = true;
-                    }
-                    if let Some(frame) = e.frame
-                        && account.frame != frame
-                    {
-                        account.frame = frame;
-                        changed = true;
-                    }
-                }
-                if changed {
+                if !e.display_name.is_empty()
+                    && let Some(account) = self.account.as_mut()
+                    && account.display_name != e.display_name
+                {
+                    account.display_name.clone_from(&e.display_name);
                     cx.emit(AccountEvent::AccountLoaded);
                     cx.notify();
                 }
@@ -556,7 +526,6 @@ impl AccountStore {
                     request.logo.as_deref(),
                     None,
                     request.banner.as_deref(),
-                    None,
                 )
                 .await
             {
@@ -600,7 +569,7 @@ impl AccountStore {
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
             let result = api
-                .update_account(None, None, None, None, Some(dob_seconds), None, None)
+                .update_account(None, None, None, None, Some(dob_seconds), None)
                 .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
@@ -620,40 +589,6 @@ impl AccountStore {
             });
         })
         .detach();
-    }
-
-    fn apply_saved_user_frame(&mut self, frame: i32, generation: u64, cx: &mut Context<Self>) {
-        if self.reset_generation != generation {
-            return;
-        }
-        if self.account_loading {
-            self.profile_refresh_pending = true;
-        }
-        if let Some(account) = &mut self.account
-            && account.frame != frame
-        {
-            account.frame = frame;
-            Self::spawn_persist_cache(account, cx);
-            cx.emit(AccountEvent::FrameUpdated);
-            cx.notify();
-        }
-    }
-
-    pub fn save_user_frame(
-        &mut self,
-        frame: i32,
-        cx: &mut Context<Self>,
-    ) -> Task<anyhow::Result<()>> {
-        let api = self.api.clone();
-        let generation = self.reset_generation;
-        cx.spawn(async move |this, cx| {
-            api.update_account(None, None, None, None, None, None, Some(frame))
-                .await?;
-            this.update(cx, |this, cx| {
-                this.apply_saved_user_frame(frame, generation, cx);
-            })?;
-            Ok(())
-        })
     }
 
     pub fn save_password(
@@ -1230,8 +1165,6 @@ struct PersistedAccount {
     create_time_seconds: u32,
     #[serde(default)]
     pro_plan: bool,
-    #[serde(default)]
-    frame: i32,
 }
 
 impl PersistedAccount {
@@ -1248,7 +1181,6 @@ impl PersistedAccount {
             dob_seconds: account.dob_seconds,
             create_time_seconds: account.create_time_seconds,
             pro_plan: account.pro_plan,
-            frame: account.frame,
         }
     }
 
@@ -1269,7 +1201,6 @@ impl PersistedAccount {
             dob_seconds: self.dob_seconds,
             create_time_seconds: self.create_time_seconds,
             pro_plan: self.pro_plan,
-            frame: self.frame,
         }
     }
 }
@@ -1366,7 +1297,6 @@ fn user_account_from_api(acct: ApiAccount) -> UserAccount {
         dob_seconds: acct.dob_seconds,
         create_time_seconds: acct.create_time_seconds,
         pro_plan: acct.pro_plan,
-        frame: acct.frame,
     }
 }
 
@@ -1681,7 +1611,6 @@ mod tests {
             dob_seconds: 0,
             create_time_seconds: 0,
             pro_plan: true,
-            frame: 0,
         };
         let json = serde_json::to_string(&PersistedAccount::from_account(&account)).unwrap();
         let restored = serde_json::from_str::<PersistedAccount>(&json)
@@ -1760,7 +1689,6 @@ mod tests {
             dob_seconds: 946_684_800,
             create_time_seconds: 0,
             pro_plan: true,
-            frame: 0,
         });
         assert_eq!(acct.dob_seconds, 946_684_800);
         assert!(acct.pro_plan);
@@ -1787,7 +1715,6 @@ mod tests {
             dob_seconds: 0,
             create_time_seconds: 0,
             pro_plan: false,
-            frame: 0,
         });
         assert_eq!(acct.user_id, 1);
         assert_eq!(acct.display_name, "alice");
@@ -1812,7 +1739,6 @@ mod tests {
                 dob_seconds: 0,
                 create_time_seconds: 0,
                 pro_plan,
-                frame: 0,
             })
         };
         assert!(make(true).pro_plan);
@@ -1897,340 +1823,5 @@ mod tests {
                 assert_eq!(store.custom_status_clear, None);
             });
         });
-    }
-
-    #[test]
-    fn persisted_account_roundtrip_keeps_frame_and_missing_frame_defaults_to_zero() {
-        let account = UserAccount {
-            user_id: 42,
-            username: "alice".into(),
-            display_name: "Alice".into(),
-            frame: -1,
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&PersistedAccount::from_account(&account)).unwrap();
-        let restored = serde_json::from_str::<PersistedAccount>(&json)
-            .unwrap()
-            .into_account();
-        assert_eq!(restored.frame, -1);
-
-        let legacy_json = r#"{"user_id":42,"username":"alice","display_name":"Alice"}"#;
-        let legacy = serde_json::from_str::<PersistedAccount>(legacy_json)
-            .unwrap()
-            .into_account();
-        assert_eq!(legacy.frame, 0);
-    }
-
-    #[gpui::test]
-    fn profile_event_updates_own_account_frame(cx: &mut gpui::TestAppContext) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let frame_updated = Arc::new(AtomicUsize::new(0));
-        let loaded = Arc::new(AtomicUsize::new(0));
-        let notified = Arc::new(AtomicUsize::new(0));
-        let (api, store, _subs) = cx.update(|cx| {
-            let api = Arc::new(AppApi::new(
-                Arc::new(mezon_client::TransportClient::new(String::new())),
-                String::new(),
-            ));
-            RealtimeDispatch::init(api.clone(), cx);
-            let store = cx.new(|cx| AccountStore::new(api.clone(), cx));
-            store.update(cx, |store, _| {
-                store.account = Some(UserAccount {
-                    user_id: 7,
-                    username: "user".into(),
-                    display_name: "User".into(),
-                    frame: 0,
-                    ..Default::default()
-                });
-                store.account_freshness.mark_fetched();
-                store.realtime_display_name = Some("Pending Name".into());
-            });
-            let frame_sink = frame_updated.clone();
-            let loaded_sink = loaded.clone();
-            let sub = cx.subscribe(&store, move |_, event, _| match event {
-                AccountEvent::FrameUpdated => {
-                    frame_sink.fetch_add(1, Ordering::SeqCst);
-                }
-                AccountEvent::AccountLoaded => {
-                    loaded_sink.fetch_add(1, Ordering::SeqCst);
-                }
-                _ => {}
-            });
-            let notified_sink = notified.clone();
-            let obs = cx.observe(&store, move |_, _| {
-                notified_sink.fetch_add(1, Ordering::SeqCst);
-            });
-            (api, store, (sub, obs))
-        });
-        cx.run_until_parked();
-
-        api.publish_event(RealtimeEvent::UserProfileUpdated(
-            mezon_proto::realtime::UserProfileUpdatedEvent {
-                user_id: 7,
-                clan_id: 1,
-                frame: Some(5),
-                ..Default::default()
-            },
-        ));
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let s = store.read(cx);
-            assert_eq!(s.account.as_ref().unwrap().frame, 5);
-            assert_eq!(s.realtime_display_name.as_deref(), Some("Pending Name"));
-            assert!(!s.account_loading);
-            assert!(!s.profile_refresh_pending);
-            assert!(s.account_freshness.is_fresh(crate::CACHE_TTL));
-        });
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 1);
-        assert_eq!(loaded.load(Ordering::SeqCst), 0);
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-
-        api.publish_event(RealtimeEvent::UserProfileUpdated(
-            mezon_proto::realtime::UserProfileUpdatedEvent {
-                user_id: 7,
-                clan_id: 2,
-                frame: Some(5),
-                ..Default::default()
-            },
-        ));
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let s = store.read(cx);
-            assert!(!s.account_loading);
-            assert!(!s.profile_refresh_pending);
-        });
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 1);
-        assert_eq!(loaded.load(Ordering::SeqCst), 0);
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-
-        api.publish_event(RealtimeEvent::UserProfileUpdated(
-            mezon_proto::realtime::UserProfileUpdatedEvent {
-                user_id: 7,
-                clan_id: 1,
-                frame: Some(-1),
-                ..Default::default()
-            },
-        ));
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let s = store.read(cx);
-            assert_eq!(s.account.as_ref().unwrap().frame, -1);
-            assert_eq!(s.realtime_display_name.as_deref(), Some("Pending Name"));
-            assert!(!s.account_loading);
-        });
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 2);
-        assert_eq!(loaded.load(Ordering::SeqCst), 0);
-        assert_eq!(notified.load(Ordering::SeqCst), 2);
-
-        api.publish_event(RealtimeEvent::UserProfileUpdated(
-            mezon_proto::realtime::UserProfileUpdatedEvent {
-                user_id: 8,
-                clan_id: 1,
-                frame: Some(9),
-                ..Default::default()
-            },
-        ));
-        cx.run_until_parked();
-        cx.update(|cx| {
-            assert_eq!(store.read(cx).account.as_ref().unwrap().frame, -1);
-        });
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 2);
-        assert_eq!(loaded.load(Ordering::SeqCst), 0);
-        assert_eq!(notified.load(Ordering::SeqCst), 2);
-    }
-
-    #[gpui::test]
-    fn non_frame_only_profile_event_keeps_display_name_reconcile_and_refetch(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let frame_updated = Arc::new(AtomicUsize::new(0));
-        let loaded = Arc::new(AtomicUsize::new(0));
-        let notified = Arc::new(AtomicUsize::new(0));
-        let (store, _subs) = cx.update(|cx| {
-            let api = Arc::new(AppApi::new(
-                Arc::new(mezon_client::TransportClient::new(String::new())),
-                String::new(),
-            ));
-            RealtimeDispatch::init(api.clone(), cx);
-            let store = cx.new(|cx| AccountStore::new(api, cx));
-            store.update(cx, |store, _| {
-                store.account = Some(UserAccount {
-                    user_id: 7,
-                    username: "user".into(),
-                    display_name: "Old".into(),
-                    frame: 0,
-                    ..Default::default()
-                });
-                store.account_loading = true;
-                store.account_freshness.mark_fetched();
-            });
-            let frame_sink = frame_updated.clone();
-            let loaded_sink = loaded.clone();
-            let sub = cx.subscribe(&store, move |_, event, _| match event {
-                AccountEvent::FrameUpdated => {
-                    frame_sink.fetch_add(1, Ordering::SeqCst);
-                }
-                AccountEvent::AccountLoaded => {
-                    loaded_sink.fetch_add(1, Ordering::SeqCst);
-                }
-                _ => {}
-            });
-            let notified_sink = notified.clone();
-            let obs = cx.observe(&store, move |_, _| {
-                notified_sink.fetch_add(1, Ordering::SeqCst);
-            });
-            (store, (sub, obs))
-        });
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.handle_event(
-                    &RealtimeEvent::UserProfileUpdated(
-                        mezon_proto::realtime::UserProfileUpdatedEvent {
-                            user_id: 7,
-                            clan_id: 1,
-                            display_name: "New".into(),
-                            frame: Some(4),
-                            ..Default::default()
-                        },
-                    ),
-                    cx,
-                );
-                assert_eq!(store.account.as_ref().unwrap().display_name, "New");
-                assert_eq!(store.account.as_ref().unwrap().frame, 4);
-                assert_eq!(store.realtime_display_name.as_deref(), Some("New"));
-                assert!(store.profile_refresh_pending);
-                assert!(!store.account_freshness.is_fresh(crate::CACHE_TTL));
-
-                store.profile_refresh_pending = false;
-                store.handle_event(
-                    &RealtimeEvent::UserProfileUpdated(
-                        mezon_proto::realtime::UserProfileUpdatedEvent {
-                            user_id: 7,
-                            clan_id: 1,
-                            ..Default::default()
-                        },
-                    ),
-                    cx,
-                );
-                assert!(store.realtime_display_name.is_none());
-                assert!(store.profile_refresh_pending);
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 0);
-        assert_eq!(loaded.load(Ordering::SeqCst), 1);
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-    }
-
-    #[gpui::test]
-    fn apply_saved_user_frame_notifies_only_on_change_and_guards_inflight_fetch(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let frame_updated = Arc::new(AtomicUsize::new(0));
-        let loaded = Arc::new(AtomicUsize::new(0));
-        let notified = Arc::new(AtomicUsize::new(0));
-        let (store, _subs) = cx.update(|cx| {
-            let api = Arc::new(AppApi::new(
-                Arc::new(mezon_client::TransportClient::new(String::new())),
-                String::new(),
-            ));
-            RealtimeDispatch::init(api.clone(), cx);
-            let store = cx.new(|cx| AccountStore::new(api, cx));
-            store.update(cx, |store, _| {
-                store.account = Some(UserAccount {
-                    user_id: 7,
-                    username: "user".into(),
-                    frame: 0,
-                    ..Default::default()
-                });
-            });
-            let frame_sink = frame_updated.clone();
-            let loaded_sink = loaded.clone();
-            let sub = cx.subscribe(&store, move |_, event, _| match event {
-                AccountEvent::FrameUpdated => {
-                    frame_sink.fetch_add(1, Ordering::SeqCst);
-                }
-                AccountEvent::AccountLoaded => {
-                    loaded_sink.fetch_add(1, Ordering::SeqCst);
-                }
-                _ => {}
-            });
-            let notified_sink = notified.clone();
-            let obs = cx.observe(&store, move |_, _| {
-                notified_sink.fetch_add(1, Ordering::SeqCst);
-            });
-            (store, (sub, obs))
-        });
-        cx.run_until_parked();
-
-        let generation = cx.update(|cx| store.read(cx).reset_generation);
-
-        cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.apply_saved_user_frame(5, generation, cx);
-                assert_eq!(store.account.as_ref().unwrap().frame, 5);
-                assert!(!store.profile_refresh_pending);
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 1);
-        assert_eq!(loaded.load(Ordering::SeqCst), 0);
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-
-        cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.apply_saved_user_frame(5, generation, cx);
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 1);
-        assert_eq!(loaded.load(Ordering::SeqCst), 0);
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-
-        cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.account_loading = true;
-                store.apply_saved_user_frame(7, generation, cx);
-                assert_eq!(store.account.as_ref().unwrap().frame, 7);
-                assert!(store.profile_refresh_pending);
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 2);
-        assert_eq!(notified.load(Ordering::SeqCst), 2);
-
-        cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.profile_refresh_pending = false;
-                store.apply_saved_user_frame(7, generation, cx);
-                assert!(store.profile_refresh_pending);
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 2);
-        assert_eq!(notified.load(Ordering::SeqCst), 2);
-
-        cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.reset(cx);
-                store.account = Some(UserAccount {
-                    user_id: 7,
-                    username: "user".into(),
-                    frame: 0,
-                    ..Default::default()
-                });
-                store.apply_saved_user_frame(9, generation, cx);
-                assert_eq!(store.account.as_ref().unwrap().frame, 0);
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(frame_updated.load(Ordering::SeqCst), 2);
     }
 }

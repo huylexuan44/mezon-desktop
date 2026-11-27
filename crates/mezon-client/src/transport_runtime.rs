@@ -1698,6 +1698,28 @@ impl TransportClient {
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }
 
+    pub async fn list_user_decorations(
+        &self,
+        user_ids: Vec<i64>,
+    ) -> Result<mezon_proto::api::UserDecorationList> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move { transport.list_user_decorations(user_ids).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn update_user_decoration(
+        &self,
+        frame: i32,
+    ) -> Result<mezon_proto::api::UserDecoration> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move { transport.update_user_decoration(frame).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
     pub async fn review_join_pending(
         &self,
         clan_id: i64,
@@ -3808,7 +3830,6 @@ impl TransportClient {
         logo: Option<&str>,
         dob_seconds: Option<u32>,
         banner: Option<&str>,
-        frame: Option<i32>,
     ) -> Result<()> {
         tracing::debug!("TransportClient::update_account() called");
 
@@ -3829,7 +3850,6 @@ impl TransportClient {
                         logo.as_deref(),
                         dob_seconds,
                         banner.as_deref(),
-                        frame,
                     )
                     .await
             })

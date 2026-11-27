@@ -278,7 +278,9 @@ impl UserProfilePopover {
 
     fn sync_avatar_frame(&mut self, cx: &App) {
         let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
-        let frame = mezon_store::user_profile::user_frame(self.user_id, cx);
+        let frame = mezon_store::DecorationStore::try_global(cx)
+            .and_then(|store| store.read(cx).frame(self.user_id))
+            .unwrap_or(0);
         self.avatar_frame = user_frame_id(is_pro, frame, &self.user_id.0.to_string());
     }
 

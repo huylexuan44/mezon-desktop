@@ -314,6 +314,16 @@ impl GroupMembersStore {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_members_for_test(
+        &mut self,
+        channel_id: ChannelId,
+        members: Vec<GroupMember>,
+    ) {
+        self.cache
+            .insert(channel_id, GroupBucket::from_members(members), None);
+    }
+
     pub(crate) fn apply_user_profile(&mut self, user: &User, cx: &mut Context<Self>) {
         let mut changed = false;
         for (channel_id, bucket) in self.cache.iter_mut() {
@@ -386,7 +396,6 @@ fn group_members_from_proto(resp: &api::AllUsersAddChannelResponse) -> Vec<Group
                     create_time_seconds: 0,
                     join_time_seconds: 0,
                     pro_plan: false,
-                    frame: 0,
                 },
                 online: resp.onlines.get(i).copied().unwrap_or(false),
             })
@@ -409,7 +418,6 @@ fn group_member_from_redis(user: &realtime::UserProfileRedis) -> Option<GroupMem
             create_time_seconds: user.create_time_second,
             join_time_seconds: 0,
             pro_plan: false,
-            frame: 0,
         },
         online: user.online,
     })

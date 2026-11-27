@@ -9,8 +9,8 @@ use gpui::{
     deferred, div, img, prelude::*, px,
 };
 use mezon_store::{
-    AccountEvent, AccountStore, AppConfig, ClanList, LoginStore, Settings, UserAccount,
-    prepare_display_name_for_update,
+    AccountEvent, AccountStore, AppConfig, ClanList, DecorationStore, LoginStore, Settings,
+    UserAccount, UserId, prepare_display_name_for_update,
 };
 
 use super::clan_profile_section::ClanProfileSection;
@@ -167,7 +167,7 @@ impl ProfilePage {
                     this.avatar_local_preview = None;
                     this.account_loaded = false;
                 }
-                let frame_changed = this.sync_frame_from_account(account);
+                let frame_changed = this.sync_frame_from_account(account, cx);
 
                 if !this.account_loaded {
                     this.account_loaded = true;
@@ -235,7 +235,7 @@ impl ProfilePage {
             |this, store, event, cx| match event {
                 AccountEvent::AccountLoaded => {
                     if let Some(account) = store.read(cx).account.as_ref() {
-                        let frame_changed = this.sync_frame_from_account(account);
+                        let frame_changed = this.sync_frame_from_account(account, cx);
                         if !this.is_dirty() {
                             this.profile = Some(ProfileState::from_account(account));
                             this.display_name_input = None;
@@ -328,12 +328,13 @@ impl ProfilePage {
             Some(account) => (Some(ProfileState::from_account(account)), true),
             None => (None, false),
         };
-        let (frame_user_id, frame_saved, frame_pro_plan) = account_ref
+        let (frame_user_id, frame_pro_plan) = account_ref
             .account
             .as_ref()
-            .map_or((0, 0, false), |account| {
-                (account.user_id, account.frame, account.pro_plan)
-            });
+            .map_or((0, false), |account| (account.user_id, account.pro_plan));
+        let frame_saved = DecorationStore::try_global(cx)
+            .and_then(|store| store.read(cx).frame(UserId(frame_user_id)))
+            .unwrap_or(0);
         let frame_user_id_str = frame_user_id.to_string();
         let frame_default_id = default_frame_for_user(&frame_user_id_str);
         let frame_preview_id = user_frame_id(frame_pro_plan, frame_saved, &frame_user_id_str);
@@ -814,11 +815,14 @@ impl ProfilePage {
         );
     }
 
-    fn sync_frame_from_account(&mut self, account: &UserAccount) -> bool {
+    fn sync_frame_from_account(&mut self, account: &UserAccount, cx: &gpui::App) -> bool {
+        let frame = DecorationStore::try_global(cx)
+            .and_then(|store| store.read(cx).frame(UserId(account.user_id)))
+            .unwrap_or(0);
         if self.frame_user_id != account.user_id {
             self.frame_user_id = account.user_id;
-            self.frame_saved = account.frame;
-            self.frame_draft = account.frame;
+            self.frame_saved = frame;
+            self.frame_draft = frame;
             self.frame_pro_plan = account.pro_plan;
             self.frame_default_id = default_frame_for_user(&account.user_id.to_string());
             self.frame_saving = false;
@@ -831,7 +835,7 @@ impl ProfilePage {
             &mut self.frame_draft,
             &mut self.frame_saved,
             &mut self.frame_pro_plan,
-            account.frame,
+            frame,
             account.pro_plan,
         );
         if changed {
@@ -880,7 +884,7 @@ impl ProfilePage {
         let target_frame = self.frame_draft;
         let account_store = AccountStore::global(cx);
         let save_task =
-            account_store.update(cx, |store, cx| store.save_user_frame(target_frame, cx));
+            DecorationStore::global(cx).update(cx, |store, cx| store.save(target_frame, cx));
         self.frame_save_task = Some(cx.spawn(async move |this, cx| {
             let result = save_task.await;
             match result {

@@ -590,7 +590,6 @@ fn self_chat_member_item(cx: &App) -> Option<PaletteItem> {
         create_time_seconds: 0,
         join_time_seconds: 0,
         pro_plan: false,
-        frame: 0,
     };
     let active_clan_id = ClanList::try_global(cx).and_then(|clans| clans.read(cx).active_clan_id);
     let members_store = ClanMembersStore::try_global(cx);
@@ -780,7 +779,6 @@ fn ctrlk_user_as_member(
         create_time_seconds: 0,
         join_time_seconds: 0,
         pro_plan: false,
-        frame: 0,
     };
     let prioritize = member_label(&domain_user, active_clan_id, members_store, cx);
     let username = user.username.clone();

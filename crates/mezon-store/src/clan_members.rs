@@ -27,7 +27,6 @@ pub struct User {
     pub create_time_seconds: u32,
     pub join_time_seconds: u32,
     pub pro_plan: bool,
-    pub frame: i32,
 }
 
 impl User {
@@ -193,7 +192,6 @@ impl ClanMembersStore {
                 RealtimeKind::AddClanUser,
                 RealtimeKind::UserClanRemoved,
                 RealtimeKind::ClanProfileUpdated,
-                RealtimeKind::UserProfileUpdated,
             ] {
                 dispatch.on(kind, &entity, |this, event, cx| {
                     this.handle_event(event, cx)
@@ -255,40 +253,6 @@ impl ClanMembersStore {
                 .get(&user_id)
                 .is_some_and(|member| member.user.pro_plan)
         })
-    }
-
-    pub fn user_frame(&self, user_id: UserId, active_clan_id: Option<ClanId>) -> i32 {
-        if let Some(clan_id) = active_clan_id
-            && self.cache.is_fresh(&clan_id, crate::CACHE_TTL)
-            && let Some(member) = self.member(clan_id, user_id)
-        {
-            return member.user.frame;
-        }
-        let mut fresh_found = false;
-        let mut fresh_frame = 0;
-        let mut stale_frame = 0;
-        for (clan_id, bucket) in self.cache.iter() {
-            let Some(member) = bucket.by_id.get(&user_id) else {
-                continue;
-            };
-            if self.cache.is_fresh(clan_id, crate::CACHE_TTL) {
-                if !fresh_found || (fresh_frame == 0 && member.user.frame != 0) {
-                    fresh_frame = member.user.frame;
-                }
-                fresh_found = true;
-            } else if stale_frame == 0 && member.user.frame != 0 {
-                stale_frame = member.user.frame;
-            }
-        }
-        if fresh_found {
-            return fresh_frame;
-        }
-        if let Some(clan_id) = active_clan_id
-            && let Some(member) = self.member(clan_id, user_id)
-        {
-            return member.user.frame;
-        }
-        stale_frame
     }
 
     pub fn members(&self, clan_id: ClanId) -> Vec<&ClanMember> {
@@ -373,11 +337,6 @@ impl ClanMembersStore {
             bucket.upsert(member);
         }
         self.cache.insert(clan_id, bucket, None);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mark_clan_stale_for_test(&mut self, clan_id: ClanId) {
-        self.cache.mark_stale(&clan_id);
     }
 
     pub fn apply_role_membership(
@@ -533,25 +492,6 @@ impl ClanMembersStore {
     }
 
     fn handle_event(&mut self, event: &RealtimeEvent, cx: &mut Context<Self>) {
-        if let RealtimeEvent::UserProfileUpdated(e) = event {
-            if let Some(frame) = e.frame {
-                let user_id = UserId(e.user_id);
-                let mut changed = false;
-                for (clan_id, bucket) in self.cache.iter_mut() {
-                    if let Some(member) = bucket.by_id.get_mut(&user_id)
-                        && member.user.frame != frame
-                    {
-                        member.user.frame = frame;
-                        cx.emit(ClanMembersEvent::ProfileUpdated { clan_id: *clan_id });
-                        changed = true;
-                    }
-                }
-                if changed {
-                    cx.notify();
-                }
-            }
-            return;
-        }
         if let RealtimeEvent::ClanProfileUpdated(e) = event {
             let clan_id = ClanId(e.clan_id);
             if apply_profile_update(
@@ -573,9 +513,6 @@ impl ClanMembersStore {
                     .map(|mut member| {
                         crate::user_profile::reconcile_user_profile(&mut member.user, cx);
                         member.user.pro_plan = self.user_has_pro_plan(member.id());
-                        let active_clan_id = ClanList::try_global(cx)
-                            .and_then(|clans| clans.read(cx).active_clan_id);
-                        member.user.frame = self.user_frame(member.id(), active_clan_id);
                         member
                     })
                     .filter(|member| apply_add_member(&mut self.cache, clan_id, member.clone()))
@@ -703,7 +640,6 @@ pub(crate) fn user_from_api(user: api::User) -> Option<User> {
         create_time_seconds: user.create_time_seconds,
         join_time_seconds: user.join_time_seconds,
         pro_plan: user.pro_plan,
-        frame: user.frame,
     })
 }
 
@@ -734,7 +670,6 @@ fn clan_member_from_redis(user: Option<&realtime::UserProfileRedis>) -> Option<C
             create_time_seconds: user.create_time_second,
             join_time_seconds: 0,
             pro_plan: false,
-            frame: 0,
         },
         clan_nick: String::new(),
         clan_avatar: String::new(),
@@ -1387,41 +1322,6 @@ mod tests {
         assert!(user.pro_plan);
     }
 
-    #[test]
-    fn update_profile_preserves_existing_frame() {
-        let mut user = user_from_api(api::User {
-            id: 7,
-            username: "alice".into(),
-            display_name: "Old".into(),
-            frame: 5,
-            ..Default::default()
-        })
-        .unwrap();
-        let incoming = User {
-            id: UserId(7),
-            username: "alice".into(),
-            display_name: "New".into(),
-            frame: 0,
-            ..Default::default()
-        };
-        assert!(user.update_profile(&incoming));
-        assert_eq!(user.display_name, "New");
-        assert_eq!(user.frame, 5);
-    }
-
-    #[test]
-    fn user_from_api_maps_frame() {
-        for frame in [-1, 0, 5, 18] {
-            let user = user_from_api(api::User {
-                id: 7,
-                frame,
-                ..Default::default()
-            })
-            .unwrap();
-            assert_eq!(user.frame, frame);
-        }
-    }
-
     #[gpui::test]
     fn user_has_pro_plan_checks_all_cached_clan_buckets(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -1525,242 +1425,6 @@ mod tests {
                     cx,
                 );
                 assert!(!store.member(ClanId(2), UserId(9)).unwrap().user.pro_plan);
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn profile_updated_event_applies_frame_across_clans_and_ignores_missing_frame(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let notified = Arc::new(AtomicUsize::new(0));
-        let events = Arc::new(std::sync::Mutex::new(Vec::<ClanId>::new()));
-        let (api, store, _subs) = cx.update(|cx| {
-            let api = Arc::new(AppApi::new(
-                Arc::new(mezon_client::TransportClient::new(String::new())),
-                String::new(),
-            ));
-            RealtimeDispatch::init(api.clone(), cx);
-            let store = ClanMembersStore::init(api.clone(), cx);
-            store.update(cx, |store, _| {
-                let alice = ClanMember {
-                    user: User {
-                        id: UserId(7),
-                        username: "alice".into(),
-                        display_name: "Alice".into(),
-                        frame: 0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let bob = ClanMember {
-                    user: User {
-                        id: UserId(8),
-                        username: "bob".into(),
-                        display_name: "Bob".into(),
-                        frame: 3,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                store.seed_members_for_test(ClanId(1), vec![alice.clone(), bob]);
-                store.seed_members_for_test(ClanId(2), vec![alice]);
-            });
-            let sink = notified.clone();
-            let obs = cx.observe(&store, move |_, _| {
-                sink.fetch_add(1, Ordering::SeqCst);
-            });
-            let events_sink = events.clone();
-            let sub = cx.subscribe(&store, move |_, event, _| {
-                if let ClanMembersEvent::ProfileUpdated { clan_id } = event {
-                    events_sink.lock().unwrap().push(*clan_id);
-                }
-            });
-            (api, store, (obs, sub))
-        });
-        cx.run_until_parked();
-
-        api.publish_event(RealtimeEvent::UserProfileUpdated(
-            realtime::UserProfileUpdatedEvent {
-                user_id: 7,
-                clan_id: 1,
-                display_name: "Ignored".into(),
-                frame: None,
-                ..Default::default()
-            },
-        ));
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let s = store.read(cx);
-            assert_eq!(s.member(ClanId(1), UserId(7)).unwrap().user.frame, 0);
-            assert_eq!(
-                s.member(ClanId(1), UserId(7)).unwrap().user.display_name,
-                "Alice"
-            );
-            assert_eq!(s.member(ClanId(2), UserId(7)).unwrap().user.frame, 0);
-            assert_eq!(s.member(ClanId(1), UserId(8)).unwrap().user.frame, 3);
-        });
-        assert_eq!(notified.load(Ordering::SeqCst), 0);
-        assert!(events.lock().unwrap().is_empty());
-
-        api.publish_event(RealtimeEvent::UserProfileUpdated(
-            realtime::UserProfileUpdatedEvent {
-                user_id: 7,
-                clan_id: 1,
-                display_name: "Ignored".into(),
-                frame: Some(9),
-                ..Default::default()
-            },
-        ));
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let s = store.read(cx);
-            assert_eq!(s.member(ClanId(1), UserId(7)).unwrap().user.frame, 9);
-            assert_eq!(
-                s.member(ClanId(1), UserId(7)).unwrap().user.display_name,
-                "Alice"
-            );
-            assert_eq!(s.member(ClanId(2), UserId(7)).unwrap().user.frame, 9);
-            assert_eq!(s.member(ClanId(1), UserId(8)).unwrap().user.frame, 3);
-        });
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-        let mut emitted = events.lock().unwrap().clone();
-        emitted.sort_by_key(|c| c.0);
-        assert_eq!(emitted, vec![ClanId(1), ClanId(2)]);
-
-        api.publish_event(RealtimeEvent::UserProfileUpdated(
-            realtime::UserProfileUpdatedEvent {
-                user_id: 7,
-                clan_id: 2,
-                frame: Some(9),
-                ..Default::default()
-            },
-        ));
-        cx.run_until_parked();
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-        assert_eq!(events.lock().unwrap().len(), 2);
-    }
-
-    #[gpui::test]
-    fn add_clan_user_preserves_known_frame(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            let api = Arc::new(AppApi::new(
-                Arc::new(mezon_client::TransportClient::new(String::new())),
-                String::new(),
-            ));
-            RealtimeDispatch::init(api.clone(), cx);
-            let store = ClanMembersStore::init(api, cx);
-            store.update(cx, |store, cx| {
-                let alice = ClanMember {
-                    user: User {
-                        id: UserId(7),
-                        username: "alice".into(),
-                        frame: 5,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let bob = ClanMember {
-                    user: User {
-                        id: UserId(8),
-                        username: "bob".into(),
-                        frame: -1,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                store.seed_members_for_test(ClanId(1), vec![alice, bob]);
-                store.seed_members_for_test(ClanId(2), Vec::new());
-
-                store.handle_event(
-                    &RealtimeEvent::AddClanUser(realtime::AddClanUserEvent {
-                        clan_id: 2,
-                        user: Some(realtime::UserProfileRedis {
-                            user_id: 7,
-                            username: "alice".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-                assert_eq!(store.member(ClanId(2), UserId(7)).unwrap().user.frame, 5);
-
-                store.handle_event(
-                    &RealtimeEvent::AddClanUser(realtime::AddClanUserEvent {
-                        clan_id: 2,
-                        user: Some(realtime::UserProfileRedis {
-                            user_id: 8,
-                            username: "bob".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-                assert_eq!(store.member(ClanId(2), UserId(8)).unwrap().user.frame, -1);
-
-                store.handle_event(
-                    &RealtimeEvent::AddClanUser(realtime::AddClanUserEvent {
-                        clan_id: 2,
-                        user: Some(realtime::UserProfileRedis {
-                            user_id: 9,
-                            username: "carol".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-                assert_eq!(store.member(ClanId(2), UserId(9)).unwrap().user.frame, 0);
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn user_frame_prefers_active_clan_and_fresh_buckets_over_stale(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            let api = Arc::new(AppApi::new(
-                Arc::new(mezon_client::TransportClient::new(String::new())),
-                String::new(),
-            ));
-            RealtimeDispatch::init(api.clone(), cx);
-            let store = ClanMembersStore::init(api, cx);
-            store.update(cx, |store, _| {
-                let member = |frame| ClanMember {
-                    user: User {
-                        id: UserId(7),
-                        username: "alice".into(),
-                        frame,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-
-                store.seed_members_for_test(ClanId(1), vec![member(5)]);
-                store.cache.mark_stale(&ClanId(1));
-                store.seed_members_for_test(ClanId(2), vec![member(0)]);
-
-                assert_eq!(store.user_frame(UserId(7), Some(ClanId(2))), 0);
-                assert_eq!(store.user_frame(UserId(7), None), 0);
-                assert_eq!(store.user_frame(UserId(7), Some(ClanId(1))), 0);
-
-                store.seed_members_for_test(ClanId(1), vec![member(5)]);
-                store.seed_members_for_test(ClanId(2), vec![member(-1)]);
-                assert_eq!(store.user_frame(UserId(7), Some(ClanId(2))), -1);
-                assert_eq!(store.user_frame(UserId(7), Some(ClanId(1))), 5);
-
-                store.seed_members_for_test(ClanId(2), vec![member(0)]);
-                assert_eq!(store.user_frame(UserId(7), Some(ClanId(2))), 0);
-
-                store.seed_members_for_test(ClanId(1), vec![member(5)]);
-                store.seed_members_for_test(ClanId(2), vec![member(-1)]);
-                store.cache.mark_stale(&ClanId(1));
-                store.cache.mark_stale(&ClanId(2));
-                assert_eq!(store.user_frame(UserId(7), Some(ClanId(2))), -1);
-                assert_eq!(store.user_frame(UserId(7), Some(ClanId(1))), 5);
             });
         });
     }

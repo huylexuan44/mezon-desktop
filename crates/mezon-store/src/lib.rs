@@ -25,6 +25,7 @@ pub mod compose;
 pub mod config;
 pub mod connection;
 pub mod ctrlk_search;
+pub mod decoration;
 pub mod desktop_draw;
 pub mod dialog;
 pub mod direct;
@@ -155,6 +156,7 @@ pub use ctrlk_search::{
     SEARCH_CTRL_K_MAX_TEXT_BYTES, SEARCH_CTRL_K_MIN_CHARS, SearchCancel,
     ctrlk_search_text_accepted,
 };
+pub use decoration::{DecorationEvent, DecorationStore};
 pub use desktop_draw::DesktopDraw;
 pub use direct::{
     DirectChannel, DirectEvent, DirectKind, DirectMessageBody, DirectMessageStore,

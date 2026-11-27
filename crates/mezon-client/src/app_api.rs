@@ -691,6 +691,20 @@ impl AppApi {
             .await
     }
 
+    pub async fn list_user_decorations(
+        &self,
+        user_ids: Vec<i64>,
+    ) -> Result<mezon_proto::api::UserDecorationList> {
+        self.transport.list_user_decorations(user_ids).await
+    }
+
+    pub async fn update_user_decoration(
+        &self,
+        frame: i32,
+    ) -> Result<mezon_proto::api::UserDecoration> {
+        self.transport.update_user_decoration(frame).await
+    }
+
     pub async fn review_join_pending(
         &self,
         clan_id: i64,
@@ -3234,7 +3248,6 @@ impl AppApi {
         logo: Option<&str>,
         dob_seconds: Option<u32>,
         banner: Option<&str>,
-        frame: Option<i32>,
     ) -> Result<()> {
         self.transport
             .update_account(
@@ -3244,7 +3257,6 @@ impl AppApi {
                 logo,
                 dob_seconds,
                 banner,
-                frame,
             )
             .await
     }

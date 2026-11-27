@@ -23,7 +23,6 @@ pub(crate) struct ProfileUpdate {
     avatar: String,
     about_me: String,
     banner: String,
-    frame: Option<i32>,
 }
 
 impl From<&mezon_proto::realtime::UserProfileUpdatedEvent> for ProfileUpdate {
@@ -33,19 +32,8 @@ impl From<&mezon_proto::realtime::UserProfileUpdatedEvent> for ProfileUpdate {
             avatar: event.avatar.clone(),
             about_me: event.about_me.clone(),
             banner: event.banner.clone(),
-            frame: event.frame,
         }
     }
-}
-
-pub(crate) fn is_frame_only_profile_event(
-    event: &mezon_proto::realtime::UserProfileUpdatedEvent,
-) -> bool {
-    event.frame.is_some()
-        && event.display_name.is_empty()
-        && event.avatar.is_empty()
-        && event.about_me.is_empty()
-        && event.banner.is_empty()
 }
 
 fn channel_profile(
@@ -557,9 +545,6 @@ impl UsersByUserStore {
         event: &mezon_proto::realtime::UserProfileUpdatedEvent,
         cx: &mut Context<Self>,
     ) {
-        if is_frame_only_profile_event(event) {
-            return;
-        }
         let user_id = UserId(event.user_id);
         if user_id.0 == 0
             || crate::account::AccountStore::try_global(cx).is_some_and(|store| {
@@ -771,7 +756,6 @@ impl UsersByUserStore {
                 create_time_seconds: redis.create_time_second,
                 join_time_seconds: 0,
                 pro_plan: false,
-                frame: 0,
             };
             if self.confirmed_profiles.contains(&user.id) {
                 return;
@@ -1290,7 +1274,6 @@ mod tests {
                         create_time_seconds: 42,
                         join_time_seconds: 43,
                         pro_plan: false,
-                        frame: 0,
                     },
                 );
                 store.merge_users("token".into(), vec![hit(7, "token-bot", "Token Bot")], cx);
@@ -1413,72 +1396,6 @@ mod tests {
                 store.search("   ", cx);
                 assert_eq!(store.search_hits(), ("", &[][..]));
                 assert_eq!(store.count(), 1);
-            });
-        });
-    }
-
-    #[test]
-    fn profile_update_distinguishes_frame_only_events() {
-        let make = |clan_id, frame| {
-            ProfileUpdate::from(&mezon_proto::realtime::UserProfileUpdatedEvent {
-                user_id: 7,
-                clan_id,
-                frame,
-                ..Default::default()
-            })
-        };
-        let frame_3 = make(1, Some(3));
-        let frame_4 = make(1, Some(4));
-        let frame_3_other_clan = make(2, Some(3));
-        let no_frame = make(1, None);
-        let hidden = make(1, Some(-1));
-        let auto = make(1, Some(0));
-
-        assert!(frame_3 != frame_4);
-        assert!(frame_3 == frame_3_other_clan);
-        assert!(frame_3 != no_frame);
-        assert!(hidden != auto);
-        assert!(hidden != no_frame);
-    }
-
-    #[gpui::test]
-    fn frame_only_profile_event_queues_no_fetch(cx: &mut gpui::TestAppContext) {
-        let (store, api) = cx.update(|cx| {
-            let store = init_store(cx);
-            (store.clone(), store.read(cx).api.clone())
-        });
-        cx.run_until_parked();
-
-        for frame in [Some(5), Some(-1), Some(0)] {
-            api.publish_event(RealtimeEvent::UserProfileUpdated(
-                mezon_proto::realtime::UserProfileUpdatedEvent {
-                    user_id: 7,
-                    clan_id: 1,
-                    frame,
-                    ..Default::default()
-                },
-            ));
-        }
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                assert!(store.profile_pending.is_empty());
-                assert!(store.profile_updates.is_empty());
-                assert!(store.profile_task.is_none());
-
-                store.profile_task =
-                    Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
-                let full_event = mezon_proto::realtime::UserProfileUpdatedEvent {
-                    user_id: 7,
-                    clan_id: 1,
-                    display_name: "New".into(),
-                    frame: Some(5),
-                    ..Default::default()
-                };
-                store.queue_profile(&full_event, cx);
-                assert!(store.profile_pending.contains_key(&UserId(7)));
-                assert!(store.profile_updates.contains_key(&UserId(7)));
             });
         });
     }

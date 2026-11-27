@@ -210,7 +210,9 @@ impl FooterProfilePopup {
         };
         let signed_in_user_id = this.signed_in_user_id(cx);
         let is_pro = mezon_store::user_profile::is_pro_user(signed_in_user_id, cx);
-        let frame = mezon_store::user_profile::user_frame(signed_in_user_id, cx);
+        let frame = mezon_store::DecorationStore::try_global(cx)
+            .and_then(|store| store.read(cx).frame(signed_in_user_id))
+            .unwrap_or(0);
         this.pro_plan = is_pro;
         this.avatar_frame = user_frame_id(is_pro, frame, &signed_in_user_id.0.to_string());
         this.sync_profile_banner(cx);
@@ -239,7 +241,9 @@ impl FooterProfilePopup {
     fn sync_pro_plan(&mut self, cx: &mut Context<Self>) {
         let user_id = self.signed_in_user_id(cx);
         let is_pro = mezon_store::user_profile::is_pro_user(user_id, cx);
-        let frame = mezon_store::user_profile::user_frame(user_id, cx);
+        let frame = mezon_store::DecorationStore::try_global(cx)
+            .and_then(|store| store.read(cx).frame(user_id))
+            .unwrap_or(0);
         let avatar_frame = user_frame_id(is_pro, frame, &user_id.0.to_string());
         if self.pro_plan != is_pro || self.avatar_frame != avatar_frame {
             self.pro_plan = is_pro;
@@ -1161,7 +1165,6 @@ mod pro_observer_tests {
                     dob_seconds: 0,
                     create_time_seconds: 0,
                     pro_plan: false,
-                    frame: 0,
                 });
             });
             account_store
@@ -1205,75 +1208,5 @@ mod pro_observer_tests {
         window.run_until_parked();
         assert_eq!(notifications.load(Ordering::SeqCst), 2);
         window.read(|cx| assert!(!popup.read(cx).pro_plan));
-    }
-
-    #[gpui::test]
-    fn footer_popup_updates_avatar_frame_when_account_frame_changes(cx: &mut TestAppContext) {
-        let account_store = cx.update(|cx| {
-            crate::theme::set_theme(crate::theme::resolve_theme("dark"), cx);
-            let api = Arc::new(mezon_client::AppApi::new(
-                Arc::new(mezon_client::TransportClient::new(String::new())),
-                String::new(),
-            ));
-            RealtimeDispatch::init(api.clone(), cx);
-            let account_store = AccountStore::init(api.clone(), cx);
-            ClanMembersStore::init(api, cx);
-            account_store.update(cx, |store, _| {
-                store.account = Some(UserAccount {
-                    user_id: 1,
-                    username: "me".into(),
-                    display_name: "Me".into(),
-                    pro_plan: true,
-                    frame: 0,
-                    ..Default::default()
-                });
-            });
-            account_store
-        });
-        let (popup, window) = cx.add_window_view(FooterProfilePopup::new);
-        let notifications = Arc::new(AtomicUsize::new(0));
-        let sink = notifications.clone();
-        let _sub = window.update(|_, cx| {
-            cx.observe(&popup, move |_, _| {
-                sink.fetch_add(1, Ordering::SeqCst);
-            })
-        });
-        window.run_until_parked();
-        notifications.store(0, Ordering::SeqCst);
-
-        window.read(|cx| {
-            assert_eq!(
-                popup.read(cx).avatar_frame,
-                Some(crate::chat::avatar_frames::default_frame_for_user("1"))
-            );
-        });
-
-        window.update(|_, cx| {
-            account_store.update(cx, |store, cx| {
-                store.account.as_mut().unwrap().frame = 1;
-                cx.notify();
-            });
-        });
-        window.run_until_parked();
-        assert_eq!(notifications.load(Ordering::SeqCst), 1);
-        window.read(|cx| assert_eq!(popup.read(cx).avatar_frame, Some("edu_1")));
-
-        window.update(|_, cx| {
-            account_store.update(cx, |_, cx| {
-                cx.notify();
-            });
-        });
-        window.run_until_parked();
-        assert_eq!(notifications.load(Ordering::SeqCst), 1);
-
-        window.update(|_, cx| {
-            account_store.update(cx, |store, cx| {
-                store.account.as_mut().unwrap().frame = -1;
-                cx.notify();
-            });
-        });
-        window.run_until_parked();
-        assert_eq!(notifications.load(Ordering::SeqCst), 2);
-        window.read(|cx| assert_eq!(popup.read(cx).avatar_frame, None));
     }
 }
