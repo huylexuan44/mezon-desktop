@@ -240,6 +240,7 @@ pub struct Clan {
     pub hashtags: Vec<String>,
     pub pro_plan: bool,
     pub join_mode: i32,
+    pub direct_voice_access: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -533,6 +534,7 @@ impl ClanOverviewDraft {
             is_community: clan.is_community,
             prevent_anonymous: self.prevent_anonymous,
             join_mode: clan.join_mode,
+            direct_voice_access: clan.direct_voice_access,
             // Overview save must not wipe community profile fields.
             community: None,
         }
@@ -611,6 +613,7 @@ impl From<ApiClanDesc> for Clan {
             hashtags: parse_community_hashtags(&c.hashtags),
             pro_plan: c.pro_plan,
             join_mode: c.join_mode,
+            direct_voice_access: c.direct_voice_access,
         }
     }
 }
@@ -1088,6 +1091,40 @@ impl ClanList {
             this.update(cx, |this, cx| {
                 if let Some(c) = this.clans.iter_mut().find(|c| c.id == clan_id) {
                     c.join_mode = join_mode;
+                }
+                cx.emit(ClanEvent::Updated(clan_id));
+                cx.notify();
+            })
+            .map_err(|_| "store dropped".to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn update_direct_voice_access(
+        &mut self,
+        clan_id: ClanId,
+        direct_voice_access: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(clan) = self.clan_by_id(clan_id).cloned() else {
+            return Task::ready(Err("clan not found".to_string()));
+        };
+        let request = UpdateClanDescRequest {
+            clan_id: clan_id.get(),
+            clan_name: clan.name.clone(),
+            welcome_channel_id: proto_channel_id(clan.welcome_channel_id),
+            prevent_anonymous: clan.prevent_anonymous,
+            direct_voice_access: Some(direct_voice_access),
+            ..Default::default()
+        };
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            api.update_clan_desc(request)
+                .await
+                .map_err(|e| e.to_string())?;
+            this.update(cx, |this, cx| {
+                if let Some(c) = this.clans.iter_mut().find(|c| c.id == clan_id) {
+                    c.direct_voice_access = direct_voice_access;
                 }
                 cx.emit(ClanEvent::Updated(clan_id));
                 cx.notify();
@@ -1859,6 +1896,7 @@ struct ClanUpdate {
     is_community: bool,
     prevent_anonymous: bool,
     join_mode: i32,
+    direct_voice_access: bool,
     community: Option<CommunityDraft>,
 }
 
@@ -1879,6 +1917,7 @@ fn update_clan(clans: &mut [Clan], clan_id: ClanId, update: ClanUpdate) -> bool 
     clan.is_community = update.is_community;
     clan.prevent_anonymous = update.prevent_anonymous;
     clan.join_mode = update.join_mode;
+    clan.direct_voice_access = update.direct_voice_access;
     if let Some(community) = update.community {
         clan.community_banner = community.community_banner;
         clan.about = community.about;
@@ -1974,6 +2013,7 @@ mod tests {
             hashtags: Vec::new(),
             pro_plan: false,
             join_mode: 0,
+            direct_voice_access: true,
         }
     }
 
@@ -1988,6 +2028,7 @@ mod tests {
             is_community: false,
             prevent_anonymous: false,
             join_mode: 0,
+            direct_voice_access: true,
             community: None,
         }
     }
@@ -2105,6 +2146,7 @@ mod tests {
             is_community: true,
             prevent_anonymous: true,
             join_mode: CLAN_JOIN_MODE_REQUEST_APPROVAL,
+            direct_voice_access: false,
             community: Some(CommunityDraft {
                 community_banner: "https://cdn.example/community.png".into(),
                 about: "about".into(),

@@ -5065,7 +5065,8 @@
   "clanSettings": {
     "sidebar": {
       "items": {
-        "joinRequests": "Join Requests"
+        "joinRequests": "Join Requests",
+        "voiceAccess": "ボイスアクセス"
       }
     },
     "joinRequests": {
@@ -5085,6 +5086,18 @@
     },
     "joinMode": {
       "communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately."
+    },
+    "voiceAccess": {
+      "directVoiceAccessTitle": "ダイレクトボイスアクセス",
+      "directVoiceAccessDesc": "クランメンバーが待機なしで直接ボイスチャンネルに参加できるようにします。オフにすると、参加者がいるチャンネルに入る際に既存の参加者からの承認が必要になります。最初の参加者はすぐに入室できます。",
+      "updateError": "ダイレクトボイスアクセス設定の更新に失敗しました。"
     }
-  }
+  },
+  "channelVoice.waiting.title": "Waiting for admission...",
+  "channelVoice.waiting.subtitle": "Someone in the voice channel needs to admit you before you can join.",
+  "channelVoice.waiting.cancel": "Cancel",
+  "channelVoice.waiting.wantsToJoin": "Wants to join this voice channel",
+  "channelVoice.waiting.admit": "Admit",
+  "channelVoice.waiting.decline": "Decline",
+  "channelVoice.waiting.declined": "Your request to join the voice channel was declined."
 }

@@ -22,6 +22,7 @@ mod role_setting_page;
 mod sound_picker;
 mod sound_setting_page;
 mod sticker_setting_page;
+mod voice_access_setting_page;
 
 pub use archived_channel_page::ArchivedChannelPage;
 pub use audit_log_setting_page::AuditLogSettingPage;
@@ -38,3 +39,4 @@ pub use overview_setting_page::OverviewSettingPage;
 pub use role_setting_page::{RoleSettingPage, render_role_save_bar};
 pub use sound_setting_page::SoundSettingPage;
 pub use sticker_setting_page::StickerSettingPage;
+pub use voice_access_setting_page::VoiceAccessSettingPage;

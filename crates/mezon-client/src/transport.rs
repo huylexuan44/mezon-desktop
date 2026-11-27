@@ -355,6 +355,8 @@ pub enum RealtimeEvent {
     VoiceReaction(realtime::VoiceReactionSend),
     VoiceInteractive(realtime::VoiceInteractiveEvent),
     SfuBreakoutRoom(realtime::SfuBreakoutRoomEvent),
+    VoiceJoinWaiting(realtime::VoiceJoinWaitingEvent),
+    VoiceJoinReviewed(realtime::VoiceJoinReviewedEvent),
     ScreenShare(realtime::ScreenShareEvent),
     AiAgentEnabled(realtime::AiAgentEnabledEvent),
     UserChannelAdded(realtime::UserChannelAdded),
@@ -420,6 +422,8 @@ impl RealtimeEvent {
             Self::VoiceReaction(_) => "VoiceReaction",
             Self::VoiceInteractive(_) => "VoiceInteractive",
             Self::SfuBreakoutRoom(_) => "SfuBreakoutRoom",
+            Self::VoiceJoinWaiting(_) => "VoiceJoinWaiting",
+            Self::VoiceJoinReviewed(_) => "VoiceJoinReviewed",
             Self::ScreenShare(_) => "ScreenShare",
             Self::AiAgentEnabled(_) => "AiAgentEnabled",
             Self::UserChannelAdded(_) => "UserChannelAdded",
@@ -487,6 +491,10 @@ impl TryFrom<realtime::envelope::Message> for RealtimeEvent {
             realtime::envelope::Message::VoiceReactionSend(m) => Ok(Self::VoiceReaction(m)),
             realtime::envelope::Message::VoiceInteractiveEvent(m) => Ok(Self::VoiceInteractive(m)),
             realtime::envelope::Message::SfuBreakoutRoomEvent(m) => Ok(Self::SfuBreakoutRoom(m)),
+            realtime::envelope::Message::VoiceJoinWaitingEvent(m) => Ok(Self::VoiceJoinWaiting(m)),
+            realtime::envelope::Message::VoiceJoinReviewedEvent(m) => {
+                Ok(Self::VoiceJoinReviewed(m))
+            }
             realtime::envelope::Message::ScreenShareEvent(m) => Ok(Self::ScreenShare(m)),
             realtime::envelope::Message::AiagentEnabledEvent(m) => Ok(Self::AiAgentEnabled(m)),
             realtime::envelope::Message::UserChannelAddedEvent(m) => Ok(Self::UserChannelAdded(m)),
@@ -1427,6 +1435,10 @@ pub struct ApiChannelApp {
     pub channel_id: i64,
 }
 
+fn default_direct_voice_access() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiClanDesc {
     pub clan_id: i64,
@@ -1453,6 +1465,8 @@ pub struct ApiClanDesc {
     pub pro_plan: bool,
     #[serde(default)]
     pub join_mode: i32,
+    #[serde(default = "default_direct_voice_access")]
+    pub direct_voice_access: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5408,6 +5422,7 @@ impl MezonTransport {
             hashtags: clan.hashtags,
             pro_plan: clan.pro_plan,
             join_mode: clan.join_mode,
+            direct_voice_access: clan.direct_voice_access.unwrap_or(true),
         }
     }
 
@@ -5731,11 +5746,9 @@ impl MezonTransport {
             "UpdateDMSetting" => 220,
             "RevokeAllSession" => 221,
             "RedeemProPlanCoupon" => 222,
-<<<<<<< Updated upstream
-=======
             "ListJoinPending" => 223,
             "ReviewJoinPending" => 224,
->>>>>>> Stashed changes
+            "ReviewVoiceJoin" => 225,
             _ => {
                 tracing::warn!("unknown API name: {api_name}");
                 return None;
@@ -8910,6 +8923,29 @@ impl MezonTransport {
         Ok(api::ReviewJoinPendingResponse::decode(response.as_slice())?)
     }
 
+    /// Admit or decline a waiting user in a voice channel.
+    pub async fn review_voice_join(
+        &self,
+        channel_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<api::ReviewVoiceJoinResponse> {
+        let cid = self.generate_cid();
+        let body = api::ReviewVoiceJoinRequest {
+            channel_id,
+            user_id,
+            approve,
+        }
+        .encode_to_vec();
+        let (code, response) = self
+            .send_api_request_with_http_fallback(cid, "ReviewVoiceJoin", body)
+            .await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        Ok(api::ReviewVoiceJoinResponse::decode(response.as_slice())?)
+    }
+
     /// Delete clan.
     pub async fn delete_clan_desc(&self, clan_desc_id: i64) -> Result<()> {
         let cid = self.generate_cid();
@@ -11760,13 +11796,12 @@ fn meet_token_from_raw_body(code: u32, body: &[u8]) -> Result<api::GenerateMeetT
         return Err(api_status_error(code))
             .context(format!("GenerateMeetToken failed (code={code})"));
     }
-    let Some(&first_byte) = body.first() else {
-        anyhow::bail!("GenerateMeetToken failed: empty body (code=0)");
-    };
-    let response = if first_byte == MEET_TOKEN_PROTOBUF_TAG {
-        api::GenerateMeetTokenResponse::decode(body)
-            .ok()
-            .filter(|response| !response.token.is_empty())
+    if body.is_empty() {
+        return Ok(api::GenerateMeetTokenResponse::default());
+    }
+    let first_byte = body[0];
+    let response = if first_byte == MEET_TOKEN_PROTOBUF_TAG || first_byte == 0x12 {
+        api::GenerateMeetTokenResponse::decode(body).ok()
     } else {
         bare_jwt(body).map(|token| api::GenerateMeetTokenResponse {
             token,
@@ -14587,11 +14622,9 @@ mod tests {
         assert_eq!(t.get_api_index("UpdateDMSetting"), Some(220));
         assert_eq!(t.get_api_index("RevokeAllSession"), Some(221));
         assert_eq!(t.get_api_index("RedeemProPlanCoupon"), Some(222));
-<<<<<<< Updated upstream
-=======
         assert_eq!(t.get_api_index("ListJoinPending"), Some(223));
         assert_eq!(t.get_api_index("ReviewJoinPending"), Some(224));
->>>>>>> Stashed changes
+        assert_eq!(t.get_api_index("ReviewVoiceJoin"), Some(225));
         assert_eq!(t.get_api_index("DefinitelyNotAnApi"), None);
     }
 
@@ -15073,17 +15106,25 @@ mod tests {
     }
 
     #[test]
+    fn a_protobuf_body_with_empty_token_and_url_is_accepted_for_waiting() {
+        let encoded = api::GenerateMeetTokenResponse {
+            token: String::new(),
+            url: "wss://sfu.mezon.vn/ws".to_string(),
+        }
+        .encode_to_vec();
+        let response = meet_token_from_raw_body(0, &encoded).unwrap();
+        assert!(response.token.is_empty());
+        assert_eq!(response.url, "wss://sfu.mezon.vn/ws");
+
+        let empty_body = meet_token_from_raw_body(0, &[]).unwrap();
+        assert!(empty_body.token.is_empty());
+    }
+
+    #[test]
     fn a_malformed_protobuf_body_is_rejected() {
         let truncated = meet_token_from_raw_body(0, &[MEET_TOKEN_PROTOBUF_TAG, 0x05, b'e']);
         assert!(
             truncated
-                .unwrap_err()
-                .to_string()
-                .contains("response is not a JWT")
-        );
-        let empty_token = meet_token_from_raw_body(0, &[MEET_TOKEN_PROTOBUF_TAG, 0x00]);
-        assert!(
-            empty_token
                 .unwrap_err()
                 .to_string()
                 .contains("response is not a JWT")

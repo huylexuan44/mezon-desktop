@@ -702,6 +702,17 @@ impl AppApi {
             .await
     }
 
+    pub async fn review_voice_join(
+        &self,
+        channel_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewVoiceJoinResponse> {
+        self.transport
+            .review_voice_join(channel_id, user_id, approve)
+            .await
+    }
+
     pub async fn delete_clan_desc(&self, clan_desc_id: i64) -> Result<()> {
         self.transport.delete_clan_desc(clan_desc_id).await
     }

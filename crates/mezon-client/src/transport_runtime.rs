@@ -1715,6 +1715,23 @@ impl TransportClient {
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }
 
+    pub async fn review_voice_join(
+        &self,
+        channel_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewVoiceJoinResponse> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move {
+                transport
+                    .review_voice_join(channel_id, user_id, approve)
+                    .await
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
     pub async fn delete_clan_desc(&self, clan_desc_id: i64) -> Result<()> {
         let transport = self.inner.clone();
         runtime()

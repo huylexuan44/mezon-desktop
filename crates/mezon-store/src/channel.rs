@@ -9962,6 +9962,7 @@ mod tests {
             hashtags: Vec::new(),
             pro_plan: false,
             join_mode: 0,
+            direct_voice_access: true,
         }
     }
 
@@ -10262,6 +10263,7 @@ mod tests {
             hashtags: Vec::new(),
             pro_plan: false,
             join_mode: 0,
+            direct_voice_access: true,
         }
     }
 
