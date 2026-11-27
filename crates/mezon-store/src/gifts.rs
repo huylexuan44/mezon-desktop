@@ -8,67 +8,12 @@ use crate::wallet::SendTokenRequest;
 pub const FLOWER_PRICE: i64 = 50_000;
 pub const FLOWER_GIFT_TYPE: &str = "flower";
 const FLOWER_REACTION_PREFIX: &str = "flower:";
-const APP_REACTION_PREFIX: &str = "app:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum VoiceInteractiveEventType {
     Gift = 1,
     Recording = 2,
-    AppQuiz = 10,
-    AppBlackboard = 11,
-    AppInteractive = 12,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VoiceInteractiveApp {
-    Quiz,
-    Blackboard,
-    Interactive,
-}
-
-impl VoiceInteractiveApp {
-    pub fn app_id(self) -> i64 {
-        match self {
-            Self::Quiz => 2_089_257_413_122_199_552,
-            Self::Blackboard => 2_089_294_331_818_020_864,
-            Self::Interactive => 2_089_273_739_668_623_360,
-        }
-    }
-
-    pub fn event_type(self) -> VoiceInteractiveEventType {
-        match self {
-            Self::Quiz => VoiceInteractiveEventType::AppQuiz,
-            Self::Blackboard => VoiceInteractiveEventType::AppBlackboard,
-            Self::Interactive => VoiceInteractiveEventType::AppInteractive,
-        }
-    }
-
-    pub fn from_event_type(value: i32) -> Option<Self> {
-        match VoiceInteractiveEventType::from_i32(value) {
-            Some(VoiceInteractiveEventType::AppQuiz) => Some(Self::Quiz),
-            Some(VoiceInteractiveEventType::AppBlackboard) => Some(Self::Blackboard),
-            Some(VoiceInteractiveEventType::AppInteractive) => Some(Self::Interactive),
-            _ => None,
-        }
-    }
-
-    fn slug(self) -> &'static str {
-        match self {
-            Self::Quiz => "quiz",
-            Self::Blackboard => "blackboard",
-            Self::Interactive => "interactive",
-        }
-    }
-
-    fn from_slug(slug: &str) -> Option<Self> {
-        match slug {
-            "quiz" => Some(Self::Quiz),
-            "blackboard" => Some(Self::Blackboard),
-            "interactive" => Some(Self::Interactive),
-            _ => None,
-        }
-    }
 }
 
 impl VoiceInteractiveEventType {
@@ -76,9 +21,6 @@ impl VoiceInteractiveEventType {
         match value {
             1 => Some(Self::Gift),
             2 => Some(Self::Recording),
-            10 => Some(Self::AppQuiz),
-            11 => Some(Self::AppBlackboard),
-            12 => Some(Self::AppInteractive),
             _ => None,
         }
     }
@@ -297,14 +239,6 @@ pub fn parse_flower_reaction_token(token: &str) -> Option<&str> {
         .then_some(receiver_id)
 }
 
-pub fn app_reaction_token(app: VoiceInteractiveApp) -> String {
-    format!("{APP_REACTION_PREFIX}{}", app.slug())
-}
-
-pub fn parse_app_reaction_token(token: &str) -> Option<VoiceInteractiveApp> {
-    VoiceInteractiveApp::from_slug(token.strip_prefix(APP_REACTION_PREFIX)?)
-}
-
 pub fn flower_event_from_payload(
     event_type: i32,
     giver_id: i64,
@@ -347,11 +281,10 @@ pub fn is_uncertain_transfer_error(message: &str) -> bool {
 mod tests {
     use super::{
         FLOWER_PRICE, FLOWER_RATE_LIMIT, FLOWER_SCENE_TTL, GiftParams, GiveFlowerDeny,
-        VoiceInteractiveApp, VoiceInteractiveEventType, app_reaction_token, build_flower_transfer,
-        can_afford, can_give_flower, classify_gift_params, flower_effect_key,
-        flower_event_from_payload, flower_menu_blocked, flower_pair_key, flower_price,
-        flower_reaction_token, format_flower_amount, is_uncertain_transfer_error,
-        parse_app_reaction_token, parse_flower_interactive_params, parse_flower_reaction_token,
+        VoiceInteractiveEventType, build_flower_transfer, can_afford, can_give_flower,
+        classify_gift_params, flower_effect_key, flower_event_from_payload, flower_menu_blocked,
+        flower_pair_key, flower_price, flower_reaction_token, format_flower_amount,
+        is_uncertain_transfer_error, parse_flower_interactive_params, parse_flower_reaction_token,
         serialize_flower_interactive_params,
     };
     use mmn_client::{DECIMALS, TRANSFER_TYPE_TRANSFER_TOKEN, scale_amount_to_decimals};
@@ -513,17 +446,7 @@ mod tests {
             )
             .is_none()
         );
-        assert!(
-            flower_event_from_payload(
-                VoiceInteractiveEventType::AppQuiz as i32,
-                10,
-                20,
-                2,
-                &params,
-                2,
-            )
-            .is_none()
-        );
+        assert!(flower_event_from_payload(10, 10, 20, 2, &params, 2).is_none());
     }
 
     fn gift(receiver_id: i64, params: &str) -> Option<(String, String, i64, String)> {
@@ -574,38 +497,16 @@ mod tests {
     fn voice_interactive_event_type_matches_js_enum() {
         assert_eq!(VoiceInteractiveEventType::Gift as i32, 1);
         assert_eq!(VoiceInteractiveEventType::Recording as i32, 2);
-        assert_eq!(VoiceInteractiveEventType::AppQuiz as i32, 10);
-        assert_eq!(VoiceInteractiveEventType::AppBlackboard as i32, 11);
-        assert_eq!(VoiceInteractiveEventType::AppInteractive as i32, 12);
         assert_eq!(
             VoiceInteractiveEventType::from_i32(1),
             Some(VoiceInteractiveEventType::Gift)
         );
+        assert_eq!(
+            VoiceInteractiveEventType::from_i32(2),
+            Some(VoiceInteractiveEventType::Recording)
+        );
         assert_eq!(VoiceInteractiveEventType::from_i32(3), None);
-        assert_eq!(
-            VoiceInteractiveApp::Quiz.event_type(),
-            VoiceInteractiveEventType::AppQuiz
-        );
-        assert_eq!(
-            VoiceInteractiveApp::Blackboard.event_type(),
-            VoiceInteractiveEventType::AppBlackboard
-        );
-        assert_eq!(
-            VoiceInteractiveApp::Interactive.event_type(),
-            VoiceInteractiveEventType::AppInteractive
-        );
-        assert_eq!(
-            VoiceInteractiveApp::Quiz.app_id(),
-            2_089_257_413_122_199_552
-        );
-        assert_eq!(
-            VoiceInteractiveApp::Blackboard.app_id(),
-            2_089_294_331_818_020_864
-        );
-        assert_eq!(
-            VoiceInteractiveApp::Interactive.app_id(),
-            2_089_273_739_668_623_360
-        );
+        assert_eq!(VoiceInteractiveEventType::from_i32(10), None);
     }
 
     #[test]
@@ -631,24 +532,6 @@ mod tests {
         assert_eq!(parse_flower_reaction_token("flower:"), None);
         assert_eq!(parse_flower_reaction_token("flower:not-an-id"), None);
         assert_eq!(parse_flower_reaction_token(""), None);
-        assert_eq!(parse_app_reaction_token("flower:12"), None);
-        assert_eq!(parse_flower_reaction_token("app:quiz"), None);
-    }
-
-    #[test]
-    fn every_app_round_trips_through_a_reaction_token() {
-        for app in [
-            VoiceInteractiveApp::Quiz,
-            VoiceInteractiveApp::Blackboard,
-            VoiceInteractiveApp::Interactive,
-        ] {
-            let token = app_reaction_token(app);
-            assert_eq!(parse_app_reaction_token(&token), Some(app), "{app:?}");
-        }
-        assert_eq!(app_reaction_token(VoiceInteractiveApp::Quiz), "app:quiz");
-        assert_eq!(parse_app_reaction_token("app:"), None);
-        assert_eq!(parse_app_reaction_token("app:solitaire"), None);
-        assert_eq!(parse_app_reaction_token("quiz"), None);
     }
 
     #[test]

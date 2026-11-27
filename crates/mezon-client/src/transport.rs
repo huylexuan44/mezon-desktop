@@ -267,7 +267,7 @@ struct LegacyVoiceInteractiveEnvelope {
 }
 
 fn is_supported_voice_interactive_event_type(event_type: i32) -> bool {
-    matches!(event_type, 1 | 2 | 10 | 11 | 12)
+    matches!(event_type, 1 | 2)
 }
 
 fn is_valid_voice_interactive_event(event: &realtime::VoiceInteractiveEvent) -> bool {
@@ -11906,27 +11906,25 @@ mod tests {
     }
 
     #[test]
-    fn legacy_voice_interactive_accepts_supported_app_types() {
-        for event_type in [2, 10, 11, 12] {
-            let payload = LegacyVoiceInteractiveEnvelope {
-                cid: 0,
-                voice_interactive_event: Some(LegacyVoiceInteractiveEvent {
-                    clan_id: 10,
-                    voice_channel_id: 20,
-                    user_id: 30,
-                    event_type,
-                    params: "event-data".to_string(),
-                }),
-            }
-            .encode_to_vec();
-            let envelope = decode_realtime_envelope(&payload).expect("legacy envelope");
-            let Some(realtime::envelope::Message::VoiceInteractiveEvent(event)) = envelope.message
-            else {
-                panic!("voice interactive event");
-            };
-            assert_eq!(event.event_type, event_type);
-            assert_eq!(event.params, "event-data");
+    fn legacy_voice_interactive_accepts_recording_event_type() {
+        let payload = LegacyVoiceInteractiveEnvelope {
+            cid: 0,
+            voice_interactive_event: Some(LegacyVoiceInteractiveEvent {
+                clan_id: 10,
+                voice_channel_id: 20,
+                user_id: 30,
+                event_type: 2,
+                params: "event-data".to_string(),
+            }),
         }
+        .encode_to_vec();
+        let envelope = decode_realtime_envelope(&payload).expect("legacy envelope");
+        let Some(realtime::envelope::Message::VoiceInteractiveEvent(event)) = envelope.message
+        else {
+            panic!("voice interactive event");
+        };
+        assert_eq!(event.event_type, 2);
+        assert_eq!(event.params, "event-data");
     }
 
     #[test]
@@ -11936,7 +11934,7 @@ mod tests {
             voice_channel_id: 20,
             sender_id: 30,
             receiver_id: 30,
-            event_type: 10,
+            event_type: 2,
             params: "signed-data".to_string(),
         };
         let decoded = decode_voice_interactive_response(&expected.encode_to_vec())
