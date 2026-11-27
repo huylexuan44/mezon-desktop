@@ -1179,7 +1179,7 @@ impl StreamStore {
                 if variants.is_empty() {
                     tracing::warn!(
                         channel_id = channel_id.get(),
-                        playlist_fetched = playlist_fetched,
+                        playlist_fetched,
                         "stream join: playlist has no playable variant; reconnecting"
                     );
                     this.reconnect_playback(session_generation, clan_id, channel_id, cx);
@@ -1199,6 +1199,7 @@ impl StreamStore {
             this.update(cx, |this, cx| {
                 if this.session_generation == session_generation && this.is_joining() {
                     tracing::warn!(
+                        channel_id = channel_id.get(),
                         timeout_secs = JOIN_TIMEOUT.as_secs(),
                         "stream join timed out before playback opened"
                     );
@@ -1395,6 +1396,7 @@ impl StreamStore {
                             || last_advance_at.elapsed() >= MAX_STALL_TIMEOUT
                         {
                             tracing::warn!(
+                                channel_id = channel_id.get(),
                                 failed,
                                 stalled_secs = last_advance_at.elapsed().as_secs(),
                                 no_progress_secs = last_progress_at.elapsed().as_secs(),
@@ -1475,6 +1477,7 @@ impl StreamStore {
                         }
                         if this.reconnects >= MAX_RECONNECTS {
                             tracing::warn!(
+                                channel_id = channel_id.get(),
                                 "stream playback failed {MAX_RECONNECTS} reconnects; giving up"
                             );
                             this.reconnecting = false;
@@ -1867,7 +1870,10 @@ impl StreamStore {
     }
 
     fn fail_stream(&mut self, message: String, cx: &mut Context<Self>) {
-        tracing::warn!("stream join failed; showing \"{message}\"");
+        tracing::warn!(
+            channel_id = self.session_channel_id().map(ChannelId::get),
+            "stream failed; showing \"{message}\""
+        );
         self.disconnect_session();
         self.fullscreen = false;
         self.controls_hovered = false;
