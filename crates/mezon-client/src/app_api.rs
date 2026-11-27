@@ -680,6 +680,39 @@ impl AppApi {
         self.transport.update_clan_desc(request).await
     }
 
+    pub async fn list_join_pending(
+        &self,
+        clan_id: i64,
+        limit: i32,
+        cursor: String,
+    ) -> Result<mezon_proto::api::ListJoinPendingResponse> {
+        self.transport
+            .list_join_pending(clan_id, limit, cursor)
+            .await
+    }
+
+    pub async fn review_join_pending(
+        &self,
+        clan_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewJoinPendingResponse> {
+        self.transport
+            .review_join_pending(clan_id, user_id, approve)
+            .await
+    }
+
+    pub async fn review_voice_join(
+        &self,
+        channel_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewVoiceJoinResponse> {
+        self.transport
+            .review_voice_join(channel_id, user_id, approve)
+            .await
+    }
+
     pub async fn delete_clan_desc(&self, clan_desc_id: i64) -> Result<()> {
         self.transport.delete_clan_desc(clan_desc_id).await
     }

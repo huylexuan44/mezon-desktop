@@ -5054,5 +5054,48 @@
   "common.updateUsername.errorGeneric": "Không thể cập nhật tên người dùng. Vui lòng thử lại.",
   "common.updateUsername.customLabel": "Tên người dùng",
   "common.updateUsername.customPlaceholder": "Nhập tên người dùng mới...",
-  "common.updateUsername.customHelper": "Dùng 1–32 chữ cái, số hoặc . _ - +"
+  "common.updateUsername.customHelper": "Dùng 1–32 chữ cái, số hoặc . _ - +",
+  "clanSettings.joinMode.title": "Chế độ tham gia",
+  "clanSettings.joinMode.instantTitle": "Tham gia ngay bằng lời mời",
+  "clanSettings.joinMode.instantDesc": "Bất kỳ ai có liên kết mời hợp lệ đều có thể tham gia clan ngay lập tức.",
+  "clanSettings.joinMode.requestTitle": "Yêu cầu tham gia, chủ clan phê duyệt",
+  "clanSettings.joinMode.requestDesc": "Người dùng có liên kết mời sẽ gửi yêu cầu chờ chủ clan phê duyệt.",
+  "clanSettings": {
+    "sidebar": {
+      "items": {
+        "joinRequests": "Yêu cầu tham gia",
+        "voiceAccess": "Quyền vào thoại"
+      }
+    },
+    "joinRequests": {
+      "description": "Xem xét các yêu cầu đang chờ từ những người dùng muốn tham gia clan này qua liên kết mời.",
+      "emptyState": "Không có yêu cầu tham gia nào đang chờ.",
+      "fetchError": "Không thể tải danh sách yêu cầu tham gia.",
+      "retry": "Thử lại",
+      "refresh": "Làm mới",
+      "loadMore": "Tải thêm",
+      "loading": "Đang tải...",
+      "requested": "Đã yêu cầu",
+      "approve": "Chấp nhận",
+      "reject": "Từ chối",
+      "approveSuccess": "Đã chấp nhận và thêm thành viên vào clan.",
+      "rejectSuccess": "Đã từ chối yêu cầu tham gia.",
+      "reviewError": "Không thể xử lý yêu cầu tham gia."
+    },
+    "joinMode": {
+      "communityNote": "Lưu ý: Nếu clan là Cộng đồng, cài đặt chế độ tham gia sẽ bị bỏ qua và mọi người có thể tham gia ngay lập tức."
+    },
+    "voiceAccess": {
+      "directVoiceAccessTitle": "Truy cập thoại trực tiếp",
+      "directVoiceAccessDesc": "Cho phép thành viên clan vào trực tiếp kênh thoại mà không cần chờ duyệt. Khi tắt, người tham gia kênh thoại đang có người phải chờ một thành viên trong phòng chấp nhận. Người đầu tiên vào phòng không cần chờ.",
+      "updateError": "Không thể cập nhật cài đặt truy cập thoại trực tiếp."
+    }
+  },
+  "channelVoice.waiting.title": "Đang chờ được chấp nhận...",
+  "channelVoice.waiting.subtitle": "Một thành viên trong kênh thoại cần chấp nhận để bạn có thể tham gia.",
+  "channelVoice.waiting.cancel": "Hủy",
+  "channelVoice.waiting.wantsToJoin": "Muốn tham gia kênh thoại này",
+  "channelVoice.waiting.admit": "Chấp nhận",
+  "channelVoice.waiting.decline": "Từ chối",
+  "channelVoice.waiting.declined": "Yêu cầu tham gia kênh thoại của bạn đã bị từ chối."
 }

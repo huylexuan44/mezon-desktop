@@ -5053,5 +5053,48 @@
   "common.updateUsername.errorGeneric": "Je gebruikersnaam kon niet worden bijgewerkt. Probeer het opnieuw.",
   "common.updateUsername.customLabel": "Gebruikersnaam",
   "common.updateUsername.customPlaceholder": "Voer een nieuwe gebruikersnaam in...",
-  "common.updateUsername.customHelper": "Gebruik 1–32 letters, cijfers of . _ - +"
+  "common.updateUsername.customHelper": "Gebruik 1–32 letters, cijfers of . _ - +",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve.",
+  "clanSettings": {
+    "sidebar": {
+      "items": {
+        "joinRequests": "Join Requests",
+        "voiceAccess": "Spraaktoegang"
+      }
+    },
+    "joinRequests": {
+      "description": "Review pending requests from users who tried to join this clan via an invite link.",
+      "emptyState": "No pending join requests.",
+      "fetchError": "Failed to load pending join requests.",
+      "retry": "Retry",
+      "refresh": "Refresh",
+      "loadMore": "Load more",
+      "loading": "Loading...",
+      "requested": "Requested",
+      "approve": "Approve",
+      "reject": "Reject",
+      "approveSuccess": "Member approved and added to the clan.",
+      "rejectSuccess": "Join request rejected.",
+      "reviewError": "Failed to update join request."
+    },
+    "joinMode": {
+      "communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately."
+    },
+    "voiceAccess": {
+      "directVoiceAccessTitle": "Directe spraaktoegang",
+      "directVoiceAccessDesc": "Sta clanleden toe om direct zonder wachten aan spraakkanalen deel te nemen. Indien uitgeschakeld moeten gebruikers wachten tot een deelnemer hen toelaat. De eerste persoon komt direct binnen.",
+      "updateError": "Kan instelling voor directe spraaktoegang niet bijwerken."
+    }
+  },
+  "channelVoice.waiting.title": "Waiting for admission...",
+  "channelVoice.waiting.subtitle": "Someone in the voice channel needs to admit you before you can join.",
+  "channelVoice.waiting.cancel": "Cancel",
+  "channelVoice.waiting.wantsToJoin": "Wants to join this voice channel",
+  "channelVoice.waiting.admit": "Admit",
+  "channelVoice.waiting.decline": "Decline",
+  "channelVoice.waiting.declined": "Your request to join the voice channel was declined."
 }

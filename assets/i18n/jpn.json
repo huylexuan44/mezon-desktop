@@ -5056,5 +5056,48 @@
   "common.updateUsername.errorGeneric": "ユーザー名を更新できませんでした。もう一度お試しください。",
   "common.updateUsername.customLabel": "ユーザー名",
   "common.updateUsername.customPlaceholder": "新しいユーザー名を入力...",
-  "common.updateUsername.customHelper": "1〜32文字の英数字または . _ - + を使用してください"
+  "common.updateUsername.customHelper": "1〜32文字の英数字または . _ - + を使用してください",
+  "clanSettings.joinMode.title": "Join mode",
+  "clanSettings.joinMode.instantTitle": "Join instantly with invite",
+  "clanSettings.joinMode.instantDesc": "Anyone with a valid invite link joins the clan immediately.",
+  "clanSettings.joinMode.requestTitle": "Request to join, owner approves",
+  "clanSettings.joinMode.requestDesc": "Users with an invite link submit a pending join request for the clan owner to approve.",
+  "clanSettings": {
+    "sidebar": {
+      "items": {
+        "joinRequests": "Join Requests",
+        "voiceAccess": "ボイスアクセス"
+      }
+    },
+    "joinRequests": {
+      "description": "Review pending requests from users who tried to join this clan via an invite link.",
+      "emptyState": "No pending join requests.",
+      "fetchError": "Failed to load pending join requests.",
+      "retry": "Retry",
+      "refresh": "Refresh",
+      "loadMore": "Load more",
+      "loading": "Loading...",
+      "requested": "Requested",
+      "approve": "Approve",
+      "reject": "Reject",
+      "approveSuccess": "Member approved and added to the clan.",
+      "rejectSuccess": "Join request rejected.",
+      "reviewError": "Failed to update join request."
+    },
+    "joinMode": {
+      "communityNote": "Note: If this clan is a Community clan, Join mode is ignored and anyone can join immediately."
+    },
+    "voiceAccess": {
+      "directVoiceAccessTitle": "ダイレクトボイスアクセス",
+      "directVoiceAccessDesc": "クランメンバーが待機なしで直接ボイスチャンネルに参加できるようにします。オフにすると、参加者がいるチャンネルに入る際に既存の参加者からの承認が必要になります。最初の参加者はすぐに入室できます。",
+      "updateError": "ダイレクトボイスアクセス設定の更新に失敗しました。"
+    }
+  },
+  "channelVoice.waiting.title": "Waiting for admission...",
+  "channelVoice.waiting.subtitle": "Someone in the voice channel needs to admit you before you can join.",
+  "channelVoice.waiting.cancel": "Cancel",
+  "channelVoice.waiting.wantsToJoin": "Wants to join this voice channel",
+  "channelVoice.waiting.admit": "Admit",
+  "channelVoice.waiting.decline": "Decline",
+  "channelVoice.waiting.declined": "Your request to join the voice channel was declined."
 }
