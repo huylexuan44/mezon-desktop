@@ -343,6 +343,13 @@ fn log_realtime_envelope(payload: &[u8]) {
 
 type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
+fn is_http_reply_instead_of_abridged(read_count: u64, chunk: &[u8]) -> bool {
+    read_count == 1
+        && (chunk.starts_with(b"HTTP/")
+            || chunk.starts_with(b"GET ")
+            || chunk.starts_with(b"POST "))
+}
+
 fn is_unauthorized_status_line(status_line: &str) -> bool {
     status_line
         .split_whitespace()
@@ -668,10 +675,7 @@ impl AbridgedTcpAdapter {
                             );
 
                             let chunk = &read_buf[..n];
-                            if chunk.starts_with(b"HTTP/")
-                                || chunk.starts_with(b"GET ")
-                                || chunk.starts_with(b"POST ")
-                            {
+                            if is_http_reply_instead_of_abridged(read_count, chunk) {
                                 let preview = String::from_utf8_lossy(&chunk[..n.min(120)]);
                                 let status_line = preview.lines().next().unwrap_or("?");
                                 if is_unauthorized_status_line(status_line) {
@@ -1044,6 +1048,41 @@ impl TransportAdapter for AbridgedTcpAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_http_reply_is_recognised_only_as_the_first_read_of_a_connection() {
+        assert!(is_http_reply_instead_of_abridged(
+            1,
+            b"HTTP/1.1 401 Unauthorized\r\n"
+        ));
+        assert!(is_http_reply_instead_of_abridged(
+            1,
+            b"HTTP/1.1 400 Bad Request\r\n"
+        ));
+        assert!(is_http_reply_instead_of_abridged(1, b"GET / HTTP/1.1\r\n"));
+        assert!(is_http_reply_instead_of_abridged(
+            1,
+            b"POST /v2 HTTP/1.1\r\n"
+        ));
+        assert!(!is_http_reply_instead_of_abridged(
+            1,
+            &[0x0d, 0x00, 0x08, 0x01]
+        ));
+        for later_read in [2, 3, 40] {
+            assert!(!is_http_reply_instead_of_abridged(
+                later_read,
+                b"HTTP/1.1 403 Forbidden\r\n"
+            ));
+            assert!(!is_http_reply_instead_of_abridged(
+                later_read,
+                b"GET /api/v1/users 401\n"
+            ));
+            assert!(!is_http_reply_instead_of_abridged(
+                later_read,
+                b"POST /login 403\n"
+            ));
+        }
+    }
 
     #[test]
     fn delimits_ack_body_before_next_frame() {
