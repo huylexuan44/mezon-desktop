@@ -2321,12 +2321,38 @@ mod tests {
         }
     }
 
-    struct LinkHost(Box<dyn Fn() -> gpui::AnyElement>);
+    struct LinkHost {
+        width: gpui::Pixels,
+        content: Box<dyn Fn() -> gpui::AnyElement>,
+    }
 
     impl gpui::Render for LinkHost {
         fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            (self.0)()
+            div().w(self.width).child((self.content)())
         }
+    }
+
+    fn link_window(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<LinkHost>, &mut gpui::VisualTestContext) {
+        cx.add_window_view(|_, _| LinkHost {
+            width: px(0.),
+            content: Box::new(|| gpui::Empty.into_any_element()),
+        })
+    }
+
+    fn show_link_content(
+        host: &Entity<LinkHost>,
+        width: gpui::Pixels,
+        content: impl Fn() -> gpui::AnyElement + 'static,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        host.update(cx, |host, cx| {
+            host.width = width;
+            host.content = Box::new(content);
+            cx.notify();
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]
@@ -2344,7 +2370,7 @@ mod tests {
                 cx,
             );
         });
-        let cx = cx.add_empty_window();
+        let (host, cx) = link_window(cx);
         for (prefix, kind) in [("**x**", "b"), ("`x`", "c"), ("", "")] {
             let target = if prefix.is_empty() {
                 "https://example.com/control"
@@ -2354,26 +2380,22 @@ mod tests {
             let text = format!("{prefix}{target}");
             let raw = serde_json::json!({"t":text,"mk":[{"s":0,"e":prefix.len(),"type":kind}],"lk":[{"s":prefix.len(),"e":text.len(),"url":target}],"cvtt":{"abc":"Title"}}).to_string();
             let content = inbox_content_from_raw(&raw).unwrap();
-            cx.draw(
-                gpui::point(px(0.), px(0.)),
-                gpui::size(px(400.), px(160.)),
-                |_, cx| {
-                    cx.new(|_| {
-                        LinkHost(Box::new(move || {
-                            render_message_content(
-                                &Theme::dark(),
-                                &SharedString::from(text.clone()),
-                                &[],
-                                &inbox_link_ranges(&text, &raw),
-                                &inbox_inline_span_ranges(&content.source_spans),
-                                &content,
-                                "canvas-notification",
-                            )
-                            .into_any_element()
-                        }))
-                    })
+            show_link_content(
+                &host,
+                px(400.),
+                move || {
+                    render_message_content(
+                        &Theme::dark(),
+                        &SharedString::from(text.clone()),
+                        &[],
+                        &inbox_link_ranges(&text, &raw),
+                        &inbox_inline_span_ranges(&content.source_spans),
+                        &content,
+                        "canvas-notification",
+                    )
                     .into_any_element()
                 },
+                cx,
             );
             cx.simulate_click(gpui::point(px(80.), px(8.)), gpui::Modifiers::none());
             if !prefix.is_empty() {
@@ -2398,55 +2420,49 @@ mod tests {
                 cx,
             );
         });
-        let cx = cx.add_empty_window();
+        let (host, cx) = link_window(cx);
         let text: SharedString =
             "https://docs.google.com/spreadsheets/d/abcdefghijklmnopqrstuvwxyz".into();
-        cx.draw(
-            gpui::point(px(0.), px(0.)),
-            gpui::size(px(140.), px(160.)),
-            |_, cx| {
+        show_link_content(
+            &host,
+            px(140.),
+            {
                 let text = text.clone();
-                cx.new(|_| {
-                    LinkHost(Box::new(move || {
-                        render_message_content(
-                            &Theme::dark(),
-                            &text,
-                            &[],
-                            &[],
-                            &[],
-                            &InboxMessageContent::default(),
-                            "notification",
-                        )
-                        .into_any_element()
-                    }))
-                })
-                .into_any_element()
+                move || {
+                    render_message_content(
+                        &Theme::dark(),
+                        &text,
+                        &[],
+                        &[],
+                        &[],
+                        &InboxMessageContent::default(),
+                        "notification",
+                    )
+                    .into_any_element()
+                }
             },
+            cx,
         );
         cx.simulate_click(gpui::point(px(5.), px(8.)), gpui::Modifiers::none());
         assert_eq!(*opened.lock().unwrap(), vec![text.to_string()]);
         let label: SharedString = "Tài liệu 📎".into();
         let content = inbox_content_from_raw(&serde_json::json!({"t":label.to_string(),"lk":[{"s":0,"e":label.encode_utf16().count(),"url":"https://example.com/document"}]}).to_string()).unwrap();
-        cx.draw(
-            gpui::point(px(0.), px(0.)),
-            gpui::size(px(300.), px(80.)),
-            |_, cx| {
-                cx.new(|_| {
-                    LinkHost(Box::new(move || {
-                        render_message_content(
-                            &Theme::dark(),
-                            &label,
-                            &[],
-                            &[],
-                            &inbox_inline_span_ranges(&content.source_spans),
-                            &content,
-                            "notification",
-                        )
-                        .into_any_element()
-                    }))
-                })
+        show_link_content(
+            &host,
+            px(300.),
+            move || {
+                render_message_content(
+                    &Theme::dark(),
+                    &label,
+                    &[],
+                    &[],
+                    &inbox_inline_span_ranges(&content.source_spans),
+                    &content,
+                    "notification",
+                )
                 .into_any_element()
             },
+            cx,
         );
         cx.simulate_click(gpui::point(px(5.), px(8.)), gpui::Modifiers::none());
         assert_eq!(
