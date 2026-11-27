@@ -241,6 +241,7 @@ pub struct Clan {
     pub pro_plan: bool,
     pub join_mode: i32,
     pub direct_voice_access: bool,
+    pub frame: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -614,6 +615,7 @@ impl From<ApiClanDesc> for Clan {
             pro_plan: c.pro_plan,
             join_mode: c.join_mode,
             direct_voice_access: c.direct_voice_access,
+            frame: c.frame,
         }
     }
 }
@@ -1740,6 +1742,36 @@ impl ClanList {
         })
     }
 
+    pub fn save_clan_frame(
+        &mut self,
+        clan_id: ClanId,
+        frame: i32,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(clan) = self.clans.iter().find(|c| c.id == clan_id).cloned() else {
+            return cx.spawn(async move |_, _| Err("clan not found".into()));
+        };
+        let api = self.api.clone();
+        let generation = self.reset_generation;
+        let request = clan_frame_update_request(clan_id, &clan, frame);
+        cx.spawn(async move |this, cx| {
+            api.update_clan_desc(request)
+                .await
+                .map_err(|e| e.to_string())?;
+            this.update(cx, |this, cx| {
+                if this.reset_generation != generation {
+                    return;
+                }
+                if let Some(clan) = this.clans.iter_mut().find(|c| c.id == clan_id) {
+                    clan.frame = frame;
+                }
+                cx.notify();
+            })
+            .map_err(|_| "store dropped".to_string())?;
+            Ok(())
+        })
+    }
+
     pub fn check_clan_name_available(
         &self,
         name: &str,
@@ -1860,6 +1892,20 @@ fn community_save_request(
     request.short_url = Some(draft.short_url.clone());
     request.hashtags = Some(serialize_community_hashtags(&draft.hashtags));
     request
+}
+
+fn clan_frame_update_request(clan_id: ClanId, clan: &Clan, frame: i32) -> UpdateClanDescRequest {
+    UpdateClanDescRequest {
+        clan_id: clan_id.get(),
+        clan_name: String::new(),
+        welcome_channel_id: clan
+            .welcome_channel_id
+            .map(ChannelId::get)
+            .unwrap_or_default(),
+        prevent_anonymous: clan.prevent_anonymous,
+        frame: Some(frame),
+        ..Default::default()
+    }
 }
 
 fn moved_clan_order(clans: &[Clan], from: usize, to: usize) -> Option<Vec<ClanId>> {
@@ -2014,6 +2060,7 @@ mod tests {
             pro_plan: false,
             join_mode: 0,
             direct_voice_access: true,
+            frame: 0,
         }
     }
 
@@ -2391,6 +2438,33 @@ mod tests {
             ..Default::default()
         };
         assert!(Clan::from(desc).pro_plan);
+    }
+
+    #[test]
+    fn clan_from_api_desc_maps_frame() {
+        use mezon_client::transport::ApiClanDesc;
+        let desc = ApiClanDesc {
+            clan_id: 7,
+            frame: 5,
+            ..Default::default()
+        };
+        assert_eq!(Clan::from(desc).frame, 5);
+    }
+
+    #[test]
+    fn clan_frame_update_request_preserves_clan_fields_and_sets_frame() {
+        let mut clan = make_clan(7, "Alpha", None);
+        clan.prevent_anonymous = true;
+        clan.welcome_channel_id = Some(ChannelId(42));
+        let request = clan_frame_update_request(ClanId(7), &clan, 5);
+        assert_eq!(request.clan_id, 7);
+        assert!(request.clan_name.is_empty());
+        assert!(request.prevent_anonymous);
+        assert_eq!(request.welcome_channel_id, 42);
+        assert_eq!(request.frame, Some(5));
+        let cleared = clan_frame_update_request(ClanId(7), &clan, 0);
+        assert!(cleared.clan_name.is_empty());
+        assert_eq!(cleared.frame, Some(0));
     }
 
     #[test]

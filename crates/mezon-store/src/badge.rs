@@ -942,6 +942,7 @@ mod tests {
                     pro_plan: false,
                     join_mode: 0,
                     direct_voice_access: true,
+                    frame: 0,
                 });
             });
             channels.update(cx, |channels, cx| {

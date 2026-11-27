@@ -10,6 +10,7 @@ use mezon_store::{
 use super::archived_channel_page::ArchivedChannelPage;
 use super::audit_log_setting_page::AuditLogSettingPage;
 use super::category_sort_page::CategorySortPage;
+use super::clan_pro_setting_page::{ClanProSettingPage, render_clan_pro_save_bar};
 use super::community_setting_page::{CommunitySettingPage, render_community_save_bar};
 use super::emoji_setting_page::EmojiSettingPage;
 use super::integration_setting_page::IntegrationSettingPage;
@@ -28,6 +29,7 @@ use crate::theme::{ActiveTheme, Theme};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClanSettingsPage {
     Overview,
+    ClanPro,
     Roles,
     CategoryOrder,
     ArchivedChannels,
@@ -46,6 +48,7 @@ impl ClanSettingsPage {
     pub fn from_slug(slug: &str) -> Option<Self> {
         Some(match slug {
             "overview" => Self::Overview,
+            "clan-pro" => Self::ClanPro,
             "roles" => Self::Roles,
             "category-order" => Self::CategoryOrder,
             "archived-channels" => Self::ArchivedChannels,
@@ -65,6 +68,7 @@ impl ClanSettingsPage {
     pub fn slug(self) -> &'static str {
         match self {
             Self::Overview => "overview",
+            Self::ClanPro => "clan-pro",
             Self::Roles => "roles",
             Self::CategoryOrder => "category-order",
             Self::ArchivedChannels => "archived-channels",
@@ -83,6 +87,7 @@ impl ClanSettingsPage {
     fn i18n_key(self) -> &'static str {
         match self {
             Self::Overview => "clanSettings.sidebar.items.overview",
+            Self::ClanPro => "clanSettings.sidebar.items.clanPro",
             Self::Roles => "clanSettings.sidebar.items.roles",
             Self::CategoryOrder => "clanSettings.sidebar.items.categoryOrder",
             Self::ArchivedChannels => "clanSettings.sidebar.items.archivedChannels",
@@ -114,6 +119,7 @@ impl ClanSettingsPage {
             }
             Self::JoinRequests => perms.is_clan_owner,
             Self::VoiceAccess => perms.is_clan_owner || perms.has_administrator,
+            Self::ClanPro => perms.is_clan_owner || perms.has_administrator,
             Self::Overview
             | Self::Roles
             | Self::AuditLog
@@ -145,6 +151,7 @@ const SIDEBAR_SECTIONS: &[SidebarSection] = &[
         title_key: None,
         pages: &[
             ClanSettingsPage::Overview,
+            ClanSettingsPage::ClanPro,
             ClanSettingsPage::Roles,
             ClanSettingsPage::CategoryOrder,
             ClanSettingsPage::ArchivedChannels,
@@ -186,6 +193,7 @@ pub struct ClanSettingScreen {
     channel_list: Entity<ChannelList>,
     current_page: ClanSettingsPage,
     overview_page: Option<Entity<OverviewSettingPage>>,
+    clan_pro_page: Option<Entity<ClanProSettingPage>>,
     category_sort_page: Option<Entity<CategorySortPage>>,
     archived_channel_page: Option<Entity<ArchivedChannelPage>>,
     audit_log_page: Option<Entity<AuditLogSettingPage>>,
@@ -227,6 +235,7 @@ impl ClanSettingScreen {
             channel_list,
             current_page: page,
             overview_page: None,
+            clan_pro_page: None,
             category_sort_page: None,
             archived_channel_page: None,
             audit_log_page: None,
@@ -317,6 +326,7 @@ impl ClanSettingScreen {
             self.release_page(self.current_page, cx);
             if clan_changed {
                 self.release_page(ClanSettingsPage::Overview, cx);
+                self.release_page(ClanSettingsPage::ClanPro, cx);
                 self.release_page(ClanSettingsPage::CategoryOrder, cx);
                 self.release_page(ClanSettingsPage::ArchivedChannels, cx);
                 self.release_page(ClanSettingsPage::AuditLog, cx);
@@ -342,6 +352,11 @@ impl ClanSettingScreen {
         match page {
             ClanSettingsPage::Overview => {
                 if let Some(entity) = self.overview_page.take() {
+                    entity.update(cx, |page, cx| page.release(cx));
+                }
+            }
+            ClanSettingsPage::ClanPro => {
+                if let Some(entity) = self.clan_pro_page.take() {
                     entity.update(cx, |page, cx| page.release(cx));
                 }
             }
@@ -425,6 +440,14 @@ impl ClanSettingScreen {
                 }));
                 if let Some(overview) = &self.overview_page {
                     cx.observe(overview, |_, _, cx| cx.notify()).detach();
+                }
+            }
+            ClanSettingsPage::ClanPro if self.clan_pro_page.is_none() => {
+                let clan_list = self.clan_list.clone();
+                self.clan_pro_page =
+                    Some(cx.new(|cx| ClanProSettingPage::new(clan_id, clan_list, settings, cx)));
+                if let Some(clan_pro) = &self.clan_pro_page {
+                    cx.observe(clan_pro, |_, _, cx| cx.notify()).detach();
                 }
             }
             ClanSettingsPage::CategoryOrder if self.category_sort_page.is_none() => {
@@ -547,6 +570,10 @@ impl ClanSettingScreen {
                 .overview_page
                 .as_ref()
                 .map(|p| p.clone().into_any_element()),
+            ClanSettingsPage::ClanPro => self
+                .clan_pro_page
+                .as_ref()
+                .map(|p| p.clone().into_any_element()),
             ClanSettingsPage::CategoryOrder => self
                 .category_sort_page
                 .as_ref()
@@ -655,6 +682,12 @@ impl Render for ClanSettingScreen {
                 .as_ref()
                 .is_some_and(|overview| overview.read(cx).should_show_save_bar(cx));
         let overview_save_bar = self.overview_page.clone().filter(|_| show_overview_save);
+        let show_clan_pro_save = page == ClanSettingsPage::ClanPro
+            && self
+                .clan_pro_page
+                .as_ref()
+                .is_some_and(|clan_pro| clan_pro.read(cx).should_show_save_bar());
+        let clan_pro_save_bar = self.clan_pro_page.clone().filter(|_| show_clan_pro_save);
         let roles_edit_mode = page == ClanSettingsPage::Roles
             && self
                 .roles_page
@@ -1058,6 +1091,11 @@ impl Render for ClanSettingScreen {
                     overview, &locale, &theme, cx,
                 )))
             })
+            .when_some(clan_pro_save_bar, |panel, clan_pro| {
+                panel.child(deferred(render_clan_pro_save_bar(
+                    clan_pro, &locale, &theme, cx,
+                )))
+            })
             .when_some(role_save_bar, |panel, roles| {
                 panel.child(deferred(render_role_save_bar(roles, &locale, &theme, cx)))
             })
@@ -1108,5 +1146,46 @@ impl Render for ClanSettingScreen {
                     onboarding, &locale, &theme, cx,
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clan_pro_slug_roundtrips() {
+        assert_eq!(
+            ClanSettingsPage::from_slug("clan-pro"),
+            Some(ClanSettingsPage::ClanPro)
+        );
+        assert_eq!(ClanSettingsPage::ClanPro.slug(), "clan-pro");
+        assert_eq!(
+            ClanSettingsPage::from_slug(ClanSettingsPage::ClanPro.slug()),
+            Some(ClanSettingsPage::ClanPro)
+        );
+    }
+
+    #[test]
+    fn clan_pro_visible_only_for_admin_or_owner() {
+        let mut perms = ClanSettingsPermissions::none();
+        assert!(!ClanSettingsPage::ClanPro.visible_in_sidebar(perms));
+
+        perms.has_manage_clan = true;
+        perms.has_manage_channel = true;
+        assert!(!ClanSettingsPage::ClanPro.visible_in_sidebar(perms));
+
+        let mut admin = ClanSettingsPermissions::none();
+        admin.has_administrator = true;
+        assert!(ClanSettingsPage::ClanPro.visible_in_sidebar(admin));
+
+        let mut owner = ClanSettingsPermissions::none();
+        owner.is_clan_owner = true;
+        assert!(ClanSettingsPage::ClanPro.visible_in_sidebar(owner));
+
+        assert_eq!(
+            SIDEBAR_SECTIONS[0].pages[..2],
+            [ClanSettingsPage::Overview, ClanSettingsPage::ClanPro]
+        );
     }
 }
