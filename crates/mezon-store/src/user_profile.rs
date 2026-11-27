@@ -324,8 +324,9 @@ pub fn user_frame(user_id: UserId, cx: &App) -> i32 {
     {
         return account.frame;
     }
+    let active_clan_id = ClanList::try_global(cx).and_then(|clans| clans.read(cx).active_clan_id);
     ClanMembersStore::try_global(cx)
-        .map(|store| store.read(cx).user_frame(user_id))
+        .map(|store| store.read(cx).user_frame(user_id, active_clan_id))
         .unwrap_or(0)
 }
 
@@ -829,6 +830,52 @@ mod tests {
             assert_eq!(super::user_frame(UserId(3), cx), -1);
             assert_eq!(super::user_frame(UserId(99), cx), 0);
             assert_eq!(super::user_frame(UserId(0), cx), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn user_frame_prefers_active_clan_over_stale_bucket(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = std::sync::Arc::new(mezon_client::AppApi::new(
+                std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let clan_list = crate::clan::ClanList::init(api.clone(), cx);
+            let members_store = crate::clan_members::ClanMembersStore::init(api, cx);
+
+            clan_list.update(cx, |clans, _| {
+                clans.active_clan_id = Some(crate::ids::ClanId(20));
+            });
+            members_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    crate::ids::ClanId(10),
+                    vec![ClanMember {
+                        user: User {
+                            id: UserId(2),
+                            username: "bob".into(),
+                            frame: 5,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                );
+                store.mark_clan_stale_for_test(crate::ids::ClanId(10));
+                store.seed_members_for_test(
+                    crate::ids::ClanId(20),
+                    vec![ClanMember {
+                        user: User {
+                            id: UserId(2),
+                            username: "bob".into(),
+                            frame: 0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                );
+            });
+
+            assert_eq!(super::user_frame(UserId(2), cx), 0);
         });
     }
 }

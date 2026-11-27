@@ -38,6 +38,16 @@ impl From<&mezon_proto::realtime::UserProfileUpdatedEvent> for ProfileUpdate {
     }
 }
 
+pub(crate) fn is_frame_only_profile_event(
+    event: &mezon_proto::realtime::UserProfileUpdatedEvent,
+) -> bool {
+    event.frame.is_some()
+        && event.display_name.is_empty()
+        && event.avatar.is_empty()
+        && event.about_me.is_empty()
+        && event.banner.is_empty()
+}
+
 fn channel_profile(
     users: mezon_proto::api::AllUsersAddChannelResponse,
     user_id: UserId,
@@ -547,6 +557,9 @@ impl UsersByUserStore {
         event: &mezon_proto::realtime::UserProfileUpdatedEvent,
         cx: &mut Context<Self>,
     ) {
+        if is_frame_only_profile_event(event) {
+            return;
+        }
         let user_id = UserId(event.user_id);
         if user_id.0 == 0
             || crate::account::AccountStore::try_global(cx).is_some_and(|store| {
@@ -1426,5 +1439,47 @@ mod tests {
         assert!(frame_3 != no_frame);
         assert!(hidden != auto);
         assert!(hidden != no_frame);
+    }
+
+    #[gpui::test]
+    fn frame_only_profile_event_queues_no_fetch(cx: &mut gpui::TestAppContext) {
+        let (store, api) = cx.update(|cx| {
+            let store = init_store(cx);
+            (store.clone(), store.read(cx).api.clone())
+        });
+        cx.run_until_parked();
+
+        for frame in [Some(5), Some(-1), Some(0)] {
+            api.publish_event(RealtimeEvent::UserProfileUpdated(
+                mezon_proto::realtime::UserProfileUpdatedEvent {
+                    user_id: 7,
+                    clan_id: 1,
+                    frame,
+                    ..Default::default()
+                },
+            ));
+        }
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                assert!(store.profile_pending.is_empty());
+                assert!(store.profile_updates.is_empty());
+                assert!(store.profile_task.is_none());
+
+                store.profile_task =
+                    Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+                let full_event = mezon_proto::realtime::UserProfileUpdatedEvent {
+                    user_id: 7,
+                    clan_id: 1,
+                    display_name: "New".into(),
+                    frame: Some(5),
+                    ..Default::default()
+                };
+                store.queue_profile(&full_event, cx);
+                assert!(store.profile_pending.contains_key(&UserId(7)));
+                assert!(store.profile_updates.contains_key(&UserId(7)));
+            });
+        });
     }
 }

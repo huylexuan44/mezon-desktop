@@ -542,7 +542,7 @@ impl ProfilePage {
         }
     }
 
-    fn discard_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn discard_profile_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cover_task = None;
         let original = self.profile.as_ref().map(|s| {
             (
@@ -565,9 +565,6 @@ impl ProfilePage {
             state.banner = state.original_banner.clone();
         }
         self.avatar_local_preview = None;
-        self.frame_draft = self.frame_saved;
-        self.frame_error = None;
-        self.refresh_frame_preview();
         self.refresh_banner_color(cx);
 
         if let Some((display_name, about_me, _, _)) = original {
@@ -582,6 +579,18 @@ impl ProfilePage {
                 });
             }
         }
+    }
+
+    fn discard_frame_changes(&mut self) {
+        if discard_user_frame(&mut self.frame_draft, self.frame_saved, self.frame_saving) {
+            self.frame_error = None;
+            self.refresh_frame_preview();
+        }
+    }
+
+    fn discard_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_profile_changes(window, cx);
+        self.discard_frame_changes();
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -878,8 +887,8 @@ impl ProfilePage {
                 Ok(()) => {
                     let _ = this.update(cx, |this, cx| {
                         this.frame_saving = false;
-                        this.frame_save_task = None;
                         this.frame_saved = target_frame;
+                        this.frame_draft = target_frame;
                         this.frame_error = None;
                         this.refresh_frame_preview();
                         cx.notify();
@@ -893,17 +902,20 @@ impl ProfilePage {
                             );
                         });
                     });
+                    let _ = this.update(cx, |this, _| {
+                        this.frame_save_task = None;
+                    });
                 }
                 Err(err) => {
                     tracing::error!("save user frame failed: {err}");
                     account_store.update(cx, |store, cx| store.fetch_account(cx));
                     let _ = this.update(cx, |this, cx| {
                         this.frame_saving = false;
-                        this.frame_save_task = None;
                         this.frame_error = Some(
                             mezon_i18n::t(&locale, "setting.profile.proFrame.saveFailed").into(),
                         );
                         cx.notify();
+                        this.frame_save_task = None;
                     });
                 }
             }
@@ -1232,6 +1244,14 @@ fn should_show_frame_save_bar(saved_frame: i32, draft_frame: i32) -> bool {
     draft_frame != saved_frame
 }
 
+fn discard_user_frame(draft: &mut i32, saved: i32, saving: bool) -> bool {
+    if saving {
+        return false;
+    }
+    *draft = saved;
+    true
+}
+
 fn sync_user_frame(
     draft: &mut i32,
     saved: &mut i32,
@@ -1523,7 +1543,7 @@ impl Render for ProfilePage {
                                             }
                                         } else {
                                             profile_entity.update(cx, |page, cx| {
-                                                page.discard_changes(window, cx);
+                                                page.discard_profile_changes(window, cx);
                                                 cx.notify();
                                             });
                                         }
@@ -2252,7 +2272,7 @@ mod cover_tests {
 #[cfg(test)]
 mod pro_frame_tests {
     use super::{
-        FRAME_AUTO, FRAME_HIDDEN, can_save_user_frame, can_select_user_frame,
+        FRAME_AUTO, FRAME_HIDDEN, can_save_user_frame, can_select_user_frame, discard_user_frame,
         should_show_frame_save_bar, sync_user_frame,
     };
 
@@ -2309,5 +2329,14 @@ mod pro_frame_tests {
         assert!(!sync_user_frame(&mut draft, &mut saved, &mut pro, 4, false));
         assert!(sync_user_frame(&mut draft, &mut saved, &mut pro, 5, false));
         assert_eq!((draft, saved, pro), (-1, 5, false));
+    }
+
+    #[test]
+    fn discard_user_frame_skips_while_saving() {
+        let mut draft = 5;
+        assert!(!discard_user_frame(&mut draft, 0, true));
+        assert_eq!(draft, 5);
+        assert!(discard_user_frame(&mut draft, 0, false));
+        assert_eq!(draft, 0);
     }
 }

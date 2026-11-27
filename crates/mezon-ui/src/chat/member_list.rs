@@ -11,11 +11,11 @@ use mezon_store::{
     BAN_FOR_15_MINUTES_SEC, BAN_FOR_24_HOURS_SEC, BAN_FOREVER, BadgeService, BannedUsersEvent,
     BannedUsersStore, ChannelEvent, ChannelId, ChannelList, ChannelMembersEvent,
     ChannelMembersStore, ChannelType, ChannelUserProfile, ChannelUsersEvent, ChannelUsersStore,
-    ClanId, ClanList, ClanMember, ClanMembersStore, DirectEvent, DirectKind, DirectMessageStore,
-    DmAvatarPresence, FriendState, FriendStore, GroupMember, GroupMembersEvent, GroupMembersStore,
-    InVoiceInfo, PERMISSION_ADMINISTRATOR, PERMISSION_CLAN_OWNER, PermissionStore, PresenceEvent,
-    PresenceStore, ProfileContext, RolesEvent, RolesStore, Settings, UserId, current_user_presence,
-    current_user_status, split_members_by_status,
+    ClanId, ClanList, ClanMember, ClanMembersEvent, ClanMembersStore, DirectEvent, DirectKind,
+    DirectMessageStore, DmAvatarPresence, FriendState, FriendStore, GroupMember, GroupMembersEvent,
+    GroupMembersStore, InVoiceInfo, PERMISSION_ADMINISTRATOR, PERMISSION_CLAN_OWNER,
+    PermissionStore, PresenceEvent, PresenceStore, ProfileContext, RolesEvent, RolesStore,
+    Settings, UserId, current_user_presence, current_user_status, split_members_by_status,
 };
 
 use crate::app::shell::{FriendRemovalKind, Shell};
@@ -309,7 +309,9 @@ impl MemberListPanel {
             subs.push(cx.subscribe(&account, |this, _, event, cx| {
                 if matches!(
                     event,
-                    AccountEvent::StatusUpdated | AccountEvent::AccountLoaded
+                    AccountEvent::StatusUpdated
+                        | AccountEvent::AccountLoaded
+                        | AccountEvent::FrameUpdated
                 ) {
                     this.rebuild(cx);
                 }
@@ -363,6 +365,16 @@ impl MemberListPanel {
                 }));
             }
             MemberSource::Group => {
+                if let Some(clan_members) = ClanMembersStore::try_global(cx) {
+                    subs.push(cx.subscribe(&clan_members, |this, store, event, cx| {
+                        let ClanMembersEvent::ProfileUpdated { clan_id } = event else {
+                            return;
+                        };
+                        if active_group_has_clan_member(*clan_id, store.read(cx), cx) {
+                            this.rebuild(cx);
+                        }
+                    }));
+                }
                 subs.push(
                     cx.subscribe(&GroupMembersStore::global(cx), |this, _, event, cx| {
                         let GroupMembersEvent::Changed { channel_id } = event;
@@ -641,6 +653,28 @@ fn active_group_dm(cx: &App) -> Option<ChannelId> {
         .map(|dm| dm.kind == DirectKind::Group)
         .unwrap_or(false);
     is_group.then_some(direct_id)
+}
+
+fn group_has_clan_member(
+    group_members: &[GroupMember],
+    has_member: impl Fn(UserId) -> bool,
+) -> bool {
+    group_members.iter().any(|member| has_member(member.id()))
+}
+
+fn active_group_has_clan_member(
+    clan_id: ClanId,
+    clan_members: &ClanMembersStore,
+    cx: &App,
+) -> bool {
+    let Some(group_id) = active_group_dm(cx) else {
+        return false;
+    };
+    let group_members = GroupMembersStore::global(cx);
+    let group_members = group_members.read(cx);
+    group_has_clan_member(group_members.members(group_id), |id| {
+        clan_members.member(clan_id, id).is_some()
+    })
 }
 
 struct ChannelContext {
@@ -2569,5 +2603,28 @@ mod pro_row_tests {
         assert_eq!(clan_row_frame(&member(1, 5), Some((UserId(1), 0))), 0);
         assert_eq!(clan_row_frame(&member(2, 7), Some((UserId(1), -1))), 7);
         assert_eq!(clan_row_frame(&member(2, 7), None), 7);
+    }
+
+    #[test]
+    fn group_has_clan_member_matches_only_when_group_member_in_clan() {
+        let group = vec![
+            mezon_store::GroupMember {
+                user: User {
+                    id: UserId(10),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            mezon_store::GroupMember {
+                user: User {
+                    id: UserId(11),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        assert!(super::group_has_clan_member(&group, |id| id == UserId(11)));
+        assert!(!super::group_has_clan_member(&group, |id| id == UserId(99)));
+        assert!(!super::group_has_clan_member(&[], |_| true));
     }
 }

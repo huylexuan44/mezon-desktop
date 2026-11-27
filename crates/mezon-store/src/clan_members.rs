@@ -257,12 +257,38 @@ impl ClanMembersStore {
         })
     }
 
-    pub fn user_frame(&self, user_id: UserId) -> i32 {
-        self.cache
-            .iter()
-            .filter_map(|(_, bucket)| bucket.by_id.get(&user_id).map(|member| member.user.frame))
-            .find(|&frame| frame != 0)
-            .unwrap_or(0)
+    pub fn user_frame(&self, user_id: UserId, active_clan_id: Option<ClanId>) -> i32 {
+        if let Some(clan_id) = active_clan_id
+            && self.cache.is_fresh(&clan_id, crate::CACHE_TTL)
+            && let Some(member) = self.member(clan_id, user_id)
+        {
+            return member.user.frame;
+        }
+        let mut fresh_found = false;
+        let mut fresh_frame = 0;
+        let mut stale_frame = 0;
+        for (clan_id, bucket) in self.cache.iter() {
+            let Some(member) = bucket.by_id.get(&user_id) else {
+                continue;
+            };
+            if self.cache.is_fresh(clan_id, crate::CACHE_TTL) {
+                if !fresh_found || (fresh_frame == 0 && member.user.frame != 0) {
+                    fresh_frame = member.user.frame;
+                }
+                fresh_found = true;
+            } else if stale_frame == 0 && member.user.frame != 0 {
+                stale_frame = member.user.frame;
+            }
+        }
+        if fresh_found {
+            return fresh_frame;
+        }
+        if let Some(clan_id) = active_clan_id
+            && let Some(member) = self.member(clan_id, user_id)
+        {
+            return member.user.frame;
+        }
+        stale_frame
     }
 
     pub fn members(&self, clan_id: ClanId) -> Vec<&ClanMember> {
@@ -347,6 +373,11 @@ impl ClanMembersStore {
             bucket.upsert(member);
         }
         self.cache.insert(clan_id, bucket, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_clan_stale_for_test(&mut self, clan_id: ClanId) {
+        self.cache.mark_stale(&clan_id);
     }
 
     pub fn apply_role_membership(
@@ -542,7 +573,9 @@ impl ClanMembersStore {
                     .map(|mut member| {
                         crate::user_profile::reconcile_user_profile(&mut member.user, cx);
                         member.user.pro_plan = self.user_has_pro_plan(member.id());
-                        member.user.frame = self.user_frame(member.id());
+                        let active_clan_id = ClanList::try_global(cx)
+                            .and_then(|clans| clans.read(cx).active_clan_id);
+                        member.user.frame = self.user_frame(member.id(), active_clan_id);
                         member
                     })
                     .filter(|member| apply_add_member(&mut self.cache, clan_id, member.clone()))
@@ -1682,6 +1715,52 @@ mod tests {
                     cx,
                 );
                 assert_eq!(store.member(ClanId(2), UserId(9)).unwrap().user.frame, 0);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn user_frame_prefers_active_clan_and_fresh_buckets_over_stale(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let store = ClanMembersStore::init(api, cx);
+            store.update(cx, |store, _| {
+                let member = |frame| ClanMember {
+                    user: User {
+                        id: UserId(7),
+                        username: "alice".into(),
+                        frame,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+
+                store.seed_members_for_test(ClanId(1), vec![member(5)]);
+                store.cache.mark_stale(&ClanId(1));
+                store.seed_members_for_test(ClanId(2), vec![member(0)]);
+
+                assert_eq!(store.user_frame(UserId(7), Some(ClanId(2))), 0);
+                assert_eq!(store.user_frame(UserId(7), None), 0);
+                assert_eq!(store.user_frame(UserId(7), Some(ClanId(1))), 0);
+
+                store.seed_members_for_test(ClanId(1), vec![member(5)]);
+                store.seed_members_for_test(ClanId(2), vec![member(-1)]);
+                assert_eq!(store.user_frame(UserId(7), Some(ClanId(2))), -1);
+                assert_eq!(store.user_frame(UserId(7), Some(ClanId(1))), 5);
+
+                store.seed_members_for_test(ClanId(2), vec![member(0)]);
+                assert_eq!(store.user_frame(UserId(7), Some(ClanId(2))), 0);
+
+                store.seed_members_for_test(ClanId(1), vec![member(5)]);
+                store.seed_members_for_test(ClanId(2), vec![member(-1)]);
+                store.cache.mark_stale(&ClanId(1));
+                store.cache.mark_stale(&ClanId(2));
+                assert_eq!(store.user_frame(UserId(7), Some(ClanId(2))), -1);
+                assert_eq!(store.user_frame(UserId(7), Some(ClanId(1))), 5);
             });
         });
     }
