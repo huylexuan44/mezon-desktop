@@ -7420,6 +7420,7 @@ impl MessagesStore {
                 let unchanged = sent_last_seen_id > 0 && page.messages.is_empty() && have_rows;
                 if unchanged {
                     self.cache.touch(&channel_id);
+                    self.cache.mark_fetched(&channel_id);
                 } else {
                     let messages = prepare_messages(
                         page.messages,
