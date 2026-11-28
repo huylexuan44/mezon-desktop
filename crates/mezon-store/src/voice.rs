@@ -2985,7 +2985,11 @@ impl VoiceStore {
         let Some(token) = msg.emojis.first() else {
             return;
         };
-        if token.starts_with(crate::stream::STREAM_COMMENT_TOKEN_PREFIX) {
+        // Drop stream comments and legacy interactive app launch tokens (v2.1.24 and older)
+        // so they do not fall through as broken floating emoji reactions.
+        if token.starts_with(crate::stream::STREAM_COMMENT_TOKEN_PREFIX)
+            || token.starts_with("app:")
+        {
             return;
         }
         if let Some(sound_url) = token.strip_prefix("sound:") {
@@ -6592,7 +6596,6 @@ mod tests {
         VoiceConnection, flower_pair_key, is_duplicate_flower, solo_tile_for, validate_sound_bytes,
         validate_sound_file, voice_join_error_message,
     };
-    use crate::VoiceInteractiveEventType;
     use gpui::RenderImage;
     use mezon_voice::VoiceEvent;
     use parking_lot::Mutex;
@@ -7604,6 +7607,43 @@ mod tests {
                     ),
                     cx,
                 );
+                assert!(voice.displayed_reactions().is_empty());
+
+                voice.handle_voice_reaction(
+                    &mezon_client::RealtimeEvent::VoiceReaction(
+                        mezon_proto::realtime::VoiceReactionSend {
+                            emojis: vec!["🔥".into()],
+                            channel_id: 5,
+                            sender_id: 42,
+                            media_type: 0,
+                        },
+                    ),
+                    cx,
+                );
+                assert_eq!(voice.displayed_reactions().len(), 1);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn voice_reaction_ignores_legacy_app_tokens(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let voice = init_voice_store(cx);
+            voice.update(cx, |voice, cx| {
+                voice.connection = connected("5");
+                for token in ["app:quiz", "app:blackboard", "app:interactive", "app:"] {
+                    voice.handle_voice_reaction(
+                        &mezon_client::RealtimeEvent::VoiceReaction(
+                            mezon_proto::realtime::VoiceReactionSend {
+                                emojis: vec![token.into()],
+                                channel_id: 5,
+                                sender_id: 42,
+                                media_type: 0,
+                            },
+                        ),
+                        cx,
+                    );
+                }
                 assert!(voice.displayed_reactions().is_empty());
 
                 voice.handle_voice_reaction(
