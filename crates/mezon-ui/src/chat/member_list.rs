@@ -397,10 +397,7 @@ impl MemberListPanel {
                         this.patch_decoration_frames(user_ids, &store, cx);
                     }
                     DecorationEvent::Invalidated => {
-                        let ids = this.decoration_ensure_ids();
-                        if !ids.is_empty() {
-                            store.update(cx, |store, cx| store.ensure(ids, cx));
-                        }
+                        this.ensure_decorations_in(&store, cx);
                     }
                 }),
             );
@@ -480,19 +477,74 @@ impl MemberListPanel {
         };
         let rows = compute_rows(self.source, cx);
         self.rows.set(rows, cx);
-        if self.decorations_route_pending {
+        if self.decorations_route_pending && self.ensure_route_decorations(cx) {
             self.decorations_route_pending = false;
-            self.ensure_route_decorations(cx);
         }
     }
 
-    fn ensure_route_decorations(&self, cx: &mut Context<Self>) {
-        let ids = self.decoration_ensure_ids();
-        if ids.is_empty() {
-            return;
-        }
-        if let Some(decorations) = DecorationStore::try_global(cx) {
-            decorations.update(cx, |store, cx| store.ensure(ids, cx));
+    fn ensure_route_decorations(&self, cx: &mut Context<Self>) -> bool {
+        let Some(decorations) = DecorationStore::try_global(cx) else {
+            return true;
+        };
+        self.ensure_decorations_in(&decorations, cx)
+    }
+
+    fn ensure_decorations_in(
+        &self,
+        decorations: &Entity<DecorationStore>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.source {
+            MemberSource::Channel => {
+                let Some(ProfileContext::Clan(clan_id)) = self.active_context else {
+                    return true;
+                };
+                if !clan_id.is_real_clan() {
+                    return true;
+                }
+                let (has_roster, fallback_ids) = {
+                    let clan_members = ClanMembersStore::global(cx);
+                    let clan_members = clan_members.read(cx);
+                    let has_roster = clan_members.count(clan_id) > 0;
+                    let fallback_ids = if has_roster {
+                        self.rows
+                            .get()
+                            .iter()
+                            .filter_map(|row| match row {
+                                Row::Member(member)
+                                    if member.pro
+                                        && clan_members
+                                            .member(clan_id, member.user_id)
+                                            .is_none() =>
+                                {
+                                    Some(member.user_id)
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (has_roster, fallback_ids)
+                };
+                if !has_roster {
+                    return false;
+                }
+                decorations.update(cx, |store, cx| {
+                    store.ensure_clan(clan_id, cx);
+                    if !fallback_ids.is_empty() {
+                        store.ensure(fallback_ids, cx);
+                    }
+                });
+                true
+            }
+            MemberSource::Group => {
+                let ids = self.decoration_ensure_ids();
+                if !ids.is_empty() {
+                    decorations.update(cx, |store, cx| store.ensure(ids, cx));
+                }
+                true
+            }
         }
     }
 

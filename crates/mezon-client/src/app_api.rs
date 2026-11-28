@@ -694,8 +694,11 @@ impl AppApi {
     pub async fn list_user_decorations(
         &self,
         user_ids: Vec<i64>,
+        clan_id: Option<i64>,
     ) -> Result<mezon_proto::api::UserDecorationList> {
-        self.transport.list_user_decorations(user_ids).await
+        self.transport
+            .list_user_decorations(user_ids, clan_id)
+            .await
     }
 
     pub async fn update_user_decoration(

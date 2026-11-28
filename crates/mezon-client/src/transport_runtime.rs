@@ -1701,10 +1701,11 @@ impl TransportClient {
     pub async fn list_user_decorations(
         &self,
         user_ids: Vec<i64>,
+        clan_id: Option<i64>,
     ) -> Result<mezon_proto::api::UserDecorationList> {
         let transport = self.inner.clone();
         runtime()
-            .spawn(async move { transport.list_user_decorations(user_ids).await })
+            .spawn(async move { transport.list_user_decorations(user_ids, clan_id).await })
             .await
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }

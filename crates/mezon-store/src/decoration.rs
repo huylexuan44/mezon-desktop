@@ -10,9 +10,9 @@ use mezon_proto::api;
 
 use crate::KeyedCache;
 use crate::account::{AccountEvent, AccountStore};
-use crate::clan_members::{ClanMember, ClanMembersEvent, ClanMembersStore};
+use crate::clan_members::{ClanMembersEvent, ClanMembersStore};
 use crate::group_members::{GroupMember, GroupMembersEvent, GroupMembersStore};
-use crate::ids::UserId;
+use crate::ids::{ClanId, UserId};
 use crate::realtime::{RealtimeDispatch, RealtimeKind};
 
 const MAX_CACHED_DECORATIONS: usize = 4096;
@@ -25,14 +25,23 @@ pub enum DecorationEvent {
     Invalidated,
 }
 
-type ListRequest =
-    Rc<dyn Fn(Vec<i64>) -> LocalBoxFuture<'static, anyhow::Result<api::UserDecorationList>>>;
+type ListRequest = Rc<
+    dyn Fn(
+        Vec<i64>,
+        Option<i64>,
+    ) -> LocalBoxFuture<'static, anyhow::Result<api::UserDecorationList>>,
+>;
 type UpdateRequest =
     Rc<dyn Fn(i32) -> LocalBoxFuture<'static, anyhow::Result<api::UserDecoration>>>;
 type Clock = Rc<dyn Fn() -> Instant>;
 
 pub struct DecorationStore {
     cache: KeyedCache<UserId, i32>,
+    clan_cache: KeyedCache<ClanId, ()>,
+    clan_tasks: HashMap<ClanId, Task<()>>,
+    clan_failed_at: HashMap<ClanId, Instant>,
+    mutation_seq: u64,
+    user_mutation_seq: HashMap<UserId, u64>,
     pending: VecDeque<UserId>,
     pending_set: HashSet<UserId>,
     in_flight: HashSet<UserId>,
@@ -69,9 +78,9 @@ impl DecorationStore {
 
     fn new(api: Arc<AppApi>, cx: &mut Context<Self>) -> Self {
         let list_api = api.clone();
-        let list_request: ListRequest = Rc::new(move |user_ids| {
+        let list_request: ListRequest = Rc::new(move |user_ids, clan_id| {
             let api = list_api.clone();
-            Box::pin(async move { api.list_user_decorations(user_ids).await })
+            Box::pin(async move { api.list_user_decorations(user_ids, clan_id).await })
         });
         let update_api = api.clone();
         let update_request: UpdateRequest = Rc::new(move |frame| {
@@ -93,6 +102,11 @@ impl DecorationStore {
         let subscriptions = Self::register_store_subscriptions(cx);
         Self {
             cache: KeyedCache::new(Some(MAX_CACHED_DECORATIONS)),
+            clan_cache: KeyedCache::new(None),
+            clan_tasks: HashMap::new(),
+            clan_failed_at: HashMap::new(),
+            mutation_seq: 0,
+            user_mutation_seq: HashMap::new(),
             pending: VecDeque::new(),
             pending_set: HashSet::new(),
             in_flight: HashSet::new(),
@@ -146,18 +160,11 @@ impl DecorationStore {
     fn register_store_subscriptions(cx: &mut Context<Self>) -> Vec<Subscription> {
         let mut subscriptions = Vec::new();
         if let Some(clan_members) = ClanMembersStore::try_global(cx) {
-            subscriptions.push(cx.subscribe(&clan_members, |this, store, event, cx| {
+            subscriptions.push(cx.subscribe(&clan_members, |this, _, event, cx| {
                 let ClanMembersEvent::Changed { clan_id } = event else {
                     return;
                 };
-                let pro_ids: Vec<UserId> = store
-                    .read(cx)
-                    .members(*clan_id)
-                    .into_iter()
-                    .filter(|member| member.user.pro_plan)
-                    .map(ClanMember::id)
-                    .collect();
-                this.ensure(pro_ids, cx);
+                this.ensure_clan(*clan_id, cx);
             }));
         }
         if let Some(group_members) = GroupMembersStore::try_global(cx) {
@@ -201,12 +208,43 @@ impl DecorationStore {
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.reset_generation = self.reset_generation.wrapping_add(1);
         self.cache.clear();
+        self.clan_cache.clear();
+        self.clan_tasks.clear();
+        self.clan_failed_at.clear();
+        self.user_mutation_seq.clear();
         self.pending.clear();
         self.pending_set.clear();
         self.in_flight.clear();
         self.failed_at.clear();
         self.fetch_task = None;
         cx.notify();
+    }
+
+    pub fn ensure_clan(&mut self, clan_id: ClanId, cx: &mut Context<Self>) {
+        if !clan_id.is_real_clan() {
+            return;
+        }
+        if self.clan_cache.is_fresh(&clan_id, crate::CACHE_TTL) {
+            self.ensure_uncached_clan_pro_members(clan_id, cx);
+            return;
+        }
+        let now = (self.now)();
+        if self.clan_tasks.contains_key(&clan_id) || self.clan_in_cooldown(clan_id, now) {
+            return;
+        }
+        let generation = self.reset_generation;
+        let start_seq = self.mutation_seq;
+        let list_request = self.list_request.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = list_request(Vec::new(), Some(clan_id.get())).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.reset_generation != generation {
+                    return;
+                }
+                this.finish_clan_fetch(clan_id, start_seq, result, cx);
+            });
+        });
+        self.clan_tasks.insert(clan_id, task);
     }
 
     pub fn ensure(&mut self, ids: impl IntoIterator<Item = UserId>, cx: &mut Context<Self>) {
@@ -307,7 +345,7 @@ impl DecorationStore {
                     break;
                 };
                 let raw_ids: Vec<i64> = chunk.iter().map(|id| id.get()).collect();
-                let result = list_request(raw_ids).await;
+                let result = list_request(raw_ids, None).await;
                 let keep_going = this
                     .update(cx, |this, cx| {
                         if this.reset_generation != generation {
@@ -373,6 +411,135 @@ impl DecorationStore {
         }
     }
 
+    fn ensure_uncached_clan_pro_members(&mut self, clan_id: ClanId, cx: &mut Context<Self>) {
+        let own_pro_id = own_account_info(cx)
+            .filter(|&(_, pro)| pro)
+            .map(|(id, _)| id);
+        let missing_pro_ids: Vec<UserId> = ClanMembersStore::try_global(cx)
+            .map(|store| {
+                store
+                    .read(cx)
+                    .members(clan_id)
+                    .into_iter()
+                    .filter_map(|member| {
+                        let id = member.id();
+                        let is_pro = member.user.pro_plan || own_pro_id == Some(id);
+                        (is_pro && !self.cache.is_fresh(&id, crate::CACHE_TTL)).then_some(id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !missing_pro_ids.is_empty() {
+            self.ensure(missing_pro_ids, cx);
+        }
+    }
+
+    fn clan_in_cooldown(&mut self, clan_id: ClanId, now: Instant) -> bool {
+        let Some(&failed_at) = self.clan_failed_at.get(&clan_id) else {
+            return false;
+        };
+        if now.saturating_duration_since(failed_at) < ERROR_RETRY_COOLDOWN {
+            return true;
+        }
+        self.clan_failed_at.remove(&clan_id);
+        false
+    }
+
+    fn mutated_since(&self, user_id: UserId, start_seq: u64) -> bool {
+        self.user_mutation_seq
+            .get(&user_id)
+            .is_some_and(|&seq| seq > start_seq)
+    }
+
+    fn finish_clan_fetch(
+        &mut self,
+        clan_id: ClanId,
+        start_seq: u64,
+        result: anyhow::Result<api::UserDecorationList>,
+        cx: &mut Context<Self>,
+    ) {
+        self.clan_tasks.remove(&clan_id);
+        match result {
+            Ok(list) => {
+                self.clan_failed_at.remove(&clan_id);
+                self.clan_cache.insert(clan_id, (), None);
+                let own_info = own_account_info(cx);
+                let own_id = own_info.map(|(id, _)| id);
+                let own_pro_id = own_info.filter(|&(_, pro)| pro).map(|(id, _)| id);
+                let mut returned_ids = HashSet::with_capacity(list.decorations.len());
+                let mut changed_ids = Vec::new();
+                for item in list.decorations {
+                    if item.user_id <= 0 {
+                        continue;
+                    }
+                    let id = UserId(item.user_id);
+                    if !returned_ids.insert(id) {
+                        continue;
+                    }
+                    if self.mutated_since(id, start_seq) {
+                        continue;
+                    }
+                    if self.upsert_frame(id, item.frame, own_id.as_ref()) {
+                        changed_ids.push(id);
+                    }
+                }
+                let absent_candidates: Vec<UserId> = ClanMembersStore::try_global(cx)
+                    .map(|store| {
+                        let store = store.read(cx);
+                        store
+                            .members(clan_id)
+                            .into_iter()
+                            .filter_map(|member| {
+                                let id = member.id();
+                                if id.get() <= 0 || returned_ids.contains(&id) {
+                                    return None;
+                                }
+                                if member.user.pro_plan
+                                    || own_pro_id == Some(id)
+                                    || self.cache.contains(&id)
+                                {
+                                    Some(id)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for id in absent_candidates {
+                    if self.mutated_since(id, start_seq) {
+                        continue;
+                    }
+                    if self.upsert_frame(id, 0, own_id.as_ref()) {
+                        changed_ids.push(id);
+                    }
+                }
+                if self.clan_tasks.is_empty() {
+                    self.user_mutation_seq.clear();
+                }
+                if !changed_ids.is_empty() {
+                    cx.emit(DecorationEvent::Changed {
+                        user_ids: changed_ids,
+                    });
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "list_user_decorations failed for clan {}: {err}",
+                    clan_id.get()
+                );
+                let failed_now = (self.now)();
+                self.clan_failed_at
+                    .retain(|_, t| failed_now.saturating_duration_since(*t) < ERROR_RETRY_COOLDOWN);
+                self.clan_failed_at.insert(clan_id, failed_now);
+                if self.clan_tasks.is_empty() {
+                    self.user_mutation_seq.clear();
+                }
+            }
+        }
+    }
+
     fn upsert_frame(&mut self, user_id: UserId, frame: i32, own_id: Option<&UserId>) -> bool {
         let prev = self.cache.get(&user_id).copied();
         self.failed_at.remove(&user_id);
@@ -385,6 +552,10 @@ impl DecorationStore {
     }
 
     fn upsert_single(&mut self, user_id: UserId, frame: i32, cx: &mut Context<Self>) {
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        if !self.clan_tasks.is_empty() {
+            self.user_mutation_seq.insert(user_id, self.mutation_seq);
+        }
         let own_id = own_user_id(cx);
         if self.upsert_frame(user_id, frame, own_id.as_ref()) {
             cx.emit(DecorationEvent::Changed {
@@ -407,6 +578,8 @@ impl DecorationStore {
     fn handle_invalidated(&mut self, cx: &mut Context<Self>) {
         self.cache.mark_all_stale();
         self.failed_at.clear();
+        self.clan_cache.mark_all_stale();
+        self.clan_failed_at.clear();
         cx.emit(DecorationEvent::Invalidated);
         if let Some((own_id, pro_plan)) = own_account_info(cx)
             && (pro_plan || self.cache.contains(&own_id))
@@ -442,14 +615,14 @@ mod tests {
     use mezon_proto::realtime;
 
     use crate::account::UserAccount;
-    use crate::clan_members::User;
+    use crate::clan_members::{ClanMember, User};
 
     type ListReply = oneshot::Sender<anyhow::Result<api::UserDecorationList>>;
     type UpdateReply = oneshot::Sender<anyhow::Result<api::UserDecoration>>;
 
     #[derive(Default)]
     struct FakeServer {
-        list_calls: Vec<Vec<i64>>,
+        list_calls: Vec<(Vec<i64>, Option<i64>)>,
         list_replies: VecDeque<ListReply>,
         update_calls: Vec<i32>,
         update_replies: VecDeque<UpdateReply>,
@@ -515,10 +688,10 @@ mod tests {
                 init_peers(cx);
 
                 let list_server = server.clone();
-                let list_request: ListRequest = Rc::new(move |user_ids| {
+                let list_request: ListRequest = Rc::new(move |user_ids, clan_id| {
                     let (tx, rx) = oneshot::channel();
                     let mut srv = list_server.borrow_mut();
-                    srv.list_calls.push(user_ids);
+                    srv.list_calls.push((user_ids, clan_id));
                     srv.list_replies.push_back(tx);
                     Box::pin(
                         async move { rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("dropped"))) },
@@ -590,7 +763,7 @@ mod tests {
             store.ensure([UserId(2), UserId(3), UserId(0), UserId(-5)], cx);
         });
         cx.run_until_parked();
-        assert_eq!(h.server.borrow().list_calls, vec![vec![1, 2, 3]]);
+        assert_eq!(h.server.borrow().list_calls, vec![(vec![1, 2, 3], None)]);
         h.server
             .borrow_mut()
             .answer_list(&[(1, 4), (2, 0), (3, -1)]);
@@ -606,23 +779,23 @@ mod tests {
         h.store.update(cx, |store, cx| store.ensure(many, cx));
         cx.run_until_parked();
         assert_eq!(h.server.borrow().list_calls.len(), 2);
-        assert_eq!(h.server.borrow().list_calls[1].len(), 500);
-        assert_eq!(h.server.borrow().list_calls[1][0], 100);
-        assert_eq!(h.server.borrow().list_calls[1][499], 599);
+        assert_eq!(h.server.borrow().list_calls[1].0.len(), 500);
+        assert_eq!(h.server.borrow().list_calls[1].0[0], 100);
+        assert_eq!(h.server.borrow().list_calls[1].0[499], 599);
 
         h.server.borrow_mut().answer_list(&[(100, 1)]);
         cx.run_until_parked();
         assert_eq!(h.server.borrow().list_calls.len(), 3);
-        assert_eq!(h.server.borrow().list_calls[2].len(), 500);
-        assert_eq!(h.server.borrow().list_calls[2][0], 600);
-        assert_eq!(h.server.borrow().list_calls[2][499], 1099);
+        assert_eq!(h.server.borrow().list_calls[2].0.len(), 500);
+        assert_eq!(h.server.borrow().list_calls[2].0[0], 600);
+        assert_eq!(h.server.borrow().list_calls[2].0[499], 1099);
 
         h.server.borrow_mut().answer_list(&[(600, 2)]);
         cx.run_until_parked();
         assert_eq!(h.server.borrow().list_calls.len(), 4);
-        assert_eq!(h.server.borrow().list_calls[3].len(), 200);
-        assert_eq!(h.server.borrow().list_calls[3][0], 1100);
-        assert_eq!(h.server.borrow().list_calls[3][199], 1299);
+        assert_eq!(h.server.borrow().list_calls[3].0.len(), 200);
+        assert_eq!(h.server.borrow().list_calls[3].0[0], 1100);
+        assert_eq!(h.server.borrow().list_calls[3].0[199], 1299);
 
         h.server.borrow_mut().answer_list(&[(1299, 8)]);
         cx.run_until_parked();
@@ -642,7 +815,7 @@ mod tests {
             store.ensure([UserId(1), UserId(2)], cx);
         });
         cx.run_until_parked();
-        assert_eq!(h.server.borrow().list_calls, vec![vec![1, 2]]);
+        assert_eq!(h.server.borrow().list_calls, vec![(vec![1, 2], None)]);
 
         h.store.update(cx, |store, cx| {
             store.ensure([UserId(1), UserId(2), UserId(3)], cx);
@@ -652,7 +825,10 @@ mod tests {
 
         h.server.borrow_mut().answer_list(&[(1, 5), (2, 6)]);
         cx.run_until_parked();
-        assert_eq!(h.server.borrow().list_calls, vec![vec![1, 2], vec![3]]);
+        assert_eq!(
+            h.server.borrow().list_calls,
+            vec![(vec![1, 2], None), (vec![3], None)]
+        );
 
         h.server.borrow_mut().answer_list(&[(3, 7)]);
         cx.run_until_parked();
@@ -942,7 +1118,7 @@ mod tests {
             assert!(!store.cache.is_fresh(&UserId(99), crate::CACHE_TTL));
         });
         assert_eq!(h.take_events(), vec![DecorationEvent::Invalidated]);
-        assert_eq!(h.server.borrow().list_calls, vec![vec![42]]);
+        assert_eq!(h.server.borrow().list_calls, vec![(vec![42], None)]);
 
         h.server.borrow_mut().answer_list(&[(42, 11)]);
         cx.run_until_parked();
@@ -965,7 +1141,10 @@ mod tests {
             assert!(!store.cache.is_fresh(&UserId(42), crate::CACHE_TTL));
         });
         assert_eq!(h.take_events(), vec![DecorationEvent::Invalidated]);
-        assert_eq!(h.server.borrow().list_calls, vec![vec![42], vec![42]]);
+        assert_eq!(
+            h.server.borrow().list_calls,
+            vec![(vec![42], None), (vec![42], None)]
+        );
         h.server.borrow_mut().answer_list(&[(42, 12)]);
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
@@ -1008,7 +1187,7 @@ mod tests {
         });
         cx.run_until_parked();
 
-        assert_eq!(h.server.borrow().list_calls, vec![vec![10, 12]]);
+        assert_eq!(h.server.borrow().list_calls, vec![(Vec::new(), Some(10))]);
         h.server.borrow_mut().answer_list(&[(10, 4), (12, -1)]);
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
@@ -1052,7 +1231,7 @@ mod tests {
             cx.emit(AccountEvent::AccountLoaded);
         });
         cx.run_until_parked();
-        assert_eq!(h.server.borrow().list_calls, vec![vec![50]]);
+        assert_eq!(h.server.borrow().list_calls, vec![(vec![50], None)]);
         h.server.borrow_mut().answer_list(&[(50, 2)]);
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
@@ -1074,7 +1253,10 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert_eq!(h.server.borrow().list_calls, vec![vec![50], vec![60, 61]]);
+        assert_eq!(
+            h.server.borrow().list_calls,
+            vec![(vec![50], None), (vec![60, 61], None)]
+        );
         h.server.borrow_mut().answer_list(&[(60, 8)]);
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
@@ -1098,5 +1280,431 @@ mod tests {
                 user_ids: vec![UserId(50)],
             }]
         );
+    }
+
+    fn test_clan_member(id: i64, pro_plan: bool) -> ClanMember {
+        ClanMember {
+            user: User {
+                id: UserId(id),
+                username: format!("u{id}"),
+                pro_plan,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn clan_fetch_zeros_absent_pro_and_cached_but_skips_uncached_non_pro(cx: &mut TestAppContext) {
+        let clan_holder: Rc<RefCell<Option<Entity<ClanMembersStore>>>> =
+            Rc::new(RefCell::new(None));
+        let holder = clan_holder.clone();
+        let h = Harness::build(cx, move |cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            *holder.borrow_mut() = Some(ClanMembersStore::init(api, cx));
+        });
+        let clan_members = clan_holder.borrow().clone().unwrap();
+
+        h.store.update(cx, |store, _| {
+            store.cache.insert(UserId(13), 5, None);
+            store.cache.mark_all_stale();
+        });
+        h.notifies.store(0, Ordering::SeqCst);
+        h.take_events();
+
+        clan_members.update(cx, |store, cx| {
+            store.seed_members_for_test(
+                ClanId(10),
+                vec![
+                    test_clan_member(10, true),
+                    test_clan_member(11, false),
+                    test_clan_member(12, true),
+                    test_clan_member(13, false),
+                ],
+            );
+            cx.emit(ClanMembersEvent::Changed {
+                clan_id: ClanId(10),
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(Vec::new(), Some(10))]);
+
+        h.server.borrow_mut().answer_list(&[(10, 4)]);
+        cx.run_until_parked();
+
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(10)), Some(4));
+            assert_eq!(store.frame(UserId(11)), None);
+            assert_eq!(store.frame(UserId(12)), Some(0));
+            assert_eq!(store.frame(UserId(13)), Some(0));
+        });
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            h.take_events(),
+            vec![DecorationEvent::Changed {
+                user_ids: vec![UserId(10), UserId(12), UserId(13)],
+            }]
+        );
+
+        h.store.update(cx, |store, cx| {
+            store.clan_cache.mark_all_stale();
+            store.cache.mark_all_stale();
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 2);
+        h.server.borrow_mut().answer_list(&[(10, 4)]);
+        cx.run_until_parked();
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
+        assert!(h.take_events().is_empty());
+    }
+
+    #[gpui::test]
+    fn fresh_clan_ensures_only_missing_pro_ids(cx: &mut TestAppContext) {
+        let clan_holder: Rc<RefCell<Option<Entity<ClanMembersStore>>>> =
+            Rc::new(RefCell::new(None));
+        let holder = clan_holder.clone();
+        let h = Harness::build(cx, move |cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            *holder.borrow_mut() = Some(ClanMembersStore::init(api, cx));
+        });
+        let clan_members = clan_holder.borrow().clone().unwrap();
+
+        clan_members.update(cx, |store, cx| {
+            store.seed_members_for_test(
+                ClanId(10),
+                vec![
+                    test_clan_member(10, true),
+                    test_clan_member(11, false),
+                    test_clan_member(12, true),
+                ],
+            );
+            cx.emit(ClanMembersEvent::Changed {
+                clan_id: ClanId(10),
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(Vec::new(), Some(10))]);
+        h.server.borrow_mut().answer_list(&[(10, 4)]);
+        cx.run_until_parked();
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 1);
+
+        clan_members.update(cx, |store, cx| {
+            store.seed_members_for_test(
+                ClanId(10),
+                vec![
+                    test_clan_member(10, true),
+                    test_clan_member(11, false),
+                    test_clan_member(12, true),
+                    test_clan_member(13, false),
+                ],
+            );
+            cx.emit(ClanMembersEvent::Changed {
+                clan_id: ClanId(10),
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 1);
+
+        clan_members.update(cx, |store, cx| {
+            store.seed_members_for_test(
+                ClanId(10),
+                vec![
+                    test_clan_member(10, true),
+                    test_clan_member(11, false),
+                    test_clan_member(12, true),
+                    test_clan_member(13, false),
+                    test_clan_member(14, true),
+                ],
+            );
+            cx.emit(ClanMembersEvent::Changed {
+                clan_id: ClanId(10),
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            h.server.borrow().list_calls,
+            vec![(Vec::new(), Some(10)), (vec![14], None)]
+        );
+        h.server.borrow_mut().answer_list(&[(14, 8)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(14)), Some(8));
+        });
+    }
+
+    #[gpui::test]
+    fn in_flight_realtime_and_save_win_over_clan_answer(cx: &mut TestAppContext) {
+        let clan_holder: Rc<RefCell<Option<Entity<ClanMembersStore>>>> =
+            Rc::new(RefCell::new(None));
+        let account_holder: Rc<RefCell<Option<Entity<AccountStore>>>> = Rc::new(RefCell::new(None));
+        let c_holder = clan_holder.clone();
+        let a_holder = account_holder.clone();
+        let h = Harness::build(cx, move |cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            *c_holder.borrow_mut() = Some(ClanMembersStore::init(api.clone(), cx));
+            let account = AccountStore::init(api, cx);
+            account.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id: 14,
+                    pro_plan: true,
+                    ..Default::default()
+                });
+            });
+            *a_holder.borrow_mut() = Some(account);
+        });
+        let clan_members = clan_holder.borrow().clone().unwrap();
+        let _ = &account_holder;
+
+        clan_members.update(cx, |store, _| {
+            store.seed_members_for_test(
+                ClanId(10),
+                vec![
+                    test_clan_member(10, true),
+                    test_clan_member(12, true),
+                    test_clan_member(14, true),
+                ],
+            );
+        });
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(Vec::new(), Some(10))]);
+
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 10,
+                frame: 9,
+            },
+        ));
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 12,
+                frame: 7,
+            },
+        ));
+        let save_task = h.store.update(cx, |store, cx| store.save(15, cx));
+        cx.run_until_parked();
+        h.server.borrow_mut().answer_update(14, 15);
+        cx.run_until_parked();
+        drop(save_task);
+
+        h.server.borrow_mut().answer_list(&[(10, 4)]);
+        cx.run_until_parked();
+
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(10)), Some(9));
+            assert_eq!(store.frame(UserId(12)), Some(7));
+            assert_eq!(store.frame(UserId(14)), Some(15));
+            assert!(store.user_mutation_seq.is_empty());
+        });
+
+        h.store.update(cx, |store, cx| {
+            store.clan_cache.mark_all_stale();
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        h.server.borrow_mut().answer_list(&[(10, 6)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(10)), Some(6));
+        });
+    }
+
+    #[gpui::test]
+    fn clan_error_retry_pause_is_per_clan_and_dedupes_in_flight(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+            store.ensure_clan(ClanId(10), cx);
+            store.ensure_clan(ClanId(20), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            h.server.borrow().list_calls,
+            vec![(Vec::new(), Some(10)), (Vec::new(), Some(20))]
+        );
+
+        h.server
+            .borrow_mut()
+            .fail_list(mezon_client::ApiStatusError::PERMISSION_DENIED);
+        h.server.borrow_mut().answer_list(&[(200, 3)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert!(store.clan_tasks.is_empty());
+            assert_eq!(store.frame(UserId(200)), Some(3));
+        });
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+            store.ensure_clan(ClanId(30), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            h.server.borrow().list_calls,
+            vec![
+                (Vec::new(), Some(10)),
+                (Vec::new(), Some(20)),
+                (Vec::new(), Some(30)),
+            ]
+        );
+        h.server.borrow_mut().answer_list(&[]);
+        cx.run_until_parked();
+
+        h.advance_clock(ERROR_RETRY_COOLDOWN - Duration::from_secs(1));
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 3);
+
+        h.advance_clock(Duration::from_secs(1));
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 4);
+        assert_eq!(h.server.borrow().list_calls[3], (Vec::new(), Some(10)));
+        h.server.borrow_mut().answer_list(&[(100, 5)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(100)), Some(5));
+        });
+    }
+
+    #[gpui::test]
+    fn reconnect_and_lagged_mark_fetched_clans_stale(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+            store.ensure_clan(ClanId(20), cx);
+        });
+        cx.run_until_parked();
+        h.server.borrow_mut().answer_list(&[(10, 4)]);
+        h.server
+            .borrow_mut()
+            .fail_list(mezon_client::ApiStatusError::NOT_FOUND);
+        cx.run_until_parked();
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+            store.ensure_clan(ClanId(20), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 2);
+
+        h.api.set_status(ConnectionStatus::Connected);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert!(!store.clan_cache.is_fresh(&ClanId(10), crate::CACHE_TTL));
+        });
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+            store.ensure_clan(ClanId(20), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            h.server.borrow().list_calls,
+            vec![
+                (Vec::new(), Some(10)),
+                (Vec::new(), Some(20)),
+                (Vec::new(), Some(10)),
+                (Vec::new(), Some(20)),
+            ]
+        );
+        h.server.borrow_mut().answer_list(&[(10, 7)]);
+        h.server.borrow_mut().answer_list(&[]);
+        cx.run_until_parked();
+
+        for _ in 0..1025 {
+            h.api
+                .publish_event(RealtimeEvent::Unhandled(realtime::envelope::Message::Ping(
+                    realtime::Ping::default(),
+                )));
+        }
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert!(!store.clan_cache.is_fresh(&ClanId(10), crate::CACHE_TTL));
+        });
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 5);
+        assert_eq!(h.server.borrow().list_calls[4], (Vec::new(), Some(10)));
+    }
+
+    #[gpui::test]
+    fn reset_drops_late_clan_answer(cx: &mut TestAppContext) {
+        let clan_holder: Rc<RefCell<Option<Entity<ClanMembersStore>>>> =
+            Rc::new(RefCell::new(None));
+        let holder = clan_holder.clone();
+        let h = Harness::build(cx, move |cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            *holder.borrow_mut() = Some(ClanMembersStore::init(api, cx));
+        });
+        let clan_members = clan_holder.borrow().clone().unwrap();
+        clan_members.update(cx, |store, _| {
+            store.seed_members_for_test(
+                ClanId(10),
+                vec![test_clan_member(10, true), test_clan_member(12, true)],
+            );
+        });
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(Vec::new(), Some(10))]);
+
+        h.store.update(cx, |store, cx| store.reset(cx));
+        h.notifies.store(0, Ordering::SeqCst);
+        h.take_events();
+
+        h.server.borrow_mut().answer_list(&[(10, 4)]);
+        cx.run_until_parked();
+
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(10)), None);
+            assert_eq!(store.frame(UserId(12)), None);
+            assert!(!store.clan_cache.is_fresh(&ClanId(10), crate::CACHE_TTL));
+            assert_eq!(store.reset_generation, 1);
+        });
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 0);
+        assert!(h.take_events().is_empty());
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 2);
+        h.server.borrow_mut().answer_list(&[(10, 8)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(10)), Some(8));
+            assert_eq!(store.frame(UserId(12)), Some(0));
+        });
     }
 }

@@ -173,6 +173,20 @@ fn user_decoration_from_body(body: &[u8]) -> Result<api::UserDecoration> {
     Ok(saved)
 }
 
+fn list_user_decorations_body(user_ids: Vec<i64>, clan_id: Option<i64>) -> Vec<u8> {
+    let req = match clan_id.filter(|&id| id > 0) {
+        Some(clan_id) => api::ListUserDecorationsRequest {
+            user_ids: Vec::new(),
+            clan_id,
+        },
+        None => api::ListUserDecorationsRequest {
+            user_ids,
+            clan_id: 0,
+        },
+    };
+    req.encode_to_vec()
+}
+
 #[derive(Debug)]
 struct EnvelopeStatus {
     api_name: String,
@@ -8930,9 +8944,10 @@ impl MezonTransport {
     pub async fn list_user_decorations(
         &self,
         user_ids: Vec<i64>,
+        clan_id: Option<i64>,
     ) -> Result<api::UserDecorationList> {
         let cid = self.generate_cid();
-        let body = api::ListUserDecorationsRequest { user_ids }.encode_to_vec();
+        let body = list_user_decorations_body(user_ids, clan_id);
         let (code, response) = self
             .send_api_request(cid, "ListUserDecorations", body)
             .await?;
@@ -14378,7 +14393,10 @@ mod tests {
         t.connected_tx.send(true).unwrap();
         t.set_http_fallback(Some(expired_fallback(port)));
 
-        let error = t.list_channel_messages(1, 2, 0, 3, 50, 0).await.unwrap_err();
+        let error = t
+            .list_channel_messages(1, 2, 0, 3, 50, 0)
+            .await
+            .unwrap_err();
 
         assert!(error.to_string().contains("mock send failed"));
         assert!(hits.lock().is_empty());
@@ -15257,6 +15275,25 @@ mod tests {
         .encode_to_vec();
         let saved = user_decoration_from_body(&body).unwrap();
         assert_eq!((saved.user_id, saved.frame), (7, -1));
+    }
+
+    #[test]
+    fn list_user_decorations_encodes_id_and_clan_modes() {
+        let id_body = list_user_decorations_body(vec![10, 20], None);
+        let id_req = api::ListUserDecorationsRequest::decode(id_body.as_slice()).unwrap();
+        assert_eq!(id_req.user_ids, vec![10, 20]);
+        assert_eq!(id_req.clan_id, 0);
+
+        let zero_clan_body = list_user_decorations_body(vec![10, 20], Some(0));
+        let zero_clan_req =
+            api::ListUserDecorationsRequest::decode(zero_clan_body.as_slice()).unwrap();
+        assert_eq!(zero_clan_req.user_ids, vec![10, 20]);
+        assert_eq!(zero_clan_req.clan_id, 0);
+
+        let clan_body = list_user_decorations_body(vec![10, 20], Some(99));
+        let clan_req = api::ListUserDecorationsRequest::decode(clan_body.as_slice()).unwrap();
+        assert!(clan_req.user_ids.is_empty());
+        assert_eq!(clan_req.clan_id, 99);
     }
 
     #[test]
