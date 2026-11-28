@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, ClickEvent, Entity, Hsla, MouseButton,
-    MouseDownEvent, Rgba, SharedString, WeakEntity, Window, div, img, prelude::*, px,
+    MouseDownEvent, Pixels, Rgba, SharedString, WeakEntity, Window, div, img, prelude::*, px,
 };
 use mezon_store::notification_setting::{
     NOTIFICATION_ALL_MESSAGE, NOTIFICATION_MENTION_MESSAGE, NOTIFICATION_NOTHING_MESSAGE,
@@ -15,6 +15,7 @@ use crate::components::primitives::{
     ContextMenu, SubmenuOption, Tooltip, avatar_color, avatar_text_color, clipped_initials_tile,
     initials_tile, initials_tile_identified, mention_count_badge, name_initials,
 };
+use crate::image_cache::LruImageCache;
 use crate::router::{Route, Router};
 use crate::theme::ActiveTheme;
 
@@ -30,12 +31,12 @@ fn render_clan_initials_avatar(
     suppress_hover: bool,
     muted: bool,
     hover_bg: Hsla,
+    corner_radius: Option<Pixels>,
 ) -> AnyElement {
     if name.is_empty() {
         return div().size(px(CLAN_AVATAR_PX)).into_any_element();
     }
     let size = px(CLAN_AVATAR_PX);
-    let radius = px(CLAN_AVATAR_RADIUS);
     let mut bg = avatar_color(name);
     if muted {
         bg = bg.grayscale();
@@ -44,7 +45,7 @@ fn render_clan_initials_avatar(
     let hover = (!suppress_hover).then_some(hover_bg);
     initials_tile_identified(
         size,
-        Some(radius),
+        corner_radius,
         bg,
         text_color,
         name_initials(name),
@@ -214,6 +215,7 @@ pub(super) struct ClanRow {
     pub(super) has_unread: bool,
     pub(super) muted: bool,
     pub active: bool,
+    pub(super) frame_id: Option<&'static str>,
 }
 
 impl ClanRow {
@@ -282,6 +284,7 @@ pub(super) fn render_clan_row(
     clan_list_handle: Entity<ClanList>,
     suppress_hover: bool,
     sidebar: WeakEntity<ClanSidebar>,
+    frame_image_cache: Entity<LruImageCache>,
 ) -> AnyElement {
     let theme = cx.theme();
     let dm_active = matches!(
@@ -303,11 +306,17 @@ pub(super) fn render_clan_row(
 
     let hover_bg = theme.tokens.bg_button_add_friend;
     let element_bg = Hsla::from(theme.bg_tertiary);
+    let icon_radius = if clan.frame_id.is_some() {
+        px(CLAN_AVATAR_PX / 2.)
+    } else {
+        px(CLAN_AVATAR_RADIUS)
+    };
+    let initials_radius = clan.frame_id.is_none().then_some(px(CLAN_AVATAR_RADIUS));
     let avatar: AnyElement = if !clan.name.is_empty() {
         if let Some(ref proxied) = clan.proxied_avatar_url {
             clipped_initials_tile(
                 px(CLAN_AVATAR_PX),
-                px(CLAN_AVATAR_RADIUS),
+                icon_radius,
                 proxied.clone(),
                 muted,
                 element_bg,
@@ -320,10 +329,21 @@ pub(super) fn render_clan_row(
                 suppress_hover,
                 muted,
                 Hsla::from(hover_bg),
+                initials_radius,
             )
         }
     } else {
         div().size(px(CLAN_AVATAR_PX)).into_any_element()
+    };
+    let avatar = match clan.frame_id {
+        Some(frame_id) => crate::chat::profile_badges::avatar_decoration(
+            avatar,
+            px(CLAN_AVATAR_PX),
+            frame_id,
+            false,
+            frame_image_cache,
+        ),
+        None => avatar,
     };
 
     let avatar_with_badge = div().relative().child(avatar).when(show_badge, |el| {

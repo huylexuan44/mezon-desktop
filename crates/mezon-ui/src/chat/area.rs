@@ -77,7 +77,7 @@ const SEND_PERMISSION_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Replaces the composer while the signed-in user is banned from the channel. `remaining` is
 /// `None` when the server gave no expiry, i.e. the ban does not lift on its own.
-fn banned_notice(locale: &str, remaining: Option<i64>, cx: &App) -> gpui::AnyElement {
+pub(crate) fn banned_notice(locale: &str, remaining: Option<i64>, cx: &App) -> gpui::AnyElement {
     let theme = cx.theme();
     div()
         .flex()
@@ -129,6 +129,25 @@ fn banned_notice(locale: &str, remaining: Option<i64>, cx: &App) -> gpui::AnyEle
                 .text_color(theme.tokens.text_secondary)
                 .child(crate::util::time_ago::remaining(locale, left))
         }))
+        .into_any_element()
+}
+
+pub(crate) fn no_permission_notice(label: SharedString, cx: &App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    div()
+        .flex_shrink_0()
+        .h(px(44.))
+        .ml(px(16.))
+        .mr(px(14.))
+        .mb(px(16.))
+        .py(px(8.))
+        .pl(px(8.))
+        .rounded(px(4.))
+        .opacity(0.8)
+        .bg(theme.tokens.bg_tertiary)
+        .text_color(theme.tokens.text_theme_primary)
+        .overflow_hidden()
+        .child(label)
         .into_any_element()
 }
 
@@ -2393,22 +2412,7 @@ impl ChatArea {
                     label
                 }
             };
-            let theme = cx.theme();
-            div()
-                .flex_shrink_0()
-                .h(px(44.))
-                .ml(px(16.))
-                .mr(px(14.))
-                .mb(px(16.))
-                .py(px(8.))
-                .pl(px(8.))
-                .rounded(px(4.))
-                .opacity(0.8)
-                .bg(theme.tokens.bg_tertiary)
-                .text_color(theme.tokens.text_theme_primary)
-                .overflow_hidden()
-                .child(label)
-                .into_any_element()
+            no_permission_notice(label, cx)
         } else {
             div().into_any_element()
         };
@@ -2428,7 +2432,9 @@ impl ChatArea {
             let store = BannedUsersStore::global(cx);
             store.update(cx, |store, cx| store.ensure_self_ban(channel_id, cx));
             let remaining = store.read(cx).self_ban_remaining(channel_id);
-            remaining.map(|left| banned_notice(locale, left, cx))
+            remaining
+                .filter(|left| left.is_some() || self.can_send_message == Some(true))
+                .map(|left| banned_notice(locale, left, cx))
         } else {
             None
         };

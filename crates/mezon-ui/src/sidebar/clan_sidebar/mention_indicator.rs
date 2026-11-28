@@ -439,6 +439,7 @@ mod tests {
             has_unread: true,
             muted,
             active: false,
+            frame_id: None,
         }
     }
 

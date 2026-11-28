@@ -1685,6 +1685,53 @@ impl TransportClient {
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }
 
+    pub async fn list_join_pending(
+        &self,
+        clan_id: i64,
+        limit: i32,
+        cursor: String,
+    ) -> Result<mezon_proto::api::ListJoinPendingResponse> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move { transport.list_join_pending(clan_id, limit, cursor).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn review_join_pending(
+        &self,
+        clan_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewJoinPendingResponse> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move {
+                transport
+                    .review_join_pending(clan_id, user_id, approve)
+                    .await
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn review_voice_join(
+        &self,
+        channel_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewVoiceJoinResponse> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move {
+                transport
+                    .review_voice_join(channel_id, user_id, approve)
+                    .await
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
     pub async fn delete_clan_desc(&self, clan_desc_id: i64) -> Result<()> {
         let transport = self.inner.clone();
         runtime()

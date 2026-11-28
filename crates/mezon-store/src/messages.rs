@@ -7420,6 +7420,7 @@ impl MessagesStore {
                 let unchanged = sent_last_seen_id > 0 && page.messages.is_empty() && have_rows;
                 if unchanged {
                     self.cache.touch(&channel_id);
+                    self.cache.mark_fetched(&channel_id);
                 } else {
                     let messages = prepare_messages(
                         page.messages,
@@ -8736,6 +8737,9 @@ impl MessagesStore {
         if is_send_permission_denied(err) {
             self.pending_send_payloads.remove(&temp_id);
             self.remove_local_row(channel_id, temp_id, cx);
+            if let Some(banned) = crate::BannedUsersStore::try_global(cx) {
+                banned.update(cx, |banned, cx| banned.recheck_self_ban(channel_id, cx));
+            }
             cx.emit(MessagesEvent::SendPermissionDenied);
             return;
         }

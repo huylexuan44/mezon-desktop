@@ -1336,17 +1336,70 @@ fn render_pre_join(
     };
 
     let room_id = channel.id.to_string();
+    let is_waiting = voice.read(cx).is_waiting_for(&room_id);
     let participant_count = members.iter().filter(|m| m.user_id.0 > 0).count();
     let join_role = voice.read(cx).join_role_for(&room_id, participant_count);
-    let join = join_role_button(
-        theme,
-        locale,
-        voice,
-        &room_id,
-        join_role,
-        make_join_action(join_role),
-        cx,
-    );
+    let join_control = if is_waiting {
+        let cancel_voice = voice.clone();
+        v_flex()
+            .items_center()
+            .gap_3()
+            .max_w(px(360.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Spinner::new()
+                            .with_size(Size::Small)
+                            .color(theme.brand.into()),
+                    )
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(mezon_i18n::t(locale, "channelVoice.waiting.title").to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(theme.text_secondary)
+                    .child(mezon_i18n::t(locale, "channelVoice.waiting.subtitle").to_string()),
+            )
+            .child(
+                div()
+                    .id("voice-waiting-cancel-btn")
+                    .px_6()
+                    .py_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_secondary))
+                    .child(mezon_i18n::t(locale, "channelVoice.waiting.cancel").to_string())
+                    .on_click(move |_, _, cx| {
+                        cancel_voice.update(cx, |store, cx| store.cancel_waiting_join(cx));
+                    }),
+            )
+            .into_any_element()
+    } else {
+        join_role_button(
+            theme,
+            locale,
+            voice,
+            &room_id,
+            join_role,
+            make_join_action(join_role),
+            cx,
+        )
+        .into_any_element()
+    };
 
     let body = div()
         .flex()
@@ -1384,12 +1437,14 @@ fn render_pre_join(
                 .font_weight(FontWeight::BOLD)
                 .child(channel.name.clone()),
         )
-        .child(
-            div()
-                .text_color(theme.text_primary)
-                .text_center()
-                .child(subtitle.to_string()),
-        )
+        .when(!is_waiting, |this| {
+            this.child(
+                div()
+                    .text_color(theme.text_primary)
+                    .text_center()
+                    .child(subtitle.to_string()),
+            )
+        })
         .when_some(error, |this, message| {
             this.child(
                 div()
@@ -1401,7 +1456,7 @@ fn render_pre_join(
                     .child(message),
             )
         })
-        .child(join);
+        .child(join_control);
 
     div()
         .flex()
@@ -2361,6 +2416,142 @@ fn render_in_call<H: CallLayoutHost>(
                 ))
         });
 
+    let waiting_banner = (!room.external).then(|| {
+        let store = voice.read(cx);
+        let waiting = store.waiting_users();
+        if waiting.is_empty() {
+            return None;
+        }
+        let busy_user = store.waiting_reviewing_user();
+        let wants_label = mezon_i18n::t(locale, "channelVoice.waiting.wantsToJoin").to_string();
+        let admit_label = mezon_i18n::t(locale, "channelVoice.waiting.admit").to_string();
+        let decline_label = mezon_i18n::t(locale, "channelVoice.waiting.decline").to_string();
+        let cards: Vec<AnyElement> = waiting
+            .iter()
+            .map(|u| {
+                let uid = u.user_id;
+                let label = if !u.display_name.trim().is_empty() {
+                    u.display_name.clone()
+                } else if !u.username.trim().is_empty() {
+                    u.username.clone()
+                } else {
+                    uid.to_string()
+                };
+                let avatar_url = guest_avatar_url(cx, &u.avatar, 80);
+                let mut avatar = Avatar::new().size_px(px(32.));
+                if !avatar_url.is_empty() {
+                    avatar = avatar.src(avatar_url);
+                }
+                if !u.avatar.is_empty() {
+                    avatar = avatar.fallback_src(u.avatar.clone());
+                }
+                let is_disabled = busy_user.is_some();
+                let admit_voice = voice.clone();
+                let decline_voice = voice.clone();
+                h_flex()
+                    .w(px(380.))
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(theme.bg_floating)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(avatar)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.text_secondary)
+                                            .child(wants_label.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("voice-wait-decline", uid as u64))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(theme.danger_text)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.danger_text)
+                                    .when(!is_disabled, |el| {
+                                        el.cursor_pointer().on_click(move |_, _, cx| {
+                                            decline_voice.update(cx, |store, cx| {
+                                                store.review_waiting_user(uid, false, cx);
+                                            });
+                                        })
+                                    })
+                                    .when(is_disabled, |el| el.opacity(0.5))
+                                    .child(decline_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(("voice-wait-admit", uid as u64))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(theme.status_online)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(0xffffff))
+                                    .when(!is_disabled, |el| {
+                                        el.cursor_pointer().on_click(move |_, _, cx| {
+                                            admit_voice.update(cx, |store, cx| {
+                                                store.review_waiting_user(uid, true, cx);
+                                            });
+                                        })
+                                    })
+                                    .when(is_disabled, |el| el.opacity(0.5))
+                                    .child(admit_label.clone()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .absolute()
+                .top(px(76.))
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .children(cards)
+                .into_any_element(),
+        )
+    }).flatten();
+
     div()
         .relative()
         .flex()
@@ -2396,6 +2587,7 @@ fn render_in_call<H: CallLayoutHost>(
             ))
         })
         .children(connection_toast)
+        .children(waiting_banner)
         .children(recording_indicator(
             cx,
             theme,

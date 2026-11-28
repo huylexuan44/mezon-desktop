@@ -34,6 +34,14 @@ pub(crate) fn default_frame_for_user(user_id: &str) -> &'static str {
     FRAMES[(fnv1a32(user_id) as usize) % FRAMES.len()]
 }
 
+pub(crate) fn clan_frame_id(pro_plan: bool, frame: i32) -> Option<&'static str> {
+    if !pro_plan || frame <= 0 {
+        return None;
+    }
+    let index = usize::try_from(frame).ok()?.checked_sub(1)?;
+    FRAMES.get(index).copied()
+}
+
 pub(crate) fn frame_png(id: &str) -> SharedString {
     match id {
         "edu_1" => SharedString::new_static("images/avatar_frames/edu_1.png"),
@@ -101,6 +109,16 @@ mod tests {
             assert_eq!(FRAMES[expected_idx], expected_id);
             assert_eq!(default_frame_for_user(user_id), expected_id);
         }
+    }
+
+    #[test]
+    fn clan_frame_id_enforces_pro_plan_and_catalog_bounds() {
+        assert_eq!(clan_frame_id(false, 5), None);
+        assert_eq!(clan_frame_id(true, 0), None);
+        assert_eq!(clan_frame_id(true, 1), Some("edu_1"));
+        assert_eq!(clan_frame_id(true, 18), Some("food_2"));
+        assert_eq!(clan_frame_id(true, 19), None);
+        assert_eq!(clan_frame_id(true, -1), None);
     }
 
     #[test]

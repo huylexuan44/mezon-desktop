@@ -196,6 +196,28 @@ fn sniffed_clan_image_type(bytes: &[u8]) -> Result<ClanImageMimeType, String> {
     }
 }
 
+pub const CLAN_JOIN_MODE_INSTANT: i32 = 0;
+pub const CLAN_JOIN_MODE_REQUEST_APPROVAL: i32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinPendingItem {
+    pub id: i64,
+    pub clan_id: ClanId,
+    pub user_id: UserId,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub channel_id: i64,
+    pub invite_id: i64,
+    pub create_time_seconds: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinPendingPage {
+    pub items: Vec<JoinPendingItem>,
+    pub cursor: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Clan {
     pub id: ClanId,
@@ -217,6 +239,9 @@ pub struct Clan {
     pub short_url: String,
     pub hashtags: Vec<String>,
     pub pro_plan: bool,
+    pub join_mode: i32,
+    pub direct_voice_access: bool,
+    pub frame: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -509,6 +534,8 @@ impl ClanOverviewDraft {
             is_onboarding: clan.is_onboarding,
             is_community: clan.is_community,
             prevent_anonymous: self.prevent_anonymous,
+            join_mode: clan.join_mode,
+            direct_voice_access: clan.direct_voice_access,
             // Overview save must not wipe community profile fields.
             community: None,
         }
@@ -586,6 +613,9 @@ impl From<ApiClanDesc> for Clan {
             short_url: c.short_url,
             hashtags: parse_community_hashtags(&c.hashtags),
             pro_plan: c.pro_plan,
+            join_mode: c.join_mode,
+            direct_voice_access: c.direct_voice_access,
+            frame: c.frame,
         }
     }
 }
@@ -983,6 +1013,125 @@ impl ClanList {
                 .map_err(|e| e.to_string())?;
             this.update(cx, |this, cx| this.drop_clan(clan_id, cx))
                 .map_err(|_| "store dropped".to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn list_join_pending(
+        &self,
+        clan_id: ClanId,
+        limit: i32,
+        cursor: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<JoinPendingPage, String>> {
+        let api = self.api.clone();
+        cx.spawn(async move |_, _| {
+            let res = api
+                .list_join_pending(clan_id.get(), limit, cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(JoinPendingPage {
+                items: res
+                    .items
+                    .into_iter()
+                    .map(|item| JoinPendingItem {
+                        id: item.id,
+                        clan_id: ClanId(item.clan_id),
+                        user_id: UserId(item.user_id),
+                        username: item.username,
+                        display_name: item.display_name,
+                        avatar_url: item.avatar_url,
+                        channel_id: item.channel_id,
+                        invite_id: item.invite_id,
+                        create_time_seconds: item.create_time_seconds,
+                    })
+                    .collect(),
+                cursor: res.cursor,
+            })
+        })
+    }
+
+    pub fn review_join_pending(
+        &self,
+        clan_id: ClanId,
+        user_id: UserId,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool, String>> {
+        let api = self.api.clone();
+        cx.spawn(async move |_, _| {
+            let res = api
+                .review_join_pending(clan_id.get(), user_id.get(), approve)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(res.approved)
+        })
+    }
+
+    pub fn update_join_mode(
+        &mut self,
+        clan_id: ClanId,
+        join_mode: i32,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(clan) = self.clan_by_id(clan_id).cloned() else {
+            return Task::ready(Err("clan not found".to_string()));
+        };
+        let request = UpdateClanDescRequest {
+            clan_id: clan_id.get(),
+            clan_name: clan.name.clone(),
+            welcome_channel_id: proto_channel_id(clan.welcome_channel_id),
+            prevent_anonymous: clan.prevent_anonymous,
+            join_mode: Some(join_mode),
+            ..Default::default()
+        };
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            api.update_clan_desc(request)
+                .await
+                .map_err(|e| e.to_string())?;
+            this.update(cx, |this, cx| {
+                if let Some(c) = this.clans.iter_mut().find(|c| c.id == clan_id) {
+                    c.join_mode = join_mode;
+                }
+                cx.emit(ClanEvent::Updated(clan_id));
+                cx.notify();
+            })
+            .map_err(|_| "store dropped".to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn update_direct_voice_access(
+        &mut self,
+        clan_id: ClanId,
+        direct_voice_access: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(clan) = self.clan_by_id(clan_id).cloned() else {
+            return Task::ready(Err("clan not found".to_string()));
+        };
+        let request = UpdateClanDescRequest {
+            clan_id: clan_id.get(),
+            clan_name: clan.name.clone(),
+            welcome_channel_id: proto_channel_id(clan.welcome_channel_id),
+            prevent_anonymous: clan.prevent_anonymous,
+            direct_voice_access: Some(direct_voice_access),
+            ..Default::default()
+        };
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            api.update_clan_desc(request)
+                .await
+                .map_err(|e| e.to_string())?;
+            this.update(cx, |this, cx| {
+                if let Some(c) = this.clans.iter_mut().find(|c| c.id == clan_id) {
+                    c.direct_voice_access = direct_voice_access;
+                }
+                cx.emit(ClanEvent::Updated(clan_id));
+                cx.notify();
+            })
+            .map_err(|_| "store dropped".to_string())?;
             Ok(())
         })
     }
@@ -1593,6 +1742,36 @@ impl ClanList {
         })
     }
 
+    pub fn save_clan_frame(
+        &mut self,
+        clan_id: ClanId,
+        frame: i32,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let Some(clan) = self.clans.iter().find(|c| c.id == clan_id).cloned() else {
+            return cx.spawn(async move |_, _| Err("clan not found".into()));
+        };
+        let api = self.api.clone();
+        let generation = self.reset_generation;
+        let request = clan_frame_update_request(clan_id, &clan, frame);
+        cx.spawn(async move |this, cx| {
+            api.update_clan_desc(request)
+                .await
+                .map_err(|e| e.to_string())?;
+            this.update(cx, |this, cx| {
+                if this.reset_generation != generation {
+                    return;
+                }
+                if let Some(clan) = this.clans.iter_mut().find(|c| c.id == clan_id) {
+                    clan.frame = frame;
+                }
+                cx.notify();
+            })
+            .map_err(|_| "store dropped".to_string())?;
+            Ok(())
+        })
+    }
+
     pub fn check_clan_name_available(
         &self,
         name: &str,
@@ -1715,6 +1894,20 @@ fn community_save_request(
     request
 }
 
+fn clan_frame_update_request(clan_id: ClanId, clan: &Clan, frame: i32) -> UpdateClanDescRequest {
+    UpdateClanDescRequest {
+        clan_id: clan_id.get(),
+        clan_name: String::new(),
+        welcome_channel_id: clan
+            .welcome_channel_id
+            .map(ChannelId::get)
+            .unwrap_or_default(),
+        prevent_anonymous: clan.prevent_anonymous,
+        frame: Some(frame),
+        ..Default::default()
+    }
+}
+
 fn moved_clan_order(clans: &[Clan], from: usize, to: usize) -> Option<Vec<ClanId>> {
     if from == to || from >= clans.len() || to >= clans.len() {
         return None;
@@ -1748,6 +1941,8 @@ struct ClanUpdate {
     is_onboarding: bool,
     is_community: bool,
     prevent_anonymous: bool,
+    join_mode: i32,
+    direct_voice_access: bool,
     community: Option<CommunityDraft>,
 }
 
@@ -1767,6 +1962,8 @@ fn update_clan(clans: &mut [Clan], clan_id: ClanId, update: ClanUpdate) -> bool 
     clan.is_onboarding = update.is_onboarding;
     clan.is_community = update.is_community;
     clan.prevent_anonymous = update.prevent_anonymous;
+    clan.join_mode = update.join_mode;
+    clan.direct_voice_access = update.direct_voice_access;
     if let Some(community) = update.community {
         clan.community_banner = community.community_banner;
         clan.about = community.about;
@@ -1861,6 +2058,9 @@ mod tests {
             short_url: String::new(),
             hashtags: Vec::new(),
             pro_plan: false,
+            join_mode: 0,
+            direct_voice_access: true,
+            frame: 0,
         }
     }
 
@@ -1874,6 +2074,8 @@ mod tests {
             is_onboarding: false,
             is_community: false,
             prevent_anonymous: false,
+            join_mode: 0,
+            direct_voice_access: true,
             community: None,
         }
     }
@@ -1990,6 +2192,8 @@ mod tests {
             is_onboarding: true,
             is_community: true,
             prevent_anonymous: true,
+            join_mode: CLAN_JOIN_MODE_REQUEST_APPROVAL,
+            direct_voice_access: false,
             community: Some(CommunityDraft {
                 community_banner: "https://cdn.example/community.png".into(),
                 about: "about".into(),
@@ -2007,6 +2211,7 @@ mod tests {
         assert!(c[0].is_onboarding);
         assert!(c[0].is_community);
         assert!(c[0].prevent_anonymous);
+        assert_eq!(c[0].join_mode, CLAN_JOIN_MODE_REQUEST_APPROVAL);
         assert_eq!(c[0].community_banner, "https://cdn.example/community.png");
         assert_eq!(c[0].about, "about");
         assert_eq!(c[0].description, "desc");
@@ -2233,6 +2438,33 @@ mod tests {
             ..Default::default()
         };
         assert!(Clan::from(desc).pro_plan);
+    }
+
+    #[test]
+    fn clan_from_api_desc_maps_frame() {
+        use mezon_client::transport::ApiClanDesc;
+        let desc = ApiClanDesc {
+            clan_id: 7,
+            frame: 5,
+            ..Default::default()
+        };
+        assert_eq!(Clan::from(desc).frame, 5);
+    }
+
+    #[test]
+    fn clan_frame_update_request_preserves_clan_fields_and_sets_frame() {
+        let mut clan = make_clan(7, "Alpha", None);
+        clan.prevent_anonymous = true;
+        clan.welcome_channel_id = Some(ChannelId(42));
+        let request = clan_frame_update_request(ClanId(7), &clan, 5);
+        assert_eq!(request.clan_id, 7);
+        assert!(request.clan_name.is_empty());
+        assert!(request.prevent_anonymous);
+        assert_eq!(request.welcome_channel_id, 42);
+        assert_eq!(request.frame, Some(5));
+        let cleared = clan_frame_update_request(ClanId(7), &clan, 0);
+        assert!(cleared.clan_name.is_empty());
+        assert_eq!(cleared.frame, Some(0));
     }
 
     #[test]
