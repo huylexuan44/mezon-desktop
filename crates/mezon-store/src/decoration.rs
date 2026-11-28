@@ -580,6 +580,7 @@ impl DecorationStore {
         self.failed_at.clear();
         self.clan_cache.mark_all_stale();
         self.clan_failed_at.clear();
+        self.clan_tasks.clear();
         cx.emit(DecorationEvent::Invalidated);
         if let Some((own_id, pro_plan)) = own_account_info(cx)
             && (pro_plan || self.cache.contains(&own_id))
@@ -1586,6 +1587,39 @@ mod tests {
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(100)), Some(5));
+        });
+    }
+
+    #[gpui::test]
+    fn reconnect_drops_in_flight_clan_answer_and_refetches(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(vec![], Some(10))]);
+
+        h.api.set_status(ConnectionStatus::Connected);
+        cx.run_until_parked();
+        h.store.update(cx, |store, cx| {
+            assert!(store.clan_tasks.is_empty());
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 2);
+
+        h.server.borrow_mut().answer_list(&[(5, 9)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(5)), None);
+        });
+
+        h.server.borrow_mut().answer_list(&[(5, 3)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(5)), Some(3));
+            assert!(store.clan_cache.is_fresh(&ClanId(10), crate::CACHE_TTL));
         });
     }
 
