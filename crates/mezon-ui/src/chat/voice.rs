@@ -12,8 +12,8 @@ use mezon_store::{
     AppConfig, AudioStore, Channel, ChannelId, ClanId, DeviceKind, DeviceMenuKind, DisplayedFlower,
     DisplayedReaction, MediaDevice, MeetingChatStatus, NoiseSuppressionStatus,
     PERMISSION_MANAGE_CHANNEL, PermissionStore, RecordingState, ScreenShareMode, Settings, SfuRole,
-    UserId, VoiceCallStatus, VoiceConnection, VoiceInteractiveApp, VoiceMember, VoiceParticipant,
-    VoiceRenderFrame, VoiceStore, WalletStore, flower_menu_blocked,
+    UserId, VoiceCallStatus, VoiceConnection, VoiceMember, VoiceParticipant, VoiceRenderFrame,
+    VoiceStore, WalletStore, flower_menu_blocked,
 };
 
 use crate::ChatLayout;
@@ -3912,8 +3912,6 @@ fn control_bar(
     let ptt_active = store.push_to_talk_active();
     let network_weak = matches!(store.call_status(), VoiceCallStatus::WeakNetwork);
     let show_network_warning = network_weak && !store.network_warning_dismissed();
-    let has_active_interactive_apps =
-        store.has_active_interactive_apps() || store.has_opened_interactive_apps();
     let channel_tools = chat.is_some();
     let show_comment_toggle = comment.is_some() && store.connection().connected_channel().is_some();
     let comment_has_hidden =
@@ -4148,9 +4146,7 @@ fn control_bar(
         .connected_channel()
         .and_then(|(channel_id, _)| store.hosted_breakout(channel_id))
         .is_some();
-    let more_active = has_active_interactive_apps
-        || hosted_breakout
-        || (show_comment_toggle && store.live_comments_hidden());
+    let more_active = hosted_breakout || (show_comment_toggle && store.live_comments_hidden());
     let more_button = chat.map(|chat| {
         let button = VoiceMoreTrigger::new(
             neutral_bg.into(),
@@ -4917,8 +4913,6 @@ impl Render for VoiceMorePanel {
         let panel_bg = cx.theme().tokens.theme_setting_primary;
         let hover_bg = cx.theme().tokens.bg_item_hover;
         let text_color = cx.theme().tokens.text_theme_message;
-        let text_muted = cx.theme().tokens.text_secondary;
-        let status_online = cx.theme().status_online;
         let (can_record, recording, hosted_breakout, can_breakout, comments_hidden, connected) = {
             let store = self.voice.read(cx);
             let hosted = store
@@ -4968,160 +4962,23 @@ impl Render for VoiceMorePanel {
                 .child(label)
         };
         let chat = self.chat.clone();
-        menu = menu
-            .child(
-                action_row(
-                    "voice-more-soundboard",
-                    IconName::Soundboard,
-                    mezon_i18n::t(&self.locale, "channelVoice.soundboard"),
-                    text_color.into(),
-                )
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    cx.emit(DismissEvent);
-                    let chat = chat.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = chat.update(cx, |layout, cx| {
-                            layout.toggle_voice_sound_picker(window, cx);
-                        });
-                    });
-                })),
+        menu = menu.child(
+            action_row(
+                "voice-more-soundboard",
+                IconName::Soundboard,
+                mezon_i18n::t(&self.locale, "channelVoice.soundboard"),
+                text_color.into(),
             )
-            .child(divider())
-            .child(
-                div()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .text_xs()
-                    .text_color(text_muted)
-                    .child(mezon_i18n::t(&self.locale, "channelVoice.activities")),
-            );
-        for (key, app) in [
-            (
-                "channelVoice.interactiveApp.quiz",
-                VoiceInteractiveApp::Quiz,
-            ),
-            (
-                "channelVoice.interactiveApp.blackboard",
-                VoiceInteractiveApp::Blackboard,
-            ),
-            (
-                "channelVoice.interactiveApp.interactive",
-                VoiceInteractiveApp::Interactive,
-            ),
-        ] {
-            let store = self.voice.read(cx);
-            let active = store.is_interactive_app_active(app);
-            let opened = store.is_interactive_app_opened(app);
-            let voice = self.voice.clone();
-            let row = div()
-                .id(key)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(4.))
-                .border_1()
-                .text_sm();
-            if opened {
-                let green = status_online;
-                menu = menu.child(
-                    row.border_color(green)
-                        .bg(with_alpha(green, 0.08))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_color(green)
-                                .child(Icon::new(IconName::Gamepad).size(px(16.)).text_color(green))
-                                .child(mezon_i18n::t(&self.locale, key).to_string()),
-                        )
-                        .child(
-                            div().text_color(text_color).child(
-                                mezon_i18n::t(&self.locale, "channelVoice.interactiveApp.opened")
-                                    .to_string(),
-                            ),
-                        ),
-                );
-            } else if active {
-                let green = status_online;
-                menu = menu.child(
-                    row.border_color(green)
-                        .bg(with_alpha(green, 0.08))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_color(green)
-                                .child(Icon::new(IconName::Gamepad).size(px(16.)).text_color(green))
-                                .child(mezon_i18n::t(&self.locale, key).to_string()),
-                        )
-                        .child(
-                            div().flex().items_center().gap_2().child(
-                                div()
-                                    .id(("join-interactive-app", app as u32))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(with_alpha(green, 0.25))
-                                    .text_color(green)
-                                    .cursor_pointer()
-                                    .hover(move |style| style.bg(with_alpha(green, 0.35)))
-                                    .child(
-                                        mezon_i18n::t(
-                                            &self.locale,
-                                            "channelVoice.interactiveApp.join",
-                                        )
-                                        .to_string(),
-                                    )
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        voice.update(cx, |store, cx| {
-                                            store.join_interactive_app(app, cx)
-                                        });
-                                        cx.emit(DismissEvent);
-                                    })),
-                            ),
-                        ),
-                );
-            } else {
-                let group = SharedString::from(format!("launch-interactive-app-{}", app as u32));
-                menu = menu.child(
-                    row.border_color(gpui::transparent_black())
-                        .group(group.clone())
-                        .text_color(text_color)
-                        .hover(move |style| style.bg(hover_bg))
-                        .child(mezon_i18n::t(&self.locale, key).to_string())
-                        .child(
-                            div()
-                                .id(("launch-interactive-app", app as u32))
-                                .px_2()
-                                .py_1()
-                                .rounded_full()
-                                .bg(darken(hover_bg, 0.05))
-                                .text_color(text_color)
-                                .opacity(0.)
-                                .group_hover(group, |style| style.opacity(1.))
-                                .cursor_pointer()
-                                .child(
-                                    mezon_i18n::t(
-                                        &self.locale,
-                                        "channelVoice.interactiveApp.launch",
-                                    )
-                                    .to_string(),
-                                )
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    voice.update(cx, |store, cx| {
-                                        store.request_interactive_app(app, cx)
-                                    });
-                                    cx.emit(DismissEvent);
-                                })),
-                        ),
-                );
-            }
-        }
+            .on_click(cx.listener(move |_, _, window, cx| {
+                cx.emit(DismissEvent);
+                let chat = chat.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = chat.update(cx, |layout, cx| {
+                        layout.toggle_voice_sound_picker(window, cx);
+                    });
+                });
+            })),
+        );
         if can_record || can_breakout {
             menu = menu.child(divider());
             if can_record {
