@@ -139,6 +139,9 @@ impl LoginStore {
         if let Some(e) = crate::account::AccountStore::try_global(cx) {
             e.update(cx, |s, cx| s.reset(cx));
         }
+        if let Some(e) = crate::decoration::DecorationStore::try_global(cx) {
+            e.update(cx, |s, cx| s.reset(cx));
+        }
         if let Some(e) = crate::dm_setting::DmSettingStore::try_global(cx) {
             e.update(cx, |s, cx| s.reset(cx));
         }

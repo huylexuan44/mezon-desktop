@@ -314,6 +314,16 @@ impl GroupMembersStore {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_members_for_test(
+        &mut self,
+        channel_id: ChannelId,
+        members: Vec<GroupMember>,
+    ) {
+        self.cache
+            .insert(channel_id, GroupBucket::from_members(members), None);
+    }
+
     pub(crate) fn apply_user_profile(&mut self, user: &User, cx: &mut Context<Self>) {
         let mut changed = false;
         for (channel_id, bucket) in self.cache.iter_mut() {

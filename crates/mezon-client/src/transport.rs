@@ -54,6 +54,7 @@ impl ApiStatusError {
     pub const ALREADY_EXISTS: u32 = 6;
     pub const PERMISSION_DENIED: u32 = 7;
     pub const RESOURCE_EXHAUSTED: u32 = 8;
+    pub const FAILED_PRECONDITION: u32 = 9;
     pub const OUT_OF_RANGE: u32 = 11;
     pub const INTERNAL: u32 = 13;
     pub const UNAUTHENTICATED: u32 = 16;
@@ -72,6 +73,14 @@ impl ApiStatusError {
 
     pub fn is_permission_denied(self) -> bool {
         self.code == Self::PERMISSION_DENIED
+    }
+
+    pub fn is_failed_precondition(self) -> bool {
+        self.code == Self::FAILED_PRECONDITION
+    }
+
+    pub fn is_resource_exhausted(self) -> bool {
+        self.code == Self::RESOURCE_EXHAUSTED
     }
 
     pub fn is_create_channel_limit_exceeded(self) -> bool {
@@ -154,6 +163,28 @@ pub fn is_channel_limit_api_error(err: &anyhow::Error) -> bool {
 
 fn api_status_error(code: u32) -> anyhow::Error {
     ApiStatusError { code }.into()
+}
+
+fn user_decoration_from_body(body: &[u8]) -> Result<api::UserDecoration> {
+    let saved = api::UserDecoration::decode(body)?;
+    if saved.user_id <= 0 {
+        return Err(api_status_error(ApiStatusError::NOT_FOUND));
+    }
+    Ok(saved)
+}
+
+fn list_user_decorations_body(user_ids: Vec<i64>, clan_id: Option<i64>) -> Vec<u8> {
+    let req = match clan_id.filter(|&id| id > 0) {
+        Some(clan_id) => api::ListUserDecorationsRequest {
+            user_ids: Vec::new(),
+            clan_id,
+        },
+        None => api::ListUserDecorationsRequest {
+            user_ids,
+            clan_id: 0,
+        },
+    };
+    req.encode_to_vec()
 }
 
 #[derive(Debug)]
@@ -369,6 +400,7 @@ pub enum RealtimeEvent {
     ClanUpdated(realtime::ClanUpdatedEvent),
     ClanProfileUpdated(realtime::ClanProfileUpdatedEvent),
     UserProfileUpdated(realtime::UserProfileUpdatedEvent),
+    UserDecorationUpdated(realtime::UserDecorationUpdatedEvent),
     ClanDeleted(realtime::ClanDeletedEvent),
     TransferOwnership(realtime::TransferOwnershipEvent),
     ClanEmoji(realtime::EventEmoji),
@@ -437,6 +469,7 @@ impl RealtimeEvent {
             Self::TransferOwnership(_) => "TransferOwnership",
             Self::ClanProfileUpdated(_) => "ClanProfileUpdated",
             Self::UserProfileUpdated(_) => "UserProfileUpdated",
+            Self::UserDecorationUpdated(_) => "UserDecorationUpdated",
             Self::ClanDeleted(_) => "ClanDeleted",
             Self::ClanEmoji(_) => "ClanEmoji",
             Self::AddFriend(_) => "AddFriend",
@@ -515,6 +548,9 @@ impl TryFrom<realtime::envelope::Message> for RealtimeEvent {
             }
             realtime::envelope::Message::UserProfileUpdatedEvent(m) => {
                 Ok(Self::UserProfileUpdated(m))
+            }
+            realtime::envelope::Message::UserDecorationUpdatedEvent(m) => {
+                Ok(Self::UserDecorationUpdated(m))
             }
             realtime::envelope::Message::ClanDeletedEvent(m) => Ok(Self::ClanDeleted(m)),
             realtime::envelope::Message::EventEmoji(m) => Ok(Self::ClanEmoji(m)),
@@ -5752,6 +5788,8 @@ impl MezonTransport {
             "ListJoinPending" => 223,
             "ReviewJoinPending" => 224,
             "ReviewVoiceJoin" => 225,
+            "ListUserDecorations" => 226,
+            "UpdateUserDecoration" => 227,
             _ => {
                 tracing::warn!("unknown API name: {api_name}");
                 return None;
@@ -8901,6 +8939,34 @@ impl MezonTransport {
             return Err(api_status_error(code));
         }
         Ok(api::ListJoinPendingResponse::decode(response.as_slice())?)
+    }
+
+    pub async fn list_user_decorations(
+        &self,
+        user_ids: Vec<i64>,
+        clan_id: Option<i64>,
+    ) -> Result<api::UserDecorationList> {
+        let cid = self.generate_cid();
+        let body = list_user_decorations_body(user_ids, clan_id);
+        let (code, response) = self
+            .send_api_request(cid, "ListUserDecorations", body)
+            .await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        Ok(api::UserDecorationList::decode(response.as_slice())?)
+    }
+
+    pub async fn update_user_decoration(&self, frame: i32) -> Result<api::UserDecoration> {
+        let cid = self.generate_cid();
+        let body = api::UpdateUserDecorationRequest { frame }.encode_to_vec();
+        let (code, response) = self
+            .send_api_request(cid, "UpdateUserDecoration", body)
+            .await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        user_decoration_from_body(&response)
     }
 
     /// Approve or reject a pending clan join request (clan owner only).
@@ -14325,7 +14391,10 @@ mod tests {
         t.connected_tx.send(true).unwrap();
         t.set_http_fallback(Some(expired_fallback(port)));
 
-        let error = t.list_channel_messages(1, 2, 0, 3, 50, 0).await.unwrap_err();
+        let error = t
+            .list_channel_messages(1, 2, 0, 3, 50, 0)
+            .await
+            .unwrap_err();
 
         assert!(error.to_string().contains("mock send failed"));
         assert!(hits.lock().is_empty());
@@ -14637,7 +14706,28 @@ mod tests {
         assert_eq!(t.get_api_index("ListJoinPending"), Some(223));
         assert_eq!(t.get_api_index("ReviewJoinPending"), Some(224));
         assert_eq!(t.get_api_index("ReviewVoiceJoin"), Some(225));
+        assert_eq!(t.get_api_index("ListUserDecorations"), Some(226));
+        assert_eq!(t.get_api_index("UpdateUserDecoration"), Some(227));
         assert_eq!(t.get_api_index("DefinitelyNotAnApi"), None);
+    }
+
+    #[test]
+    fn realtime_event_decodes_user_decoration_updated() {
+        let msg = realtime::envelope::Message::UserDecorationUpdatedEvent(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
+            },
+        );
+        let event = RealtimeEvent::try_from(msg).unwrap();
+        assert_eq!(event.kind_name(), "UserDecorationUpdated");
+        assert!(matches!(
+            event,
+            RealtimeEvent::UserDecorationUpdated(realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
+            })
+        ));
     }
 
     #[test]
@@ -15167,6 +15257,41 @@ mod tests {
     fn meet_token_empty_success_body_is_rejected() {
         let err = meet_token_from_raw_body(0, &[]).unwrap_err();
         assert!(err.to_string().contains("empty body"));
+    }
+
+    #[test]
+    fn user_decoration_empty_success_body_reads_as_not_found() {
+        let err = user_decoration_from_body(&[]).unwrap_err();
+        assert!(
+            err.downcast_ref::<ApiStatusError>()
+                .is_some_and(|status| status.code == ApiStatusError::NOT_FOUND)
+        );
+        let body = api::UserDecoration {
+            user_id: 7,
+            frame: -1,
+        }
+        .encode_to_vec();
+        let saved = user_decoration_from_body(&body).unwrap();
+        assert_eq!((saved.user_id, saved.frame), (7, -1));
+    }
+
+    #[test]
+    fn list_user_decorations_encodes_id_and_clan_modes() {
+        let id_body = list_user_decorations_body(vec![10, 20], None);
+        let id_req = api::ListUserDecorationsRequest::decode(id_body.as_slice()).unwrap();
+        assert_eq!(id_req.user_ids, vec![10, 20]);
+        assert_eq!(id_req.clan_id, 0);
+
+        let zero_clan_body = list_user_decorations_body(vec![10, 20], Some(0));
+        let zero_clan_req =
+            api::ListUserDecorationsRequest::decode(zero_clan_body.as_slice()).unwrap();
+        assert_eq!(zero_clan_req.user_ids, vec![10, 20]);
+        assert_eq!(zero_clan_req.clan_id, 0);
+
+        let clan_body = list_user_decorations_body(vec![10, 20], Some(99));
+        let clan_req = api::ListUserDecorationsRequest::decode(clan_body.as_slice()).unwrap();
+        assert!(clan_req.user_ids.is_empty());
+        assert_eq!(clan_req.clan_id, 99);
     }
 
     #[test]

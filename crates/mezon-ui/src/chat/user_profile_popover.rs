@@ -5,15 +5,16 @@ use gpui::{
     prelude::*, px,
 };
 use mezon_store::{
-    AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DirectMessageBody,
-    DirectMessageStore, FriendState, FriendStore, PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN,
-    PermissionStore, PresenceStore, ProfileBadge, ProfileContext, RoleId, RolesStore, Settings,
-    UserId, UsersByUserStore, current_user_status, resolve_profile_badges, resolve_user_profile,
+    AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DecorationEvent,
+    DecorationStore, DirectMessageBody, DirectMessageStore, FriendState, FriendStore,
+    PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN, PermissionStore, PresenceStore, ProfileBadge,
+    ProfileContext, RoleId, RolesStore, Settings, UserId, UsersByUserStore, current_user_status,
+    resolve_profile_badges, resolve_user_profile,
 };
 use ui::{Clickable, PopoverMenu, Toggleable};
 
 use crate::app::shell::{FriendRemovalKind, Shell};
-use crate::chat::avatar_frames::default_frame_for_user;
+use crate::chat::avatar_frames::user_frame_id;
 use crate::chat::call_actions::{CallTarget, call_user};
 use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
@@ -82,7 +83,8 @@ pub struct UserProfilePopover {
     friend_menu_open: bool,
     sending_message: bool,
     embedded: bool,
-    avatar_frame: &'static str,
+    avatar_frame: Option<&'static str>,
+    _decoration_sub: Option<gpui::Subscription>,
     _roles_sub: Option<gpui::Subscription>,
     _clan_members_sub: gpui::Subscription,
     _permissions_sub: Option<gpui::Subscription>,
@@ -186,6 +188,7 @@ impl UserProfilePopover {
         let clan_members_sub =
             cx.observe(&ClanMembersStore::global(cx), |this: &mut Self, _, cx| {
                 this.roles_dirty = true;
+                this.sync_avatar_frame(cx);
                 this.refresh_profile_banner(cx);
                 cx.notify();
             });
@@ -208,6 +211,7 @@ impl UserProfilePopover {
         });
         let account_sub = AccountStore::try_global(cx).map(|store| {
             cx.observe(&store, |this, _, cx| {
+                this.sync_avatar_frame(cx);
                 this.refresh_profile_banner(cx);
                 cx.notify();
             })
@@ -235,6 +239,20 @@ impl UserProfilePopover {
         } else {
             None
         };
+        let decoration_sub = DecorationStore::try_global(cx).map(|store| {
+            store.update(cx, |store, cx| store.ensure([user_id], cx));
+            cx.subscribe(&store, |this, store, event, cx| match event {
+                DecorationEvent::Changed { user_ids } => {
+                    if user_ids.contains(&this.user_id) && this.sync_avatar_frame(cx) {
+                        cx.notify();
+                    }
+                }
+                DecorationEvent::Invalidated => {
+                    let user_id = this.user_id;
+                    store.update(cx, |store, cx| store.ensure([user_id], cx));
+                }
+            })
+        });
         let mut this = Self {
             banner_url: None,
             banner_color: None,
@@ -258,7 +276,8 @@ impl UserProfilePopover {
             friend_menu_open: false,
             sending_message: false,
             embedded,
-            avatar_frame: default_frame_for_user(&user_id.0.to_string()),
+            avatar_frame: None,
+            _decoration_sub: decoration_sub,
             _roles_sub: roles_sub,
             _clan_members_sub: clan_members_sub,
             _permissions_sub: permissions_sub,
@@ -269,8 +288,22 @@ impl UserProfilePopover {
             _input_sub: input_sub,
             _role_search_sub: role_search_sub,
         };
+        this.sync_avatar_frame(cx);
         this.refresh_profile_banner(cx);
         this
+    }
+
+    fn sync_avatar_frame(&mut self, cx: &App) -> bool {
+        let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
+        let frame = DecorationStore::try_global(cx)
+            .and_then(|store| store.read(cx).frame(self.user_id))
+            .unwrap_or(0);
+        let avatar_frame = user_frame_id(is_pro, frame, &self.user_id.0.to_string());
+        if self.avatar_frame == avatar_frame {
+            return false;
+        }
+        self.avatar_frame = avatar_frame;
+        true
     }
 
     fn refresh_profile_banner(&mut self, cx: &mut Context<Self>) {
@@ -843,11 +876,11 @@ impl Render for UserProfilePopover {
         } else if !avatar_raw.is_empty() {
             avatar = avatar.src(SharedString::from(avatar_raw.clone()));
         }
-        let avatar: AnyElement = if is_pro {
+        let avatar: AnyElement = if let Some(frame_id) = self.avatar_frame {
             avatar_decoration(
                 avatar,
                 px(AVATAR_SIZE),
-                self.avatar_frame,
+                frame_id,
                 icon_motion && !self.embedded,
                 self.avatar_image_cache.clone(),
             )

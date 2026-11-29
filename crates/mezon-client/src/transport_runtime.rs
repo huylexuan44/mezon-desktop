@@ -1698,6 +1698,29 @@ impl TransportClient {
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }
 
+    pub async fn list_user_decorations(
+        &self,
+        user_ids: Vec<i64>,
+        clan_id: Option<i64>,
+    ) -> Result<mezon_proto::api::UserDecorationList> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move { transport.list_user_decorations(user_ids, clan_id).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn update_user_decoration(
+        &self,
+        frame: i32,
+    ) -> Result<mezon_proto::api::UserDecoration> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move { transport.update_user_decoration(frame).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
     pub async fn review_join_pending(
         &self,
         clan_id: i64,

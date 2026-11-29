@@ -5095,5 +5095,14 @@
   "channelVoice.waiting.wantsToJoin": "Wants to join this voice channel",
   "channelVoice.waiting.admit": "Admit",
   "channelVoice.waiting.decline": "Decline",
-  "channelVoice.waiting.declined": "Your request to join the voice channel was declined."
+  "channelVoice.waiting.declined": "Your request to join the voice channel was declined.",
+  "setting.profile.proFrame.title": "Pro аватар рамкасы",
+  "setting.profile.proFrame.description": "Аватарыгыз тирәсендә күрсәтеләчәк бизәкле рамка сайлагыз.",
+  "setting.profile.proFrame.noFrame": "Рамкасыз",
+  "setting.profile.proFrame.automatic": "Автоматик",
+  "setting.profile.proFrame.notPro": "Аватар рамкалары Mezon Pro кулланучылары өчен генә ачык.",
+  "setting.profile.proFrame.saveSuccess": "Аватар рамкасы сакланды.",
+  "setting.profile.proFrame.saveFailed": "Аватар рамкасын саклап булмады.",
+  "setting.profile.proFrame.rateLimited": "Берничә секунд көтегез һәм кабат сынап карагыз.",
+  "setting.profile.proFrame.notAvailable": "Аватар рамкалары әлегә куллануга ачык түгел."
 }

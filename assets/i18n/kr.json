@@ -5083,5 +5083,14 @@
   "channelVoice.waiting.wantsToJoin": "Wants to join this voice channel",
   "channelVoice.waiting.admit": "Admit",
   "channelVoice.waiting.decline": "Decline",
-  "channelVoice.waiting.declined": "Your request to join the voice channel was declined."
+  "channelVoice.waiting.declined": "Your request to join the voice channel was declined.",
+  "setting.profile.proFrame.title": "Pro 아바타 프레임",
+  "setting.profile.proFrame.description": "아바타 주변에 표시할 장식 프레임을 선택하세요.",
+  "setting.profile.proFrame.noFrame": "프레임 없음",
+  "setting.profile.proFrame.automatic": "자동",
+  "setting.profile.proFrame.notPro": "아바타 프레임은 Mezon Pro 사용자에게 제공됩니다.",
+  "setting.profile.proFrame.saveSuccess": "아바타 프레임이 저장되었습니다.",
+  "setting.profile.proFrame.saveFailed": "아바타 프레임을 저장하지 못했습니다.",
+  "setting.profile.proFrame.rateLimited": "잠시 후 다시 시도해 주세요.",
+  "setting.profile.proFrame.notAvailable": "아바타 프레임은 아직 사용할 수 없습니다."
 }
