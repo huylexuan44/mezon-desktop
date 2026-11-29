@@ -4863,6 +4863,7 @@
   "userProfile.pendingContent.viewFullProfile": "View Full Profile",
   "userProfile.placeholders.messageUser": "Message @{{username}}",
   "userProfile.sendAddFriendSuccess": "Friend Request Sent",
+  "userProfile.sentYouFriendRequest": "{{username}} sent you a friend request.",
   "userProfile.statusProfile.addAccountModal.cancel": "Cancel",
   "userProfile.statusProfile.addAccountModal.email": "Email",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Enter your email",

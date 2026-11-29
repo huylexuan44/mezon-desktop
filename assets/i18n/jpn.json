@@ -4874,6 +4874,7 @@
   "userProfile.pendingContent.viewFullProfile": "完全プロフィールを表示",
   "userProfile.placeholders.messageUser": "@{{username}} にメッセージを送信",
   "userProfile.sendAddFriendSuccess": "友達招待を送信しました",
+  "userProfile.sentYouFriendRequest": "{{username}}さんから友達リクエストが届きました。",
   "userProfile.statusProfile.addAccountModal.cancel": "キャンセル",
   "userProfile.statusProfile.addAccountModal.email": "メール",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "メールを入力",

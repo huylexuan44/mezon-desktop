@@ -4871,6 +4871,7 @@
   "userProfile.pendingContent.viewFullProfile": "Volledig profiel bekijken",
   "userProfile.placeholders.messageUser": "Bericht naar @{{username}}",
   "userProfile.sendAddFriendSuccess": "Vriendenverzoek verzonden",
+  "userProfile.sentYouFriendRequest": "{{username}} heeft je een vriendschapsverzoek gestuurd.",
   "userProfile.statusProfile.addAccountModal.cancel": "Annuleren",
   "userProfile.statusProfile.addAccountModal.email": "E-mail",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Voer je e-mail in",

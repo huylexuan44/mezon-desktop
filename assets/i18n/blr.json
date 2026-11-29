@@ -4871,6 +4871,7 @@
   "userProfile.pendingContent.viewFullProfile": "Прагледзець поўны профіль",
   "userProfile.placeholders.messageUser": "Даслаць паведамленне @{{username}}",
   "userProfile.sendAddFriendSuccess": "Запыт на сяброўства дасланы",
+  "userProfile.sentYouFriendRequest": "{{username}} адправіў вам запыт на сяброўства.",
   "userProfile.statusProfile.addAccountModal.cancel": "Скасаваць",
   "userProfile.statusProfile.addAccountModal.email": "Email",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Увядзіце вашу электронную пошту",

@@ -4872,6 +4872,7 @@
   "userProfile.pendingContent.viewFullProfile": "Visa fullständig profil",
   "userProfile.placeholders.messageUser": "Skicka meddelande till @{{username}}",
   "userProfile.sendAddFriendSuccess": "Vänförfrågan skickad",
+  "userProfile.sentYouFriendRequest": "{{username}} har skickat en vänförfrågan till dig.",
   "userProfile.statusProfile.addAccountModal.cancel": "Avbryt",
   "userProfile.statusProfile.addAccountModal.email": "E-post",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Ange din e-post",

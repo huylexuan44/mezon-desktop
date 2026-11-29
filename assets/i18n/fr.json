@@ -4871,6 +4871,7 @@
   "userProfile.pendingContent.viewFullProfile": "Voir le profil complet",
   "userProfile.placeholders.messageUser": "Envoyer un message à @{{username}}",
   "userProfile.sendAddFriendSuccess": "Demande d'ami envoyée",
+  "userProfile.sentYouFriendRequest": "{{username}} vous a envoyé une demande d'ami.",
   "userProfile.statusProfile.addAccountModal.cancel": "Annuler",
   "userProfile.statusProfile.addAccountModal.email": "Email",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Entrez votre email",

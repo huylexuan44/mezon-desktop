@@ -4910,6 +4910,7 @@
   "userProfile.pendingContent.viewFullProfile": "Ver perfil completo",
   "userProfile.placeholders.messageUser": "Mensaje @{{username}}",
   "userProfile.sendAddFriendSuccess": "Solicitud de amistad enviada",
+  "userProfile.sentYouFriendRequest": "{{username}} te ha enviado una solicitud de amistad.",
   "userProfile.statusProfile.addAccountModal.cancel": "Cancelar",
   "userProfile.statusProfile.addAccountModal.email": "Correo electrónico",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Introduce tu correo electrónico",

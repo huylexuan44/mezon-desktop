@@ -4872,6 +4872,7 @@
   "userProfile.pendingContent.viewFullProfile": "Xem hồ sơ đầy đủ",
   "userProfile.placeholders.messageUser": "Gửi tin nhắn cho @{{username}}",
   "userProfile.sendAddFriendSuccess": "Đã gửi yêu cầu kết bạn",
+  "userProfile.sentYouFriendRequest": "{{username}} đã gửi cho bạn lời mời kết bạn.",
   "userProfile.statusProfile.addAccountModal.cancel": "Hủy",
   "userProfile.statusProfile.addAccountModal.email": "Email",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Nhập email của bạn",
