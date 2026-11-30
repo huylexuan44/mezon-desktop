@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::components::primitives::{
     Avatar, DatePicker, DatePickerEvent, Icon, IconName, InputState, Sizable, Size, Spinner,
-    h_flex, v_flex,
+    TriggerBounds, h_flex, v_flex,
 };
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::imgproxy;
@@ -647,17 +647,19 @@ impl AuditLogSettingPage {
                 .track_scroll(&filter_menu_scroll)
                 .h(filter_menu_list_height(row_count))
                 .w_full();
-                menu.child(deferred(filter_dropdown_panel(
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        if this.user_menu_open {
-                            this.user_menu_open = false;
-                            cx.notify();
-                        }
-                    }),
-                    self.user_search.clone(),
-                    list,
-                )))
+                let trigger_bounds = TriggerBounds::new();
+                menu.child(trigger_bounds.tracker())
+                    .child(deferred(filter_dropdown_panel(
+                        theme,
+                        trigger_bounds.dismiss_outside(cx.listener(|this, _, _, cx| {
+                            if this.user_menu_open {
+                                this.user_menu_open = false;
+                                cx.notify();
+                            }
+                        })),
+                        self.user_search.clone(),
+                        list,
+                    )))
             })
     }
 
@@ -735,17 +737,19 @@ impl AuditLogSettingPage {
                 .track_scroll(&filter_menu_scroll)
                 .h(filter_menu_list_height(row_count))
                 .w_full();
-                menu.child(deferred(filter_dropdown_panel(
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        if this.action_menu_open {
-                            this.action_menu_open = false;
-                            cx.notify();
-                        }
-                    }),
-                    self.action_search.clone(),
-                    list,
-                )))
+                let trigger_bounds = TriggerBounds::new();
+                menu.child(trigger_bounds.tracker())
+                    .child(deferred(filter_dropdown_panel(
+                        theme,
+                        trigger_bounds.dismiss_outside(cx.listener(|this, _, _, cx| {
+                            if this.action_menu_open {
+                                this.action_menu_open = false;
+                                cx.notify();
+                            }
+                        })),
+                        self.action_search.clone(),
+                        list,
+                    )))
             })
     }
 

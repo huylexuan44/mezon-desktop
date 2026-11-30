@@ -11,7 +11,7 @@ use mezon_store::{
 use crate::app::shell::Shell;
 use crate::components::primitives::{
     Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, Sizable, Size, Spinner,
-    Switch, UnsavedChangesBar, h_flex, v_flex,
+    Switch, TriggerBounds, UnsavedChangesBar, h_flex, v_flex,
 };
 use crate::theme::{ActiveTheme, Theme};
 
@@ -971,7 +971,8 @@ impl OverviewSettingPage {
             }));
 
         div().relative().w_full().child(trigger).when(open, |menu| {
-            menu.child(deferred(
+            let trigger_bounds = TriggerBounds::new();
+            menu.child(trigger_bounds.tracker()).child(deferred(
                 div()
                     .absolute()
                     .top_full()
@@ -986,12 +987,14 @@ impl OverviewSettingPage {
                     .bg(theme.surfaces.input_primary)
                     .shadow_lg()
                     .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.channel_menu_open {
-                            this.channel_menu_open = false;
-                            cx.notify();
-                        }
-                    }))
+                    .on_mouse_down_out(trigger_bounds.dismiss_outside(cx.listener(
+                        |this, _, _, cx| {
+                            if this.channel_menu_open {
+                                this.channel_menu_open = false;
+                                cx.notify();
+                            }
+                        },
+                    )))
                     .child(
                         div()
                             .id("clan-system-channel-menu")

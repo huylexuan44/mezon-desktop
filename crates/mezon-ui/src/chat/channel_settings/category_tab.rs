@@ -4,7 +4,7 @@ use gpui::{
 };
 use mezon_store::{ChannelId, ChannelList, ClanId, FAVOR_CATE_ID, Settings};
 
-use crate::components::primitives::{Icon, IconName, h_flex, v_flex};
+use crate::components::primitives::{Icon, IconName, TriggerBounds, h_flex, v_flex};
 use crate::theme::{ActiveTheme, Theme};
 
 pub struct CategoryTab {
@@ -164,7 +164,8 @@ impl CategoryTab {
             .w_full()
             .child(trigger)
             .when(open && has_options, |this| {
-                this.child(
+                let trigger_bounds = TriggerBounds::new();
+                this.child(trigger_bounds.tracker()).child(
                     deferred(
                         v_flex()
                             .id("channel-category-menu")
@@ -180,12 +181,14 @@ impl CategoryTab {
                             .bg(theme.tokens.theme_setting_primary)
                             .shadow_lg()
                             .occlude()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                if this.dropdown_open {
-                                    this.dropdown_open = false;
-                                    cx.notify();
-                                }
-                            }))
+                            .on_mouse_down_out(trigger_bounds.dismiss_outside(cx.listener(
+                                |this, _, _, cx| {
+                                    if this.dropdown_open {
+                                        this.dropdown_open = false;
+                                        cx.notify();
+                                    }
+                                },
+                            )))
                             .children(options.into_iter().enumerate().map(
                                 |(index, (id, name))| {
                                     let label = name.to_uppercase();

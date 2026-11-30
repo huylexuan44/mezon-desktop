@@ -19,6 +19,7 @@ mod tab_bar;
 mod textarea;
 mod toast;
 mod tooltip;
+mod trigger_bounds;
 mod unsaved_changes_bar;
 
 pub mod button {
@@ -82,6 +83,7 @@ pub use tab_bar::TabBar;
 pub use textarea::{TextArea, TextAreaEvent, TextAreaField};
 pub use toast::{Toast, ToastKind};
 pub use tooltip::Tooltip;
+pub use trigger_bounds::TriggerBounds;
 pub use unsaved_changes_bar::UnsavedChangesBar;
 
 pub use button::{Button, ButtonVariant, ButtonVariants};
