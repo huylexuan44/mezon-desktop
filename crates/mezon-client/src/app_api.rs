@@ -2864,6 +2864,7 @@ impl AppApi {
         topic_id: i64,
         is_update_msg_topic: bool,
         already_finished: Vec<String>,
+        image_qr: crate::image_qr::ImageQrScan,
         on_complete: tokio::sync::mpsc::UnboundedSender<AttachmentUploadOutcome>,
     ) -> bool {
         use futures::StreamExt as _;
@@ -2895,6 +2896,8 @@ impl AppApi {
             .collect();
         let mut finished = already_finished;
         let mut synced = 0usize;
+        let mut synced_image_qr = false;
+        let image_qr_now = image_qr.found();
         if !finished.is_empty()
             && self
                 .sync_presign_finish_with_retry(
@@ -2907,6 +2910,7 @@ impl AppApi {
                     &emojis,
                     finished.clone(),
                     &ingest,
+                    image_qr_now,
                     create_time_seconds,
                     mode,
                     is_public,
@@ -2916,6 +2920,7 @@ impl AppApi {
                 .await
         {
             synced = finished.len();
+            synced_image_qr = image_qr_now;
         }
         while let Some((key, result)) = stream.next().await {
             match result {
@@ -2928,6 +2933,7 @@ impl AppApi {
                     let _ = on_complete.send(AttachmentUploadOutcome::Failed(key));
                 }
             }
+            let image_qr_now = image_qr.found();
             if finished.len() - synced >= PRESIGN_EDIT_BATCH_SIZE
                 && self
                     .sync_presign_finish_with_retry(
@@ -2940,6 +2946,7 @@ impl AppApi {
                         &emojis,
                         finished.clone(),
                         &ingest,
+                        image_qr_now,
                         create_time_seconds,
                         mode,
                         is_public,
@@ -2949,8 +2956,10 @@ impl AppApi {
                     .await
             {
                 synced = finished.len();
+                synced_image_qr = image_qr_now;
             }
         }
+        let image_qr_now = image_qr.found();
         if finished.len() > synced
             && self
                 .sync_presign_finish_with_retry(
@@ -2963,6 +2972,7 @@ impl AppApi {
                     &emojis,
                     finished.clone(),
                     &ingest,
+                    image_qr_now,
                     create_time_seconds,
                     mode,
                     is_public,
@@ -2972,6 +2982,31 @@ impl AppApi {
                 .await
         {
             synced = finished.len();
+            synced_image_qr = image_qr_now;
+        }
+        if !synced_image_qr
+            && synced > 0
+            && synced == finished.len()
+            && image_qr.wait(crate::image_qr::IMAGE_QR_LATE_WAIT).await
+        {
+            self.sync_presign_finish_with_retry(
+                clan_id,
+                channel_id,
+                message_id,
+                content,
+                &mentions,
+                &hashtags,
+                &emojis,
+                finished.clone(),
+                &ingest,
+                true,
+                create_time_seconds,
+                mode,
+                is_public,
+                topic_id,
+                is_update_msg_topic,
+            )
+            .await;
         }
         finished.len() == synced
     }
@@ -2992,6 +3027,7 @@ impl AppApi {
         emojis: &[crate::transport::OutgoingEmoji],
         finished: Vec<String>,
         ingest: &[String],
+        image_qr: bool,
         create_time_seconds: u32,
         mode: i32,
         is_public: bool,
@@ -3011,6 +3047,7 @@ impl AppApi {
                     crate::transport::PresignMarkers {
                         finish: finished.clone(),
                         ingest: ingest.to_vec(),
+                        image_qr,
                     },
                     create_time_seconds,
                     mode,

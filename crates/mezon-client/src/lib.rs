@@ -13,6 +13,7 @@ pub mod file_ingest;
 mod fmp4_index;
 pub mod gotify;
 pub mod image_disk_cache;
+pub mod image_qr;
 pub mod inbox;
 mod ingest_probe;
 pub mod keychain;
