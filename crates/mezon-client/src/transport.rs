@@ -811,6 +811,7 @@ const CHANNEL_TYPE_MEZON_VOICE: i32 = 10;
 pub struct PresignMarkers {
     pub finish: Vec<String>,
     pub ingest: Vec<String>,
+    pub image_qr: bool,
 }
 
 impl PresignMarkers {
@@ -818,6 +819,7 @@ impl PresignMarkers {
         Self {
             finish,
             ingest: Vec::new(),
+            image_qr: false,
         }
     }
 }
@@ -826,6 +828,7 @@ impl PresignMarkers {
 pub struct OutgoingMessageFlags {
     pub anonymous_message: bool,
     pub message_code: i32,
+    pub image_qr: bool,
 }
 
 fn varint_encoded_len(mut value: u64) -> usize {
@@ -4505,6 +4508,11 @@ fn build_presign_finish_content(
 
 fn with_presign_markers(content_json: String, presign: &PresignMarkers) -> String {
     let content_json = with_key_list(content_json, "presign_finish", &presign.finish);
+    let content_json = if presign.image_qr {
+        crate::image_qr::with_image_qr_flag(content_json)
+    } else {
+        content_json
+    };
     if presign.ingest.is_empty() {
         return content_json;
     }
@@ -6515,6 +6523,7 @@ impl MezonTransport {
             OutgoingMessageFlags {
                 anonymous_message: false,
                 message_code,
+                ..Default::default()
             },
         )
         .await
@@ -6837,6 +6846,11 @@ impl MezonTransport {
         let content_json = match &ogp {
             Some(ogp) => with_ogp_token(content_json, ogp),
             None => content_json,
+        };
+        let content_json = if flags.image_qr {
+            crate::image_qr::with_image_qr_flag(content_json)
+        } else {
+            content_json
         };
         let proto_mentions: Vec<api::MessageMention> = sent
             .mentions
@@ -15114,6 +15128,7 @@ mod tests {
         let marked = content(&PresignMarkers {
             finish: vec!["a".into()],
             ingest: vec!["a".into(), "b".into()],
+            image_qr: false,
         });
         assert_eq!(marked["presign_finish"], serde_json::json!(["a"]));
         assert_eq!(marked["presign_ingest"], serde_json::json!(["a", "b"]));
@@ -15584,6 +15599,7 @@ mod tests {
                 OutgoingMessageFlags {
                     anonymous_message: true,
                     message_code: 0,
+                    ..Default::default()
                 },
             )
             .await
@@ -15604,6 +15620,7 @@ mod tests {
             OutgoingMessageFlags {
                 anonymous_message: false,
                 message_code: 0,
+                ..Default::default()
             },
         )
         .await

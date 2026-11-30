@@ -7,6 +7,7 @@ use mezon_client::AppApi;
 use mezon_client::ConnectionStatus;
 use mezon_client::MezonTransport;
 use mezon_client::RealtimeEvent;
+use mezon_client::image_qr::{IMAGE_QR_WAIT, ImageQrScan};
 use mezon_client::is_channel_limit_api_error;
 use mezon_client::transport::api_status_from_error;
 use mezon_client::transport::{ApiThreadDesc, THREAD_LIST_LIMIT};
@@ -1492,8 +1493,15 @@ impl ThreadsStore {
                 )
                 .await
             } else {
+                let image_qr_scan = ImageQrScan::start(
+                    attachments
+                        .iter()
+                        .filter_map(OutgoingAttachment::image_qr_source)
+                        .collect(),
+                );
                 match upload_attachments_now(&api, attachments, thread_id).await {
                     Ok(uploaded) => {
+                        let image_qr = image_qr_scan.wait(IMAGE_QR_WAIT).await;
                         api.send_presigned_message(
                             clan_id_i64,
                             thread_id,
@@ -1506,7 +1514,10 @@ impl ThreadsStore {
                             transport_hashtags,
                             transport_emojis,
                             None,
-                            Default::default(),
+                            mezon_client::transport::OutgoingMessageFlags {
+                                image_qr,
+                                ..Default::default()
+                            },
                         )
                         .await
                     }

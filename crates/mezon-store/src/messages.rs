@@ -10,6 +10,7 @@ use gpui::{
     Subscription, Task, WeakEntity,
 };
 use mezon_audio::{AudioPlayer, decode_audio};
+use mezon_client::image_qr::{self, IMAGE_QR_LATE_WAIT, IMAGE_QR_WAIT, ImageQrScan};
 use mezon_client::transport::{
     ApiActionRow, ApiAnimationComponent, ApiComponentPayload, ApiEmbed, ApiEmbedInputWrapper,
     ApiEmbedShapeWrapper, ApiMessage, ApiMessageComponent, ApiMessageContent, ApiMessageInput,
@@ -316,6 +317,10 @@ pub struct OutgoingAttachment {
 }
 
 impl OutgoingAttachment {
+    pub(crate) fn image_qr_source(&self) -> Option<PathBuf> {
+        image_qr::is_scan_candidate(&self.filetype, &self.path).then(|| self.path.clone())
+    }
+
     pub fn into_upload(self, channel_id: i64, stream_while_uploading: bool) -> UploadFile {
         let thumbnail = self.poster_jpeg.map(|jpeg| UploadThumbnail {
             filename: format!("{}.jpg", self.filename),
@@ -1080,6 +1085,7 @@ async fn send_share_contact_to_target(
     let flags = OutgoingMessageFlags {
         anonymous_message: false,
         message_code: SHARE_CONTACT_CODE,
+        ..Default::default()
     };
     api.send_channel_message_prebuilt(
         dest.clan_id,
@@ -6307,6 +6313,7 @@ impl MessagesStore {
         let send_flags = OutgoingMessageFlags {
             anonymous_message: anonymous,
             message_code,
+            ..Default::default()
         };
         let pending_tokens = content_tokens.clone();
         let pending_attachments = attachments.clone();
@@ -6531,6 +6538,12 @@ impl MessagesStore {
             )
             .await;
             if has_attachments {
+                let image_qr_scan = ImageQrScan::start(
+                    attachments
+                        .iter()
+                        .filter_map(OutgoingAttachment::image_qr_source)
+                        .collect(),
+                );
                 let files: Vec<UploadFile> = attachments
                     .into_iter()
                     .map(|attachment| attachment.into_upload(channel_id.get(), !anonymous))
@@ -6549,6 +6562,15 @@ impl MessagesStore {
                         });
                         return;
                     }
+                };
+                let image_qr = if anonymous {
+                    image_qr_scan.wait(IMAGE_QR_WAIT).await
+                } else {
+                    image_qr_scan.found()
+                };
+                let send_flags = OutgoingMessageFlags {
+                    image_qr,
+                    ..send_flags
                 };
                 let msg_attachments: Vec<_> =
                     presigned.iter().map(|p| p.attachment.clone()).collect();
@@ -6601,6 +6623,7 @@ impl MessagesStore {
                         Some(PresignMarkers {
                             finish: Vec::new(),
                             ingest,
+                            ..Default::default()
                         }),
                         send_flags,
                     )
@@ -6655,8 +6678,9 @@ impl MessagesStore {
                     finished: Vec::new(),
                     pending: upload_job_files(&presigned, &keys),
                     sync_failures: 0,
+                    image_qr,
                 };
-                run_upload_job(api.clone(), job, presigned, cx).await;
+                run_upload_job(api.clone(), job, presigned, image_qr_scan, cx).await;
             } else {
                 let result = if let Some(reply_ref) = reply_ref {
                     api.send_channel_message_reply(
@@ -7008,6 +7032,7 @@ impl MessagesStore {
                     OutgoingMessageFlags {
                         anonymous_message: anonymous,
                         message_code: 0,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -8913,6 +8938,13 @@ impl MessagesStore {
         }
     }
 
+    fn mark_upload_job_image_qr(&mut self, job_id: UploadJobId, cx: &mut Context<Self>) {
+        if let Some(job) = self.upload_jobs.iter_mut().find(|job| job.id() == job_id) {
+            Arc::make_mut(job).image_qr = true;
+            self.persist_upload_jobs(cx);
+        }
+    }
+
     fn register_upload_job(&mut self, job: UploadJob, cx: &mut Context<Self>) {
         let id = job.id();
         self.running_upload_jobs.insert(id);
@@ -9101,7 +9133,8 @@ impl MessagesStore {
                     return;
                 }
             };
-            run_upload_job(api, job, presigned, cx).await;
+            let image_qr = ImageQrScan::known(job.image_qr);
+            run_upload_job(api, job, presigned, image_qr, cx).await;
         })
         .detach();
     }
@@ -9906,6 +9939,7 @@ pub(crate) async fn run_upload_job(
     api: Arc<AppApi>,
     job: UploadJob,
     presigned: Vec<PresignedAttachment>,
+    image_qr: ImageQrScan,
     cx: &mut gpui::AsyncApp,
 ) {
     let id = job.id();
@@ -9921,6 +9955,19 @@ pub(crate) async fn run_upload_job(
             store.register_upload_job(registered, cx);
         });
     });
+    if !job.image_qr {
+        let scan = image_qr.clone();
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            if scan.wait(IMAGE_QR_LATE_WAIT).await {
+                cx.update(|cx| {
+                    MessagesStore::global(cx).update(cx, |store, cx| {
+                        store.mark_upload_job_image_qr(id, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
     let (on_complete, mut completions) =
         tokio::sync::mpsc::unbounded_channel::<AttachmentUploadOutcome>();
     let drain = cx.spawn(async move |cx: &mut gpui::AsyncApp| {
@@ -9949,6 +9996,7 @@ pub(crate) async fn run_upload_job(
             job.topic_id,
             is_topic,
             job.finished,
+            image_qr,
             on_complete,
         )
         .await;
@@ -18336,6 +18384,7 @@ mod tests {
                 upload,
             }],
             sync_failures: 0,
+            image_qr: false,
         }
     }
 

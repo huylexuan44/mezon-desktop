@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task};
+use mezon_client::image_qr::{IMAGE_QR_WAIT, ImageQrScan};
 use mezon_client::transport::{
     MESSAGE_BUZZ_CODE, OutgoingMessageFlags, message_sender_name, prioritize_avatar,
 };
@@ -1231,6 +1232,7 @@ impl TopicsStore {
         let send_flags = OutgoingMessageFlags {
             anonymous_message: anonymous,
             message_code,
+            ..Default::default()
         };
         let has_attachments = !attachments.is_empty();
         // The reply row is built from the server's echo, which knows nothing about
@@ -1429,6 +1431,12 @@ impl TopicsStore {
             let mut upload_ctx = None;
             let mut uploaded_ctx = None;
             let ack = if has_attachments {
+                let image_qr_scan = ImageQrScan::start(
+                    attachments
+                        .iter()
+                        .filter_map(OutgoingAttachment::image_qr_source)
+                        .collect(),
+                );
                 let files: Vec<UploadFile> = attachments
                     .into_iter()
                     .map(|attachment| attachment.into_upload(parent_channel_id, false))
@@ -1451,6 +1459,11 @@ impl TopicsStore {
                         });
                         return;
                     }
+                };
+                let image_qr = if anonymous {
+                    image_qr_scan.wait(IMAGE_QR_WAIT).await
+                } else {
+                    image_qr_scan.found()
                 };
                 let msg_attachments: Vec<_> =
                     presigned.iter().map(|p| p.attachment.clone()).collect();
@@ -1498,7 +1511,10 @@ impl TopicsStore {
                             .is_some()
                             .then(mezon_client::transport::PresignMarkers::default),
                         reply_ref.clone(),
-                        send_flags,
+                        OutgoingMessageFlags {
+                            image_qr,
+                            ..send_flags
+                        },
                     )
                     .await
                 {
@@ -1530,6 +1546,8 @@ impl TopicsStore {
                             update_emojis,
                             sent.message_id,
                             sent.create_time.max(0) as u32,
+                            image_qr,
+                            image_qr_scan,
                         ));
                     }
                     None => {
@@ -1611,6 +1629,8 @@ impl TopicsStore {
                 update_emojis,
                 real_message_id,
                 create_time_seconds,
+                image_qr,
+                image_qr_scan,
             )) = upload_ctx
             else {
                 return;
@@ -1637,8 +1657,9 @@ impl TopicsStore {
                 finished: Vec::new(),
                 pending: crate::messages::upload_job_files(&presigned, &keys),
                 sync_failures: 0,
+                image_qr,
             };
-            crate::messages::run_upload_job(api.clone(), job, presigned, cx).await;
+            crate::messages::run_upload_job(api.clone(), job, presigned, image_qr_scan, cx).await;
         })
         .detach();
     }
@@ -2014,6 +2035,7 @@ impl TopicsStore {
                     OutgoingMessageFlags {
                         anonymous_message: anonymous,
                         message_code: 0,
+                        ..Default::default()
                     },
                 )
                 .await

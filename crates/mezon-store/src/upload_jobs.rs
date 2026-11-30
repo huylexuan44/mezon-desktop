@@ -40,6 +40,8 @@ pub struct UploadJob {
     pub pending: Vec<PendingUpload>,
     #[serde(default)]
     pub sync_failures: u32,
+    #[serde(default)]
+    pub image_qr: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,6 +421,7 @@ mod tests {
             finished: vec!["a".into()],
             pending: Vec::new(),
             sync_failures: 0,
+            image_qr: false,
         }
     }
 
