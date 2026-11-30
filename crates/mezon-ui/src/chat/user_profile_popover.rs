@@ -1,8 +1,11 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    Anchor, AnyElement, App, ClickEvent, Context, CursorStyle, DismissEvent, Div, ElementId,
-    EventEmitter, FocusHandle, Focusable, FontWeight, MouseButton, MouseDownEvent, ParentElement,
-    Render, SharedString, Stateful, StyleRefinement, Styled, Window, deferred, div, img,
-    prelude::*, px,
+    Anchor, AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, DismissEvent, Div,
+    ElementId, EventEmitter, FocusHandle, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Render, SharedString, Stateful, StyleRefinement, Styled, Window, canvas,
+    deferred, div, img, prelude::*, px,
 };
 use mezon_store::{
     AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DecorationEvent,
@@ -81,6 +84,7 @@ pub struct UserProfilePopover {
     add_role_open: bool,
     show_all_roles: bool,
     friend_menu_open: bool,
+    friend_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     sending_message: bool,
     embedded: bool,
     avatar_frame: Option<&'static str>,
@@ -274,6 +278,7 @@ impl UserProfilePopover {
             add_role_open: false,
             show_all_roles: false,
             friend_menu_open: false,
+            friend_menu_bounds: Rc::default(),
             sending_message: false,
             embedded,
             avatar_frame: None,
@@ -945,8 +950,15 @@ impl Render for UserProfilePopover {
                 cx.emit(DismissEvent);
             }))
             .when(!self.embedded, |el| {
-                el.on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _window, cx| {
-                    cx.emit(DismissEvent);
+                el.on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    let in_friend_menu = this.friend_menu_open
+                        && this
+                            .friend_menu_bounds
+                            .get()
+                            .is_some_and(|bounds| bounds.contains(&event.position));
+                    if !in_friend_menu {
+                        cx.emit(DismissEvent);
+                    }
                 }))
             })
             .when(self.embedded, |el| {
@@ -1346,6 +1358,7 @@ fn render_banner_actions(
                     .when(this.friend_menu_open, |el| {
                         el.child(render_friend_menu(
                             entity.clone(),
+                            this.friend_menu_bounds.clone(),
                             locale.clone(),
                             user_id,
                             remove_username.clone(),
@@ -1451,6 +1464,7 @@ fn render_banner_actions(
 
 fn render_friend_menu(
     entity: gpui::Entity<UserProfilePopover>,
+    bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
     locale: SharedString,
     user_id: UserId,
     username: String,
@@ -1476,6 +1490,14 @@ fn render_friend_menu(
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(
                 div()
                     .id("profile-remove-friend")
@@ -1514,7 +1536,8 @@ fn render_friend_menu(
 }
 
 fn render_pending_friend(user_id: UserId, username: &str, locale: &str) -> AnyElement {
-    let request_text = format!("{username} sent you a friend request.");
+    let request_text =
+        mezon_i18n::t(locale, "userProfile.sentYouFriendRequest").replace("{{username}}", username);
     let username_owned = username.to_string();
     let locale_owned = locale.to_string();
 

@@ -4871,6 +4871,7 @@
   "userProfile.pendingContent.viewFullProfile": "Zobacz pełny profil",
   "userProfile.placeholders.messageUser": "Wyślij wiadomość do @{{username}}",
   "userProfile.sendAddFriendSuccess": "Wysłano prośbę o zaprzyjaźnienie",
+  "userProfile.sentYouFriendRequest": "{{username}} wysłał(a) Ci zaproszenie do znajomych.",
   "userProfile.statusProfile.addAccountModal.cancel": "Anuluj",
   "userProfile.statusProfile.addAccountModal.email": "Email",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Wpisz swój email",

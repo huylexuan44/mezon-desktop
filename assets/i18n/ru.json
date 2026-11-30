@@ -5114,6 +5114,7 @@
   "userProfile.pendingContent.viewFullProfile": "Просмотреть полный профиль",
   "userProfile.placeholders.messageUser": "Сообщение @{{username}}",
   "userProfile.sendAddFriendSuccess": "Запрос дружбы отправлен",
+  "userProfile.sentYouFriendRequest": "{{username}} отправил(а) вам запрос в друзья.",
   "userProfile.statusProfile.addAccountModal.cancel": "Отмена",
   "userProfile.statusProfile.addAccountModal.email": "Электронная почта",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Введите Вашу электронную почту",

@@ -4872,6 +4872,7 @@
   "userProfile.pendingContent.viewFullProfile": "전체 프로필 보기",
   "userProfile.placeholders.messageUser": "@{{username}} 에게 메시지 보내기",
   "userProfile.sendAddFriendSuccess": "친구 요청이 전송됨",
+  "userProfile.sentYouFriendRequest": "{{username}}님이 친구 요청을 보냈습니다.",
   "userProfile.statusProfile.addAccountModal.cancel": "취소",
   "userProfile.statusProfile.addAccountModal.email": "이메일",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "이메일 입력",

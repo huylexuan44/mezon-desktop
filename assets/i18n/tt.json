@@ -4884,6 +4884,7 @@
   "userProfile.pendingContent.viewFullProfile": "Тулы профильне карау",
   "userProfile.placeholders.messageUser": "Хәбәр @ {{кулланучы исеме}}{{username}}",
   "userProfile.sendAddFriendSuccess": "Дус соравы җибәрелде",
+  "userProfile.sentYouFriendRequest": "{{username}} сезгә дуслык соравы җибәрде.",
   "userProfile.statusProfile.addAccountModal.cancel": "Кире кагу",
   "userProfile.statusProfile.addAccountModal.email": "Электрон почта",
   "userProfile.statusProfile.addAccountModal.emailPlaceholder": "Электрон почтагызны керетегез",

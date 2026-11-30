@@ -5374,16 +5374,10 @@ impl ChannelMessages {
             )
             .when_some(self.mention_popover.clone(), |el, (popover, position)| {
                 el.child(deferred(
-                    anchored().position(position).snap_to_window().child(
-                        div()
-                            .occlude()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.mention_popover = None;
-                                this._mention_popover_sub = None;
-                                cx.notify();
-                            }))
-                            .child(popover),
-                    ),
+                    anchored()
+                        .position(position)
+                        .snap_to_window()
+                        .child(div().occlude().child(popover)),
                 ))
             })
             .when_some(self.reaction_picker.clone(), |el, (picker, position)| {
@@ -5789,16 +5783,10 @@ impl Render for ChannelMessages {
             .child(scroll_down_fab)
             .when_some(self.mention_popover.clone(), |el, (popover, position)| {
                 el.child(deferred(
-                    anchored().position(position).snap_to_window().child(
-                        div()
-                            .occlude()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.mention_popover = None;
-                                this._mention_popover_sub = None;
-                                cx.notify();
-                            }))
-                            .child(popover),
-                    ),
+                    anchored()
+                        .position(position)
+                        .snap_to_window()
+                        .child(div().occlude().child(popover)),
                 ))
             })
             .when_some(self.reaction_picker.clone(), |el, (picker, position)| {
