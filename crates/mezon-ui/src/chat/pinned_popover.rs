@@ -1283,7 +1283,7 @@ fn render_pin_body(
         };
         div()
             .text_xs()
-            .text_color(theme.text_muted)
+            .text_color(theme.tokens.text_secondary)
             .child(SharedString::from(format!(
                 "+ {hidden_attachments} {}",
                 mezon_i18n::t(locale, suffix_key)
