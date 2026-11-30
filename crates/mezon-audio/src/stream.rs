@@ -158,7 +158,7 @@ fn decode_thread(
         |samples, spec| {
             let stream = stream.get_or_insert_with(|| {
                 Arc::new(PcmStream::new(
-                    spec.channels.min(2),
+                    playable_channels(spec.channels),
                     spec.sample_rate,
                     duration_hint.get(),
                 ))
@@ -196,13 +196,18 @@ fn decode_thread(
     }
 }
 
+fn playable_channels(channels: usize) -> usize {
+    if channels <= 2 { channels.max(1) } else { 1 }
+}
+
 fn append_downmixed(out: &mut Vec<f32>, samples: &[f32], spec: PcmSpec, out_channels: usize) {
     if spec.channels == out_channels {
         out.extend_from_slice(samples);
         return;
     }
     for frame in samples.chunks_exact(spec.channels) {
-        out.push(frame.iter().sum::<f32>() / spec.channels as f32);
+        let mixed = frame.iter().sum::<f32>() / spec.channels as f32;
+        out.extend(std::iter::repeat_n(mixed, out_channels));
     }
 }
 
@@ -274,6 +279,76 @@ impl MediaSource for ChunkReader {
 pub(crate) mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_surround_wav_streams_at_its_real_duration() {
+        let channels = 6u16;
+        let frames = RATE;
+        let data_len = frames * 2 * u32::from(channels);
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&RATE.to_le_bytes());
+        wav.extend_from_slice(&(RATE * 2 * u32::from(channels)).to_le_bytes());
+        wav.extend_from_slice(&(2 * channels).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0);
+        let (tx, rx) = flume::unbounded();
+        tx.send(wav).unwrap();
+        drop(tx);
+        let stream = spawn_stream_decode(rx).recv().unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stream.is_complete() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(stream.channels(), 1);
+        assert!(
+            (stream.duration_secs() - 1.0).abs() < 0.01,
+            "{}",
+            stream.duration_secs()
+        );
+    }
+
+    #[test]
+    fn surround_streams_play_as_mono_like_buffered_playback() {
+        assert_eq!(playable_channels(1), 1);
+        assert_eq!(playable_channels(2), 2);
+        assert_eq!(playable_channels(6), 1);
+        assert_eq!(playable_channels(0), 1);
+    }
+
+    #[test]
+    fn downmixing_keeps_one_output_frame_per_input_frame() {
+        let spec = |channels| PcmSpec {
+            channels,
+            sample_rate: 48_000,
+        };
+        let surround: Vec<f32> = (0..6 * 10).map(|i| (i % 6) as f32).collect();
+        let mut out = Vec::new();
+        append_downmixed(&mut out, &surround, spec(6), playable_channels(6));
+        assert_eq!(out.len(), 10);
+        assert!(
+            out.iter()
+                .all(|sample| (*sample - 2.5).abs() < f32::EPSILON)
+        );
+
+        let mono = [0.25f32, -0.5, 1.0];
+        let mut out = Vec::new();
+        append_downmixed(&mut out, &mono, spec(1), 2);
+        assert_eq!(out, vec![0.25, 0.25, -0.5, -0.5, 1.0, 1.0]);
+
+        let stereo = [0.2f32, 0.4, -1.0, 1.0];
+        let mut out = Vec::new();
+        append_downmixed(&mut out, &stereo, spec(2), 1);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.3).abs() < 1e-6 && out[1].abs() < 1e-6);
+    }
 
     const RATE: u32 = 48_000;
 
