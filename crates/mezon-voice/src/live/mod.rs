@@ -889,6 +889,10 @@ async fn session_main(
         whip::delete(&client, &res_url, &endpoint.token).await;
     }
 
+    if let Some((stale_url, stale_token)) = reconnect.stale_resource.take() {
+        whip::delete(&client, &stale_url, &stale_token).await;
+    }
+
     if let Some(active_pc) = pc.take() {
         active_pc.on_connection_state_change(None);
         active_pc.close();
