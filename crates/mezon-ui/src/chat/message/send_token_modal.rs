@@ -70,9 +70,9 @@ impl SendTokenModal {
         prefill: Option<(String, String)>,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Option<Entity<Self>> {
         if Shell::global(cx).read(cx).has_modal() {
-            return;
+            return None;
         }
         if let Some(wallet) = WalletStore::try_global(cx)
             && !wallet.read(cx).is_available()
@@ -94,7 +94,7 @@ impl SendTokenModal {
                     .placeholder(tr(
                         "userProfile.statusProfile.sendTokenModal.placeholders.amountPlaceholder",
                     ))
-                    .validate(|candidate, _| digit_count(candidate) <= MAX_AMOUNT_DIGITS)
+                    .validate(|candidate, _| accepts_amount_input(candidate))
             });
             let note = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -211,7 +211,8 @@ impl SendTokenModal {
         });
         let focus_handle = view.read(cx).focus_handle.clone();
         window.focus(&focus_handle, cx);
-        Shell::global(cx).update(cx, |shell, cx| shell.show_modal(view.into(), cx));
+        Shell::global(cx).update(cx, |shell, cx| shell.show_modal(view.clone().into(), cx));
+        Some(view)
     }
 
     fn build_candidates(cx: &App) -> Candidates {
@@ -309,6 +310,19 @@ impl SendTokenModal {
 
     fn close(cx: &mut App) {
         Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
+    }
+
+    fn close_unless_sending(&self, cx: &mut App) {
+        if !self.sending {
+            Self::close(cx);
+        }
+    }
+
+    fn set_sending(&mut self, sending: bool, cx: &mut App) {
+        self.sending = sending;
+        Shell::global(cx).update(cx, |shell, _| {
+            shell.set_modal_backdrop_dismissible(!sending)
+        });
     }
 
     fn select_recipient(
@@ -414,7 +428,7 @@ impl SendTokenModal {
             })
             .unwrap_or_default();
 
-        self.sending = true;
+        self.set_sending(true, cx);
         self.error = None;
         cx.notify();
 
@@ -433,7 +447,7 @@ impl SendTokenModal {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.sending = false;
+                this.set_sending(false, cx);
                 match result {
                     Ok(_) => {
                         if let Some(user_id) = recipient_user_id {
@@ -525,7 +539,9 @@ impl Render for SendTokenModal {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.tokens.bg_item_hover))
-                    .on_click(|_: &ClickEvent, _window, cx| Self::close(cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_unless_sending(cx)
+                    }))
                     .child(
                         Icon::new(IconName::Close)
                             .size(px(20.))
@@ -679,7 +695,10 @@ impl Render for SendTokenModal {
                     .label(tk(
                         "userProfile.statusProfile.sendTokenModal.buttons.cancel",
                     ))
-                    .on_click(|_: &ClickEvent, _window, cx| Self::close(cx)),
+                    .disabled(self.sending)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_unless_sending(cx)
+                    })),
             )
             .child(
                 Button::new("send-token-submit")
@@ -705,7 +724,7 @@ impl Render for SendTokenModal {
                     cx.notify();
                     return;
                 }
-                Self::close(cx);
+                this.close_unless_sending(cx);
             }))
             .occlude()
             .w(px(480.))
@@ -730,6 +749,13 @@ impl Render for SendTokenModal {
 
 fn digit_count(raw: &str) -> usize {
     raw.chars().filter(|c| c.is_ascii_digit()).count()
+}
+
+fn accepts_amount_input(candidate: &str) -> bool {
+    candidate
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+        && digit_count(candidate) <= MAX_AMOUNT_DIGITS
 }
 
 fn parse_whole_token_amount(raw: &str) -> i64 {
@@ -763,7 +789,7 @@ fn amount_reformat_target(raw: &str, composing: bool, locale: &str) -> Option<St
 }
 
 fn format_amount_input(raw: &str, locale: &str) -> String {
-    if raw.is_empty() {
+    if digit_count(raw) == 0 {
         return String::new();
     }
     group_digits(parse_whole_token_amount(raw), group_separator(locale))
@@ -860,9 +886,88 @@ fn order_visible(candidates: &Candidates, needle: &str, hits: &HashSet<String>) 
 mod tests {
     use super::{
         Candidate, Candidates, DECIMAL_FACTOR, HashSet, MAX_AMOUNT_DIGITS, SharedString, UserId,
-        amount_exceeds_balance, amount_reformat_target, digit_count, format_amount_input,
-        format_thousands, fresh_hits, order_visible, parse_whole_token_amount,
+        accepts_amount_input, amount_exceeds_balance, amount_reformat_target, digit_count,
+        format_amount_input, format_thousands, fresh_hits, order_visible, parse_whole_token_amount,
     };
+    use super::{SendTokenModal, Shell};
+    use gpui::{EntityInputHandler, TestAppContext};
+
+    #[test]
+    fn the_amount_field_accepts_only_digits_and_group_separators() {
+        assert!(accepts_amount_input(""));
+        assert!(accepts_amount_input("1234"));
+        assert!(accepts_amount_input("1.234"));
+        assert!(accepts_amount_input("1,234"));
+        assert!(!accepts_amount_input("a"));
+        assert!(!accepts_amount_input("12a"));
+        assert!(!accepts_amount_input("-5"));
+        assert!(!accepts_amount_input("1 234"));
+        assert!(!accepts_amount_input("1e3"));
+        assert!(!accepts_amount_input("١٢"));
+        assert!(accepts_amount_input(&"9".repeat(MAX_AMOUNT_DIGITS)));
+        assert!(!accepts_amount_input(&"9".repeat(MAX_AMOUNT_DIGITS + 1)));
+    }
+
+    #[gpui::test]
+    fn typing_letters_into_the_amount_field_is_ignored(cx: &mut TestAppContext) {
+        cx.update(Shell::init);
+        let cx = cx.add_empty_window();
+        let modal = cx
+            .update(|window, cx| SendTokenModal::open("en".into(), None, window, cx))
+            .expect("no other modal is open");
+        let amount = modal.read_with(cx, |modal, _| modal.amount.clone());
+        let type_text = |text: &str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                amount.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, text, window, cx)
+                })
+            });
+            cx.run_until_parked();
+        };
+
+        type_text("a", cx);
+        assert_eq!(
+            amount.read_with(cx, |input, _| input.value().to_string()),
+            ""
+        );
+        type_text("5", cx);
+        type_text("x", cx);
+        assert_eq!(
+            amount.read_with(cx, |input, _| input.value().to_string()),
+            "5"
+        );
+        cx.update(|window, cx| {
+            amount.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "e", None, window, cx)
+            })
+        });
+        assert_eq!(
+            amount.read_with(cx, |input, _| input.value().to_string()),
+            "5"
+        );
+    }
+
+    #[gpui::test]
+    fn the_modal_stays_open_until_an_in_flight_transfer_settles(cx: &mut TestAppContext) {
+        let shell = cx.update(Shell::init);
+        let cx = cx.add_empty_window();
+        let modal = cx
+            .update(|window, cx| SendTokenModal::open("en".into(), None, window, cx))
+            .expect("no other modal is open");
+
+        modal.update(cx, |modal, cx| modal.set_sending(true, cx));
+        assert!(!shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible()));
+        modal.update(cx, |modal, cx| modal.close_unless_sending(cx));
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.modal_view_id()),
+            Some(modal.entity_id())
+        );
+
+        modal.update(cx, |modal, cx| modal.set_sending(false, cx));
+        assert!(shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible()));
+        modal.update(cx, |modal, cx| modal.close_unless_sending(cx));
+        assert!(!shell.read_with(cx, |shell, _| shell.has_modal()));
+    }
 
     #[test]
     fn keeps_digits_like_the_react_handler() {
@@ -986,7 +1091,18 @@ mod tests {
     #[test]
     fn clearing_the_amount_field_stays_empty() {
         assert_eq!(format_amount_input("", "vi"), "");
-        assert_eq!(format_amount_input("abc", "vi"), "0");
+    }
+
+    #[test]
+    fn typing_only_non_digits_leaves_the_amount_field_empty() {
+        assert_eq!(format_amount_input("a", "vi"), "");
+        assert_eq!(format_amount_input("abc", "en"), "");
+        assert_eq!(format_amount_input("0", "vi"), "0");
+        assert_eq!(format_amount_input("a1", "vi"), "1");
+        assert_eq!(
+            amount_reformat_target("a", false, "vi"),
+            Some(String::new())
+        );
     }
 
     #[test]

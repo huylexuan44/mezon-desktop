@@ -354,6 +354,10 @@ impl Shell {
         self.modal_backdrop_dismissible = dismissible;
     }
 
+    pub fn modal_backdrop_dismissible(&self) -> bool {
+        self.modal_backdrop_dismissible
+    }
+
     pub fn modal_view_id(&self) -> Option<gpui::EntityId> {
         self.modal.as_ref().map(|modal| modal.entity_id())
     }
