@@ -150,7 +150,7 @@ async-task           = "4.7"
 async-channel        = "2.5.0"
 async-compression    = { version = "0.4", features = ["bzip2", "gzip", "futures-io"] }
 async-fs             = "2.1"
-async-tar            = "0.5.1"
+async-tar            = "0.6.1"
 async_zip            = { version = "0.0.18", features = ["deflate", "deflate64"] }
 ashpd                = { version = "0.13", default-features = false, features = ["async-io", "notification", "open_uri", "file_chooser", "settings", "trash"] }
 futures              = "0.3"
