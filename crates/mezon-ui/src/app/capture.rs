@@ -14,20 +14,21 @@ use crate::app::main_window::handle;
 
 const CHAT_SIDEBAR_WIDTH: f32 = 344.0;
 
-pub fn capture_png(cx: &mut App, chat_only: bool) -> anyhow::Result<Value> {
+pub fn main_window_capture_target(cx: &mut App) -> anyhow::Result<(u32, f32)> {
     let main_handle = handle(cx).ok_or_else(|| anyhow::anyhow!("main window not found"))?;
 
-    let (window_id, scale_factor) = cx
-        .update_window(main_handle, |_, window, _| {
-            native_window_id(window).map(|window_id| (window_id, window.scale_factor()))
-        })
-        .context("Reading main window handle")?
-        .context("Resolving native window id")?;
-
-    capture_with_scap(window_id, scale_factor, chat_only)
+    cx.update_window(main_handle, |_, window, _| {
+        native_window_id(window).map(|window_id| (window_id, window.scale_factor()))
+    })
+    .context("Reading main window handle")?
+    .context("Resolving native window id")
 }
 
-fn capture_with_scap(window_id: u32, scale_factor: f32, chat_only: bool) -> anyhow::Result<Value> {
+pub fn capture_with_scap(
+    window_id: u32,
+    scale_factor: f32,
+    chat_only: bool,
+) -> anyhow::Result<Value> {
     if !is_supported() {
         anyhow::bail!("Screen capture is not supported on this platform");
     }
