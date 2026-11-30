@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use foyer::{
@@ -234,6 +233,41 @@ enum FetchResult {
     Passthrough(Response<AsyncBody>),
 }
 
+struct NotCached {
+    status: http::StatusCode,
+    body: bytes::Bytes,
+}
+
+impl NotCached {
+    fn to_response(&self) -> anyhow::Result<Response<AsyncBody>> {
+        Ok(Response::builder()
+            .status(self.status)
+            .body(AsyncBody::from(self.body.clone()))?)
+    }
+}
+
+impl std::fmt::Debug for NotCached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotCached")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for NotCached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "image response not cached (status={}, bytes={})",
+            self.status,
+            self.body.len()
+        )
+    }
+}
+
+impl std::error::Error for NotCached {}
+
 async fn read_limited(response: &mut Response<AsyncBody>) -> anyhow::Result<Vec<u8>> {
     let mut body = Vec::new();
     response
@@ -350,35 +384,30 @@ impl HttpClient for DiskImageCacheClient {
                                 .map(FetchResult::Passthrough);
                         }
                     };
-                    let passthrough: Arc<Mutex<Option<Response<AsyncBody>>>> =
-                        Arc::new(Mutex::new(None));
-                    let slot = passthrough.clone();
                     let fetcher_ran = Arc::new(AtomicBool::new(false));
                     let ran_flag = fetcher_ran.clone();
                     let fetched = cache
                         .get_or_fetch(&key, move || async move {
                             ran_flag.store(true, Ordering::Relaxed);
                             let mut response = network.await?;
-                            if !response.status().is_success() {
+                            let status = response.status();
+                            if !status.is_success() {
                                 let body = read_limited(&mut response).await?;
-                                let (parts, _) = response.into_parts();
-                                if let Ok(mut held) = slot.lock() {
-                                    *held =
-                                        Some(Response::from_parts(parts, AsyncBody::from(body)));
-                                }
-                                anyhow::bail!("image fetch returned non-success status");
+                                return Err(anyhow::Error::new(NotCached {
+                                    status,
+                                    body: bytes::Bytes::from(body),
+                                }));
                             }
                             let body = read_limited(&mut response).await?;
                             if body.is_empty() || body.len() > MAX_ENTRY_BYTES {
-                                if let Ok(mut held) = slot.lock() {
-                                    *held = Some(ok_response(body));
-                                }
-                                anyhow::bail!("image body not admissible to disk cache");
+                                return Err(anyhow::Error::new(NotCached {
+                                    status: http::StatusCode::OK,
+                                    body: bytes::Bytes::from(body),
+                                }));
                             }
                             Ok::<Vec<u8>, anyhow::Error>(body)
                         })
                         .await;
-                    let downloaded = passthrough.lock().ok().and_then(|mut held| held.take());
                     let hit = is_cache_hit(fetched.is_ok(), fetcher_ran.load(Ordering::Relaxed));
                     let counted = if hit {
                         hits.fetch_add(1, Ordering::Relaxed);
@@ -396,8 +425,10 @@ impl HttpClient for DiskImageCacheClient {
                     }
                     match fetched {
                         Ok(entry) => Ok(FetchResult::Bytes(entry.value().clone())),
-                        Err(err) => match downloaded {
-                            Some(response) => Ok(FetchResult::Passthrough(response)),
+                        Err(err) => match err.downcast_ref::<NotCached>() {
+                            Some(not_cached) => {
+                                not_cached.to_response().map(FetchResult::Passthrough)
+                            }
                             None => Err(anyhow::anyhow!("image disk cache fetch failed: {err}")),
                         },
                     }
@@ -414,6 +445,8 @@ impl HttpClient for DiskImageCacheClient {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     const AVATAR: &str = "https://dev-imgproxy.nccsoft.vn/k/rs:fill:100:100:1/mb:2097152/plain/https://cdn.komu.vn/a.png@webp";
@@ -820,5 +853,77 @@ mod tests {
             *seen.lock().unwrap(),
             vec!["/1767478432163199777/2100112663546695682.png".to_string()]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_not_cached_fetches_deliver_body_to_all_callers() {
+        let dir = std::env::temp_dir().join(format!(
+            "mezon-img-cache-test-{}-{}",
+            std::process::id(),
+            TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cache = test_cache(&dir).await;
+        let key = stable_key(RAW_CDN);
+        let payload = vec![7u8; 64];
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fetch_calls = Arc::new(AtomicU64::new(0));
+
+        let first_started = started.clone();
+        let first_release = release.clone();
+        let first_calls = fetch_calls.clone();
+        let first_payload = payload.clone();
+        let first_fut = cache.get_or_fetch(&key, move || async move {
+            first_calls.fetch_add(1, Ordering::SeqCst);
+            first_started.notify_one();
+            first_release.notified().await;
+            Err::<Vec<u8>, anyhow::Error>(anyhow::Error::new(NotCached {
+                status: http::StatusCode::OK,
+                body: bytes::Bytes::from(first_payload),
+            }))
+        });
+
+        started.notified().await;
+
+        let second_calls = fetch_calls.clone();
+        let second_fut = cache.get_or_fetch(&key, move || async move {
+            second_calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<Vec<u8>, anyhow::Error>(vec![9, 9, 9, 9])
+        });
+
+        release.notify_one();
+
+        let (first_res, second_res) = tokio::join!(first_fut, second_fut);
+        let first_err = first_res.unwrap_err();
+        let second_err = second_res.unwrap_err();
+        let first_not_cached = first_err
+            .downcast_ref::<NotCached>()
+            .unwrap_or_else(|| panic!("first caller downcast failed: {first_err:#?}"));
+        let second_not_cached = second_err
+            .downcast_ref::<NotCached>()
+            .unwrap_or_else(|| panic!("waiter downcast failed: {second_err:#?}"));
+
+        assert_eq!(first_not_cached.status, http::StatusCode::OK);
+        assert_eq!(second_not_cached.status, http::StatusCode::OK);
+        assert_eq!(first_not_cached.body.as_ref(), payload.as_slice());
+        assert_eq!(second_not_cached.body.as_ref(), payload.as_slice());
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+
+        cache.close().await.ok();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn not_cached_response_preserves_status_and_body() {
+        let not_cached = NotCached {
+            status: http::StatusCode::NOT_FOUND,
+            body: bytes::Bytes::from_static(b"not found"),
+        };
+        let response = not_cached.to_response().unwrap();
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+        let mut bytes = Vec::new();
+        futures::executor::block_on(response.into_body().read_to_end(&mut bytes)).unwrap();
+        assert_eq!(bytes, b"not found");
     }
 }
