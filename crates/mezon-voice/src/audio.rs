@@ -881,6 +881,7 @@ impl AudioIo {
                             {
                                 continue;
                             }
+                            let previous_output_id = current_output_id.clone();
                             current_output_id = device_id;
                             output_absent_streak = 0;
                             output_stall_recovery.reset(&output_heartbeat);
@@ -919,7 +920,7 @@ impl AudioIo {
                                     }
                                 }
                                 Err(e) => {
-                                    output_healthy = false;
+                                    current_output_id = previous_output_id;
                                     tracing::warn!("voice output stream rebuild failed: {e}")
                                 }
                             }
@@ -1521,6 +1522,13 @@ enum InputRebuild {
 }
 
 fn input_device_absent(host: &cpal::Host, id: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    let Ok(resolved_id) = mezon_native::audio::resolve_input_device_id(id) else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    let id = resolved_id.as_str();
+
     match host.input_devices() {
         Ok(mut devices) => {
             !devices.any(|device| matches!(device.id(), Ok(found) if found.to_string() == id))
