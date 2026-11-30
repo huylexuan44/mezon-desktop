@@ -232,6 +232,10 @@ impl DatePicker {
         if !self.is_day_enabled(date) {
             return;
         }
+        if self.selected == Some(date) {
+            self.close(cx);
+            return;
+        }
         self.selected = Some(date);
         self.open = false;
         cx.emit(DatePickerEvent::Change(Some(date)));
@@ -756,9 +760,11 @@ fn option_cell(
     } else if !enabled {
         cell = cell.text_color(Hsla::from(theme.text_muted)).opacity(0.35);
     } else {
+        cell = cell.hover(|el| el.bg(theme.bg_hover));
+    }
+    if enabled {
         cell = cell
             .cursor_pointer()
-            .hover(|el| el.bg(theme.bg_hover))
             .on_mouse_down(MouseButton::Left, on_click);
     }
     cell.into_any_element()
@@ -848,10 +854,11 @@ fn day_cell(
     } else if !enabled {
         cell = cell.opacity(0.35);
     } else {
+        cell = cell.rounded(px(4.)).hover(|el| el.bg(theme.bg_hover));
+    }
+    if enabled {
         cell = cell
-            .rounded(px(4.))
             .cursor_pointer()
-            .hover(|el| el.bg(theme.bg_hover))
             .on_mouse_down(MouseButton::Left, on_click);
     }
 
@@ -893,6 +900,66 @@ fn format_date(date: NaiveDate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    fn record_events(
+        picker: &Entity<DatePicker>,
+        cx: &mut gpui::TestAppContext,
+    ) -> Rc<RefCell<Vec<DatePickerEvent>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update({
+            let events = events.clone();
+            |cx| {
+                cx.subscribe(picker, move |_, event: &DatePickerEvent, _| {
+                    events.borrow_mut().push(*event);
+                })
+                .detach();
+            }
+        });
+        events
+    }
+
+    #[gpui::test]
+    fn picking_the_selected_day_again_closes_without_a_change_event(cx: &mut gpui::TestAppContext) {
+        let date = NaiveDate::from_ymd_opt(2026, 11, 24);
+        let picker = cx.new(DatePicker::new);
+        let events = record_events(&picker, cx);
+        picker.update(cx, |picker, cx| {
+            picker.set_selected_silent(date, cx);
+            picker.toggle_open(cx);
+        });
+        events.borrow_mut().clear();
+
+        picker.update(cx, |picker, cx| picker.pick_day(24, cx));
+        cx.run_until_parked();
+
+        picker.read_with(cx, |picker, _| {
+            assert!(!picker.open);
+            assert_eq!(picker.selected, date);
+        });
+        assert!(events.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn picking_another_day_commits_and_emits_a_change(cx: &mut gpui::TestAppContext) {
+        let picker = cx.new(DatePicker::new);
+        let events = record_events(&picker, cx);
+        picker.update(cx, |picker, cx| {
+            picker.set_selected_silent(NaiveDate::from_ymd_opt(2026, 11, 24), cx);
+            picker.toggle_open(cx);
+        });
+        events.borrow_mut().clear();
+
+        picker.update(cx, |picker, cx| picker.pick_day(12, cx));
+        cx.run_until_parked();
+
+        let expected = NaiveDate::from_ymd_opt(2026, 11, 12);
+        picker.read_with(cx, |picker, _| {
+            assert!(!picker.open);
+            assert_eq!(picker.selected, expected);
+        });
+        assert_eq!(*events.borrow(), vec![DatePickerEvent::Change(expected)]);
+    }
 
     #[gpui::test]
     fn walking_the_three_views_lands_on_the_picked_month_and_year(cx: &mut gpui::TestAppContext) {
