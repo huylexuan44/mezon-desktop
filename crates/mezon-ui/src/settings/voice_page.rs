@@ -52,11 +52,11 @@ impl VoicePage {
             &mic_slider,
             move |_this, _slider: Entity<SliderState>, event: &SliderEvent, cx| {
                 let SliderEvent::Change(value) = event;
-                mic_settings.update(cx, |s, cx| {
+                mic_settings.update(cx, |s, _| {
                     s.mic_volume = value.end();
-                    cx.notify();
                 });
                 mezon_store::schedule_settings_save(&mic_settings, cx);
+                cx.notify();
             },
         ));
 
@@ -65,11 +65,11 @@ impl VoicePage {
             &speaker_slider,
             move |_this, _slider: Entity<SliderState>, event: &SliderEvent, cx| {
                 let SliderEvent::Change(value) = event;
-                speaker_settings.update(cx, |s, cx| {
+                speaker_settings.update(cx, |s, _| {
                     s.speaker_volume = value.end();
-                    cx.notify();
                 });
                 mezon_store::schedule_settings_save(&speaker_settings, cx);
+                cx.notify();
             },
         ));
 
