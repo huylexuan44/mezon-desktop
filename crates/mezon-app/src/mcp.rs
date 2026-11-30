@@ -186,10 +186,16 @@ impl McpRuntime {
                         let _ = reply.send(result);
                     }
                     McpCommand::Capture { target, reply } => {
-                        let result = cx.update(|cx| match target {
-                            CaptureTarget::Window => mezon_ui::app::capture::capture_png(cx, false),
-                            CaptureTarget::Chat => mezon_ui::app::capture::capture_png(cx, true),
-                        });
+                        let chat_only = matches!(target, CaptureTarget::Chat);
+                        let result = cx
+                            .update(mezon_ui::app::capture::main_window_capture_target)
+                            .and_then(|(window_id, scale_factor)| {
+                                mezon_ui::app::capture::capture_with_scap(
+                                    window_id,
+                                    scale_factor,
+                                    chat_only,
+                                )
+                            });
                         let _ = reply.send(result);
                     }
                     McpCommand::GoBack { reply } => {
