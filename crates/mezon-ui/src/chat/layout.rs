@@ -6,12 +6,11 @@ use gpui::{
 };
 use mezon_store::{
     AccountEvent, AccountStore, AuthState, AutoUpdateStatus, AutoUpdateStore,
-    CHANNEL_ACTIVE_ARCHIVED, CHANNEL_ACTIVE_JOINED, CallStore, Channel, ChannelEvent, ChannelId,
-    ChannelList, ChannelType, ClanId, ClanList, DirectChannel, DirectKind, DirectMessageStore,
-    GroupMembersStore, InboxStore, LiveError, LiveFailure, LiveSource, LiveStore,
-    MessageSearchEvent, MessageSearchStore, MessagesStore, NoiseSuppressionStatus,
-    PickedSearchUser, PinnedEvent, PinnedMessagesStore, Settings, StreamStore,
-    THREAD_STATUS_ARCHIVED, ThreadsEvent, ThreadsStore, TopicsEvent, TopicsStore, UiState,
+    CHANNEL_ACTIVE_JOINED, CallStore, Channel, ChannelEvent, ChannelId, ChannelList, ChannelType,
+    ClanId, ClanList, DirectChannel, DirectKind, DirectMessageStore, GroupMembersStore, InboxStore,
+    LiveError, LiveFailure, LiveSource, LiveStore, MessageSearchEvent, MessageSearchStore,
+    MessagesStore, NoiseSuppressionStatus, PickedSearchUser, PinnedEvent, PinnedMessagesStore,
+    Settings, StreamStore, ThreadsEvent, ThreadsStore, TopicsEvent, TopicsStore, UiState,
     VoiceConnection, VoiceMember, VoiceModerationError, VoiceStore, expand_user_name_tokens,
     retain_picked_search_users,
 };
@@ -2420,59 +2419,39 @@ impl ChatLayout {
         let parent = parent_id.parse::<ChannelId>().ok();
         let channel_key = channel_id.to_string();
         let threads = ThreadsStore::global(cx).read(cx);
-        let known_active = threads.thread_active(&channel_key);
         let supplied_private = private;
         let private = supplied_private
             .or_else(|| threads.thread_channel_private(&channel_key).map(|p| p != 0));
-        if known_active.is_none() && supplied_private.is_none() {
+        if supplied_private.is_some() {
             self.channel_list.update(cx, |list, cx| {
-                if list.channel_in_clan(clan_id, channel_id) {
-                    list.refresh_thread_active_from_server(clan_id, channel_id, cx);
+                if let Some(parent) = parent {
+                    list.ensure_thread_with_parent_active(
+                        channel_id,
+                        parent,
+                        clan_id,
+                        label.clone(),
+                        CHANNEL_ACTIVE_JOINED,
+                        true,
+                        private,
+                        cx,
+                    );
                 } else {
-                    list.allow_archived_thread(channel_id);
-                    list.ensure_channel_in_clan(clan_id, channel_id, cx);
+                    list.ensure_thread_channel_with_active(
+                        channel_id,
+                        label.clone(),
+                        CHANNEL_ACTIVE_JOINED,
+                        true,
+                        private,
+                        cx,
+                    );
                 }
+                list.mark_thread_active_confirmed(channel_id);
             });
-            crate::router::navigate(
-                cx,
-                Route::Channel {
-                    clan_id,
-                    channel_id,
-                },
-            );
-            return;
+        } else {
+            self.channel_list.update(cx, |list, cx| {
+                list.open_thread_active_from_server(clan_id, channel_id, cx);
+            });
         }
-        let (active, active_confirmed) = (
-            if known_active == Some(THREAD_STATUS_ARCHIVED) {
-                CHANNEL_ACTIVE_ARCHIVED
-            } else {
-                CHANNEL_ACTIVE_JOINED
-            },
-            true,
-        );
-        self.channel_list.update(cx, |list, cx| {
-            if let Some(parent) = parent {
-                list.ensure_thread_with_parent_active(
-                    channel_id,
-                    parent,
-                    clan_id,
-                    label.clone(),
-                    active,
-                    active_confirmed,
-                    private,
-                    cx,
-                );
-            } else {
-                list.ensure_thread_channel_with_active(
-                    channel_id,
-                    label.clone(),
-                    active,
-                    active_confirmed,
-                    private,
-                    cx,
-                );
-            }
-        });
         crate::router::navigate(
             cx,
             Route::Channel {
