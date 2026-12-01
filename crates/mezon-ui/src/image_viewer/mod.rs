@@ -1642,10 +1642,7 @@ impl ImageViewer {
         let is_anonymous =
             att.is_some_and(|a| mezon_store::is_anonymous_user_id(a.uploader_id, cx));
         let avatar_widget = {
-            let mut avatar = Avatar::new()
-                .size_px(px(32.))
-                .anonymous(is_anonymous)
-                .image_cache(self.image_cache.clone());
+            let mut avatar = Avatar::new().size_px(px(32.)).anonymous(is_anonymous);
             if let Some(att) = att.filter(|_| !is_anonymous) {
                 let proxied = att.uploader_avatar.clone();
                 let raw = att.uploader_avatar_raw.clone();
