@@ -6,11 +6,12 @@ use gpui::{
 };
 use mezon_store::{
     AccountEvent, AccountStore, AuthState, AutoUpdateStatus, AutoUpdateStore,
-    CHANNEL_ACTIVE_JOINED, CallStore, Channel, ChannelEvent, ChannelId, ChannelList, ChannelType,
-    ClanId, ClanList, DirectChannel, DirectKind, DirectMessageStore, GroupMembersStore, InboxStore,
-    LiveError, LiveFailure, LiveSource, LiveStore, MessageSearchEvent, MessageSearchStore,
-    MessagesStore, NoiseSuppressionStatus, PickedSearchUser, PinnedEvent, PinnedMessagesStore,
-    Settings, StreamStore, ThreadsEvent, ThreadsStore, TopicsEvent, TopicsStore, UiState,
+    CHANNEL_ACTIVE_ARCHIVED, CHANNEL_ACTIVE_JOINED, CallStore, Channel, ChannelEvent, ChannelId,
+    ChannelList, ChannelType, ClanId, ClanList, DirectChannel, DirectKind, DirectMessageStore,
+    GroupMembersStore, InboxStore, LiveError, LiveFailure, LiveSource, LiveStore,
+    MessageSearchEvent, MessageSearchStore, MessagesStore, NoiseSuppressionStatus,
+    PickedSearchUser, PinnedEvent, PinnedMessagesStore, Settings, StreamStore,
+    THREAD_STATUS_ARCHIVED, ThreadsEvent, ThreadsStore, TopicsEvent, TopicsStore, UiState,
     VoiceConnection, VoiceMember, VoiceModerationError, VoiceStore, expand_user_name_tokens,
     retain_picked_search_users,
 };
@@ -2419,11 +2420,12 @@ impl ChatLayout {
         let parent = parent_id.parse::<ChannelId>().ok();
         let channel_key = channel_id.to_string();
         let threads = ThreadsStore::global(cx).read(cx);
+        let known_active = threads.thread_active(&channel_key);
         let supplied_private = private;
         let private = supplied_private
             .or_else(|| threads.thread_channel_private(&channel_key).map(|p| p != 0));
-        if supplied_private.is_some() {
-            self.channel_list.update(cx, |list, cx| {
+        self.channel_list.update(cx, |list, cx| {
+            if supplied_private.is_some() {
                 if let Some(parent) = parent {
                     list.ensure_thread_with_parent_active(
                         channel_id,
@@ -2446,12 +2448,38 @@ impl ChatLayout {
                     );
                 }
                 list.mark_thread_active_confirmed(channel_id);
-            });
-        } else {
-            self.channel_list.update(cx, |list, cx| {
-                list.open_thread_active_from_server(clan_id, channel_id, cx);
-            });
-        }
+                return;
+            }
+            if let Some(active_status) = known_active {
+                let active = if active_status == THREAD_STATUS_ARCHIVED {
+                    CHANNEL_ACTIVE_ARCHIVED
+                } else {
+                    CHANNEL_ACTIVE_JOINED
+                };
+                if let Some(parent) = parent {
+                    list.ensure_thread_with_parent_active(
+                        channel_id,
+                        parent,
+                        clan_id,
+                        label.clone(),
+                        active,
+                        false,
+                        private,
+                        cx,
+                    );
+                } else {
+                    list.ensure_thread_channel_with_active(
+                        channel_id,
+                        label.clone(),
+                        active,
+                        false,
+                        private,
+                        cx,
+                    );
+                }
+            }
+            list.open_thread_active_from_server(clan_id, channel_id, cx);
+        });
         crate::router::navigate(
             cx,
             Route::Channel {

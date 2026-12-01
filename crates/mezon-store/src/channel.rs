@@ -2306,6 +2306,19 @@ impl ChannelList {
         let _ = self.load_thread_active_from_server(clan_id, channel_id, cx);
     }
 
+    pub fn send_needs_thread_active_detail(&self, clan_id: ClanId, channel_id: ChannelId) -> bool {
+        if self.thread_active_confirmed.contains(&channel_id)
+            || self.thread_active_detail_failed.contains(&channel_id)
+            || self.is_locally_removed(channel_id)
+        {
+            return false;
+        }
+        match self.channel(clan_id, channel_id) {
+            Some(channel) => channel.last_sent_timestamp <= 0 && !channel.is_archived(),
+            None => true,
+        }
+    }
+
     pub fn load_thread_active_from_server(
         &mut self,
         clan_id: ClanId,
@@ -16130,6 +16143,7 @@ mod tests {
                 assert_eq!(ch.last_sent_timestamp, 1_700_000_000);
                 assert_eq!(ch.last_sent_message_id, MessageId(42));
                 assert!(channels.thread_active_confirmed.contains(&ChannelId(9)));
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
                 let again = channels.load_thread_active_from_server(ClanId(1), ChannelId(9), cx);
                 assert!(channels.thread_active_loads.is_empty());
                 drop(again);
@@ -16139,6 +16153,33 @@ mod tests {
                     STREAM_MODE_THREAD,
                     cx
                 ));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn send_skips_thread_active_detail_when_last_sent_or_archived(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let channels = init_channel_list_with_threads(cx);
+            channels.update(cx, |channels, cx| {
+                channels.apply_clan_structure(ClanId(1), structure_with_a_thread(), None, cx);
+                assert!(channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                channels
+                    .channel_mut(ClanId(1), ChannelId(9))
+                    .expect("thread")
+                    .last_sent_timestamp = 50;
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                {
+                    let thread = channels
+                        .channel_mut(ClanId(1), ChannelId(9))
+                        .expect("thread");
+                    thread.last_sent_timestamp = 0;
+                    thread.active = CHANNEL_ACTIVE_ARCHIVED;
+                }
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                channels.archived_channel_ids.insert(ChannelId(11));
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(11)));
+                assert!(channels.send_needs_thread_active_detail(ClanId(1), ChannelId(12)));
             });
         });
     }

@@ -8356,10 +8356,14 @@ async fn ensure_archived_thread_reactivated(
         let load = this
             .update(cx, |_this, cx| {
                 ChannelList::global(cx).update(cx, |list, cx| {
-                    list.load_thread_active_from_server(clan_id, channel_id, cx)
+                    if !list.send_needs_thread_active_detail(clan_id, channel_id) {
+                        return None;
+                    }
+                    Some(list.load_thread_active_from_server(clan_id, channel_id, cx))
                 })
             })
-            .ok();
+            .ok()
+            .flatten();
         if let Some(load) = load {
             load.await;
         }
