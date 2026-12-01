@@ -808,7 +808,7 @@ pub struct MentionInput {
     session_channels: Vec<Rc<ChannelSuggestRaw>>,
     session_emojis: Vec<Rc<EmojiSuggestRaw>>,
     session_commands: Vec<Rc<SlashCommandRaw>>,
-    ephemeral_mode: bool,
+    ephemeral_trigger_at: Option<usize>,
     ephemeral_target: Option<(i64, SharedString)>,
     flash_command: Option<FlashCommand>,
     flash_send: Option<FlashCommand>,
@@ -1308,7 +1308,7 @@ impl MentionInput {
             session_channels: Vec::new(),
             session_emojis: Vec::new(),
             session_commands: Vec::new(),
-            ephemeral_mode: false,
+            ephemeral_trigger_at: None,
             ephemeral_target: None,
             flash_command: None,
             flash_send: None,
@@ -2571,8 +2571,8 @@ impl MentionInput {
     }
 
     pub fn clear_ephemeral(&mut self, cx: &mut Context<Self>) {
-        let had = self.ephemeral_mode || self.ephemeral_target.is_some();
-        self.ephemeral_mode = false;
+        let had = self.ephemeral_trigger_at.is_some() || self.ephemeral_target.is_some();
+        self.ephemeral_trigger_at = None;
         self.ephemeral_target = None;
         if had {
             self.apply_ephemeral_placeholder(cx);
@@ -2650,6 +2650,19 @@ impl MentionInput {
     }
 
     fn check_trigger(&mut self, content: &str, cx: &mut Context<Self>) {
+        self.resolve_trigger(content, cx);
+        if !self.picking_ephemeral_receiver() {
+            self.ephemeral_trigger_at = None;
+        }
+    }
+
+    fn picking_ephemeral_receiver(&self) -> bool {
+        self.active_sigil == Sigil::At
+            && self.active_at.is_some()
+            && self.ephemeral_trigger_at == self.active_at
+    }
+
+    fn resolve_trigger(&mut self, content: &str, cx: &mut Context<Self>) {
         let mut cursor = self.input.read(cx).cursor().min(content.len());
         while cursor > 0 && !content.is_char_boundary(cursor) {
             cursor -= 1;
@@ -3116,7 +3129,7 @@ impl MentionInput {
             Sigil::At => self.remote_candidates(query, &candidates),
             Sigil::Hash | Sigil::Colon | Sigil::Slash => Vec::new(),
         };
-        if self.ephemeral_mode && self.active_sigil == Sigil::At {
+        if self.picking_ephemeral_receiver() {
             let self_id = BadgeService::try_global(cx)
                 .and_then(|badge| badge.read(cx).current_user_id(cx))
                 .map(|uid| uid.to_string());
@@ -3250,7 +3263,7 @@ impl MentionInput {
                 self.input.update(cx, |input, cx| {
                     input.replace_range(at..replace_end, "@", window, cx)
                 });
-                self.ephemeral_mode = true;
+                self.ephemeral_trigger_at = Some(at);
                 self.reset_popup(cx);
                 self.sync_ranges(cx);
                 cx.notify();
@@ -3265,12 +3278,12 @@ impl MentionInput {
             }
             return;
         }
-        if self.ephemeral_mode {
+        if self.ephemeral_trigger_at == Some(at) {
             if let Suggestion::Member(member, _) = &suggestion {
                 if let Ok(user_id) = member.user_id.parse::<i64>() {
                     self.ephemeral_target = Some((user_id, member.display.clone().into()));
                 }
-                self.ephemeral_mode = false;
+                self.ephemeral_trigger_at = None;
                 self.input.update(cx, |input, cx| {
                     input.replace_range(at..replace_end, "", window, cx)
                 });
@@ -3280,7 +3293,7 @@ impl MentionInput {
                 cx.notify();
                 return;
             }
-            self.ephemeral_mode = false;
+            self.ephemeral_trigger_at = None;
         }
         let (display, kind) = match suggestion {
             Suggestion::SlashCommand(_) => return,
@@ -3728,7 +3741,7 @@ impl MentionInput {
         } else if self.file_menu_open {
             self.file_menu_open = false;
             cx.notify();
-        } else if self.ephemeral_mode || self.ephemeral_target.is_some() {
+        } else if self.ephemeral_trigger_at.is_some() || self.ephemeral_target.is_some() {
             self.clear_ephemeral(cx);
             self.committed.clear();
             self.input.update(cx, |input, cx| {
@@ -5782,10 +5795,8 @@ mod autocomplete_enter_tests {
     use super::*;
     use std::sync::Arc;
 
-    #[gpui::test]
-    fn navigating_emoji_then_enter_inserts_selection(cx: &mut gpui::TestAppContext) {
-        let cx = cx.add_empty_window();
-        let composer = cx.update(|window, cx| {
+    fn new_composer(cx: &mut gpui::VisualTestContext) -> Entity<MentionInput> {
+        cx.update(|window, cx| {
             let api = Arc::new(mezon_client::AppApi::new(
                 Arc::new(mezon_client::TransportClient::new(String::new())),
                 String::new(),
@@ -5800,9 +5811,16 @@ mod autocomplete_enter_tests {
             ClanMembersStore::init(api.clone(), cx);
             ChannelMembersStore::init(api.clone(), cx);
             GroupMembersStore::init(api, cx);
+            crate::router::Router::init(cx);
             let settings = cx.new(|_| Settings::default());
             cx.new(|cx| MentionInput::new("", settings, window, cx))
-        });
+        })
+    }
+
+    #[gpui::test]
+    fn navigating_emoji_then_enter_inserts_selection(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let composer = new_composer(cx);
         composer.update_in(cx, |composer, window, cx| {
             composer
                 .input
@@ -5834,6 +5852,135 @@ mod autocomplete_enter_tests {
             assert_eq!(composer.input.read(cx).value(), ":ahaha: ");
             assert_eq!(composer.committed.len(), 1);
             assert!(!composer.popup_visible());
+        });
+    }
+
+    fn ephemeral_command() -> Suggestion {
+        Suggestion::SlashCommand(Rc::new(SlashCommandRaw {
+            id: "ephemeral".into(),
+            display: "ephemeral".into(),
+            display_lc: "ephemeral".into(),
+            description: SharedString::default(),
+            action_msg: None,
+            bot_id: 0,
+        }))
+    }
+
+    fn member(user_id: &str, display: &str) -> Suggestion {
+        Suggestion::Member(
+            Rc::new(MentionMemberRaw {
+                user_id: user_id.to_string(),
+                display: display.to_string(),
+                username: display.to_lowercase(),
+                avatar_raw: String::new(),
+                display_lc: display.to_lowercase(),
+                username_lc: display.to_lowercase(),
+                display_norm: display.to_lowercase(),
+                username_norm: display.to_lowercase(),
+                alt_norm: String::new(),
+                alt_lc: String::new(),
+            }),
+            SharedString::default(),
+        )
+    }
+
+    fn type_text(composer: &Entity<MentionInput>, text: &str, cx: &mut gpui::VisualTestContext) {
+        composer.update_in(cx, |composer, window, cx| {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    fn accept_from_popup(
+        composer: &Entity<MentionInput>,
+        sigil: Sigil,
+        suggestion: Suggestion,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        composer.update_in(cx, |composer, window, cx| {
+            let content_len = composer.input.read(cx).value().len();
+            composer.active_at = Some(0);
+            composer.active_sigil = sigil;
+            composer.query_len = content_len;
+            composer.active_query = composer.input.read(cx).value()[1..].to_string().into();
+            composer.suggestions = vec![suggestion];
+            composer.selected = 0;
+            composer.accept(0, window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn start_ephemeral(composer: &Entity<MentionInput>, cx: &mut gpui::VisualTestContext) {
+        type_text(composer, "/eph", cx);
+        accept_from_popup(composer, Sigil::Slash, ephemeral_command(), cx);
+        composer.update(cx, |composer, cx| {
+            assert_eq!(composer.input.read(cx).value(), "@");
+            assert!(composer.picking_ephemeral_receiver());
+        });
+    }
+
+    #[gpui::test]
+    fn erasing_the_ephemeral_trigger_keeps_the_next_mention_public(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let composer = new_composer(cx);
+        start_ephemeral(&composer, cx);
+
+        let input = composer.read_with(cx, |composer, _| composer.input.clone());
+        input.update_in(cx, |input, window, cx| {
+            gpui::EntityInputHandler::replace_text_in_range(input, Some(0..1), "", window, cx);
+        });
+        cx.run_until_parked();
+        composer.update(cx, |composer, cx| {
+            assert_eq!(composer.input.read(cx).value(), "");
+            assert_eq!(composer.ephemeral_trigger_at, None);
+        });
+
+        type_text(&composer, "@al", cx);
+        accept_from_popup(&composer, Sigil::At, member("42", "Alice"), cx);
+        composer.update(cx, |composer, cx| {
+            assert_eq!(composer.input.read(cx).value(), "@Alice ");
+            assert_eq!(composer.committed.len(), 1);
+            assert_eq!(composer.take_ephemeral_receiver(cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn leaving_the_ephemeral_trigger_keeps_a_later_mention_public(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let composer = new_composer(cx);
+        start_ephemeral(&composer, cx);
+
+        type_text(&composer, "@ hello", cx);
+        composer.update(cx, |composer, _| {
+            assert_eq!(composer.ephemeral_trigger_at, None);
+        });
+
+        type_text(&composer, "@al", cx);
+        accept_from_popup(&composer, Sigil::At, member("42", "Alice"), cx);
+        composer.update(cx, |composer, cx| {
+            assert_eq!(composer.committed.len(), 1);
+            assert_eq!(composer.take_ephemeral_receiver(cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn picking_a_member_after_ephemeral_targets_that_member(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let composer = new_composer(cx);
+        start_ephemeral(&composer, cx);
+
+        type_text(&composer, "@al", cx);
+        composer.update(cx, |composer, _| {
+            assert!(composer.picking_ephemeral_receiver());
+        });
+        accept_from_popup(&composer, Sigil::At, member("42", "Alice"), cx);
+        composer.update(cx, |composer, cx| {
+            assert_eq!(composer.input.read(cx).value(), "");
+            assert!(composer.committed.is_empty());
+            assert_eq!(composer.ephemeral_trigger_at, None);
+            assert_eq!(composer.take_ephemeral_receiver(cx), Some(42));
         });
     }
 }
