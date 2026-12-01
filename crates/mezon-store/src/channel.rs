@@ -2303,7 +2303,7 @@ impl ChannelList {
             return;
         }
         self.thread_active_confirmed.remove(&channel_id);
-        let _ = self.load_thread_active_from_server(clan_id, channel_id, cx);
+        drop(self.load_thread_active_from_server(clan_id, channel_id, cx));
     }
 
     pub fn send_needs_thread_active_detail(&self, clan_id: ClanId, channel_id: ChannelId) -> bool {
