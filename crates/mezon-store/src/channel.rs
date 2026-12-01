@@ -1,5 +1,6 @@
 use crate::ids::{ChannelId, ClanId, MessageId, RoleId, UserId};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -42,6 +43,7 @@ const CATEGORY_EVENT_UPDATED: i32 = 2;
 const CATEGORY_EVENT_DELETED: i32 = 3;
 
 const PREVIOUS_CHANNELS_PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
+pub const RECENT_CHANNEL_LIMIT: usize = 20;
 const BADGE_SEED_MAX_ATTEMPTS: u32 = 3;
 const BADGE_SEED_RETRY_BACKOFF: Duration = Duration::from_millis(400);
 const CLAN_JOIN_MAX_ATTEMPTS: u32 = 3;
@@ -630,6 +632,49 @@ fn channel_order_path() -> std::path::PathBuf {
         .join("channel_order.json")
 }
 
+fn recent_channels_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("mezon")
+        .join("recent_channels.json")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentChannel {
+    pub channel_id: ChannelId,
+    pub clan_id: ClanId,
+    pub channel_type: i32,
+    pub label: String,
+    pub private: bool,
+    pub parent_id: i64,
+}
+
+fn remember_recent(list: &mut Vec<RecentChannel>, entry: RecentChannel) {
+    list.retain(|existing| existing.channel_id != entry.channel_id);
+    list.insert(0, entry);
+    list.truncate(RECENT_CHANNEL_LIMIT);
+}
+
+fn merge_recent(stored: &mut Vec<RecentChannel>, loaded: Vec<RecentChannel>) {
+    if stored.is_empty() {
+        *stored = loaded;
+        stored.truncate(RECENT_CHANNEL_LIMIT);
+        return;
+    }
+    for entry in loaded {
+        if stored.len() >= RECENT_CHANNEL_LIMIT {
+            break;
+        }
+        if stored
+            .iter()
+            .any(|existing| existing.channel_id == entry.channel_id)
+        {
+            continue;
+        }
+        stored.push(entry);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TopicParentBadge {
     clan_id: ClanId,
@@ -713,6 +758,7 @@ pub struct ChannelList {
     pub active_channel_id: Option<ChannelId>,
     remembered_channels: HashMap<ClanId, ChannelId>,
     previous_channels: HashMap<ClanId, Vec<ChannelId>>,
+    recent_channels_by_user: HashMap<i64, Vec<RecentChannel>>,
     api: Arc<AppApi>,
     collapsed: HashSet<(String, String)>,
     /// The order each sidebar list was dragged into, for the lists that were, split the way
@@ -747,6 +793,7 @@ pub struct ChannelList {
     linked_channel_loading: HashMap<ChannelId, Shared<Task<Option<ClanId>>>>,
     linked_channel_failed: HashSet<ChannelId>,
     _previous_channels_persist: Task<()>,
+    _recent_channels_persist: Task<()>,
     _clan_sub: Subscription,
     _conn_watch: Task<()>,
 }
@@ -963,16 +1010,17 @@ impl ChannelList {
         let conn_watch = Self::spawn_connection_watch(api.clone(), cx);
 
         cx.spawn(async move |this, cx| {
-            let (collapsed, previous_channels, (category_order, thread_order)) = cx
-                .background_executor()
-                .spawn(async {
-                    (
-                        load_collapse_state(),
-                        load_previous_channels(),
-                        load_channel_order(),
-                    )
-                })
-                .await;
+            let (collapsed, previous_channels, (category_order, thread_order), recent_channels) =
+                cx.background_executor()
+                    .spawn(async {
+                        (
+                            load_collapse_state(),
+                            load_previous_channels(),
+                            load_channel_order(),
+                            load_recent_channels(),
+                        )
+                    })
+                    .await;
             let _ = this.update(cx, |this, cx| {
                 let mut changed = false;
                 if !collapsed.is_empty() {
@@ -982,6 +1030,13 @@ impl ChannelList {
                 if !previous_channels.is_empty() {
                     this.previous_channels = previous_channels;
                     changed = true;
+                }
+                for (user_id, entries) in recent_channels {
+                    let stored = this.recent_channels_by_user.entry(user_id).or_default();
+                    merge_recent(stored, entries);
+                    if !stored.is_empty() {
+                        changed = true;
+                    }
                 }
                 if !category_order.is_empty() || !thread_order.is_empty() {
                     this.category_order = category_order;
@@ -1025,6 +1080,7 @@ impl ChannelList {
             active_channel_id: None,
             remembered_channels: HashMap::new(),
             previous_channels: HashMap::new(),
+            recent_channels_by_user: HashMap::new(),
             api,
             collapsed: HashSet::new(),
             category_order: HashMap::new(),
@@ -1052,6 +1108,7 @@ impl ChannelList {
             linked_channel_loading: HashMap::new(),
             linked_channel_failed: HashSet::new(),
             _previous_channels_persist: Task::ready(()),
+            _recent_channels_persist: Task::ready(()),
             _clan_sub: clan_sub,
             _conn_watch: conn_watch,
         }
@@ -4918,11 +4975,115 @@ impl ChannelList {
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) {
-        let entry = self.previous_channels.entry(clan_id).or_default();
-        entry.retain(|id| *id != channel_id);
-        entry.insert(0, channel_id);
-        entry.truncate(5);
-        self.schedule_persist_previous_channels(cx);
+        let already_head = self
+            .previous_channels
+            .get(&clan_id)
+            .and_then(|ids| ids.first().copied())
+            == Some(channel_id);
+        if !already_head {
+            let entry = self.previous_channels.entry(clan_id).or_default();
+            entry.retain(|id| *id != channel_id);
+            entry.insert(0, channel_id);
+            entry.truncate(5);
+            self.schedule_persist_previous_channels(cx);
+        }
+        self.record_recent_channel(clan_id, channel_id, cx);
+    }
+
+    pub fn recent_channels(&self, user_id: UserId) -> &[RecentChannel] {
+        self.recent_channels_by_user
+            .get(&user_id.get())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn clan_channels_loaded(&self, clan_id: ClanId) -> bool {
+        self.cache.contains(&clan_id)
+    }
+
+    fn record_recent_channel(
+        &mut self,
+        clan_id: ClanId,
+        channel_id: ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.recent_channel_entry(clan_id, channel_id, cx) else {
+            return;
+        };
+        let Some(user_id) =
+            BadgeService::try_global(cx).and_then(|badge| badge.read(cx).current_user_id(cx))
+        else {
+            return;
+        };
+        let list = self
+            .recent_channels_by_user
+            .entry(user_id.get())
+            .or_default();
+        if list.first() == Some(&entry) {
+            return;
+        }
+        remember_recent(list, entry);
+        self.schedule_persist_recent_channels(cx);
+    }
+
+    fn recent_channel_entry(
+        &self,
+        clan_id: ClanId,
+        channel_id: ChannelId,
+        cx: &App,
+    ) -> Option<RecentChannel> {
+        if channel_id.is_zero() {
+            return None;
+        }
+        if !clan_id.is_real_clan() {
+            let channel_type = crate::direct::DirectMessageStore::try_global(cx)
+                .and_then(|store| {
+                    store
+                        .read(cx)
+                        .find(channel_id)
+                        .map(|dm| dm.kind.channel_type())
+                })
+                .unwrap_or_else(|| crate::direct::DirectKind::Dm.channel_type());
+            return Some(RecentChannel {
+                channel_id,
+                clan_id: ClanId(0),
+                channel_type,
+                label: String::new(),
+                private: true,
+                parent_id: 0,
+            });
+        }
+        let channel = self.channel(clan_id, channel_id)?;
+        if !matches!(
+            channel.channel_type,
+            ChannelType::Text | ChannelType::Thread
+        ) {
+            return None;
+        }
+        Some(RecentChannel {
+            channel_id,
+            clan_id,
+            channel_type: i32::try_from(channel.channel_type.as_raw()).unwrap_or(0),
+            label: channel.name.clone(),
+            private: channel.private,
+            parent_id: channel.parent_id.map(|id| id.get()).unwrap_or(0),
+        })
+    }
+
+    fn schedule_persist_recent_channels(&mut self, cx: &mut Context<Self>) {
+        self._recent_channels_persist = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(PREVIOUS_CHANNELS_PERSIST_DEBOUNCE)
+                .await;
+            let snapshot = this
+                .update(cx, |this, _cx| this.recent_channels_by_user.clone())
+                .ok();
+            if let Some(snapshot) = snapshot {
+                cx.background_executor()
+                    .spawn(async move { save_recent_channels(snapshot) })
+                    .await;
+            }
+        });
     }
 
     fn schedule_persist_previous_channels(&mut self, cx: &mut Context<Self>) {
@@ -7731,6 +7892,29 @@ fn save_previous_channels(channels: HashMap<ClanId, Vec<ChannelId>>) {
     }
 }
 
+fn load_recent_channels() -> HashMap<i64, Vec<RecentChannel>> {
+    let path = recent_channels_path();
+    let Ok(data) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&data).unwrap_or_default()
+}
+
+fn save_recent_channels(channels: HashMap<i64, Vec<RecentChannel>>) {
+    let path = recent_channels_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_string(&channels) {
+        Ok(data) => {
+            if let Err(e) = std::fs::write(&path, data) {
+                tracing::warn!("Failed to save recent channels: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("Failed to serialize recent channels: {e}"),
+    }
+}
+
 fn channel_name_exists_in_categories(
     categories: &[Category],
     category_id: &str,
@@ -7827,6 +8011,74 @@ mod tests {
     }
 
     #[test]
+    fn remember_recent_keeps_the_newest_visit_first_and_caps_the_list() {
+        let mut list = Vec::new();
+        for id in 1..=RECENT_CHANNEL_LIMIT as i64 {
+            remember_recent(&mut list, recent_channel(id));
+        }
+        assert_eq!(list.len(), RECENT_CHANNEL_LIMIT);
+        assert_eq!(list[0].channel_id, ChannelId(RECENT_CHANNEL_LIMIT as i64));
+        assert_eq!(
+            list.last().map(|entry| entry.channel_id),
+            Some(ChannelId(1))
+        );
+
+        remember_recent(&mut list, recent_channel(1));
+        assert_eq!(list.len(), RECENT_CHANNEL_LIMIT);
+        assert_eq!(list[0].channel_id, ChannelId(1));
+        assert_eq!(
+            list.iter()
+                .filter(|entry| entry.channel_id == ChannelId(1))
+                .count(),
+            1
+        );
+
+        remember_recent(&mut list, recent_channel(RECENT_CHANNEL_LIMIT as i64 + 1));
+        assert_eq!(list.len(), RECENT_CHANNEL_LIMIT);
+        assert_eq!(
+            list[0].channel_id,
+            ChannelId(RECENT_CHANNEL_LIMIT as i64 + 1)
+        );
+        assert!(list.iter().all(|entry| entry.channel_id != ChannelId(2)));
+    }
+
+    #[test]
+    fn merge_recent_keeps_a_visit_from_this_session_ahead_of_the_saved_list() {
+        let mut stored = vec![recent_channel(9)];
+        merge_recent(
+            &mut stored,
+            vec![recent_channel(1), recent_channel(9), recent_channel(2)],
+        );
+        assert_eq!(
+            stored
+                .iter()
+                .map(|entry| entry.channel_id.get())
+                .collect::<Vec<_>>(),
+            vec![9, 1, 2]
+        );
+
+        let mut empty = Vec::new();
+        merge_recent(&mut empty, vec![recent_channel(4), recent_channel(5)]);
+        assert_eq!(
+            empty
+                .iter()
+                .map(|entry| entry.channel_id.get())
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+    }
+
+    fn recent_channel(id: i64) -> RecentChannel {
+        RecentChannel {
+            channel_id: ChannelId(id),
+            clan_id: ClanId(1),
+            channel_type: 1,
+            label: "general".into(),
+            private: false,
+            parent_id: 0,
+        }
+    }
+
     fn previous_channels_roundtrip() {
         let mut channels: HashMap<ClanId, Vec<ChannelId>> = HashMap::new();
         channels.insert(ClanId(1), vec![ChannelId(10), ChannelId(20), ChannelId(30)]);
