@@ -1,12 +1,14 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Animation, AnimationExt as _, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
     MouseButton, RenderImage, SharedString, Subscription, Task, Window, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, white,
 };
-use mezon_store::{AuthState, LoginMethod, LoginStore, Session, Settings, WalletStore};
+use mezon_store::{
+    AppConfig, AuthState, LoginMethod, LoginStore, PlatformStore, Session, Settings, WalletStore,
+};
 
 use crate::app::window_controls;
 use crate::components::compositions::OtpInput;
@@ -999,6 +1001,25 @@ impl LoginView {
             .into_any_element()
     }
 
+    fn open_forgot_password(cx: &App) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let state = format!("{:016x}", nanos as u64);
+        let Some(url) = AppConfig::try_global(cx).map(|cfg| cfg.forgot_password_url(&state)) else {
+            tracing::warn!("Forgot password skipped: app config unavailable");
+            return;
+        };
+        let Some(platform) = PlatformStore::try_global(cx) else {
+            tracing::warn!("Forgot password skipped: platform store unavailable");
+            return;
+        };
+        if let Err(e) = platform.read(cx).open_url_external(&url) {
+            tracing::warn!("Failed to open forgot password link: {e}");
+        }
+    }
+
     fn render_password_form(&self, locale: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         let show_loading = self.show_loading;
         let mut col = div().flex().flex_col();
@@ -1026,6 +1047,20 @@ impl LoginView {
                     .child(Input::new(input).mask_toggle()),
             );
         }
+        col = col.child(
+            div().mt_2().flex().justify_end().child(
+                div()
+                    .id("login-forgot-password")
+                    .text_sm()
+                    .text_color(rgb(0x3b82f6))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.8))
+                    .on_mouse_down(MouseButton::Left, |_, _window, cx| {
+                        Self::open_forgot_password(cx);
+                    })
+                    .child(mezon_i18n::t(locale, "login.forgotPassword")),
+            ),
+        );
         col = col.child(error_slot(self.error.as_deref()));
         let email = self
             .email_input
