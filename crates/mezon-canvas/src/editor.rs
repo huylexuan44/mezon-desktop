@@ -1127,6 +1127,9 @@ impl CanvasEditorState {
     }
 
     fn open_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            return;
+        }
         self.block_menu_open = false;
         let href = self.link_href_for_selection().unwrap_or_default();
         self.link_menu_open = true;
@@ -4964,5 +4967,64 @@ mod tests {
             assert_eq!(state.lines.len(), 1);
             assert_eq!(state.lines[0].text, "one");
         });
+    }
+
+    fn link_shortcut_state(
+        cx: &mut TestAppContext,
+        selection: Range<usize>,
+    ) -> (bool, bool, bool, bool) {
+        let cx = cx.add_empty_window();
+        let entity = cx.update(|window, cx| {
+            cx.new(|cx| CanvasEditorState::new(window, cx, "placeholder", "en"))
+        });
+        cx.update(|window, cx| {
+            entity.update(cx, |state, cx| {
+                state.lines = vec![EditorLine {
+                    block: BlockKind::Paragraph,
+                    text: "hello".into(),
+                    marks: Vec::new(),
+                    image_src: None,
+                    ordered_start: None,
+                }];
+                state.rebuild_buffer();
+                state.block_menu_open = true;
+                state.selected_range = selection;
+                state.focus(window, cx);
+                state.link(&Link, window, cx);
+            });
+        });
+        cx.update(|window, cx| {
+            let state = entity.read(cx);
+            (
+                state.link_menu_open,
+                state.block_menu_open,
+                state.focus_handle.is_focused(window),
+                state
+                    .link_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+            )
+        })
+    }
+
+    #[gpui::test]
+    fn link_shortcut_without_selection_keeps_focus_in_editor(cx: &mut TestAppContext) {
+        let (link_menu_open, block_menu_open, editor_focused, link_input_focused) =
+            link_shortcut_state(cx, 2..2);
+        assert!(!link_menu_open);
+        assert!(block_menu_open);
+        assert!(editor_focused);
+        assert!(!link_input_focused);
+    }
+
+    #[gpui::test]
+    fn link_shortcut_with_selection_opens_link_menu(cx: &mut TestAppContext) {
+        let (link_menu_open, block_menu_open, editor_focused, link_input_focused) =
+            link_shortcut_state(cx, 0..5);
+        assert!(link_menu_open);
+        assert!(!block_menu_open);
+        assert!(!editor_focused);
+        assert!(link_input_focused);
     }
 }
