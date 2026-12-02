@@ -2402,7 +2402,8 @@ mod pro_frame_tests {
         assert!(can_select_user_frame(true, 0, FRAME_AUTO));
         assert!(can_select_user_frame(true, 0, 1));
         assert!(can_select_user_frame(true, 0, 18));
-        assert!(!can_select_user_frame(true, 0, 19));
+        assert!(can_select_user_frame(true, 0, 82));
+        assert!(!can_select_user_frame(true, 0, 83));
         assert!(!can_select_user_frame(true, 0, -2));
 
         assert!(!can_select_user_frame(false, 0, FRAME_HIDDEN));

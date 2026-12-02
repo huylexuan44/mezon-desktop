@@ -5,7 +5,7 @@ use gpui::{
 use mezon_store::{ClanId, ClanList, Settings};
 
 use crate::app::shell::Shell;
-use crate::chat::avatar_frames::{FRAMES, clan_frame_id};
+use crate::chat::avatar_frames::{CLAN_FRAMES, clan_frame_id};
 use crate::chat::profile_badges::avatar_decoration;
 use crate::components::primitives::{
     Button, ButtonVariants, UnsavedChangesBar, avatar_color, avatar_text_color,
@@ -258,7 +258,7 @@ impl Render for ClanProSettingPage {
             no_frame_tile.opacity(0.45).into_any_element()
         };
 
-        let frame_tiles = FRAMES.iter().enumerate().map(|(index, &frame_id)| {
+        let frame_tiles = CLAN_FRAMES.iter().enumerate().map(|(index, &frame_id)| {
             let frame_num = (index + 1) as i32;
             let selected = self.draft_frame == frame_num;
             let enabled = can_select_frame(self.pro_plan, self.saved_frame, frame_num);
@@ -398,7 +398,7 @@ pub fn render_clan_pro_save_bar(
 
 fn can_select_frame(pro_plan: bool, saved_frame: i32, frame: i32) -> bool {
     if pro_plan {
-        frame == 0 || (1..=FRAMES.len() as i32).contains(&frame)
+        frame == 0 || (1..=CLAN_FRAMES.len() as i32).contains(&frame)
     } else {
         frame == 0 && saved_frame != 0
     }
@@ -530,7 +530,8 @@ mod tests {
         assert!(can_select_frame(true, 0, 0));
         assert!(can_select_frame(true, 0, 1));
         assert!(can_select_frame(true, 0, 18));
-        assert!(!can_select_frame(true, 0, 19));
+        assert!(can_select_frame(true, 0, 24));
+        assert!(!can_select_frame(true, 0, 25));
         assert!(!can_select_frame(true, 0, -1));
 
         assert!(!can_select_frame(false, 0, 0));
