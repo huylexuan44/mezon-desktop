@@ -296,6 +296,14 @@ pub fn can_leave_clan(clan_id: ClanId, cx: &App) -> bool {
     })
 }
 
+fn clan_pro_menu_label_key(clan_pro_plan: bool) -> &'static str {
+    if clan_pro_plan {
+        "clanMenu.modalPanel.clanIsPro"
+    } else {
+        "common.upgradeProPlan"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_clan_menu(
     sidebar: WeakEntity<crate::sidebar::channel_sidebar::ChannelSidebar>,
@@ -431,7 +439,7 @@ pub fn build_clan_menu(
     }
 
     if is_clan_owner {
-        let pro_label = t("common.upgradeProPlan");
+        let pro_label = t(clan_pro_menu_label_key(clan_pro_plan));
         let pro_locale = locale_owned;
         let pro_clan_id = clan_id.0;
         let pro_icon = if clan_pro_plan {
@@ -452,4 +460,25 @@ pub fn build_clan_menu(
     }
 
     menu
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clan_pro_menu_label_key;
+
+    #[test]
+    fn clan_pro_menu_label_says_clan_is_pro_once_upgraded() {
+        assert_eq!(
+            clan_pro_menu_label_key(true),
+            "clanMenu.modalPanel.clanIsPro"
+        );
+        assert_eq!(clan_pro_menu_label_key(false), "common.upgradeProPlan");
+    }
+
+    #[test]
+    fn clan_is_pro_label_exists_in_english_and_vietnamese() {
+        let key = clan_pro_menu_label_key(true);
+        assert_eq!(mezon_i18n::t("en", key), "Your Clan is now Pro!");
+        assert_eq!(mezon_i18n::t("vi", key), "Clan đã được nâng cấp!");
+    }
 }

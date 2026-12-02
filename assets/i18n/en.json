@@ -1484,6 +1484,7 @@
   "clanMenu.menu.watchMenu.browseChannels": "Browse Channels",
   "clanMenu.menu.watchMenu.markAsRead": "Mark as Read",
   "clanMenu.menu.watchMenu.title": "",
+  "clanMenu.modalPanel.clanIsPro": "Your Clan is now Pro!",
   "clanMenu.modalPanel.clanSettings": "Clan Settings",
   "clanMenu.modalPanel.createCategory": "Create Category",
   "clanMenu.modalPanel.invitePeople": "Invite People",
