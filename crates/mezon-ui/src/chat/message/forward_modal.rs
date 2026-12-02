@@ -458,7 +458,7 @@ fn append_unlisted_recent_channels(options: &mut Vec<ForwardOption>, cx: &App) {
         if !entry.clan_id.is_real_clan() || !seen.insert(entry.channel_id) {
             continue;
         }
-        if let Some(option) = recent_clan_option(entry, &channels, &clans) {
+        if let Some(option) = recent_clan_option(entry, channels, clans) {
             options.push(option);
         }
     }

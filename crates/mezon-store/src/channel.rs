@@ -4978,13 +4978,6 @@ impl ChannelList {
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .channel(clan_id, channel_id)
-            .is_some_and(|channel| channel.channel_type == ChannelType::Thread)
-        {
-            self.record_recent_channel(clan_id, channel_id, cx);
-            return;
-        }
         let already_head = self
             .previous_channels
             .get(&clan_id)
@@ -5020,6 +5013,9 @@ impl ChannelList {
             || (entry.parent_id != 0 && self.is_locally_removed(ChannelId(entry.parent_id)))
         {
             return true;
+        }
+        if entry.channel_type == i32::try_from(ChannelType::Thread.as_raw()).unwrap_or(0) {
+            return false;
         }
         self.clan_channels_loaded(entry.clan_id)
             && self.channel(entry.clan_id, entry.channel_id).is_none()
