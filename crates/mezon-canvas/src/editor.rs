@@ -608,19 +608,38 @@ impl CanvasEditorState {
         let inserted_len = new_text.len();
 
         if new_text.is_empty() && start_line <= end_line {
-            let mut remove: Vec<usize> = (start_line..=end_line)
-                .filter(|ix| self.lines[*ix].block == BlockKind::Image)
-                .collect();
-            remove.sort_unstable_by(|a, b| b.cmp(a));
-            if !remove.is_empty() {
-                for ix in remove {
-                    self.lines.remove(ix);
+            let start_is_text = self.lines[start_line].block != BlockKind::Image;
+            let end_is_text = self.lines[end_line].block != BlockKind::Image;
+            let has_image =
+                (start_line..=end_line).any(|ix| self.lines[ix].block == BlockKind::Image);
+            if has_image && !(start_is_text && end_is_text) {
+                let mut removed = start_line..end_line + 1;
+                let mut cursor_col = 0;
+                if start_is_text {
+                    let line = &mut self.lines[start_line];
+                    let start_col = snap_column(&line.text, start_col);
+                    let line_len = line.text.len();
+                    line.text.truncate(start_col);
+                    shift_marks(&mut line.marks, start_col, line_len, 0);
+                    cursor_col = start_col;
+                    removed.start += 1;
                 }
+                if end_is_text {
+                    let line = &mut self.lines[end_line];
+                    let end_col = snap_column(&line.text, end_col);
+                    line.text.replace_range(..end_col, "");
+                    shift_marks(&mut line.marks, 0, end_col, 0);
+                    removed.end -= 1;
+                }
+                self.lines.drain(removed);
                 if self.lines.is_empty() {
                     self.lines.push(EditorLine::default());
                 }
                 self.rebuild_buffer();
-                let cursor = self.line_starts.get(start_line).copied().unwrap_or(0);
+                let cursor = self
+                    .line_starts
+                    .get(start_line)
+                    .map_or(self.content.len(), |line_start| line_start + cursor_col);
                 self.selected_range = cursor..cursor;
                 self.selection_reversed = false;
                 self.marked_range = None;
@@ -1356,6 +1375,10 @@ impl CanvasEditorState {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            self.replace_text_in_range(self.selected_range.clone(), "", cx);
+            return;
+        }
         let cursor = self.cursor_offset();
         let (line, col) = self.offset_to_line_col(cursor);
         if self
@@ -1389,6 +1412,10 @@ impl CanvasEditorState {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            self.replace_text_in_range(self.selected_range.clone(), "", cx);
+            return;
+        }
         let cursor = self.cursor_offset();
         let (line, col) = self.offset_to_line_col(cursor);
         if self
@@ -2098,7 +2125,7 @@ struct EditorShapeCache {
     missing_dim_srcs: Vec<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct EditorImageOverlay {
     top: Pixels,
     width: Pixels,
@@ -2768,7 +2795,11 @@ impl Element for CanvasEditorElement {
             editor.scroll_offset = scroll_offset;
             editor.max_scroll_y = max_scroll_y;
             editor.bubble_anchor = bubble_anchor;
-            editor.overlay_images = overlay_images;
+            if editor.overlay_images != overlay_images {
+                editor.overlay_images = overlay_images;
+                let editor_id = cx.entity_id();
+                cx.defer(move |cx| cx.notify(editor_id));
+            }
             if bounds.size.width > CANVAS_MIN_LAYOUT_WIDTH {
                 editor.layout_width = bounds.size.width;
             }
@@ -4313,6 +4344,9 @@ impl RenderOnce for CanvasEditor {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use gpui::TestAppContext;
 
     use super::*;
@@ -5073,6 +5107,18 @@ mod tests {
         selection: ((usize, usize), (usize, usize)),
         edit: impl FnOnce(&mut CanvasEditorState, &mut Window, &mut Context<CanvasEditorState>),
     ) -> Vec<(String, Vec<EditorMark>)> {
+        edit_editor_lines(cx, lines, selection, edit)
+            .into_iter()
+            .map(|line| (line.text, line.marks))
+            .collect()
+    }
+
+    fn edit_editor_lines(
+        cx: &mut TestAppContext,
+        lines: Vec<EditorLine>,
+        selection: ((usize, usize), (usize, usize)),
+        edit: impl FnOnce(&mut CanvasEditorState, &mut Window, &mut Context<CanvasEditorState>),
+    ) -> Vec<EditorLine> {
         let cx = cx.add_empty_window();
         let entity = cx.update(|window, cx| {
             cx.new(|cx| CanvasEditorState::new(window, cx, "placeholder", "en"))
@@ -5087,14 +5133,7 @@ mod tests {
                 edit(state, window, cx);
             });
         });
-        cx.update(|_, cx| {
-            entity
-                .read(cx)
-                .lines
-                .iter()
-                .map(|line| (line.text.clone(), line.marks.clone()))
-                .collect()
-        })
+        cx.update(|_, cx| entity.read(cx).lines.clone())
     }
 
     #[gpui::test]
@@ -5316,5 +5355,156 @@ mod tests {
             lines,
             vec![("a  z".to_string(), vec![mark(3..4, MarkKind::Italic)])]
         );
+    }
+
+    fn image() -> EditorLine {
+        EditorLine {
+            block: BlockKind::Image,
+            text: String::new(),
+            marks: Vec::new(),
+            image_src: Some("https://mezon.ai/image.png".to_string()),
+            ordered_start: None,
+        }
+    }
+
+    fn select_all_then(
+        cx: &mut TestAppContext,
+        lines: Vec<EditorLine>,
+        delete: impl FnOnce(&mut CanvasEditorState, &mut Window, &mut Context<CanvasEditorState>),
+    ) -> Vec<EditorLine> {
+        edit_editor_lines(cx, lines, ((0, 0), (0, 0)), |state, window, cx| {
+            state.select_all(&SelectAll, window, cx);
+            delete(state, window, cx);
+        })
+    }
+
+    #[gpui::test]
+    fn select_all_backspace_clears_text_and_images(cx: &mut TestAppContext) {
+        let documents = [
+            vec![
+                paragraph("hello", Vec::new()),
+                image(),
+                paragraph("world", Vec::new()),
+            ],
+            vec![paragraph("hello", Vec::new()), image()],
+            vec![
+                paragraph("hello", Vec::new()),
+                image(),
+                paragraph("", Vec::new()),
+            ],
+            vec![image(), paragraph("hello", Vec::new())],
+        ];
+        for document in documents {
+            let lines = select_all_then(cx, document, |state, window, cx| {
+                state.backspace(&Backspace, window, cx)
+            });
+            assert_eq!(lines, vec![EditorLine::default()]);
+        }
+    }
+
+    #[gpui::test]
+    fn select_all_delete_clears_text_and_images(cx: &mut TestAppContext) {
+        let lines = select_all_then(
+            cx,
+            vec![paragraph("hello", Vec::new()), image()],
+            |state, window, cx| state.delete(&Delete, window, cx),
+        );
+        assert_eq!(lines, vec![EditorLine::default()]);
+    }
+
+    #[gpui::test]
+    fn deleting_selection_ending_on_image_keeps_text_outside_selection(cx: &mut TestAppContext) {
+        let lines = edit_editor_lines(
+            cx,
+            vec![
+                paragraph("hello", vec![mark(0..5, MarkKind::Bold)]),
+                image(),
+                paragraph("world", Vec::new()),
+            ],
+            ((0, 2), (1, 0)),
+            |state, window, cx| state.backspace(&Backspace, window, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![
+                paragraph("he", vec![mark(0..2, MarkKind::Bold)]),
+                paragraph("world", Vec::new()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn deleting_selection_starting_on_image_keeps_text_outside_selection(cx: &mut TestAppContext) {
+        let lines = edit_editor_lines(
+            cx,
+            vec![
+                image(),
+                paragraph("world", vec![mark(2..5, MarkKind::Italic)]),
+            ],
+            ((0, 0), (1, 3)),
+            |state, window, cx| state.backspace(&Backspace, window, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![paragraph("ld", vec![mark(0..2, MarkKind::Italic)])]
+        );
+    }
+
+    #[gpui::test]
+    fn backspace_without_selection_still_removes_image(cx: &mut TestAppContext) {
+        let on_image = edit_editor_lines(
+            cx,
+            vec![paragraph("hello", Vec::new()), image()],
+            ((1, 0), (1, 0)),
+            |state, window, cx| state.backspace(&Backspace, window, cx),
+        );
+        assert_eq!(on_image, vec![paragraph("hello", Vec::new())]);
+
+        let after_image = edit_editor_lines(
+            cx,
+            vec![image(), paragraph("hello", Vec::new())],
+            ((1, 0), (1, 0)),
+            |state, window, cx| state.backspace(&Backspace, window, cx),
+        );
+        assert_eq!(after_image, vec![paragraph("hello", Vec::new())]);
+    }
+
+    #[gpui::test]
+    fn removing_image_requests_rerender_of_image_overlay(cx: &mut TestAppContext) {
+        cx.update(|cx| mezon_theme::set_theme(mezon_theme::Theme::dark(), cx));
+        let (entity, cx) = cx
+            .add_window_view(|window, cx| CanvasEditorState::new(window, cx, "placeholder", "en"));
+        let notifications = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            let notifications = notifications.clone();
+            cx.observe(&entity, move |_, _| {
+                notifications.set(notifications.get() + 1)
+            })
+        });
+
+        cx.update(|_, cx| {
+            entity.update(cx, |state, cx| {
+                state.lines = vec![paragraph("hello", Vec::new()), image()];
+                state.rebuild_buffer();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| entity.read(cx).overlay_images.len()), 1);
+
+        notifications.set(0);
+        cx.update(|window, cx| {
+            entity.update(cx, |state, cx| {
+                state.select_all(&SelectAll, window, cx);
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| entity.read(cx).overlay_images.is_empty()));
+        assert_eq!(notifications.get(), 2);
+
+        notifications.set(0);
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 0);
     }
 }
