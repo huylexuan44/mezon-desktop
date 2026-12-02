@@ -1276,13 +1276,9 @@ impl ChatLayout {
                 message_type,
             } => {
                 self.pending_channel_id = None;
-                let already_current =
-                    self.direct_store.read(cx).current().map(|(id, _)| id) == Some(direct_id);
-                if !already_current {
-                    self.channel_list.update(cx, |channel_list, cx| {
-                        channel_list.record_previous_channel(ClanId(0), direct_id, cx);
-                    });
-                }
+                self.channel_list.update(cx, |channel_list, cx| {
+                    channel_list.record_previous_channel(ClanId(0), direct_id, cx);
+                });
                 self.direct_store
                     .update(cx, |store, cx| store.ensure_loaded(cx));
                 let channel_type = message_type.parse::<i32>().unwrap_or_else(|_| {

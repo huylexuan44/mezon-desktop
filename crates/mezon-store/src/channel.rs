@@ -5679,6 +5679,10 @@ impl ChannelList {
         if changed {
             cx.notify();
         }
+        self.drop_recent_where(
+            |entry| entry.channel_id == channel_id || entry.parent_id == channel_id.get(),
+            cx,
+        );
     }
 
     pub fn apply_local_archive(
@@ -5747,6 +5751,10 @@ impl ChannelList {
             self.remove_child_threads_of_channel(clan_id, channel_id, cx);
             self.remove_favorite_locally(channel_id, clan_id, cx);
         }
+        self.drop_recent_where(
+            |entry| entry.channel_id == channel_id || entry.parent_id == channel_id.get(),
+            cx,
+        );
     }
 
     fn remove_child_threads_of_channel(
