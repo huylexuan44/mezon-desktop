@@ -1,12 +1,15 @@
 use gpui::{
-    AnyElement, AnyView, App, Background, BoxShadow, Div, ElementId, Entity, FontWeight, Hsla,
-    ImageSource, Pixels, Resource, Rgba, SharedString, div, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, white,
+    AnyElement, AnyView, App, Background, BoxShadow, Context, Div, ElementId, Entity, FontWeight,
+    Hsla, ImageSource, Pixels, Resource, Rgba, SharedString, Subscription, div, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, white,
 };
-use mezon_store::ProfileBadge;
+use mezon_store::{
+    ClanId, ClanMembersEvent, ClanMembersStore, DecorationEvent, DecorationStore, ProfileBadge,
+    UserId,
+};
 use mezon_theme::tokens::ThemeTokens;
 
-use crate::chat::avatar_frames::{frame_png, frame_webp};
+use crate::chat::avatar_frames::{frame_png, frame_png_small, frame_webp, user_frame_id};
 use crate::components::primitives::{Icon, IconName};
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
@@ -50,6 +53,114 @@ const PRO_BADGE_GRADIENT_ANGLE: f32 = 135.;
 const PRO_BADGE_HOVER_GLOW_ALPHA: f32 = 0.55;
 const PRO_CARD_BORDER_ALPHA: f32 = 0.55;
 const PRO_CARD_GLOW_ALPHA: f32 = 0.45;
+const SMALL_FRAME_MAX_AVATAR_PX: f32 = 40.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UserDecor {
+    pub pro: bool,
+    pub frame: Option<&'static str>,
+}
+
+pub(crate) fn parse_positive_user_id(raw: &str) -> Option<UserId> {
+    raw.parse::<UserId>().ok().filter(|id| id.get() > 0)
+}
+
+pub(crate) fn resolve_user_decor(user_id: UserId, cx: &App) -> UserDecor {
+    if user_id.get() <= 0
+        || mezon_store::is_anonymous_user_id(user_id, cx)
+        || !mezon_store::user_profile::is_pro_user(user_id, cx)
+    {
+        return UserDecor::default();
+    }
+    let frame = DecorationStore::try_global(cx)
+        .and_then(|store| store.read(cx).frame(user_id))
+        .unwrap_or(0);
+    UserDecor {
+        pro: true,
+        frame: user_frame_id(true, frame, user_id),
+    }
+}
+
+fn decoration_event_is_relevant(
+    event: &DecorationEvent,
+    shows_any: impl Fn(&dyn Fn(UserId) -> bool) -> bool,
+) -> bool {
+    matches!(
+        event,
+        DecorationEvent::Changed { user_ids }
+            if !user_ids.is_empty() && shows_any(&|id| user_ids.contains(&id))
+    )
+}
+
+fn clan_members_event_is_relevant(
+    event: &ClanMembersEvent,
+    has_member: impl Fn(ClanId, UserId) -> bool,
+    shows_any: impl Fn(&dyn Fn(UserId) -> bool) -> bool,
+) -> bool {
+    match event {
+        ClanMembersEvent::Changed { clan_id } => {
+            let clan_id = *clan_id;
+            shows_any(&|id| has_member(clan_id, id))
+        }
+        ClanMembersEvent::ProfileUpdated { .. } => false,
+    }
+}
+
+pub(crate) fn subscribe_decorations_with_cx<T: 'static>(
+    cx: &mut Context<T>,
+    shows_any: impl Fn(&T, &dyn Fn(UserId) -> bool, &App) -> bool + 'static,
+) -> Option<Subscription> {
+    let decorations = DecorationStore::try_global(cx)?;
+    Some(
+        cx.subscribe(&decorations, move |this, _, event: &DecorationEvent, cx| {
+            if decoration_event_is_relevant(event, |matches| shows_any(this, matches, cx)) {
+                cx.notify();
+            }
+        }),
+    )
+}
+
+pub(crate) fn subscribe_decorations<T: 'static>(
+    cx: &mut Context<T>,
+    shows_any: impl Fn(&T, &dyn Fn(UserId) -> bool) -> bool + 'static,
+) -> Option<Subscription> {
+    subscribe_decorations_with_cx(cx, move |this, matches, _| shows_any(this, matches))
+}
+
+pub(crate) fn subscribe_user_decor<T: 'static>(
+    cx: &mut Context<T>,
+    shows_any: impl Fn(&T, &dyn Fn(UserId) -> bool) -> bool + 'static,
+) -> Vec<Subscription> {
+    let shows_any = std::rc::Rc::new(shows_any);
+    let mut subscriptions = Vec::new();
+    if let Some(decorations) = DecorationStore::try_global(cx) {
+        let shows_any = std::rc::Rc::clone(&shows_any);
+        subscriptions.push(cx.subscribe(
+            &decorations,
+            move |this, _, event: &DecorationEvent, cx| {
+                if decoration_event_is_relevant(event, |matches| shows_any(this, matches)) {
+                    cx.notify();
+                }
+            },
+        ));
+    }
+    if let Some(members) = ClanMembersStore::try_global(cx) {
+        subscriptions.push(cx.subscribe(
+            &members,
+            move |this, store, event: &ClanMembersEvent, cx| {
+                let store = store.read(cx);
+                if clan_members_event_is_relevant(
+                    event,
+                    |clan_id, user_id| store.has_member(clan_id, user_id),
+                    |matches| shows_any(this, matches),
+                ) {
+                    cx.notify();
+                }
+            },
+        ));
+    }
+    subscriptions
+}
 
 fn pro_gradient(angle: f32, palette: ProPalette) -> Background {
     linear_gradient(
@@ -178,6 +289,16 @@ fn badge_tooltip(badge: &ProfileBadge, locale: &str) -> BadgeTooltip {
     }
 }
 
+fn avatar_decoration_asset(avatar_size: Pixels, frame_id: &str, animated: bool) -> SharedString {
+    if animated {
+        frame_webp(frame_id)
+    } else if avatar_size <= px(SMALL_FRAME_MAX_AVATAR_PX) {
+        frame_png_small(frame_id)
+    } else {
+        frame_png(frame_id)
+    }
+}
+
 fn avatar_decoration_div(
     avatar: impl IntoElement,
     avatar_size: Pixels,
@@ -187,8 +308,8 @@ fn avatar_decoration_div(
 ) -> Div {
     let frame_size = avatar_size * 1.25;
     let offset = -avatar_size * 0.125;
+    let path = avatar_decoration_asset(avatar_size, frame_id, animated);
     let overlay: AnyElement = if animated {
-        let path = frame_webp(frame_id);
         img(ImageSource::Resource(Resource::Embedded(path.clone())))
             .image_cache(&image_cache)
             .id((
@@ -201,15 +322,13 @@ fn avatar_decoration_div(
             .size(frame_size)
             .into_any_element()
     } else {
-        img(ImageSource::Resource(Resource::Embedded(frame_png(
-            frame_id,
-        ))))
-        .image_cache(&image_cache)
-        .absolute()
-        .left(offset)
-        .top(offset)
-        .size(frame_size)
-        .into_any_element()
+        img(ImageSource::Resource(Resource::Embedded(path)))
+            .image_cache(&image_cache)
+            .absolute()
+            .left(offset)
+            .top(offset)
+            .size(frame_size)
+            .into_any_element()
     };
     div()
         .relative()
@@ -229,6 +348,53 @@ pub(crate) fn avatar_decoration(
     avatar_decoration_div(avatar, avatar_size, frame_id, animated, image_cache).into_any_element()
 }
 
+pub(crate) fn decorate_avatar(
+    avatar: impl IntoElement,
+    avatar_size: Pixels,
+    frame: Option<&'static str>,
+    image_cache: Entity<LruImageCache>,
+) -> AnyElement {
+    match frame {
+        Some(frame_id) => avatar_decoration(avatar, avatar_size, frame_id, false, image_cache),
+        None => avatar.into_any_element(),
+    }
+}
+
+#[derive(IntoElement)]
+struct DecoratedSharedCacheAvatar {
+    avatar: crate::components::primitives::Avatar,
+    size: Pixels,
+    frame: &'static str,
+}
+
+impl RenderOnce for DecoratedSharedCacheAvatar {
+    fn render(self, _window: &mut gpui::Window, cx: &mut App) -> impl IntoElement {
+        let cache = if self.size <= px(SMALL_FRAME_MAX_AVATAR_PX) {
+            crate::image_cache::shared_small_avatar_cache(cx)
+        } else {
+            crate::image_cache::shared_avatar_cache(cx)
+        };
+        let avatar = self.avatar.image_cache(cache.clone());
+        avatar_decoration(avatar, self.size, self.frame, false, cache)
+    }
+}
+
+pub(crate) fn decorated_avatar_shared_cache(
+    avatar: crate::components::primitives::Avatar,
+    size: Pixels,
+    frame: Option<&'static str>,
+) -> AnyElement {
+    match frame {
+        Some(frame) => DecoratedSharedCacheAvatar {
+            avatar,
+            size,
+            frame,
+        }
+        .into_any_element(),
+        None => avatar.into_any_element(),
+    }
+}
+
 fn build_badge_tooltip(tooltip: &BadgeTooltip, cx: &mut App) -> AnyView {
     match tooltip {
         BadgeTooltip::Static(title) => ui::Tooltip::simple(SharedString::new_static(title), cx),
@@ -239,38 +405,65 @@ fn build_badge_tooltip(tooltip: &BadgeTooltip, cx: &mut App) -> AnyView {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ProPillSize {
+    Regular,
+    Compact,
+}
+
 fn pro_badge_pill(
     id: impl Into<ElementId>,
-    visual: ProPillVisual,
     tooltip: BadgeTooltip,
     palette: ProPalette,
+    size: ProPillSize,
 ) -> AnyElement {
+    let (height, pad_x, radius, text_size) = match size {
+        ProPillSize::Regular => (px(18.), px(6.), px(5.), px(10.)),
+        ProPillSize::Compact => (px(14.), px(4.), px(4.), px(9.)),
+    };
     div()
         .id(id)
-        .h(px(18.))
-        .px(px(6.))
-        .rounded(px(5.))
+        .h(height)
+        .px(pad_x)
+        .rounded(radius)
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .bg(pro_gradient(PRO_BADGE_GRADIENT_ANGLE, palette))
         .text_color(white())
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(text_size)
+        .line_height(text_size)
         .font_weight(FontWeight::BOLD)
         .hover(move |s| {
             s.shadow(vec![BoxShadow {
-                color: hsla_with_alpha(visual.glow, PRO_BADGE_HOVER_GLOW_ALPHA),
+                color: hsla_with_alpha(palette.accent, PRO_BADGE_HOVER_GLOW_ALPHA),
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(10.),
                 spread_radius: px(0.),
                 inset: false,
             }])
         })
-        .child(SharedString::new_static(visual.label))
+        .child(SharedString::new_static(PRO_BADGE_LABEL))
         .tooltip(move |_, cx| build_badge_tooltip(&tooltip, cx))
         .into_any_element()
+}
+
+pub(crate) fn name_pro_badge(
+    id: impl Into<ElementId>,
+    pro: bool,
+    locale: &str,
+    cx: &App,
+) -> Option<AnyElement> {
+    if !pro {
+        return None;
+    }
+    Some(pro_badge_pill(
+        id,
+        BadgeTooltip::Static(mezon_i18n::t(locale, "userProfile.badges.pro")),
+        active_pro_palette(cx),
+        ProPillSize::Compact,
+    ))
 }
 
 fn badge_tile(
@@ -280,7 +473,9 @@ fn badge_tile(
     palette: ProPalette,
 ) -> AnyElement {
     let visual = match visual {
-        BadgeVisual::ProPill(pill) => return pro_badge_pill(id, pill, tooltip, palette),
+        BadgeVisual::ProPill(_) => {
+            return pro_badge_pill(id, tooltip, palette, ProPillSize::Regular);
+        }
         BadgeVisual::IconTile(tile) => tile,
     };
     let tile = div()
@@ -683,7 +878,7 @@ mod tests {
 
         app.read_entity(&cache, |cache, _| {
             let png = cache
-                .ready_render_image(&Resource::Embedded(frame_png("edu_1")))
+                .ready_render_image(&Resource::Embedded(frame_png_small("edu_1")))
                 .expect("static PNG frame decoded into cache");
             assert_eq!(png.frame_count(), 1);
             let webp = cache
@@ -726,5 +921,291 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[gpui::test]
+    fn resolve_user_decor_handles_non_pro_pro_hidden_and_anonymous(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+
+        use mezon_store::{AccountStore, AppConfig, RealtimeDispatch, UserAccount};
+
+        cx.update(|cx| {
+            let mut cfg = AppConfig::dev_defaults();
+            cfg.anonymous_user_id = "9876".into();
+            AppConfig::init_global(Arc::new(cfg), cx);
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let account = AccountStore::init(api.clone(), cx);
+            DecorationStore::init(api, cx);
+
+            assert_eq!(
+                resolve_user_decor(UserId(0), cx),
+                UserDecor {
+                    pro: false,
+                    frame: None,
+                }
+            );
+            assert_eq!(
+                resolve_user_decor(UserId(9876), cx),
+                UserDecor {
+                    pro: false,
+                    frame: None,
+                }
+            );
+            assert_eq!(
+                resolve_user_decor(UserId(42), cx),
+                UserDecor {
+                    pro: false,
+                    frame: None,
+                }
+            );
+
+            account.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id: 42,
+                    pro_plan: true,
+                    ..Default::default()
+                });
+            });
+            let expected_default = crate::chat::avatar_frames::default_frame_for_user(UserId(42));
+            assert_eq!(
+                resolve_user_decor(UserId(42), cx),
+                UserDecor {
+                    pro: true,
+                    frame: Some(expected_default),
+                }
+            );
+
+            account.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id: 9876,
+                    pro_plan: true,
+                    ..Default::default()
+                });
+            });
+            assert_eq!(resolve_user_decor(UserId(9876), cx), UserDecor::default());
+        });
+    }
+
+    #[test]
+    fn avatar_decoration_asset_selects_small_large_and_animated() {
+        assert_eq!(
+            avatar_decoration_asset(px(20.), "edu_1", false),
+            frame_png_small("edu_1")
+        );
+        assert_eq!(
+            avatar_decoration_asset(px(32.), "edu_1", false),
+            frame_png_small("edu_1")
+        );
+        assert_eq!(
+            avatar_decoration_asset(px(40.), "edu_1", false),
+            frame_png_small("edu_1")
+        );
+        assert_eq!(
+            avatar_decoration_asset(px(48.), "edu_1", false),
+            frame_png("edu_1")
+        );
+        assert_eq!(
+            avatar_decoration_asset(px(32.), "edu_1", true),
+            frame_webp("edu_1")
+        );
+        assert_eq!(
+            avatar_decoration_asset(px(96.), "edu_1", true),
+            frame_webp("edu_1")
+        );
+    }
+
+    #[test]
+    fn name_pro_badge_returns_none_for_non_pro_and_compact_pill_for_pro() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        let mut app = gpui::TestApp::with_text_system_and_assets(
+            Arc::new(gpui::NoopTextSystem),
+            Arc::new(crate::util::assets::Assets),
+        );
+        app.update(|cx| {
+            crate::theme::set_theme(crate::theme::resolve_theme("dark"), cx);
+            assert!(name_pro_badge("non-pro-pill", false, "en", cx).is_none());
+        });
+
+        let captured: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>> = Rc::new(RefCell::new(None));
+
+        struct Preview {
+            captured: Rc<RefCell<Option<Vec<gpui::Bounds<Pixels>>>>>,
+        }
+
+        impl gpui::Render for Preview {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let slot = self.captured.clone();
+                let compact =
+                    name_pro_badge("compact-pro-pill", true, "en", cx).expect("pro pill renders");
+                div()
+                    .flex()
+                    .items_center()
+                    .child(compact)
+                    .on_children_prepainted(move |bounds, _, _| {
+                        *slot.borrow_mut() = Some(bounds);
+                    })
+            }
+        }
+
+        let captured_for_view = captured.clone();
+        let mut window = app.open_window(|_, _| Preview {
+            captured: captured_for_view,
+        });
+        window.draw();
+
+        let children = captured.borrow().clone().expect("pill was prepainted");
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].size.height, px(14.));
+        assert!(children[0].size.width > px(10.));
+
+        drop(window);
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn parse_positive_user_id_filters_zero_negative_empty_and_non_numeric() {
+        assert_eq!(parse_positive_user_id("42"), Some(UserId(42)));
+        assert_eq!(parse_positive_user_id("0"), None);
+        assert_eq!(parse_positive_user_id("-5"), None);
+        assert_eq!(parse_positive_user_id(""), None);
+        assert_eq!(parse_positive_user_id("abc"), None);
+    }
+
+    #[test]
+    fn decoration_event_is_relevant_only_for_shown_ids() {
+        let shown = [UserId(1), UserId(2)];
+        let shows_any = |matches: &dyn Fn(UserId) -> bool| shown.iter().any(|&id| matches(id));
+        assert!(!decoration_event_is_relevant(
+            &DecorationEvent::Changed {
+                user_ids: Vec::new(),
+            },
+            shows_any,
+        ));
+        assert!(!decoration_event_is_relevant(
+            &DecorationEvent::Changed {
+                user_ids: vec![UserId(9)],
+            },
+            shows_any,
+        ));
+        assert!(decoration_event_is_relevant(
+            &DecorationEvent::Changed {
+                user_ids: vec![UserId(9), UserId(2)],
+            },
+            shows_any,
+        ));
+        assert!(!decoration_event_is_relevant(
+            &DecorationEvent::Invalidated,
+            shows_any
+        ));
+    }
+
+    #[test]
+    fn clan_members_event_is_relevant_gates_changed_and_ignores_profile_updated() {
+        let shown = [UserId(1), UserId(2)];
+        let shows_any = |matches: &dyn Fn(UserId) -> bool| shown.iter().any(|&id| matches(id));
+        let has_member = |clan_id: ClanId, user_id: UserId| match clan_id.0 {
+            1 => user_id == UserId(99),
+            2 => user_id == UserId(2),
+            _ => false,
+        };
+        assert!(!clan_members_event_is_relevant(
+            &ClanMembersEvent::Changed { clan_id: ClanId(1) },
+            has_member,
+            shows_any,
+        ));
+        assert!(clan_members_event_is_relevant(
+            &ClanMembersEvent::Changed { clan_id: ClanId(2) },
+            has_member,
+            shows_any,
+        ));
+        assert!(!clan_members_event_is_relevant(
+            &ClanMembersEvent::ProfileUpdated { clan_id: ClanId(2) },
+            has_member,
+            shows_any,
+        ));
+    }
+
+    #[gpui::test]
+    fn subscribe_user_decor_gates_clan_members_events(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use mezon_store::RealtimeDispatch;
+
+        struct Subscriber {
+            shown: UserId,
+            _subs: Vec<Subscription>,
+        }
+
+        let notifies = Arc::new(AtomicUsize::new(0));
+        let (members, decorations, _obs, _sub_entity) = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let members = ClanMembersStore::init(api.clone(), cx);
+            let decorations = DecorationStore::init(api, cx);
+
+            let sub_entity = cx.new(|cx| Subscriber {
+                shown: UserId(1),
+                _subs: subscribe_user_decor(cx, |this: &Subscriber, matches| matches(this.shown)),
+            });
+            let sink = notifies.clone();
+            let obs = cx.observe(&sub_entity, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            (members, decorations, obs, sub_entity)
+        });
+        cx.run_until_parked();
+        notifies.store(0, Ordering::SeqCst);
+
+        cx.update(|cx| {
+            members.update(cx, |_, cx| {
+                cx.emit(ClanMembersEvent::Changed { clan_id: ClanId(1) });
+                cx.emit(ClanMembersEvent::ProfileUpdated { clan_id: ClanId(1) });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.load(Ordering::SeqCst), 0);
+
+        cx.update(|cx| {
+            decorations.update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(9)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.load(Ordering::SeqCst), 0);
+
+        cx.update(|cx| {
+            decorations.update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(1)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.load(Ordering::SeqCst), 1);
+
+        cx.update(|cx| {
+            decorations.update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Invalidated);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.load(Ordering::SeqCst), 1);
     }
 }

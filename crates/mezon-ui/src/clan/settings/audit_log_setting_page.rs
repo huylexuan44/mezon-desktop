@@ -8,12 +8,15 @@ use mezon_store::{
     AuditLogStore, ClanId, ClanMembersStore, Settings, UserId, audit_action_i18n_key,
     audit_action_index_for_api_log,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::chat::profile_badges::{decorate_avatar, resolve_user_decor, subscribe_user_decor};
 use crate::components::primitives::{
     Avatar, DatePicker, DatePickerEvent, Icon, IconName, InputState, Sizable, Size, Spinner,
     TriggerBounds, h_flex, v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::imgproxy;
 use mezon_store::message_time::local_datetime;
@@ -44,6 +47,10 @@ struct UserFilterRow {
     label: SharedString,
 }
 
+fn audit_log_contains_user(shown: &HashSet<UserId>, matches: impl Fn(UserId) -> bool) -> bool {
+    shown.iter().any(|&id| matches(id))
+}
+
 pub struct AuditLogSettingPage {
     clan_id: ClanId,
     settings: Entity<Settings>,
@@ -58,10 +65,13 @@ pub struct AuditLogSettingPage {
     date_picker: Entity<DatePicker>,
     list_scroll: UniformListScrollHandle,
     filter_menu_scroll: UniformListScrollHandle,
+    avatar_cache: Entity<LruImageCache>,
+    shown_user_ids: HashSet<UserId>,
     _user_search_sub: Option<Subscription>,
     _action_search_sub: Option<Subscription>,
     _date_picker_sub: Subscription,
     _audit_log_sub: Subscription,
+    _decor_subs: Vec<Subscription>,
 }
 
 fn render_date_filter(date_picker: Entity<DatePicker>) -> impl IntoElement {
@@ -343,6 +353,7 @@ fn render_audit_log_row(
     clan_id: ClanId,
     locale: &str,
     theme: &Theme,
+    avatar_cache: &Entity<LruImageCache>,
     cx: &App,
 ) -> impl IntoElement {
     let members = ClanMembersStore::global(cx).read(cx);
@@ -357,6 +368,7 @@ fn render_audit_log_row(
         imgproxy::avatar_url(cx, avatar_raw).into()
     };
     let time_label = format_audit_log_time(entry.time_log_seconds, locale);
+    let decor = resolve_user_decor(entry.user_id, cx);
 
     div()
         .id(("audit-log-row", entry.id as u64))
@@ -374,11 +386,13 @@ fn render_audit_log_row(
                 .border_color(theme.border)
                 .bg(theme.tokens.bg_tertiary)
                 .child(div().flex_shrink_0().child({
-                    let mut avatar = Avatar::new().size_px(px(AVATAR_SIZE));
+                    let mut avatar = Avatar::new()
+                        .size_px(px(AVATAR_SIZE))
+                        .image_cache(avatar_cache.clone());
                     if !avatar_src.is_empty() {
                         avatar = avatar.src(avatar_src);
                     }
-                    avatar
+                    decorate_avatar(avatar, px(AVATAR_SIZE), decor.frame, avatar_cache.clone())
                 }))
                 .child(
                     v_flex()
@@ -439,7 +453,14 @@ impl AuditLogSettingPage {
             }
         });
 
-        let audit_log_sub = cx.observe(&AuditLogStore::global(cx), |_, _, cx| cx.notify());
+        let audit_log_sub = cx.observe(&AuditLogStore::global(cx), |this, _, cx| {
+            this.sync_shown_users(cx);
+            cx.notify();
+        });
+        let avatar_cache = shared_small_avatar_cache(cx);
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            audit_log_contains_user(&this.shown_user_ids, matches)
+        });
 
         let mut this = Self {
             clan_id,
@@ -455,14 +476,27 @@ impl AuditLogSettingPage {
             date_picker,
             list_scroll: UniformListScrollHandle::new(),
             filter_menu_scroll: UniformListScrollHandle::new(),
+            avatar_cache,
+            shown_user_ids: HashSet::new(),
             _user_search_sub: None,
             _action_search_sub: None,
             _date_picker_sub: date_picker_sub,
             _audit_log_sub: audit_log_sub,
+            _decor_subs: decor_subs,
         };
 
+        this.sync_shown_users(cx);
         this.fetch_logs(cx);
         this
+    }
+
+    fn sync_shown_users(&mut self, cx: &App) {
+        self.shown_user_ids = AuditLogStore::global(cx)
+            .read(cx)
+            .logs(self.clan_id)
+            .iter()
+            .map(|entry| entry.user_id)
+            .collect();
     }
 
     pub fn release(&mut self, cx: &mut Context<Self>) {
@@ -831,6 +865,7 @@ impl AuditLogSettingPage {
         let clan_id = self.clan_id;
         let locale_owned = locale.to_string();
         let row_count = audit_state.logs.len();
+        let avatar_cache = self.avatar_cache.clone();
         uniform_list("audit-log-list", row_count, move |range, _window, cx| {
             let theme = cx.theme().clone();
             let logs = AuditLogStore::global(cx).read(cx).logs(clan_id);
@@ -839,8 +874,15 @@ impl AuditLogSettingPage {
                     logs.get(index).map_or_else(
                         || div().h(px(ROW_HEIGHT + CARD_GAP)).into_any_element(),
                         |entry| {
-                            render_audit_log_row(entry, clan_id, &locale_owned, &theme, cx)
-                                .into_any_element()
+                            render_audit_log_row(
+                                entry,
+                                clan_id,
+                                &locale_owned,
+                                &theme,
+                                &avatar_cache,
+                                cx,
+                            )
+                            .into_any_element()
                         },
                     )
                 })
@@ -884,5 +926,18 @@ impl Render for AuditLogSettingPage {
                     .w_full()
                     .child(self.render_log_list(&locale, &theme, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_log_contains_user_matches_shown_actors_only() {
+        let shown = HashSet::from([UserId(11), UserId(22)]);
+        assert!(audit_log_contains_user(&shown, |id| id == UserId(22)));
+        assert!(!audit_log_contains_user(&shown, |id| id == UserId(33)));
+        assert!(!audit_log_contains_user(&shown, |_| false));
     }
 }

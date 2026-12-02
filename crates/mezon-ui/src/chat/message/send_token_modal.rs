@@ -12,10 +12,14 @@ use mezon_store::{
 };
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::command_palette::SEARCH_CTRLK_DEBOUNCE_MS;
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, FocusCycle, Icon, IconName, Input, InputEvent, InputState,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::ActiveTheme;
 
 use mezon_store::TOKEN_DECIMAL_FACTOR as DECIMAL_FACTOR;
@@ -26,9 +30,20 @@ const RECIPIENT_MENU_MAX_PX: f32 = RECIPIENT_ROW_PX * 5.;
 #[derive(Clone)]
 struct Candidate {
     id: String,
+    user_id: Option<UserId>,
     username: SharedString,
     avatar: SharedString,
     filter_key: String,
+}
+
+fn parse_candidate_user_id(raw: &str) -> Option<UserId> {
+    raw.parse::<i64>().ok().filter(|id| *id > 0).map(UserId)
+}
+
+fn candidates_contain_user(candidates: &[Candidate], matches: impl Fn(UserId) -> bool) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| candidate.user_id.is_some_and(&matches))
 }
 
 struct Candidates {
@@ -51,11 +66,13 @@ pub struct SendTokenModal {
     sending: bool,
     suppress_search_change: bool,
     amount_reformat_queued: bool,
+    avatar_cache: Entity<LruImageCache>,
     _search_task: Task<()>,
     _search_sub: Subscription,
     _search_blur_sub: Subscription,
     _amount_sub: Subscription,
     _users_sub: Option<Subscription>,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl Focusable for SendTokenModal {
@@ -180,6 +197,11 @@ impl SendTokenModal {
                 },
             );
 
+            let decor_subs = subscribe_user_decor(cx, |this, matches| {
+                this.dropdown_open && candidates_contain_user(&this.visible, matches)
+            });
+            let avatar_cache = shared_small_avatar_cache(cx);
+
             let mut this = Self {
                 focus_handle: cx.focus_handle(),
                 locale,
@@ -195,11 +217,13 @@ impl SendTokenModal {
                 sending: false,
                 suppress_search_change: false,
                 amount_reformat_queued: false,
+                avatar_cache,
                 _search_task: Task::ready(()),
                 _search_sub: search_sub,
                 _search_blur_sub: search_blur_sub,
                 _amount_sub: amount_sub,
                 _users_sub: users_sub,
+                _decor_subs: decor_subs,
             };
             this.note
                 .update(cx, |input, cx| input.set_value(default_note, window, cx));
@@ -280,8 +304,10 @@ impl SendTokenModal {
         } else {
             SharedString::from(crate::util::imgproxy::avatar_url(cx, avatar_url))
         };
+        let user_id = parse_candidate_user_id(&id);
         out.push(Candidate {
             id,
+            user_id,
             username: SharedString::from(username.to_string()),
             avatar,
             filter_key: format!("{username} {display_name}").to_lowercase(),
@@ -606,7 +632,14 @@ impl Render for SendTokenModal {
                         let this = entity.read(cx);
                         range
                             .map(|ix| match this.visible.get(ix) {
-                                Some(candidate) => recipient_row(candidate, &entity, theme),
+                                Some(candidate) => recipient_row(
+                                    candidate,
+                                    &entity,
+                                    theme,
+                                    &this.locale,
+                                    &this.avatar_cache,
+                                    cx,
+                                ),
                                 None => div().h(px(RECIPIENT_ROW_PX)).into_any_element(),
                             })
                             .collect::<Vec<_>>()
@@ -827,9 +860,33 @@ fn recipient_row(
     candidate: &Candidate,
     entity: &Entity<SendTokenModal>,
     theme: &crate::theme::Theme,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
+    cx: &App,
 ) -> AnyElement {
     let id = candidate.id.clone();
     let username = candidate.username.clone();
+    let decor = candidate
+        .user_id
+        .map(|uid| resolve_user_decor(uid, cx))
+        .unwrap_or_default();
+    let avatar = decorate_avatar(
+        Avatar::new()
+            .src(candidate.avatar.clone())
+            .size_px(px(28.))
+            .image_cache(avatar_cache.clone()),
+        px(28.),
+        decor.frame,
+        avatar_cache.clone(),
+    );
+    let pro_badge = candidate.user_id.and_then(|uid| {
+        name_pro_badge(
+            ("send-token-pro", uid.get() as usize),
+            decor.pro,
+            locale,
+            cx,
+        )
+    });
     div()
         .id(SharedString::from(format!(
             "send-token-user-{}",
@@ -852,12 +909,25 @@ fn recipient_row(
                 });
             }
         })
-        .child(Avatar::new().src(candidate.avatar.clone()).size_px(px(28.)))
+        .child(avatar)
         .child(
             div()
-                .text_sm()
-                .text_color(theme.tokens.text_secondary)
-                .child(candidate.username.clone()),
+                .flex()
+                .flex_row()
+                .items_center()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.tokens.text_secondary)
+                        .child(candidate.username.clone()),
+                )
+                .when_some(pro_badge, |el, badge| {
+                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .into_any_element()
 }
@@ -886,8 +956,9 @@ fn order_visible(candidates: &Candidates, needle: &str, hits: &HashSet<String>) 
 mod tests {
     use super::{
         Candidate, Candidates, DECIMAL_FACTOR, HashSet, MAX_AMOUNT_DIGITS, SharedString, UserId,
-        accepts_amount_input, amount_exceeds_balance, amount_reformat_target, digit_count,
-        format_amount_input, format_thousands, fresh_hits, order_visible, parse_whole_token_amount,
+        accepts_amount_input, amount_exceeds_balance, amount_reformat_target,
+        candidates_contain_user, digit_count, format_amount_input, format_thousands, fresh_hits,
+        order_visible, parse_candidate_user_id, parse_whole_token_amount,
     };
     use super::{SendTokenModal, Shell};
     use gpui::{EntityInputHandler, TestAppContext};
@@ -1115,6 +1186,7 @@ mod tests {
     fn candidate(id: &str, username: &str, display_name: &str) -> Candidate {
         Candidate {
             id: id.into(),
+            user_id: parse_candidate_user_id(id),
             username: username.into(),
             avatar: SharedString::default(),
             filter_key: format!("{username} {display_name}").to_lowercase(),
@@ -1193,5 +1265,22 @@ mod tests {
         };
         let stale = fresh_hits("bot-r", "bot", &[UserId(2), UserId(3)]);
         assert_eq!(ids(&order_visible(&candidates, "bot-r", &stale)), ["2"]);
+    }
+
+    #[test]
+    fn candidate_user_id_parsing_and_matching_skip_invalid_ids() {
+        assert_eq!(parse_candidate_user_id("12"), Some(UserId(12)));
+        assert_eq!(parse_candidate_user_id("0"), None);
+        assert_eq!(parse_candidate_user_id("-5"), None);
+        assert_eq!(parse_candidate_user_id("abc"), None);
+
+        let visible = vec![
+            candidate("12", "alice", "Alice"),
+            candidate("0", "zero", ""),
+        ];
+        assert!(candidates_contain_user(&visible, |id| id == UserId(12)));
+        assert!(!candidates_contain_user(&visible, |id| id == UserId(99)));
+        assert!(!candidates_contain_user(&visible, |id| id == UserId(0)));
+        assert!(!candidates_contain_user(&visible, |_| false));
     }
 }

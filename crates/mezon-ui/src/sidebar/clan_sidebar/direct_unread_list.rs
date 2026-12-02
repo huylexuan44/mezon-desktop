@@ -3,12 +3,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, SharedString, Task, Window,
-    div, img, prelude::*, px, rgb,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Entity, SharedString, Task,
+    Window, div, img, prelude::*, px, rgb,
 };
-use mezon_store::{ChannelId, DirectKind, DirectMessageStore, NotificationSettingStore};
+use mezon_store::{ChannelId, DirectKind, DirectMessageStore, NotificationSettingStore, UserId};
 
+use crate::chat::profile_badges::{decorate_avatar, resolve_user_decor};
 use crate::components::primitives::Avatar;
+use crate::image_cache::LruImageCache;
 use crate::router::{Route, navigate};
 use crate::util::assets::AVATAR_GROUP;
 
@@ -20,6 +22,7 @@ const ROW_HEIGHT: f32 = 60.;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct DirectUnreadItem {
     pub channel_id: ChannelId,
+    pub peer_user_id: Option<UserId>,
     pub label: SharedString,
     pub kind: DirectKind,
     pub unread_count: u32,
@@ -96,7 +99,18 @@ impl DirectUnreadListState {
         self.defer_task = None;
     }
 
-    pub(super) fn render(&self) -> impl IntoElement {
+    pub(super) fn contains_user(&self, matches: impl Fn(UserId) -> bool) -> bool {
+        self.live
+            .iter()
+            .chain(self.render.iter())
+            .any(|item| item.peer_user_id.is_some_and(&matches))
+    }
+
+    pub(super) fn render(
+        &self,
+        frame_image_cache: Entity<LruImageCache>,
+        cx: &App,
+    ) -> impl IntoElement {
         if self.render.is_empty() {
             return div().into_any_element();
         }
@@ -116,7 +130,7 @@ impl DirectUnreadListState {
             .w_full()
             .children(self.render.iter().map(|item| {
                 let animate_out = !live_ids.contains(&item.channel_id);
-                render_direct_unread_item(item, animate_out)
+                render_direct_unread_item(item, animate_out, frame_image_cache.clone(), cx)
             }))
             .into_any_element()
     }
@@ -138,11 +152,16 @@ pub(super) fn direct_unread_fingerprint(store: &DirectMessageStore, cx: &App) ->
         .filter(|ch| ch.counts_toward_unread_badge(muted.is_some_and(|s| s.is_time_muted(ch.id))))
         .fold(FNV_OFFSET, |h, ch| {
             let h = fold(h, &ch.id.0.to_le_bytes());
+            let h = fold(h, &ch.peer_user_id.map_or(0, |id| id.0).to_le_bytes());
             let h = fold(h, &ch.unread_count.to_le_bytes());
             let h = fold(h, &[ch.kind as u8]);
             let h = fold(h, ch.label.as_bytes());
             fold(h, ch.avatar.as_bytes())
         })
+}
+
+fn direct_unread_peer_user_id(kind: DirectKind, peer_user_id: Option<UserId>) -> Option<UserId> {
+    (kind == DirectKind::Dm).then_some(peer_user_id).flatten()
 }
 
 pub(super) fn build_direct_unread_items(
@@ -157,6 +176,7 @@ pub(super) fn build_direct_unread_items(
         .filter(|ch| ch.counts_toward_unread_badge(muted.is_some_and(|s| s.is_time_muted(ch.id))))
         .map(|ch| DirectUnreadItem {
             channel_id: ch.id,
+            peer_user_id: direct_unread_peer_user_id(ch.kind, ch.peer_user_id),
             label: SharedString::from(ch.label.clone()),
             kind: ch.kind,
             unread_count: ch.unread_count,
@@ -192,7 +212,12 @@ fn on_direct_unread_click(
     }
 }
 
-fn render_direct_unread_item(item: &DirectUnreadItem, animate_out: bool) -> AnyElement {
+fn render_direct_unread_item(
+    item: &DirectUnreadItem,
+    animate_out: bool,
+    frame_image_cache: Entity<LruImageCache>,
+    cx: &App,
+) -> AnyElement {
     let channel_id = item.channel_id;
     let channel_type = item.kind.channel_type();
     let unread_count = item.unread_count;
@@ -216,12 +241,16 @@ fn render_direct_unread_item(item: &DirectUnreadItem, animate_out: bool) -> AnyE
         } else if !item.avatar_raw.is_empty() {
             avatar = avatar.src(item.avatar_raw.clone());
         }
-        div()
+        let avatar = div()
             .size(avatar_size)
             .rounded(px(8.))
             .overflow_hidden()
             .child(avatar)
-            .into_any_element()
+            .into_any_element();
+        let decor = direct_unread_peer_user_id(item.kind, item.peer_user_id)
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
+        decorate_avatar(avatar, avatar_size, decor.frame, frame_image_cache)
     };
 
     let badge_el = div()
@@ -245,7 +274,7 @@ fn render_direct_unread_item(item: &DirectUnreadItem, animate_out: bool) -> AnyE
         .id(item.row_id.clone())
         .flex()
         .flex_shrink_0()
-        .items_end()
+        .items_center()
         .justify_center()
         .w_full()
         .overflow_hidden()
@@ -274,5 +303,52 @@ fn ease_in_out(t: f32) -> f32 {
         2.0 * t * t
     } else {
         1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::SharedString;
+    use mezon_store::{ChannelId, DirectKind, UserId};
+
+    use super::{DirectUnreadItem, DirectUnreadListState, direct_unread_peer_user_id};
+
+    fn item(channel_id: i64, kind: DirectKind, peer_user_id: Option<UserId>) -> DirectUnreadItem {
+        DirectUnreadItem {
+            channel_id: ChannelId(channel_id),
+            peer_user_id: direct_unread_peer_user_id(kind, peer_user_id),
+            label: SharedString::default(),
+            kind,
+            unread_count: 1,
+            avatar_src: SharedString::default(),
+            avatar_raw: SharedString::default(),
+            row_id: SharedString::default(),
+            enter_key: SharedString::default(),
+            leave_key: SharedString::default(),
+        }
+    }
+
+    #[test]
+    fn direct_unread_peer_user_id_skips_groups() {
+        assert_eq!(
+            direct_unread_peer_user_id(DirectKind::Dm, Some(UserId(9))),
+            Some(UserId(9))
+        );
+        assert_eq!(
+            direct_unread_peer_user_id(DirectKind::Group, Some(UserId(9))),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_unread_list_contains_user_tracks_dm_peers_only() {
+        let state = DirectUnreadListState::new(vec![
+            item(1, DirectKind::Dm, Some(UserId(5))),
+            item(2, DirectKind::Group, Some(UserId(6))),
+        ]);
+        assert!(state.contains_user(|id| id == UserId(5)));
+        assert!(!state.contains_user(|id| id == UserId(6)));
+        assert!(!state.contains_user(|id| id == UserId(7)));
+        assert!(!state.contains_user(|_| false));
     }
 }

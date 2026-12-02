@@ -4,7 +4,7 @@ use gpui::{
 };
 use mezon_store::{
     AccountStore, ChannelId, ClanId, ClanList, ClanMembersStore, DirectMessageStore, Message,
-    MessageId, MessagesStore, PinnedMessage, PinnedMessagesStore, UsersByUserStore,
+    MessageId, MessagesStore, PinnedMessage, PinnedMessagesStore, UserId, UsersByUserStore,
 };
 
 use super::parts::{
@@ -13,6 +13,9 @@ use super::parts::{
 use super::time::format_message_time;
 use crate::app::shell::Shell;
 use crate::chat::pinned_popover::{render_pin_message_preview, render_pinned_message_preview};
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Sizable, Size, h_flex, v_flex,
 };
@@ -24,6 +27,7 @@ use crate::image_viewer::resolve_channel_label;
 use crate::theme::ActiveTheme;
 
 struct MessagePreview {
+    sender_user_id: Option<UserId>,
     sender_label: SharedString,
     is_anonymous: bool,
     avatar_src: Option<SharedString>,
@@ -53,6 +57,7 @@ pub struct ConfirmUnpinMessageModal {
     focus_handle: FocusHandle,
     pin_id: SharedString,
     message_id: SharedString,
+    sender_user_id: Option<UserId>,
     fallback_sender_label: SharedString,
     clan_id: Option<ClanId>,
     channel_id: Option<ChannelId>,
@@ -93,25 +98,40 @@ fn modal_preview_image_cache(cx: &mut App, label: &'static str) -> Entity<LruIma
 
 fn member_subscriptions(cx: &mut Context<ConfirmPinMessageModal>) -> Vec<Subscription> {
     let audio_meta = super::audio_meta::AudioMetaCache::global(cx);
-    vec![
+    let mut subs = vec![
         cx.observe(&ClanMembersStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&UsersByUserStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&AccountStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&DirectMessageStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&audio_meta, |_, _, cx| cx.notify()),
-    ]
+    ];
+    if let Some(sub) = subscribe_decorations(cx, |this, matches| {
+        this.message
+            .sender_user_id
+            .or_else(|| this.message.sender_id.parse().ok())
+            .is_some_and(matches)
+    }) {
+        subs.push(sub);
+    }
+    subs
 }
 
 fn member_subscriptions_unpin(cx: &mut Context<ConfirmUnpinMessageModal>) -> Vec<Subscription> {
     let audio_meta = super::audio_meta::AudioMetaCache::global(cx);
-    vec![
+    let mut subs = vec![
         cx.observe(&ClanMembersStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&UsersByUserStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&AccountStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&DirectMessageStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&PinnedMessagesStore::global(cx), |_, _, cx| cx.notify()),
         cx.observe(&audio_meta, |_, _, cx| cx.notify()),
-    ]
+    ];
+    if let Some(sub) =
+        subscribe_decorations(cx, |this, matches| this.sender_user_id.is_some_and(matches))
+    {
+        subs.push(sub);
+    }
+    subs
 }
 
 impl ConfirmPinMessageModal {
@@ -237,13 +257,19 @@ impl ConfirmUnpinMessageModal {
                 members.ensure_loaded(clan_id, cx);
             });
         }
-        let attachments = {
+        let (attachments, sender_user_id) = {
             let store = PinnedMessagesStore::global(cx).read(cx);
             store
                 .pinned()
                 .iter()
                 .find(|pin| pin.id == pin_id.as_ref())
-                .map(|pin| pin.attachments.clone())
+                .map(|pin| {
+                    (
+                        Some(pin.attachments.clone()),
+                        preview_sender_user_id(&pin.sender_id, None, false, false, cx),
+                    )
+                })
+                .unwrap_or((None, None))
         };
         if let Some(attachments) = attachments {
             crate::chat::message::audio_meta::AudioMetaCache::ensure_attachments(&attachments, cx);
@@ -253,6 +279,7 @@ impl ConfirmUnpinMessageModal {
             focus_handle: cx.focus_handle(),
             pin_id,
             message_id,
+            sender_user_id,
             fallback_sender_label: sender_label,
             clan_id,
             channel_id,
@@ -324,6 +351,21 @@ fn find_channel_message(
     channel_id.and_then(|channel_id| store.message_in_channel(channel_id, message_id).cloned())
 }
 
+fn preview_sender_user_id(
+    sender_id: &str,
+    sender_user_id: Option<UserId>,
+    anonymous_sender: bool,
+    is_system: bool,
+    cx: &App,
+) -> Option<UserId> {
+    if anonymous_sender || is_system || mezon_store::is_anonymous_sender_id(sender_id, cx) {
+        return None;
+    }
+    sender_user_id
+        .or_else(|| sender_id.parse::<UserId>().ok())
+        .filter(|id| id.get() > 0 && !mezon_store::is_anonymous_user_id(*id, cx))
+}
+
 fn preview_from_message(
     msg: &Message,
     clan_id: Option<ClanId>,
@@ -365,8 +407,16 @@ fn preview_from_message(
     ));
 
     MessagePreview {
+        sender_user_id: preview_sender_user_id(
+            &msg.sender_id,
+            msg.sender_user_id,
+            msg.anonymous_sender,
+            msg.code.is_system(),
+            cx,
+        ),
         sender_label,
-        is_anonymous: mezon_store::is_anonymous_sender_id(&msg.sender_id, cx),
+        is_anonymous: msg.anonymous_sender
+            || mezon_store::is_anonymous_sender_id(&msg.sender_id, cx),
         avatar_src,
         avatar_fallback,
         body: render_pin_message_preview(msg, theme, locale, image_cache, ogp_cache, cx),
@@ -417,6 +467,7 @@ fn preview_from_pin(
     let (avatar_src, avatar_fallback) = resolve_avatar_urls(&avatar_raw, &pin.avatar_proxied, cx);
 
     MessagePreview {
+        sender_user_id: preview_sender_user_id(&pin.sender_id, None, false, false, cx),
         sender_label,
         is_anonymous: mezon_store::is_anonymous_sender_id(&pin.sender_id, cx),
         avatar_src,
@@ -445,35 +496,54 @@ fn render_preview(
     preview: MessagePreview,
     avatar_cache: Entity<LruImageCache>,
     theme: &crate::theme::Theme,
+    locale: &str,
+    cx: &App,
 ) -> impl IntoElement {
     let tokens = &theme.tokens;
     let sender_color = tokens.text_theme_primary;
+    let decor_user_id = (!preview.is_anonymous)
+        .then_some(preview.sender_user_id)
+        .flatten();
+    let decor = decor_user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let pro_badge = decor_user_id
+        .and_then(|id| name_pro_badge(("pin-confirm-pro", id.0 as usize), decor.pro, locale, cx));
 
     let mut avatar = Avatar::new()
         .anonymous(preview.is_anonymous && preview.avatar_src.is_none())
         .with_size(Size::Small)
-        .image_cache(avatar_cache);
+        .image_cache(avatar_cache.clone());
     if let Some(src) = &preview.avatar_src {
         avatar = avatar.src(src.clone());
     }
     if let Some(fallback) = &preview.avatar_fallback {
         avatar = avatar.fallback_src(fallback.clone());
     }
+    let avatar = decorate_avatar(avatar, px(40.), decor.frame, avatar_cache);
 
     let name_row = h_flex()
         .items_center()
         .gap_2()
         .min_w_0()
         .child(
-            div()
+            h_flex()
                 .flex_1()
                 .min_w_0()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(sender_color)
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(preview.sender_label.clone()),
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(sender_color)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(preview.sender_label.clone()),
+                )
+                .when_some(pro_badge, |row, badge| {
+                    row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .when_some(preview.timestamp.clone(), |row, ts| {
             row.child(
@@ -570,6 +640,8 @@ impl Render for ConfirmPinMessageModal {
                 preview,
                 self.avatar_image_cache.clone(),
                 &theme,
+                &self.locale,
+                cx,
             )));
 
         let footer = h_flex()
@@ -645,6 +717,8 @@ impl Render for ConfirmUnpinMessageModal {
                         preview,
                         self.avatar_image_cache.clone(),
                         &theme,
+                        &self.locale,
+                        cx,
                     ))
                     .into_any_element()
             }));
@@ -678,5 +752,41 @@ impl Render for ConfirmUnpinMessageModal {
             body,
             footer,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mezon_store::UserId;
+
+    use super::preview_sender_user_id;
+
+    #[gpui::test]
+    fn preview_sender_user_id_skips_anonymous_system_and_zero(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            mezon_store::AppConfig::init_global(
+                Arc::new(mezon_store::AppConfig {
+                    anonymous_user_id: "9876".into(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert_eq!(
+                preview_sender_user_id("42", Some(UserId(42)), false, false, cx),
+                Some(UserId(42))
+            );
+            assert_eq!(
+                preview_sender_user_id("42", Some(UserId(42)), true, false, cx),
+                None
+            );
+            assert_eq!(
+                preview_sender_user_id("42", Some(UserId(42)), false, true, cx),
+                None
+            );
+            assert_eq!(preview_sender_user_id("9876", None, false, false, cx), None);
+            assert_eq!(preview_sender_user_id("0", None, false, false, cx), None);
+        });
     }
 }

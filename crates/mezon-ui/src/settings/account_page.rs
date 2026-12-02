@@ -3,14 +3,20 @@ use crate::components::primitives::{
     v_flex,
 };
 use base64::Engine;
-use gpui::{Context, Entity, FontWeight, Rgba, SharedString, Task, Window, div, prelude::*, px};
-use mezon_store::{AccountStore, AppConfig, Settings, UserAccount};
+use gpui::{
+    Context, Entity, FontWeight, Rgba, SharedString, Subscription, Task, Window, div, prelude::*,
+    px,
+};
+use mezon_store::{AccountStore, AppConfig, Settings, UserAccount, UserId};
 
 use super::password_modal::PasswordModal;
 use super::phone_modal::PhoneModal;
 
 use super::qr_profile_modal::QrProfileModal;
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
 use crate::util::avatar_color::spawn_banner_color_task;
@@ -45,6 +51,8 @@ pub struct AccountPage {
     banner_color: Option<Rgba>,
     banner_source: String,
     banner_task: Option<Task<()>>,
+    user_id: Option<UserId>,
+    _decor_sub: Option<Subscription>,
 }
 
 impl AccountPage {
@@ -56,6 +64,8 @@ impl AccountPage {
         })
         .detach();
         AccountStore::global(cx).update(cx, |store, cx| store.ensure_account(cx));
+        let decor_sub =
+            subscribe_decorations(cx, |this, matches| this.user_id.is_some_and(matches));
         let mut page = Self {
             settings,
             avatar_image_cache: crate::image_cache::shared_avatar_cache(cx),
@@ -64,6 +74,8 @@ impl AccountPage {
             banner_color: None,
             banner_source: String::new(),
             banner_task: None,
+            user_id: None,
+            _decor_sub: decor_sub,
         };
         page.refresh_banner_source(cx);
         page
@@ -78,6 +90,11 @@ impl AccountPage {
     }
 
     fn refresh_banner_source(&mut self, cx: &mut Context<Self>) {
+        self.user_id = AccountStore::global(cx)
+            .read(cx)
+            .account
+            .as_ref()
+            .map(|account| UserId(account.user_id));
         self.cover_url = AccountStore::global(cx)
             .read(cx)
             .account
@@ -135,6 +152,8 @@ impl Render for AccountPage {
         }
 
         let account = store.account.as_ref().unwrap();
+        let decor = resolve_user_decor(UserId(account.user_id), cx);
+        let pro_badge = name_pro_badge("account-page-pro", decor.pro, &locale, cx);
 
         let display_name: SharedString = account.display_name.clone().into();
         let username: SharedString = account.username.clone().into();
@@ -245,13 +264,20 @@ impl Render for AccountPage {
                             .gap_4()
                             .items_center()
                             .child(
-                                Label::new(display_name.clone())
+                                h_flex()
                                     .relative()
                                     .top(px(NAME_LIFT))
                                     .ml(px(NAME_INDENT))
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_secondary),
+                                    .items_center()
+                                    .child(
+                                        Label::new(display_name.clone())
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_secondary),
+                                    )
+                                    .when_some(pro_badge, |el, badge| {
+                                        el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    }),
                             )
                             .child(div().flex_1())
                             .child(
@@ -442,7 +468,12 @@ impl Render for AccountPage {
                                 } else if !avatar_raw.is_empty() {
                                     avatar = avatar.src(SharedString::from(avatar_raw));
                                 }
-                                avatar
+                                decorate_avatar(
+                                    avatar,
+                                    px(AVATAR_SIZE),
+                                    decor.frame,
+                                    self.avatar_image_cache.clone(),
+                                )
                             }),
                     ),
             )

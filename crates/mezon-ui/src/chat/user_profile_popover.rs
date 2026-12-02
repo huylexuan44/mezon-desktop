@@ -303,7 +303,7 @@ impl UserProfilePopover {
         let frame = DecorationStore::try_global(cx)
             .and_then(|store| store.read(cx).frame(self.user_id))
             .unwrap_or(0);
-        let avatar_frame = user_frame_id(is_pro, frame, &self.user_id.0.to_string());
+        let avatar_frame = user_frame_id(is_pro, frame, self.user_id);
         if self.avatar_frame == avatar_frame {
             return false;
         }

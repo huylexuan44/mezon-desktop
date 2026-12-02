@@ -6,12 +6,12 @@ use gpui::{
 };
 use mezon_store::{
     AccountEvent, AccountStore, AuthState, AutoUpdateStatus, AutoUpdateStore,
-    CHANNEL_ACTIVE_ARCHIVED, CHANNEL_ACTIVE_JOINED, CallStore, Channel, ChannelEvent, ChannelId,
-    ChannelList, ChannelType, ClanId, ClanList, DirectChannel, DirectKind, DirectMessageStore,
-    GroupMembersStore, InboxStore, LiveError, LiveFailure, LiveSource, LiveStore,
-    MessageSearchEvent, MessageSearchStore, MessagesStore, NoiseSuppressionStatus,
+    CHANNEL_ACTIVE_ARCHIVED, CHANNEL_ACTIVE_JOINED, CallPhase, CallStore, Channel, ChannelEvent,
+    ChannelId, ChannelList, ChannelType, ClanId, ClanList, DirectChannel, DirectKind,
+    DirectMessageStore, GroupMembersStore, InboxStore, LiveError, LiveFailure, LiveSource,
+    LiveStore, MessageSearchEvent, MessageSearchStore, MessagesStore, NoiseSuppressionStatus,
     PickedSearchUser, PinnedEvent, PinnedMessagesStore, Settings, StreamStore,
-    THREAD_STATUS_ARCHIVED, ThreadsEvent, ThreadsStore, TopicsEvent, TopicsStore, UiState,
+    THREAD_STATUS_ARCHIVED, ThreadsEvent, ThreadsStore, TopicsEvent, TopicsStore, UiState, UserId,
     VoiceConnection, VoiceMember, VoiceModerationError, VoiceStore, expand_user_name_tokens,
     retain_picked_search_users,
 };
@@ -29,6 +29,7 @@ use crate::chat::message_search::{
     MessageSearchPanel, apply_search_dropdown_item, register_chat_layout,
 };
 use crate::chat::pinned_popover::PinnedPopoverPanel;
+use crate::chat::profile_badges::subscribe_decorations_with_cx;
 use crate::chat::stream::{StreamOutputMenu, StreamQualityMenu};
 use crate::chat::stream_video::StreamVideoView;
 use crate::chat::threads_popover::ThreadsPopoverPanel;
@@ -138,6 +139,7 @@ pub struct ChatLayout {
     stream_video: Entity<StreamVideoView>,
     stream_quality_menu: PopoverMenuHandle<StreamQualityMenu>,
     stream_output_menu: PopoverMenuHandle<StreamOutputMenu>,
+    _decor_sub: Option<Subscription>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -629,6 +631,9 @@ impl ChatLayout {
             },
         );
         let stream_video = cx.new(|cx| StreamVideoView::new(stream_store.clone(), cx));
+        let decor_sub = subscribe_decorations_with_cx(cx, |this, matches, cx| {
+            this.shows_decorated_user(matches, cx)
+        });
         let ui_state = UiState::load_sync();
         let show_member_list = ui_state.show_member_list;
         let mut this = Self {
@@ -726,6 +731,7 @@ impl ChatLayout {
             stream_video,
             stream_quality_menu: PopoverMenuHandle::default(),
             stream_output_menu: PopoverMenuHandle::default(),
+            _decor_sub: decor_sub,
         };
         this.sync_active_from_route(cx);
         this.sync_member_list_visibility(cx);
@@ -734,6 +740,67 @@ impl ChatLayout {
         this.sync_live_frame_pump(cx);
         register_chat_layout(cx.weak_entity(), cx);
         this
+    }
+
+    fn shows_decorated_user(&self, matches: &dyn Fn(UserId) -> bool, cx: &App) -> bool {
+        if let Some(call) = CallStore::try_global(cx) {
+            let call = call.read(cx);
+            if matches!(
+                call.phase(),
+                CallPhase::Outgoing | CallPhase::Connecting | CallPhase::Connected
+            ) && call
+                .peer()
+                .is_some_and(|peer| matches(UserId(peer.user_id)))
+            {
+                return true;
+            }
+        }
+        if self.age_gate.is_some() {
+            return false;
+        }
+        if matches!(
+            Router::global(cx).read(cx).route(),
+            Route::Direct
+                | Route::Friends
+                | Route::DirectMessage { .. }
+                | Route::ClanMembers { .. }
+                | Route::ClanChannels { .. }
+                | Route::ClanGuide { .. }
+                | Route::Canvas { .. }
+        ) {
+            return false;
+        }
+        let channels = self.channel_list.read(cx);
+        let Some(ch) = channels.active_channel() else {
+            return false;
+        };
+        match ch.channel_type {
+            ChannelType::Voice => {
+                if ch.voice_members.iter().any(|m| matches(m.user_id)) {
+                    return true;
+                }
+                let voice = self.voice_store.read(cx);
+                voice
+                    .participants()
+                    .iter()
+                    .any(|p| !p.is_agent && p.identity.parse::<UserId>().ok().is_some_and(matches))
+                    || voice
+                        .raised_hands()
+                        .iter()
+                        .any(|id| id.parse::<UserId>().ok().is_some_and(matches))
+                    || voice
+                        .waiting_users()
+                        .iter()
+                        .any(|u| matches(UserId(u.user_id)))
+            }
+            ChannelType::Stream => self
+                .stream_store
+                .read(cx)
+                .members_for_channel(ch.id)
+                .iter()
+                .any(|m| matches(m.user_id)),
+            _ => false,
+        }
     }
 
     pub(crate) fn search_dropdown_index(&self) -> Option<usize> {

@@ -7,6 +7,7 @@ use mezon_store::{Message, MessageLocation};
 
 use super::content::{SelectableSectionCursor, SelectableTextContext, open_message_link};
 use super::context::RowCtx;
+use crate::chat::profile_badges::decorate_avatar;
 use crate::components::primitives::Avatar;
 use crate::image_cache::LruImageCache;
 
@@ -65,6 +66,15 @@ pub fn render_location_card(
             .src(proxied)
             .fallback_src(msg.avatar_url.to_string());
     }
+    let decor = super::parts::message_decor_user_id(msg, ctx.app)
+        .map(|user_id| ctx.user_decor(user_id))
+        .unwrap_or_default();
+    let avatar_view = decorate_avatar(
+        avatar_view,
+        px(AVATAR_SIZE),
+        decor.frame,
+        ctx.avatar_cache.clone(),
+    );
 
     let maps_url = location.maps_url.clone();
     let selection = ctx.selection.clone();

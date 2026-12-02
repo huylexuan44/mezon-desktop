@@ -8,12 +8,13 @@ use gpui::{
     deferred, div, hsla, list, prelude::FluentBuilder, px, size,
 };
 use mezon_store::{
-    AuthState, LoginStore, MeetingChatMessage, MeetingChatNotification, MeetingChatStatus,
-    NotificationPushStore, Settings, VoiceStore,
+    AccountStore, AuthState, LoginStore, MeetingChatMessage, MeetingChatNotification,
+    MeetingChatStatus, NotificationPushStore, Settings, UserId, VoiceStore,
 };
 
 use crate::app::title_bar::TitleBar;
 use crate::app::window_controls;
+use crate::chat::profile_badges::subscribe_decorations_with_cx;
 use crate::chat::screen_share_modal::ScreenShareModal;
 use crate::chat::voice::{
     CallLayoutHost, VoiceVisualState, guest_avatar_url, next_voice_grid_page,
@@ -232,6 +233,11 @@ impl MeetingView {
                     window.remove_window();
                 }
             }));
+        }
+        if let Some(sub) = subscribe_decorations_with_cx(cx, |this, matches, cx| {
+            this.shows_decorated_user(matches, cx)
+        }) {
+            subscriptions.push(sub);
         }
         let title_bar = cx.new(|cx| TitleBar::new(settings.clone(), cx));
 
@@ -452,6 +458,24 @@ impl MeetingView {
         if self.in_meeting(cx) && (!active || self.share_modal.is_none()) {
             crate::app::root::voice_hold_to_talk(active, window, cx);
         }
+    }
+
+    fn shows_decorated_user(&self, matches: &dyn Fn(UserId) -> bool, cx: &App) -> bool {
+        if self.in_meeting(cx) {
+            let voice = self.voice.read(cx);
+            return voice
+                .participants()
+                .iter()
+                .any(|p| !p.is_agent && p.identity.parse::<UserId>().ok().is_some_and(matches))
+                || voice
+                    .raised_hands()
+                    .iter()
+                    .any(|id| id.parse::<UserId>().ok().is_some_and(matches));
+        }
+        AccountStore::try_global(cx)
+            .and_then(|store| store.read(cx).account.as_ref().map(|a| UserId(a.user_id)))
+            .filter(|id| !id.is_zero())
+            .is_some_and(matches)
     }
 }
 

@@ -1,13 +1,17 @@
 use crate::app::shell::Shell;
+use crate::chat::avatar_frames::clan_frame_for_id;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::components::primitives::{Avatar, Icon, IconName, h_flex, v_flex};
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
 use crate::util::qr_image::{QrImage, QrImageOptions, build_qr_image};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, ObjectFit, Rgba, SharedString,
-    Task, Window, div, img, prelude::*, px,
+    Subscription, Task, Window, div, img, prelude::*, px,
 };
-use mezon_store::UserAccount;
+use mezon_store::{ClanId, UserAccount, UserId};
 use std::{sync::Arc, time::Duration};
 
 const QR_RENDER_SIZE: usize = 700;
@@ -438,8 +442,15 @@ pub(crate) fn render_qr_card(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum QrOwnerId {
+    User(UserId),
+    Clan(ClanId),
+}
+
 #[derive(Clone)]
 pub(crate) struct QrOwner {
+    pub id: QrOwnerId,
     pub name: String,
     pub subtitle: String,
     pub initial: String,
@@ -461,6 +472,7 @@ impl QrOwner {
             &account.username
         });
         Self {
+            id: QrOwnerId::User(UserId(account.user_id)),
             name,
             subtitle: if account.username.is_empty() {
                 String::new()
@@ -493,6 +505,7 @@ pub(crate) struct QrProfileModal {
     logo_task: Option<Task<()>>,
     exporting: bool,
     export_task: Option<Task<()>>,
+    _decor_sub: Option<Subscription>,
 }
 
 impl QrProfileModal {
@@ -564,6 +577,12 @@ impl QrProfileModal {
             }
         })
         .detach();
+        let decor_sub = match owner.id {
+            QrOwnerId::User(user_id) => {
+                subscribe_decorations(cx, move |_, matches| matches(user_id))
+            }
+            QrOwnerId::Clan(_) => None,
+        };
         Self {
             owner,
             stacked,
@@ -582,6 +601,7 @@ impl QrProfileModal {
             logo_task: None,
             exporting: false,
             export_task: None,
+            _decor_sub: decor_sub,
         }
     }
 
@@ -1044,20 +1064,43 @@ impl Render for QrProfileModal {
                     .items_center()
                     .pt(px(4.))
                     .pb(px(14.))
-                    .child(
+                    .child({
+                        let (frame, pro_badge) = match self.owner.id {
+                            QrOwnerId::User(user_id) => {
+                                let decor = resolve_user_decor(user_id, cx);
+                                let badge =
+                                    name_pro_badge("qr-profile-pro", decor.pro, &self.locale, cx);
+                                (decor.frame, badge)
+                            }
+                            QrOwnerId::Clan(clan_id) => (clan_frame_for_id(clan_id, cx), None),
+                        };
                         h_flex()
                             .max_w(px(332.))
                             .gap(px(10.))
                             .items_center()
-                            .child(self.avatar(32., cx).border_color(theme.brand))
+                            .child(decorate_avatar(
+                                self.avatar(32., cx).border_color(theme.brand),
+                                px(32.),
+                                frame,
+                                self.avatar_cache.clone(),
+                            ))
                             .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .truncate()
-                                    .child(name.to_uppercase()),
-                            ),
-                    )
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(18.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .truncate()
+                                            .child(name.to_uppercase()),
+                                    )
+                                    .when_some(pro_badge, |el, badge| {
+                                        el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    }),
+                            )
+                    })
                     .when(!self.owner.subtitle.is_empty(), |el| {
                         el.child(
                             div()

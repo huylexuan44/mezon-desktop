@@ -26,6 +26,9 @@ use crate::chat::live_comments::{
 use crate::chat::media_permission_prompt::{
     media_access_missing, media_access_needed_label, media_permission_badge,
 };
+use crate::chat::profile_badges::{
+    UserDecor, decorated_avatar_shared_cache, name_pro_badge, resolve_user_decor,
+};
 use crate::chat::screen_annotation::{desktop_annotation_supported, toggle_desktop_annotation};
 use crate::chat::screen_draw::{render_draw_toolbox, render_screen_draw_overlay};
 use crate::components::compositions::channel_row::channel_type_icon;
@@ -343,7 +346,7 @@ pub(crate) fn render_external_meeting<H: CallLayoutHost>(
     )
 }
 
-fn local_voice_identity(cx: &App) -> (String, String, String) {
+fn local_voice_identity(cx: &App) -> (Option<UserId>, String, String, String) {
     let fallback = mezon_store::AccountStore::try_global(cx)
         .and_then(|account| {
             account.read(cx).account.as_ref().map(|me| {
@@ -359,8 +362,12 @@ fn local_voice_identity(cx: &App) -> (String, String, String) {
         .read(cx)
         .current_user_id(cx)
     {
-        Some(uid) => resolve_voice_identity(cx, ClanId(0), &[], &uid.to_string(), &fallback),
-        None => (fallback, String::new(), String::new()),
+        Some(uid) => {
+            let (name, avatar_url, avatar_raw) =
+                resolve_voice_identity(cx, ClanId(0), &[], &uid.to_string(), &fallback);
+            (Some(uid), name, avatar_url, avatar_raw)
+        }
+        None => (None, fallback, String::new(), String::new()),
     }
 }
 
@@ -377,7 +384,18 @@ fn render_meeting_pre_join(
     error: Option<String>,
     cx: &App,
 ) -> AnyElement {
-    let (name, avatar_url, avatar_raw) = local_voice_identity(cx);
+    let (local_uid, name, avatar_url, avatar_raw) = local_voice_identity(cx);
+    let decor = local_uid
+        .map(|uid| resolve_user_decor(uid, cx))
+        .unwrap_or_default();
+    let pro_badge = local_uid.and_then(|uid| {
+        name_pro_badge(
+            ("meeting-prejoin-pro", uid.0 as usize),
+            decor.pro,
+            locale,
+            cx,
+        )
+    });
     let mut avatar = Avatar::new().size_px(px(80.));
     if !avatar_url.is_empty() {
         avatar = avatar.src(avatar_url);
@@ -385,6 +403,7 @@ fn render_meeting_pre_join(
     if !avatar_raw.is_empty() {
         avatar = avatar.fallback_src(avatar_raw);
     }
+    let avatar = decorated_avatar_shared_cache(avatar, px(80.), decor.frame);
 
     let join_role = voice.read(cx).join_role_for(code, 0);
     let join_action = {
@@ -422,7 +441,17 @@ fn render_meeting_pre_join(
                 .items_center()
                 .gap_2()
                 .child(avatar)
-                .child(div().text_color(theme.text_secondary).text_sm().child(name)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(div().text_color(theme.text_secondary).text_sm().child(name))
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
+                ),
         )
         .child(
             div()
@@ -1276,6 +1305,7 @@ fn render_pre_join(
             .gap_2()
             .children(members.iter().take(max_members).map(|m| {
                 let (_, avatar_url, avatar_raw) = resolve_voice_member(cx, channel.clan_id, m);
+                let decor = resolve_user_decor(m.user_id, cx);
                 let mut avatar = Avatar::new().size_px(px(56.));
                 if !avatar_url.is_empty() {
                     avatar = avatar.src(avatar_url);
@@ -1283,7 +1313,7 @@ fn render_pre_join(
                 if !avatar_raw.is_empty() {
                     avatar = avatar.fallback_src(avatar_raw);
                 }
-                avatar
+                decorated_avatar_shared_cache(avatar, px(56.), decor.frame)
             }))
             .when(remaining > 0, |this| {
                 this.child(
@@ -1619,6 +1649,7 @@ struct VideoCell {
     id: String,
     session_id: String,
     identity: String,
+    user_id: Option<UserId>,
     name: String,
     avatar_url: String,
     avatar_raw: String,
@@ -1636,6 +1667,9 @@ impl VideoCell {
             id: mezon_store::camera_tile_id(&p.session_id),
             session_id: p.session_id.clone(),
             identity: p.identity.clone(),
+            user_id: (!p.is_agent)
+                .then(|| p.identity.parse::<UserId>().ok())
+                .flatten(),
             name,
             avatar_url,
             avatar_raw,
@@ -1653,6 +1687,9 @@ impl VideoCell {
             id: mezon_store::screen_tile_id(&p.session_id),
             session_id: p.session_id.clone(),
             identity: p.identity.clone(),
+            user_id: (!p.is_agent)
+                .then(|| p.identity.parse::<UserId>().ok())
+                .flatten(),
             name,
             avatar_url,
             avatar_raw,
@@ -1666,10 +1703,12 @@ impl VideoCell {
     }
 
     fn placeholder(identity: String, name: String, avatar_url: String, avatar_raw: String) -> Self {
+        let user_id = identity.parse::<UserId>().ok();
         Self {
             id: mezon_store::camera_tile_id(&identity),
             session_id: identity.clone(),
             identity,
+            user_id,
             name,
             avatar_url,
             avatar_raw,
@@ -1947,6 +1986,7 @@ fn recording_indicator(
 
 fn raised_hands_overlay(
     cx: &App,
+    locale: &str,
     clan_id: ClanId,
     voice_members: &[VoiceMember],
     store: &VoiceStore,
@@ -1970,6 +2010,11 @@ fn raised_hands_overlay(
                 let (name, avatar_url, avatar_raw) =
                     resolve_voice_identity(cx, clan_id, voice_members, user_id, "");
                 let name = SharedString::from(name);
+                let uid = user_id.parse::<UserId>().ok();
+                let decor = uid.map(|id| resolve_user_decor(id, cx)).unwrap_or_default();
+                let pro_badge = uid.and_then(|id| {
+                    name_pro_badge(("raised-hand-pro", id.0 as usize), decor.pro, locale, cx)
+                });
                 let mut avatar = Avatar::new().size_px(px(32.));
                 if !avatar_url.is_empty() {
                     avatar = avatar.src(avatar_url);
@@ -1977,6 +2022,7 @@ fn raised_hands_overlay(
                 if !avatar_raw.is_empty() {
                     avatar = avatar.fallback_src(avatar_raw);
                 }
+                let avatar = decorated_avatar_shared_cache(avatar, px(32.), decor.frame);
                 div()
                     .flex()
                     .flex_row()
@@ -1991,11 +2037,22 @@ fn raised_hands_overlay(
                     .child(
                         div()
                             .flex_1()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui::rgb(0x000000))
-                            .truncate()
-                            .child(name),
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(0x000000))
+                                    .child(name),
+                            )
+                            .when_some(pro_badge, |row, badge| {
+                                row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                            }),
                     )
                     .child(
                         Icon::new(IconName::HandRaise)
@@ -2434,6 +2491,9 @@ fn render_in_call<H: CallLayoutHost>(
                 .iter()
                 .map(|u| {
                     let uid = u.user_id;
+                    let decor = resolve_user_decor(UserId(uid), cx);
+                    let pro_badge =
+                        name_pro_badge(("voice-wait-pro", uid as usize), decor.pro, locale, cx);
                     let label = if !u.display_name.trim().is_empty() {
                         u.display_name.clone()
                     } else if !u.username.trim().is_empty() {
@@ -2449,6 +2509,7 @@ fn render_in_call<H: CallLayoutHost>(
                     if !u.avatar.is_empty() {
                         avatar = avatar.fallback_src(u.avatar.clone());
                     }
+                    let avatar = decorated_avatar_shared_cache(avatar, px(32.), decor.frame);
                     let is_disabled = busy_user.is_some();
                     let admit_voice = voice.clone();
                     let decline_voice = voice.clone();
@@ -2476,12 +2537,26 @@ fn render_in_call<H: CallLayoutHost>(
                                         .flex_1()
                                         .min_w_0()
                                         .child(
-                                            div()
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_primary)
-                                                .child(label),
+                                            h_flex()
+                                                .min_w_0()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text_primary)
+                                                        .child(label),
+                                                )
+                                                .when_some(pro_badge, |row, badge| {
+                                                    row.child(
+                                                        div()
+                                                            .ml(px(4.))
+                                                            .flex_shrink_0()
+                                                            .child(badge),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -2606,6 +2681,7 @@ fn render_in_call<H: CallLayoutHost>(
         .children(flowers)
         .children(raised_hands_overlay(
             cx,
+            locale,
             room.clan_id,
             room.voice_members,
             voice.read(cx),
@@ -2968,6 +3044,7 @@ fn render_grid<H: CallLayoutHost>(
                     voice,
                     &cells[index],
                     avatar_size,
+                    cx,
                 ));
             }
             row = row.child(cell_el);
@@ -3327,7 +3404,7 @@ fn render_focus_layout<H: CallLayoutHost>(
             strip_cells[start..end]
                 .iter()
                 .copied()
-                .map(|c| strip_tile(theme, locale, store, voice, c, tile_w, avatar_size))
+                .map(|c| strip_tile(theme, locale, store, voice, c, tile_w, avatar_size, cx))
                 .collect::<Vec<_>>()
         };
 
@@ -3593,6 +3670,15 @@ fn build_participant_menu(
     )
 }
 
+fn cell_decor(cell: &VideoCell, cx: &App) -> UserDecor {
+    if cell.is_screen {
+        return UserDecor::default();
+    }
+    cell.user_id
+        .map(|uid| resolve_user_decor(uid, cx))
+        .unwrap_or_default()
+}
+
 fn focus_main_tile(
     theme: &Theme,
     locale: &str,
@@ -3602,7 +3688,8 @@ fn focus_main_tile(
     cx: &App,
 ) -> AnyElement {
     let voice_click = voice.clone();
-    let inner = tile_inner(theme, store, cell, px(80.));
+    let decor = cell_decor(cell, cx);
+    let inner = tile_inner(theme, store, cell, px(80.), decor.frame);
 
     let frame_dims = if cell.is_screen {
         cell.key
@@ -3635,7 +3722,7 @@ fn focus_main_tile(
         .children(
             (cell.is_screen && screen_draw_active).then(|| render_draw_toolbox(voice, theme, cx)),
         )
-        .child(tile_metadata(locale, cell))
+        .child(tile_metadata(locale, cell, "focus-main-pro", decor.pro, cx))
         .children(tile_audience_badge(locale, cell))
         .children(tile_sound_overlay(store, cell))
         .on_mouse_down(
@@ -3650,6 +3737,7 @@ fn focus_main_tile(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strip_tile(
     theme: &Theme,
     locale: &str,
@@ -3658,10 +3746,12 @@ fn strip_tile(
     cell: &VideoCell,
     tile_width: f32,
     avatar_size: Pixels,
+    cx: &App,
 ) -> AnyElement {
     let voice = voice.clone();
     let id = cell.id.clone();
-    let inner = tile_inner(theme, store, cell, avatar_size);
+    let decor = cell_decor(cell, cx);
+    let inner = tile_inner(theme, store, cell, avatar_size, decor.frame);
     let border_color = speaking_border_color(cell);
 
     div()
@@ -3680,7 +3770,7 @@ fn strip_tile(
         .border(px(SPEAKING_BORDER_WIDTH))
         .border_color(border_color)
         .child(inner)
-        .child(tile_metadata(locale, cell))
+        .child(tile_metadata(locale, cell, "strip-pro", decor.pro, cx))
         .children(tile_audience_badge(locale, cell))
         .children(tile_sound_overlay(store, cell))
         .on_mouse_down(
@@ -3700,10 +3790,12 @@ fn video_tile(
     voice: &Entity<VoiceStore>,
     cell: &VideoCell,
     avatar_size: Pixels,
+    cx: &App,
 ) -> AnyElement {
     let voice = voice.clone();
     let id = cell.id.clone();
-    let inner = tile_inner(theme, store, cell, avatar_size);
+    let decor = cell_decor(cell, cx);
+    let inner = tile_inner(theme, store, cell, avatar_size, decor.frame);
     let border_color = speaking_border_color(cell);
 
     div()
@@ -3720,7 +3812,7 @@ fn video_tile(
         .border(px(SPEAKING_BORDER_WIDTH))
         .border_color(border_color)
         .child(inner)
-        .child(tile_metadata(locale, cell))
+        .child(tile_metadata(locale, cell, "tile-pro", decor.pro, cx))
         .children(tile_audience_badge(locale, cell))
         .children(tile_sound_overlay(store, cell))
         .on_mouse_down(
@@ -3738,6 +3830,7 @@ fn tile_inner(
     store: &VoiceStore,
     cell: &VideoCell,
     avatar_size: Pixels,
+    frame: Option<&'static str>,
 ) -> AnyElement {
     if let Some(key) = cell.key
         && let Some(frame) = store.render_frame(key)
@@ -3764,7 +3857,7 @@ fn tile_inner(
     if !cell.avatar_raw.is_empty() {
         avatar = avatar.fallback_src(cell.avatar_raw.clone());
     }
-    avatar.into_any_element()
+    decorated_avatar_shared_cache(avatar, avatar_size, frame)
 }
 
 fn render_voice_frame(frame: VoiceRenderFrame, fit: ObjectFit) -> AnyElement {
@@ -3778,12 +3871,30 @@ fn render_voice_frame(frame: VoiceRenderFrame, fit: ObjectFit) -> AnyElement {
     }
 }
 
-fn tile_metadata(locale: &str, cell: &VideoCell) -> AnyElement {
+fn tile_metadata(
+    locale: &str,
+    cell: &VideoCell,
+    badge_prefix: &'static str,
+    pro: bool,
+    cx: &App,
+) -> AnyElement {
     let label = if cell.is_screen {
         mezon_i18n::t(locale, "channelVoice.usernameScreen").replace("{{username}}", &cell.name)
     } else {
         cell.name.clone()
     };
+    let pro_badge = (!cell.is_screen)
+        .then(|| {
+            cell.user_id.and_then(|uid| {
+                name_pro_badge(
+                    (SharedString::new_static(badge_prefix), uid.0 as usize),
+                    pro,
+                    locale,
+                    cx,
+                )
+            })
+        })
+        .flatten();
 
     div()
         .absolute()
@@ -3838,7 +3949,10 @@ fn tile_metadata(locale: &str, cell: &VideoCell) -> AnyElement {
                                 .truncate()
                                 .child(label),
                         ),
-                ),
+                )
+                .when_some(pro_badge, |this, badge| {
+                    this.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .into_any_element()
 }
@@ -6310,5 +6424,24 @@ mod visual_order_tests {
             target_visual_order(&cells, &|_| usize::MAX, &|_| 0),
             expected
         );
+    }
+
+    #[test]
+    fn video_cell_parses_numeric_user_id_and_skips_agents_and_guests() {
+        let mut human = device("s1", false, None);
+        human.identity = "101".into();
+        let human_cell = VideoCell::camera(&human, "Alice".into(), String::new(), String::new());
+        assert_eq!(human_cell.user_id, Some(mezon_store::UserId(101)));
+
+        let mut agent = device("s2", false, None);
+        agent.identity = "101".into();
+        agent.is_agent = true;
+        let agent_cell = VideoCell::camera(&agent, "Agent".into(), String::new(), String::new());
+        assert_eq!(agent_cell.user_id, None);
+
+        let mut guest = device("s3", false, None);
+        guest.identity = "guest-abc".into();
+        let guest_cell = VideoCell::camera(&guest, "Guest".into(), String::new(), String::new());
+        assert_eq!(guest_cell.user_id, None);
     }
 }

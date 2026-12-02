@@ -216,7 +216,7 @@ impl FooterProfilePopup {
             .and_then(|store| store.read(cx).frame(signed_in_user_id))
             .unwrap_or(0);
         this.pro_plan = is_pro;
-        this.avatar_frame = user_frame_id(is_pro, frame, &signed_in_user_id.0.to_string());
+        this.avatar_frame = user_frame_id(is_pro, frame, signed_in_user_id);
         this._decoration_sub = DecorationStore::try_global(cx).map(|store| {
             if signed_in_user_id.get() > 0 {
                 store.update(cx, |store, cx| store.ensure([signed_in_user_id], cx));
@@ -265,7 +265,7 @@ impl FooterProfilePopup {
         let frame = mezon_store::DecorationStore::try_global(cx)
             .and_then(|store| store.read(cx).frame(user_id))
             .unwrap_or(0);
-        let avatar_frame = user_frame_id(is_pro, frame, &user_id.0.to_string());
+        let avatar_frame = user_frame_id(is_pro, frame, user_id);
         if self.pro_plan != is_pro || self.avatar_frame != avatar_frame {
             self.pro_plan = is_pro;
             self.avatar_frame = avatar_frame;

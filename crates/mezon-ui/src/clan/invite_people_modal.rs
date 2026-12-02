@@ -1,5 +1,9 @@
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::imgproxy;
 use gpui::{
@@ -19,11 +23,26 @@ use std::time::Duration;
 struct InviteFriendRow {
     key: SharedString,
     user_id: Option<UserId>,
+    is_group: bool,
     channel: Option<(ChannelId, i32)>,
     label: SharedString,
     username: SharedString,
     avatar_src: SharedString,
     avatar_raw: SharedString,
+}
+
+impl InviteFriendRow {
+    fn decor_user_id(&self) -> Option<UserId> {
+        (!self.is_group)
+            .then_some(self.user_id)
+            .flatten()
+            .filter(|id| id.get() > 0)
+    }
+}
+
+fn invite_rows_contain_user(rows: &[InviteFriendRow], matches: impl Fn(UserId) -> bool) -> bool {
+    rows.iter()
+        .any(|row| row.decor_user_id().is_some_and(&matches))
 }
 
 pub struct InvitePeopleModal {
@@ -43,10 +62,12 @@ pub struct InvitePeopleModal {
     external_event: bool,
     stacked: bool,
     scroll: UniformListScrollHandle,
+    avatar_cache: Entity<LruImageCache>,
     _input_sub: Subscription,
     _friend_sub: Subscription,
     _direct_sub: Subscription,
     _member_sub: Subscription,
+    _decor_sub: Option<Subscription>,
 }
 
 impl Focusable for InvitePeopleModal {
@@ -132,6 +153,10 @@ impl InvitePeopleModal {
                 }
             },
         );
+        let decor_sub = subscribe_decorations(cx, |this, matches| {
+            invite_rows_contain_user(&this.rows, matches)
+        });
+        let avatar_cache = shared_small_avatar_cache(cx);
         search_input.update(cx, |input, cx| input.focus(window, cx));
 
         let external_event = external_link.is_some();
@@ -152,10 +177,12 @@ impl InvitePeopleModal {
             external_event,
             stacked,
             scroll: UniformListScrollHandle::new(),
+            avatar_cache,
             _input_sub: input_sub,
             _friend_sub: friend_sub,
             _direct_sub: direct_sub,
             _member_sub: member_sub,
+            _decor_sub: decor_sub,
         };
         modal.rebuild_rows(cx);
         if !external_event {
@@ -267,6 +294,7 @@ impl InvitePeopleModal {
             rows.push(InviteFriendRow {
                 key: format!("channel-{}", direct.id).into(),
                 user_id: direct.peer_user_id,
+                is_group: direct.kind == DirectKind::Group,
                 channel: Some((direct.id, direct.kind.stream_mode())),
                 label: direct.label.clone().into(),
                 username: direct.peer_username.clone().into(),
@@ -304,6 +332,7 @@ impl InvitePeopleModal {
                 rows.push(InviteFriendRow {
                     key: format!("user-{user_id}").into(),
                     user_id: Some(user_id),
+                    is_group: false,
                     channel: None,
                     label: label.into(),
                     username: username.into(),
@@ -331,6 +360,7 @@ impl InvitePeopleModal {
             rows.push(InviteFriendRow {
                 key: format!("user-{}", friend.id).into(),
                 user_id: Some(friend.id),
+                is_group: false,
                 channel: None,
                 label: SharedString::from(label),
                 username: SharedString::from(friend.username.clone()),
@@ -449,12 +479,13 @@ impl InvitePeopleModal {
     }
 
     fn open_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::settings::qr_profile_modal::{QrOwner, QrProfileModal, card_initial};
+        use crate::settings::qr_profile_modal::{QrOwner, QrOwnerId, QrProfileModal, card_initial};
         if !self.invite_link_ready() {
             return;
         }
         let member_count = ClanMembersStore::global(cx).read(cx).count(self.clan_id);
         let owner = QrOwner {
+            id: QrOwnerId::Clan(self.clan_id),
             name: self.clan_name.clone(),
             subtitle: crate::chat::message::invite_card::member_count_label(
                 &self.locale,
@@ -527,7 +558,10 @@ impl Render for InvitePeopleModal {
                             invite_label.clone(),
                             sent_label.clone(),
                             sending_label.clone(),
+                            &modal.locale,
+                            &modal.avatar_cache,
                             list_entity.clone(),
+                            cx,
                         ),
                         None => div().h(px(ROW_HEIGHT)).into_any_element(),
                     })
@@ -682,9 +716,18 @@ fn render_friend_row(
     invite_label: SharedString,
     sent_label: SharedString,
     sending_label: SharedString,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
     entity: Entity<InvitePeopleModal>,
+    cx: &App,
 ) -> AnyElement {
-    let mut avatar = Avatar::new().size_px(px(36.));
+    let decor_uid = row.decor_user_id();
+    let decor = decor_uid
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let mut avatar = Avatar::new()
+        .size_px(px(36.))
+        .image_cache(avatar_cache.clone());
     if !row.avatar_src.is_empty() {
         avatar = avatar.src(row.avatar_src.clone());
         if !row.avatar_raw.is_empty() && row.avatar_raw != row.avatar_src {
@@ -693,6 +736,10 @@ fn render_friend_row(
     } else if !row.avatar_raw.is_empty() {
         avatar = avatar.src(row.avatar_raw.clone());
     }
+    let avatar = decorate_avatar(avatar, px(36.), decor.frame, avatar_cache.clone());
+    let pro_badge = decor_uid.and_then(|id| {
+        name_pro_badge(("invite-row-pro", id.get() as usize), decor.pro, locale, cx)
+    });
 
     let action = render_invite_action(
         theme,
@@ -731,11 +778,27 @@ fn render_friend_row(
                     div()
                         .flex()
                         .flex_col()
-                        .truncate()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.tokens.text_theme_primary)
-                        .child(row.label)
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.tokens.text_theme_primary)
+                                        .child(row.label),
+                                )
+                                .when_some(pro_badge, |el, badge| {
+                                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                }),
+                        )
                         .when(!row.username.is_empty(), |name| {
                             name.child(
                                 div()
@@ -1075,5 +1138,32 @@ mod tests {
             invite_link_from_api(&link, Some(&cfg)),
             Some("https://mezon.ai/invite/2076277531916374016".to_string())
         );
+    }
+
+    #[test]
+    fn decor_user_id_and_contains_skip_groups_and_invalid_ids() {
+        let row = |user_id: Option<UserId>, is_group: bool| InviteFriendRow {
+            key: SharedString::default(),
+            user_id,
+            is_group,
+            channel: None,
+            label: SharedString::default(),
+            username: SharedString::default(),
+            avatar_src: SharedString::default(),
+            avatar_raw: SharedString::default(),
+        };
+        let dm_row = row(Some(UserId(10)), false);
+        let group_row = row(Some(UserId(20)), true);
+        let zero_row = row(Some(UserId(0)), false);
+        let neg_row = row(Some(UserId(-5)), false);
+        assert_eq!(dm_row.decor_user_id(), Some(UserId(10)));
+        assert_eq!(group_row.decor_user_id(), None);
+        assert_eq!(zero_row.decor_user_id(), None);
+        assert_eq!(neg_row.decor_user_id(), None);
+        let rows = vec![dm_row, group_row, zero_row, neg_row];
+        assert!(invite_rows_contain_user(&rows, |id| id == UserId(10)));
+        assert!(!invite_rows_contain_user(&rows, |id| id == UserId(20)));
+        assert!(!invite_rows_contain_user(&rows, |id| id == UserId(0)));
+        assert!(!invite_rows_contain_user(&rows, |_| false));
     }
 }
