@@ -8353,6 +8353,22 @@ async fn ensure_archived_thread_reactivated(
     mode: i32,
     cx: &mut AsyncApp,
 ) {
+    if mode == STREAM_MODE_THREAD {
+        let load = this
+            .update(cx, |_this, cx| {
+                ChannelList::global(cx).update(cx, |list, cx| {
+                    if !list.send_needs_thread_active_detail(clan_id, channel_id) {
+                        return None;
+                    }
+                    Some(list.load_thread_active_from_server(clan_id, channel_id, cx))
+                })
+            })
+            .ok()
+            .flatten();
+        if let Some(load) = load {
+            load.await;
+        }
+    }
     let needs = this
         .update(cx, |_this, cx| {
             ChannelList::global(cx).update(cx, |list, cx| {

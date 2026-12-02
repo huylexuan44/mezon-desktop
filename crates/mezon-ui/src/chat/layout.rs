@@ -2424,54 +2424,61 @@ impl ChatLayout {
         let supplied_private = private;
         let private = supplied_private
             .or_else(|| threads.thread_channel_private(&channel_key).map(|p| p != 0));
-        if known_active.is_none() && supplied_private.is_none() {
-            self.channel_list.update(cx, |list, cx| {
-                if list.channel_in_clan(clan_id, channel_id) {
-                    list.refresh_thread_active_from_server(clan_id, channel_id, cx);
-                } else {
-                    list.allow_archived_thread(channel_id);
-                    list.ensure_channel_in_clan(clan_id, channel_id, cx);
-                }
-            });
-            crate::router::navigate(
-                cx,
-                Route::Channel {
-                    clan_id,
-                    channel_id,
-                },
-            );
-            return;
-        }
-        let (active, active_confirmed) = (
-            if known_active == Some(THREAD_STATUS_ARCHIVED) {
-                CHANNEL_ACTIVE_ARCHIVED
-            } else {
-                CHANNEL_ACTIVE_JOINED
-            },
-            true,
-        );
         self.channel_list.update(cx, |list, cx| {
-            if let Some(parent) = parent {
-                list.ensure_thread_with_parent_active(
-                    channel_id,
-                    parent,
-                    clan_id,
-                    label.clone(),
-                    active,
-                    active_confirmed,
-                    private,
-                    cx,
-                );
-            } else {
-                list.ensure_thread_channel_with_active(
-                    channel_id,
-                    label.clone(),
-                    active,
-                    active_confirmed,
-                    private,
-                    cx,
-                );
+            if supplied_private.is_some() {
+                if let Some(parent) = parent {
+                    list.ensure_thread_with_parent_active(
+                        channel_id,
+                        parent,
+                        clan_id,
+                        label.clone(),
+                        CHANNEL_ACTIVE_JOINED,
+                        true,
+                        private,
+                        cx,
+                    );
+                } else {
+                    list.ensure_thread_channel_with_active(
+                        channel_id,
+                        label.clone(),
+                        CHANNEL_ACTIVE_JOINED,
+                        true,
+                        private,
+                        cx,
+                    );
+                }
+                list.mark_thread_active_confirmed(channel_id);
+                return;
             }
+            if let Some(active_status) = known_active {
+                let active = if active_status == THREAD_STATUS_ARCHIVED {
+                    CHANNEL_ACTIVE_ARCHIVED
+                } else {
+                    CHANNEL_ACTIVE_JOINED
+                };
+                if let Some(parent) = parent {
+                    list.ensure_thread_with_parent_active(
+                        channel_id,
+                        parent,
+                        clan_id,
+                        label.clone(),
+                        active,
+                        false,
+                        private,
+                        cx,
+                    );
+                } else {
+                    list.ensure_thread_channel_with_active(
+                        channel_id,
+                        label.clone(),
+                        active,
+                        false,
+                        private,
+                        cx,
+                    );
+                }
+            }
+            list.open_thread_active_from_server(clan_id, channel_id, cx);
         });
         crate::router::navigate(
             cx,
