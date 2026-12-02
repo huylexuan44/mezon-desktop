@@ -13,9 +13,7 @@ use std::time::Duration;
 use crate::app::shell::Shell;
 use crate::chat::media_channel::media_image::render_media_image_rounded_top;
 use crate::clan::invite_people_modal::open_external_event_invite_modal;
-use crate::components::primitives::{
-    Avatar, Button, ButtonVariants, Icon, IconName, Input, InputState,
-};
+use crate::components::primitives::{Avatar, Button, ButtonVariants, Icon, IconName, TextArea};
 use crate::components::primitives::{ContextMenu, context_menu_at};
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
@@ -39,8 +37,8 @@ pub struct ClanEventsModal {
     copied_external_event_id: Option<i64>,
     copy_reset_task: Option<Task<()>>,
     image_cache: Entity<LruImageCache>,
-    detail_title_input: Entity<InputState>,
-    detail_description_input: Entity<InputState>,
+    detail_title_input: Entity<TextArea>,
+    detail_description_input: Entity<TextArea>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,26 +78,32 @@ impl ClanEventsModal {
                 cx,
             )
         });
+        let title_color = cx.theme().text_primary;
+        let description_color = cx.theme().text_secondary;
         let detail_title_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .embedded(true)
-                .borderless()
+            TextArea::new(window, cx)
+                .read_only(true)
                 .bg(gpui::transparent_black())
+                .text_color(title_color)
                 .text_size(px(18.))
                 .font_weight(FontWeight::BOLD)
-                .height(px(28.))
-                .validate(|_, _| false)
+                .padding_x(px(0.))
+                .padding_y(px(0.))
+                .radius(px(0.))
+                .min_height(px(24.))
+                .max_visible_lines(8)
         });
         let detail_description_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
-                .embedded(true)
-                .borderless()
+            TextArea::new(window, cx)
+                .read_only(true)
                 .bg(gpui::transparent_black())
-                .padding_x(px(0.))
+                .text_color(description_color)
                 .text_size(px(14.))
-                .text_color(cx.theme().text_secondary)
-                .validate(|_, _| false)
+                .padding_x(px(0.))
+                .padding_y(px(0.))
+                .radius(px(0.))
+                .min_height(px(20.))
+                .max_visible_lines(40)
         });
         Self {
             clan_id,
@@ -121,23 +125,18 @@ impl ClanEventsModal {
         }
     }
 
-    fn sync_detail_title(&mut self, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_detail_title(&mut self, title: &str, cx: &mut Context<Self>) {
         self.detail_title_input.update(cx, |input, cx| {
             if input.value() != title {
-                input.set_value(title.to_string(), window, cx);
+                input.set_display_value(title.to_string(), cx);
             }
         });
     }
 
-    fn sync_detail_description(
-        &mut self,
-        description: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn sync_detail_description(&mut self, description: &str, cx: &mut Context<Self>) {
         self.detail_description_input.update(cx, |input, cx| {
             if input.value() != description {
-                input.set_value(description.to_string(), window, cx);
+                input.set_display_value(description.to_string(), cx);
             }
         });
     }
@@ -998,8 +997,7 @@ impl ClanEventsModal {
                     div()
                         .w_full()
                         .min_w_0()
-                        .overflow_hidden()
-                        .child(Input::new(&self.detail_title_input)),
+                        .child(self.detail_title_input.clone()),
                 )
                 .child(
                     div()
@@ -1086,8 +1084,7 @@ impl ClanEventsModal {
                         div()
                             .w_full()
                             .min_w_0()
-                            .h(detail_description_height(&event.description))
-                            .child(Input::new(&self.detail_description_input)),
+                            .child(self.detail_description_input.clone()),
                     )
                 })
                 .into_any_element()
@@ -1190,8 +1187,9 @@ impl ClanEventsModal {
                             .id("close-event-detail")
                             .pb_4()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.selected_event_id = None;
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -1213,7 +1211,7 @@ impl ClanEventsModal {
 }
 
 impl Render for ClanEventsModal {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let locale = self.settings.read(cx).language.clone();
         let tr = |key| mezon_i18n::t(&locale, key);
@@ -1226,8 +1224,8 @@ impl Render for ClanEventsModal {
             .selected_event_id
             .and_then(|event_id| events.iter().find(|event| event.id == event_id).cloned())
         {
-            self.sync_detail_title(&event.title, window, cx);
-            self.sync_detail_description(&event.description, window, cx);
+            self.sync_detail_title(&event.title, cx);
+            self.sync_detail_description(&event.description, cx);
             return self.event_detail(&event, cx);
         }
         let mut list = div().w_full().flex().flex_col().gap_4();
@@ -1698,18 +1696,6 @@ impl Render for ShareEventModal {
                     ),
             )
     }
-}
-
-fn detail_description_height(description: &str) -> Pixels {
-    const CHARS_PER_LINE: usize = 64;
-    const LINE_HEIGHT: f32 = 20.;
-    const VERTICAL_PADDING: f32 = 16.;
-    let rows = description
-        .lines()
-        .map(|line| line.chars().count().div_ceil(CHARS_PER_LINE).max(1))
-        .sum::<usize>()
-        .max(1);
-    px((rows as f32 * LINE_HEIGHT + VERTICAL_PADDING).clamp(36., 296.))
 }
 
 fn open_share_event_modal(

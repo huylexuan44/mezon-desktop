@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Div, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
-    ImeSurroundingText, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId,
+    Hsla, ImeSurroundingText, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, RenderOnce,
     SharedString, Style, StyleRefinement, Styled, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*, px, size,
@@ -122,6 +122,9 @@ pub struct TextArea {
     text_size: Pixels,
     radius: Pixels,
     padding_x: Pixels,
+    padding_y: Pixels,
+    font_weight: Option<FontWeight>,
+    read_only: bool,
     min_height: Pixels,
     max_visible_lines: usize,
     max_length: Option<usize>,
@@ -174,6 +177,9 @@ impl TextArea {
             text_size: px(14.),
             radius: px(4.),
             padding_x: px(12.),
+            padding_y: px(8.),
+            font_weight: None,
+            read_only: false,
             min_height: px(36.),
             max_visible_lines: DEFAULT_MAX_VISIBLE_LINES,
             max_length: None,
@@ -235,6 +241,21 @@ impl TextArea {
 
     pub fn padding_x(mut self, padding: Pixels) -> Self {
         self.padding_x = padding;
+        self
+    }
+
+    pub fn padding_y(mut self, padding: Pixels) -> Self {
+        self.padding_y = padding;
+        self
+    }
+
+    pub fn font_weight(mut self, weight: FontWeight) -> Self {
+        self.font_weight = Some(weight);
+        self
+    }
+
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
@@ -308,6 +329,17 @@ impl TextArea {
         self.clear_history();
         cx.notify();
         cx.emit(TextAreaEvent::Change);
+    }
+
+    pub fn set_display_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.set_content(value);
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_offset = Point::default();
+        self.pending_caret_reveal = false;
+        self.clear_history();
+        cx.notify();
     }
 
     fn set_content(&mut self, content: impl Into<SharedString>) {
@@ -949,6 +981,9 @@ impl EntityInputHandler for TextArea {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         if swallow_discarded_ime_commit(
             &mut self.discard_ime_commit,
             range_utf16.as_ref(),
@@ -998,6 +1033,9 @@ impl EntityInputHandler for TextArea {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         if swallow_discarded_ime_commit(
             &mut self.discard_ime_commit,
             range_utf16.as_ref(),
@@ -1131,6 +1169,8 @@ impl Render for TextArea {
         }
         let bg = self.bg.unwrap_or(cx.theme().bg_tertiary.into());
         let padding_x = self.padding_x;
+        let padding_y = self.padding_y;
+        let font_weight = self.font_weight;
         let radius = self.radius;
         let min_height = self.min_height;
 
@@ -1183,7 +1223,8 @@ impl Render for TextArea {
             .w_full()
             .min_h(min_height)
             .px(padding_x)
-            .py(px(8.))
+            .py(padding_y)
+            .when_some(font_weight, |el, weight| el.font_weight(weight))
             .rounded(radius)
             .bg(bg)
             .text_size(self.text_size)
