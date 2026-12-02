@@ -12,9 +12,9 @@ use gpui::{
 };
 use mezon_store::{
     AppConfig, ChannelAttachment, ChannelId, ChannelList, ClanId, DirectMessageStore, GalleryStore,
-    Settings, UploaderInfo, copy_media_url_to_clipboard, fetch_channel_attachments,
-    initial_page_has_more, next_page_has_more, older_page_cursor, older_page_has_more,
-    open_media_url_external, resolve_attachment_uploader,
+    MediaFilter, Settings, UploaderInfo, copy_media_url_to_clipboard, fetch_channel_attachments,
+    initial_page_has_more, keeps_paging_past_empty_page, next_page_has_more, older_page_cursor,
+    older_page_has_more, open_media_url_external, resolve_attachment_uploader,
 };
 use ui::{ScrollAxes, Scrollbars, WithScrollbar};
 
@@ -97,6 +97,32 @@ fn merge_attachment_page(into: &mut Vec<ChannelAttachment>, page: Vec<ChannelAtt
     }
 }
 
+fn append_older_page(
+    attachments: &mut Vec<ChannelAttachment>,
+    index: &mut usize,
+    page: Vec<ChannelAttachment>,
+    filter: Option<MediaFilter>,
+) -> usize {
+    let selected = attachments.get(*index).map(|a| (a.id, a.url.clone()));
+    let existing_urls: std::collections::HashSet<String> =
+        attachments.iter().map(|a| a.url.clone()).collect();
+    let previous_len = attachments.len();
+    for att in page {
+        if !existing_urls.contains(&att.url) && filter.is_none_or(|f| f.matches(&att)) {
+            attachments.push(att);
+        }
+    }
+    let added = attachments.len() - previous_len;
+    sort_attachments_desc(attachments);
+    if let Some((id, url)) = selected {
+        *index = attachments
+            .iter()
+            .position(|a| a.id == id && a.url == url)
+            .unwrap_or(*index);
+    }
+    added
+}
+
 const VIEWER_VIDEO_MAX_W: f32 = 900.0;
 const VIEWER_VIDEO_MAX_H: f32 = 580.0;
 
@@ -128,6 +154,13 @@ pub struct OpenViewerRequest {
     /// Fetch anchor (unix seconds, message create_time + 1 day) for message-click.
     pub anchor_before: Option<u32>,
     pub paginate: bool,
+    pub gallery_scope: Option<GalleryScope>,
+}
+
+#[derive(Clone, Copy)]
+pub struct GalleryScope {
+    pub filter: MediaFilter,
+    pub after: u32,
 }
 
 struct GlobalImageViewer(WindowHandle<ImageViewer>);
@@ -270,6 +303,7 @@ pub struct ImageViewer {
     has_more_before: bool,
     has_more_after: bool,
     oldest_fetched: Option<u32>,
+    gallery_scope: Option<GalleryScope>,
     loading: bool,
     rotation_deg: i32,
     rotated_image: Option<Arc<RenderImage>>,
@@ -363,6 +397,7 @@ impl ImageViewer {
             has_more_before: true,
             has_more_after: false,
             oldest_fetched: None,
+            gallery_scope: None,
             loading: false,
             rotation_deg: 0,
             rotated_image: None,
@@ -538,6 +573,7 @@ impl ImageViewer {
         self.has_more_before = request.paginate;
         self.has_more_after = false;
         self.oldest_fetched = None;
+        self.gallery_scope = request.gallery_scope;
 
         if let Some(url) = &request.selected_url {
             self.index = index_of_url(&self.attachments, url).unwrap_or(0);
@@ -819,6 +855,10 @@ impl ImageViewer {
     }
 
     fn fetch_older(&mut self, cx: &mut Context<Self>) {
+        self.fetch_older_page(0, cx);
+    }
+
+    fn fetch_older_page(&mut self, empty_pages: u8, cx: &mut Context<Self>) {
         if self.loading || !self.has_more_before {
             return;
         }
@@ -829,6 +869,8 @@ impl ImageViewer {
             return;
         };
         let before = older_page_cursor(oldest);
+        let scope = self.gallery_scope;
+        let after = scope.map_or(0, |scope| scope.after);
         let (Some(gallery), Some(cfg)) = (GalleryStore::try_global(cx), AppConfig::global_arc(cx))
         else {
             return;
@@ -839,9 +881,16 @@ impl ImageViewer {
         self.loading = true;
         let generation = self.list_generation;
         cx.spawn(async move |this, cx| {
-            let result =
-                fetch_channel_attachments(api, cfg, clan, channel, before, 0, VIEWER_FETCH_LIMIT)
-                    .await;
+            let result = fetch_channel_attachments(
+                api,
+                cfg,
+                clan,
+                channel,
+                before,
+                after,
+                VIEWER_FETCH_LIMIT,
+            )
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if this.list_generation != generation {
                     return;
@@ -850,14 +899,12 @@ impl ImageViewer {
                 match result {
                     Ok(mut page) => {
                         resolve_uploaders(&mut page.attachments, clan, channel, cx);
-                        let existing_urls: std::collections::HashSet<String> =
-                            this.attachments.iter().map(|a| a.url.clone()).collect();
-                        for att in page.attachments {
-                            if !existing_urls.contains(&att.url) {
-                                this.attachments.push(att);
-                            }
-                        }
-                        sort_attachments_desc(&mut this.attachments);
+                        let added = append_older_page(
+                            &mut this.attachments,
+                            &mut this.index,
+                            page.attachments,
+                            scope.map(|scope| scope.filter),
+                        );
                         this.has_more_before = older_page_has_more(
                             page.raw_count,
                             VIEWER_FETCH_LIMIT,
@@ -867,6 +914,10 @@ impl ImageViewer {
                         if let Some(oldest) = page.oldest_create_time {
                             this.oldest_fetched =
                                 Some(this.oldest_fetched.map_or(oldest, |seen| seen.min(oldest)));
+                        }
+                        let empty_pages = empty_pages + 1;
+                        if keeps_paging_past_empty_page(added, this.has_more_before, empty_pages) {
+                            this.fetch_older_page(empty_pages, cx);
                         }
                         cx.notify();
                     }
@@ -1443,6 +1494,9 @@ impl ImageViewer {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.drag_from = None;
+                }
                 if let Some(from) = this.drag_from {
                     this.pan.x += ev.position.x - from.x;
                     this.pan.y += ev.position.y - from.y;
@@ -1451,6 +1505,12 @@ impl ImageViewer {
                 }
             }))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
+                    this.drag_from = None;
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
                     this.drag_from = None;
@@ -1946,4 +2006,52 @@ fn video_display_size(att: &ChannelAttachment) -> (f32, f32) {
     w *= scale;
     h *= scale;
     (w, h)
+}
+
+#[cfg(test)]
+mod older_page_tests {
+    use super::*;
+
+    fn attachment(id: i64, filetype: &str) -> ChannelAttachment {
+        let mut attachment = ChannelAttachment::seed_from_message(
+            &mezon_store::AttachmentSeedInput {
+                url: format!("https://cdn.example/{id}"),
+                filetype: filetype.into(),
+                ..Default::default()
+            },
+            mezon_store::MessageId(id),
+            mezon_store::UserId(1),
+            id as u32,
+            ChannelId(1),
+            ClanId(1),
+            None,
+        );
+        attachment.id = id;
+        attachment
+    }
+
+    #[test]
+    fn older_pages_keep_the_gallery_filter() {
+        for (filter, expected) in [
+            (Some(MediaFilter::Image), vec![9, 8]),
+            (Some(MediaFilter::Video), vec![9, 7]),
+            (None, vec![9, 8, 7]),
+        ] {
+            let mut attachments = vec![attachment(9, "image/png")];
+            let page = vec![attachment(8, "image/png"), attachment(7, "video/mp4")];
+            let added = append_older_page(&mut attachments, &mut 0, page, filter);
+            let ids: Vec<i64> = attachments.iter().map(|a| a.id).collect();
+            assert_eq!(ids, expected);
+            assert_eq!(added, expected.len() - 1);
+        }
+    }
+
+    #[test]
+    fn the_viewed_image_stays_selected_when_sorting_moves_it() {
+        let mut attachments = [5, 4, 9].map(|id| attachment(id, "image/png")).to_vec();
+        let mut index = 1;
+        let page = vec![attachment(3, "image/png")];
+        append_older_page(&mut attachments, &mut index, page, None);
+        assert_eq!(attachments[index].id, 4);
+    }
 }

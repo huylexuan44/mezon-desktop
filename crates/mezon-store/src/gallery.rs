@@ -29,7 +29,7 @@ pub enum MediaFilter {
 }
 
 impl MediaFilter {
-    fn matches(self, att: &ChannelAttachment) -> bool {
+    pub fn matches(self, att: &ChannelAttachment) -> bool {
         match self {
             MediaFilter::Image => att.is_image,
             MediaFilter::Video => att.is_video,
@@ -262,7 +262,7 @@ pub async fn fetch_channel_attachments(
         .list_channel_attachments(clan_id.0, channel_id.0, "", 0, limit, before, after)
         .await?;
     let raw_count = list.len();
-    let oldest_create_time = list.last().map(|a| a.create_time_seconds);
+    let oldest_create_time = list.iter().map(|a| a.create_time_seconds).min();
     let media: Vec<ChannelAttachment> = list
         .into_iter()
         .map(|a| ChannelAttachment::from_api(a, channel_id, clan_id, &cfg))
@@ -301,7 +301,7 @@ pub fn next_page_has_more(raw_count: usize, limit: i32, new_items: usize) -> boo
     initial_page_has_more(raw_count, limit) && new_items > 0
 }
 
-fn keeps_paging_past_empty_page(added: usize, has_more_before: bool, empty_pages: u8) -> bool {
+pub fn keeps_paging_past_empty_page(added: usize, has_more_before: bool, empty_pages: u8) -> bool {
     added == 0 && has_more_before && empty_pages < GALLERY_EMPTY_PAGE_CHAIN
 }
 

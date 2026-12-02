@@ -180,8 +180,8 @@ pub use friend::{Friend, FriendEvent, FriendState, FriendStore};
 pub use gallery::{
     AttachmentSeedInput, ChannelAttachment, FetchedChannelAttachments, GalleryEvent, GalleryStore,
     LoadDirection, MediaFilter, UploaderInfo, enrich_uploader, fetch_channel_attachments,
-    initial_page_has_more, next_page_has_more, older_page_cursor, older_page_has_more,
-    resolve_attachment_uploader,
+    initial_page_has_more, keeps_paging_past_empty_page, next_page_has_more, older_page_cursor,
+    older_page_has_more, resolve_attachment_uploader,
 };
 pub use gif::{Gif, GifCategory, GifEvent, GifStore};
 pub use gifts::{
@@ -319,10 +319,10 @@ pub use voice::{
     ScreenShareListError, ScreenShareMode, ScreenShareOption, ScreenSharePreview, SfuRole,
     VideoFrameData, VideoFrameStore, VoiceCallStatus, VoiceConnection, VoiceModerationError,
     VoiceParticipant, VoiceRenderFrame, VoiceStore, VoiceStoreEvent, VoiceWaitingUser,
-    camera_tile_id,
-    capture_screen_share_preview, list_screen_share_options, peek_screen_share_options,
-    request_screen_capture_access, screen_capture_permitted, screen_tile_id,
-    system_screen_share_pick, upload_sound_bytes, upload_sound_file, validate_sound_file,
+    camera_tile_id, capture_screen_share_preview, list_screen_share_options,
+    peek_screen_share_options, request_screen_capture_access, screen_capture_permitted,
+    screen_tile_id, system_screen_share_pick, upload_sound_bytes, upload_sound_file,
+    validate_sound_file,
 };
 pub use wallet::{
     SendTokenRequest, TransactionCursor, WalletDetail, WalletEvent, WalletStore, WalletTransaction,
