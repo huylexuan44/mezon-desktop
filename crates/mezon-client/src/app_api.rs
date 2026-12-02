@@ -2202,10 +2202,6 @@ impl AppApi {
         self.transport.list_friends().await
     }
 
-    pub async fn list_friends_with(&self, sort_by_last_sent: bool) -> Result<Vec<ApiFriend>> {
-        self.transport.list_friends_with(sort_by_last_sent).await
-    }
-
     /// Send or accept a friend request by ids and/or usernames. Returns response ids.
     pub async fn add_friends(&self, ids: Vec<i64>, usernames: Vec<String>) -> Result<Vec<i64>> {
         self.transport.add_friends(ids, usernames).await

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, Context, CursorStyle, DismissEvent, Entity, EventEmitter,
@@ -27,6 +27,7 @@ use crate::image_cache::LruImageCache;
 use crate::router::{Route, Router, navigate};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::imgproxy;
+use crate::util::text_utils::normalize_diacritics;
 
 const COLOR_DANGER: u32 = 0xDA373C;
 const ROW_HEIGHT: f32 = 64.;
@@ -119,10 +120,6 @@ impl FriendSort {
             FriendSort::NameAscending => "friendsPage.sort.nameAscending",
             FriendSort::NameDescending => "friendsPage.sort.nameDescending",
         }
-    }
-
-    fn uses_last_sent(self) -> bool {
-        self == FriendSort::RecentInteraction
     }
 }
 
@@ -275,12 +272,27 @@ impl Render for FriendSortMenu {
     }
 }
 
-fn order_friends(friends: &mut [&Friend], sort: FriendSort) {
+fn name_sort_key(friend: &Friend) -> (String, String) {
+    let label = friend.label();
+    (normalize_diacritics(label), label.to_lowercase())
+}
+
+fn order_friends(friends: &mut [&Friend], sort: FriendSort, dm_peers: &[UserId]) {
     match sort {
-        FriendSort::RecentInteraction => {}
-        FriendSort::NameAscending => friends.sort_by_cached_key(|f| f.label().to_lowercase()),
+        FriendSort::RecentInteraction => {
+            let ranks: HashMap<UserId, usize> = dm_peers
+                .iter()
+                .enumerate()
+                .map(|(rank, id)| (*id, rank))
+                .collect();
+            friends.sort_by_cached_key(|f| {
+                let rank = ranks.get(&f.id).copied().unwrap_or(dm_peers.len());
+                (rank, name_sort_key(f))
+            });
+        }
+        FriendSort::NameAscending => friends.sort_by_cached_key(|f| name_sort_key(f)),
         FriendSort::NameDescending => {
-            friends.sort_by_cached_key(|f| std::cmp::Reverse(f.label().to_lowercase()))
+            friends.sort_by_cached_key(|f| std::cmp::Reverse(name_sort_key(f)))
         }
     }
 }
@@ -290,17 +302,25 @@ fn shows_recent_section(tab: FriendsTab, sort: FriendSort) -> bool {
 }
 
 fn recent_dm_peers(channels: &[DirectChannel]) -> Vec<UserId> {
-    let mut peers = Vec::new();
-    for peer in channels
+    let mut seen = HashSet::new();
+    channels
         .iter()
         .filter(|c| c.kind == DirectKind::Dm)
         .filter_map(|c| c.peer_user_id)
-    {
-        if !peers.contains(&peer) {
-            peers.push(peer);
-        }
-    }
-    peers
+        .filter(|peer| seen.insert(*peer))
+        .collect()
+}
+
+fn listed_dm_order(dm_peers: &[UserId], listed: &HashSet<UserId>) -> Vec<UserId> {
+    dm_peers
+        .iter()
+        .copied()
+        .filter(|peer| listed.contains(peer))
+        .collect()
+}
+
+fn follows_dm_order(tab: FriendsTab, sort: FriendSort) -> bool {
+    tab != FriendsTab::Pending && sort == FriendSort::RecentInteraction
 }
 
 fn recent_friend_ids(
@@ -410,6 +430,7 @@ pub struct FriendsPage {
     pending_count: usize,
     list_header: SharedString,
     recent_count: usize,
+    dm_order: Vec<UserId>,
     recent_header: SharedString,
     other_header: SharedString,
     list_state: ListState,
@@ -512,11 +533,22 @@ impl FriendsPage {
         ));
         subs.push(
             cx.subscribe(&DirectMessageStore::global(cx), |this, _, event, cx| {
-                if matches!(event, DirectEvent::Changed { channel_id: None })
-                    && on_friends_route(cx)
-                {
-                    this.rebuild_activity_rows(cx);
-                    this.rebuild_friend_rows(cx);
+                if !on_friends_route(cx) {
+                    return;
+                }
+                match *event {
+                    DirectEvent::Changed { channel_id: None } => {
+                        this.rebuild_activity_rows(cx);
+                        this.rebuild_friend_rows(cx);
+                    }
+                    DirectEvent::Changed {
+                        channel_id: Some(channel_id),
+                    } => {
+                        if this.friend_dm_moved(channel_id, cx) {
+                            this.rebuild_friend_rows(cx);
+                        }
+                    }
+                    DirectEvent::Removed { .. } => this.rebuild_friend_rows(cx),
                 }
             }),
         );
@@ -538,10 +570,7 @@ impl FriendsPage {
             }
         }));
 
-        FriendStore::global(cx).update(cx, |store, cx| {
-            store.set_sort_by_last_sent(FriendSort::RecentInteraction.uses_last_sent(), cx);
-            store.ensure_loaded(cx);
-        });
+        FriendStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
         ActivityStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
 
         let initial_locale = settings.read(cx).language.clone();
@@ -557,9 +586,11 @@ impl FriendsPage {
             pending_count: 0,
             list_header: SharedString::default(),
             recent_count: 0,
+            dm_order: Vec::new(),
             recent_header: SharedString::default(),
             other_header: SharedString::default(),
-            list_state: ListState::new(0, ListAlignment::Top, px(FRIEND_LIST_OVERDRAW)),
+            list_state: ListState::new(0, ListAlignment::Top, px(FRIEND_LIST_OVERDRAW))
+                .suppress_hover_while_scrolling(),
             activity_scroll: UniformListScrollHandle::new(),
             avatar_cache,
             open_menu: None,
@@ -708,17 +739,18 @@ impl FriendsPage {
             })
             .collect();
 
+        let dm_peers = recent_dm_peers(DirectMessageStore::global(cx).read(cx).channels());
         let mut recent_count = 0;
         if tab == FriendsTab::Pending {
             filtered.sort_by_key(|f| std::cmp::Reverse(pending_rank(f.state)));
-        } else if shows_recent_section(tab, self.sort) {
-            let dm_peers = recent_dm_peers(DirectMessageStore::global(cx).read(cx).channels());
-            let recent = recent_friend_ids(friends.recently_added(), &dm_peers, |id| {
-                filtered.iter().any(|f| f.id == id)
-            });
-            recent_count = move_to_front(&mut filtered, &recent);
         } else {
-            order_friends(&mut filtered, self.sort);
+            order_friends(&mut filtered, self.sort, &dm_peers);
+            if shows_recent_section(tab, self.sort) {
+                let recent = recent_friend_ids(friends.recently_added(), &dm_peers, |id| {
+                    filtered.iter().any(|f| f.id == id)
+                });
+                recent_count = move_to_front(&mut filtered, &recent);
+            }
         }
 
         let own_presence = current_user_presence(cx);
@@ -742,6 +774,7 @@ impl FriendsPage {
 
         self.pending_count = pending;
         self.recent_count = recent_count;
+        self.dm_order = listed_dm_order(&dm_peers, &self.listed_ids());
         let scroll_top = self.list_state.logical_scroll_top();
         self.list_state.splice(
             0..self.list_state.item_count(),
@@ -776,14 +809,32 @@ impl FriendsPage {
         }
     }
 
+    fn listed_ids(&self) -> HashSet<UserId> {
+        self.rows.iter().map(|row| row.id).collect()
+    }
+
+    fn friend_dm_moved(&self, channel_id: ChannelId, cx: &App) -> bool {
+        if !follows_dm_order(self.selected_tab, self.sort) {
+            return false;
+        }
+        let dms = DirectMessageStore::global(cx).read(cx);
+        let Some(peer) = dms
+            .find(channel_id)
+            .filter(|channel| channel.kind == DirectKind::Dm)
+            .and_then(|channel| channel.peer_user_id)
+        else {
+            return false;
+        };
+        let listed = self.listed_ids();
+        listed.contains(&peer)
+            && listed_dm_order(&recent_dm_peers(dms.channels()), &listed) != self.dm_order
+    }
+
     fn select_sort(&mut self, sort: FriendSort, cx: &mut Context<Self>) {
         if self.sort == sort {
             return;
         }
         self.sort = sort;
-        FriendStore::global(cx).update(cx, |store, cx| {
-            store.set_sort_by_last_sent(sort.uses_last_sent(), cx)
-        });
         self.rebuild_friend_rows(cx);
     }
 
@@ -2170,13 +2221,33 @@ mod tests {
             friend(2, "alpha"),
         ];
         let mut list: Vec<&Friend> = api_order.iter().collect();
-        order_friends(&mut list, sort);
+        order_friends(&mut list, sort, &[UserId(4), UserId(99), UserId(3)]);
         list.iter().map(|f| f.id.0).collect()
     }
 
     #[test]
-    fn recent_interaction_keeps_the_server_order() {
-        assert_eq!(ordered_ids(FriendSort::RecentInteraction), vec![3, 1, 4, 2]);
+    fn recent_interaction_follows_the_dm_order_then_names() {
+        assert_eq!(ordered_ids(FriendSort::RecentInteraction), vec![4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn name_sort_places_accented_names_next_to_their_base_letter() {
+        let all = [
+            friend(1, "Zed"),
+            friend(2, "Đức"),
+            friend(3, "Ánh"),
+            friend(4, "Eve"),
+            friend(5, "Bình"),
+            friend(6, "Anh"),
+        ];
+        let mut list: Vec<&Friend> = all.iter().collect();
+        order_friends(&mut list, FriendSort::NameAscending, &[]);
+        let ascending: Vec<i64> = list.iter().map(|f| f.id.0).collect();
+        assert_eq!(ascending, vec![6, 3, 5, 2, 4, 1]);
+
+        order_friends(&mut list, FriendSort::NameDescending, &[]);
+        let descending: Vec<i64> = list.iter().map(|f| f.id.0).collect();
+        assert_eq!(descending, vec![1, 4, 2, 5, 3, 6]);
     }
 
     #[test]
@@ -2193,7 +2264,7 @@ mod tests {
     fn name_sort_uses_the_username_when_the_display_name_is_empty() {
         let all = [friend(7, "zed"), friend(8, "")];
         let mut list: Vec<&Friend> = all.iter().collect();
-        order_friends(&mut list, FriendSort::NameAscending);
+        order_friends(&mut list, FriendSort::NameAscending, &[]);
         assert_eq!(list.iter().map(|f| f.id.0).collect::<Vec<_>>(), vec![8, 7]);
     }
 
@@ -2201,7 +2272,7 @@ mod tests {
     fn ordering_an_empty_list_is_a_no_op() {
         for sort in FriendSort::ALL {
             let mut list: Vec<&Friend> = Vec::new();
-            order_friends(&mut list, sort);
+            order_friends(&mut list, sort, &[]);
             assert!(list.is_empty());
         }
     }
@@ -2214,13 +2285,6 @@ mod tests {
             assert!(ids.insert(sort.radio_id()));
             assert_ne!(mezon_i18n::t("en", sort.title_key()), sort.title_key());
         }
-    }
-
-    #[test]
-    fn recent_sort_uses_last_sent_and_name_sorts_do_not() {
-        assert!(FriendSort::RecentInteraction.uses_last_sent());
-        assert!(!FriendSort::NameAscending.uses_last_sent());
-        assert!(!FriendSort::NameDescending.uses_last_sent());
     }
 
     #[test]
@@ -2260,6 +2324,35 @@ mod tests {
     }
 
     #[test]
+    fn dm_order_only_changes_when_a_listed_friend_moves() {
+        let listed = HashSet::from([UserId(1), UserId(2)]);
+        let order = |peers: &[i64]| {
+            let peers: Vec<UserId> = peers.iter().copied().map(UserId).collect();
+            listed_dm_order(&peers, &listed)
+        };
+        let before = order(&[1, 2, 9]);
+        assert_eq!(before, vec![UserId(1), UserId(2)]);
+        assert_eq!(order(&[9, 1, 2]), before);
+        assert_ne!(order(&[2, 1, 9]), before);
+    }
+
+    #[test]
+    fn only_the_recent_sort_outside_pending_follows_the_dm_order() {
+        assert!(follows_dm_order(
+            FriendsTab::All,
+            FriendSort::RecentInteraction
+        ));
+        assert!(!follows_dm_order(
+            FriendsTab::Pending,
+            FriendSort::RecentInteraction
+        ));
+        assert!(!follows_dm_order(
+            FriendsTab::All,
+            FriendSort::NameAscending
+        ));
+    }
+
+    #[test]
     fn recent_friends_put_new_friends_first_then_dm_peers_capped_at_five() {
         let added = [UserId(9)];
         let dm_peers: Vec<UserId> = (1..=8).map(UserId).collect();
@@ -2279,14 +2372,14 @@ mod tests {
     }
 
     #[test]
-    fn move_to_front_puts_recent_first_and_keeps_the_rest_in_server_order() {
-        let api_order = [
+    fn move_to_front_puts_recent_first_and_keeps_the_rest_in_order() {
+        let ordered = [
             friend(1, "a"),
             friend(2, "b"),
             friend(3, "c"),
             friend(4, "d"),
         ];
-        let mut list: Vec<&Friend> = api_order.iter().collect();
+        let mut list: Vec<&Friend> = ordered.iter().collect();
         let count = move_to_front(&mut list, &[UserId(3), UserId(1)]);
         assert_eq!(count, 2);
         assert_eq!(

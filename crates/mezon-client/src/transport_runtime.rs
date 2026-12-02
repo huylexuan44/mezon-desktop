@@ -3450,16 +3450,9 @@ impl TransportClient {
     }
 
     pub async fn list_friends(&self) -> Result<Vec<crate::transport::ApiFriend>> {
-        self.list_friends_with(false).await
-    }
-
-    pub async fn list_friends_with(
-        &self,
-        sort_by_last_sent: bool,
-    ) -> Result<Vec<crate::transport::ApiFriend>> {
         let transport = self.inner.clone();
         runtime()
-            .spawn(async move { transport.list_friends_with(sort_by_last_sent).await })
+            .spawn(async move { transport.list_friends().await })
             .await
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }

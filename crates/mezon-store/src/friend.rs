@@ -269,7 +269,6 @@ pub struct FriendStore {
     adding: bool,
     freshness: Freshness,
     reset_generation: u64,
-    sort_by_last_sent: bool,
     recently_added: Vec<UserId>,
     api: Arc<AppApi>,
     _conn_watch: Task<()>,
@@ -302,7 +301,6 @@ impl FriendStore {
             adding: false,
             freshness: Freshness::new(),
             reset_generation: 0,
-            sort_by_last_sent: true,
             recently_added: Vec::new(),
             api,
             _conn_watch: conn_watch,
@@ -374,15 +372,6 @@ impl FriendStore {
         &self.recently_added
     }
 
-    pub fn set_sort_by_last_sent(&mut self, sort_by_last_sent: bool, cx: &mut Context<Self>) {
-        if self.sort_by_last_sent == sort_by_last_sent {
-            return;
-        }
-        self.sort_by_last_sent = sort_by_last_sent;
-        self.freshness.mark_stale();
-        self.fetch(cx);
-    }
-
     pub fn is_adding(&self) -> bool {
         self.adding
     }
@@ -441,16 +430,14 @@ impl FriendStore {
         self.loading = true;
         let api = self.api.clone();
         let generation = self.reset_generation;
-        let sort_by_last_sent = self.sort_by_last_sent;
         cx.spawn(async move |this, cx| {
-            let result = api.list_friends_with(sort_by_last_sent).await;
+            let result = api.list_friends().await;
             let _ = this.update(cx, |this, cx| {
                 if this.reset_generation != generation {
                     return;
                 }
                 this.loading = false;
                 match result {
-                    Ok(_) if this.sort_by_last_sent != sort_by_last_sent => {}
                     Ok(list) => {
                         let me = this.current_user_id(cx);
                         this.friends = list.into_iter().map(|f| friend_from_api(f, me)).collect();
