@@ -32,6 +32,7 @@ use super::reaction_detail::{UserReactionPanel, emoji_error_fallback};
 use super::selection::{CornerKind, SelectableRegion, TextSegment};
 use super::time::format_message_time;
 use super::video_player::{VideoActivation, VideoFullscreenMode, VideoLayout};
+use crate::chat::profile_badges::{decorate_avatar, name_pro_badge};
 use crate::chat::role_style::{name_color, role_scope, role_style_view};
 use crate::chat::user_profile_popover::{ClickableContainer, profile_popover_menu};
 use crate::components::primitives::{Avatar, Icon, IconName, Sizable, Size, Spinner};
@@ -372,6 +373,17 @@ fn first_non_empty<'a>(preferred: &'a str, fallback: &'a str) -> &'a str {
     }
 }
 
+pub(super) fn message_decor_user_id(msg: &Message, cx: &App) -> Option<UserId> {
+    if msg.anonymous_sender
+        || msg.code.is_system()
+        || mezon_store::is_anonymous_sender_id(&msg.sender_id, cx)
+    {
+        return None;
+    }
+    msg.sender_user_id
+        .filter(|id| id.get() > 0 && !mezon_store::is_anonymous_user_id(*id, cx))
+}
+
 pub fn avatar_element(msg: &Message, ctx: &RowCtx, cx: &App) -> AnyElement {
     let mut avatar = Avatar::new()
         .with_size(Size::Small)
@@ -393,7 +405,13 @@ pub fn avatar_element(msg: &Message, ctx: &RowCtx, cx: &App) -> AnyElement {
     } else if !raw_url.is_empty() {
         avatar = avatar.src(raw_url);
     }
-    avatar.into_any_element()
+    let frame = message_decor_user_id(msg, cx).and_then(|user_id| ctx.user_decor(user_id).frame);
+    decorate_avatar(
+        avatar,
+        px(super::context::AVATAR_SIZE),
+        frame,
+        ctx.avatar_cache.clone(),
+    )
 }
 
 fn anonymous_message_avatar_urls(msg: &Message) -> (SharedString, Option<SharedString>) {
@@ -451,13 +469,14 @@ pub fn render_head(msg: &Message, ctx: &RowCtx) -> AnyElement {
             format_message_time(&msg.time_hhmm, msg.local_date, ctx.locale, ctx.now)
         })
     };
+    let awaiting_anonymous = awaits_anonymous_persona(msg, ctx.app);
     let mut name = div()
         .max_w_full()
         .min_w_0()
         .text_size(px(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(username_color);
-    name = if awaits_anonymous_persona(msg, ctx.app) {
+    name = if awaiting_anonymous {
         name.flex()
             .flex_row()
             .items_center()
@@ -472,6 +491,21 @@ pub fn render_head(msg: &Message, ctx: &RowCtx) -> AnyElement {
     } else {
         name.child(resolve_message_display_name(msg, ctx, ctx.app))
     };
+    if !awaiting_anonymous
+        && let Some(user_id) = message_decor_user_id(msg, ctx.app)
+        && let Some(pro_badge) = name_pro_badge(
+            ("msg-pro", msg.row_anchor_id.0 as usize),
+            ctx.user_decor(user_id).pro,
+            ctx.locale,
+            ctx.app,
+        )
+    {
+        name = name
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(div().ml(px(4.)).flex_shrink_0().child(pro_badge));
+    }
     if shows_anonymous_hat(msg, ctx.app) {
         name = name.flex().flex_row().items_center().child(
             Icon::new(IconName::Anonymous)
@@ -596,6 +630,14 @@ pub fn render_reply(msg: &Message, reference: &MessageReference, ctx: &RowCtx) -
             .size_px(px(20.))
             .image_cache(ctx.avatar_cache.clone())
     };
+    let reply_decor = ctx.user_decor(reference.sender_id);
+    let avatar = decorate_avatar(avatar, px(20.), reply_decor.frame, ctx.avatar_cache.clone());
+    let reply_pro_badge = name_pro_badge(
+        ("reply-pro", msg.row_anchor_id.0 as usize),
+        reply_decor.pro,
+        ctx.locale,
+        ctx.app,
+    );
 
     let jump_target = reference.message_ref_id;
     let topic_bucket = ctx
@@ -627,21 +669,26 @@ pub fn render_reply(msg: &Message, reference: &MessageReference, ctx: &RowCtx) -
                 .size_4()
                 .text_color(theme.text_muted),
         )
-        .child(reply_avatar_trigger(
-            reference,
-            is_anonymous,
-            avatar.into_any_element(),
-            ctx,
-        ))
+        .child(reply_avatar_trigger(reference, is_anonymous, avatar, ctx))
         .child(
             div()
-                .id(("reply-name", reference.message_ref_id.0 as usize))
+                .flex()
+                .flex_row()
+                .items_center()
                 .flex_none()
-                .whitespace_nowrap()
-                .font_weight(FontWeight::BOLD)
-                .text_color(gpui::rgb(REPLY_USERNAME_COLOR))
-                .hover(|s| s.underline())
-                .child(sender_name),
+                .child(
+                    div()
+                        .id(("reply-name", reference.message_ref_id.0 as usize))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(gpui::rgb(REPLY_USERNAME_COLOR))
+                        .hover(|s| s.underline())
+                        .child(sender_name),
+                )
+                .when_some(reply_pro_badge, |row, badge| {
+                    row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .child(if has_attachment_ref {
             div()
@@ -3053,5 +3100,41 @@ mod topic_viewer_playlist_tests {
                 "https://cdn.example/dup.png",
             ]
         );
+    }
+
+    #[gpui::test]
+    fn message_decor_user_id_skips_anonymous_system_and_zero(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+
+        use mezon_store::{AppConfig, Message, MessageCode, MessageId, UserId};
+
+        use super::message_decor_user_id;
+
+        cx.update(|cx| {
+            AppConfig::init_global(
+                Arc::new(AppConfig {
+                    anonymous_user_id: "9876".into(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+
+            let normal = Message::new(MessageId(1), "", "42", "Alice", 0);
+            assert_eq!(message_decor_user_id(&normal, cx), Some(UserId(42)));
+
+            let mut anon_flag = normal.clone();
+            anon_flag.anonymous_sender = true;
+            assert_eq!(message_decor_user_id(&anon_flag, cx), None);
+
+            let anon_id = Message::new(MessageId(2), "", "9876", "Anon", 0);
+            assert_eq!(message_decor_user_id(&anon_id, cx), None);
+
+            let mut system = normal.clone();
+            system.code = MessageCode::CreateThread;
+            assert_eq!(message_decor_user_id(&system, cx), None);
+
+            let zero = Message::new(MessageId(3), "", "0", "Zero", 0);
+            assert_eq!(message_decor_user_id(&zero, cx), None);
+        });
     }
 }

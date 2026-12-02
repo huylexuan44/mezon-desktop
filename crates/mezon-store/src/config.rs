@@ -564,6 +564,16 @@ impl AppConfig {
         format!("{base}/clans/clan/")
     }
 
+    pub fn forgot_password_url(&self, state: &str) -> String {
+        let authorize = self.oauth2_authorize_url.trim_end_matches(['?', '/']);
+        let redirect_enc: String =
+            url::form_urlencoded::byte_serialize(self.oauth2_redirect_uri.as_bytes()).collect();
+        format!(
+            "{authorize}?client_id={}&redirect_uri={redirect_enc}&response_type={}&scope={}&state={state}&prompt=login",
+            self.oauth2_client_id, self.oauth2_response_type, self.oauth2_scope
+        )
+    }
+
     pub fn avatar_proxy(&self, source: &str) -> String {
         self.imgproxy_url(source, 100, 100, "fit")
     }
@@ -1520,5 +1530,19 @@ mod tests {
     fn viewer_proxy_empty_returns_empty() {
         let cfg = AppConfig::dev_defaults();
         assert_eq!(cfg.viewer_proxy("", 100, 100), "");
+    }
+
+    #[test]
+    fn forgot_password_url_matches_the_web_authorize_link() {
+        let cfg = AppConfig::dev_defaults();
+        let url = cfg.forgot_password_url("abcdefgh12345678");
+        assert!(url.starts_with(
+            "https://oauth2.mezon.ai/oauth2/auth?client_id=f049f29e-12a9-464c-938f-0a2f60c3210b"
+        ));
+        assert!(url.contains("redirect_uri=https%3A%2F%2Fdev-mezon.nccsoft.vn%2Flogin%2Fcallback"));
+        assert!(url.contains("response_type=code"));
+        assert!(url.contains("scope=openid+offline"));
+        assert!(url.contains("state=abcdefgh12345678"));
+        assert!(url.ends_with("&prompt=login"));
     }
 }

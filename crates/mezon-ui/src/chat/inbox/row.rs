@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use chrono::{Local, TimeZone};
 use gpui::{
-    App, ClickEvent, Entity, FontWeight, HighlightStyle, Hsla, ObjectFit, SharedString, StyledText,
-    UnderlineStyle, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, HighlightStyle, Hsla, ObjectFit,
+    SharedString, StyledText, UnderlineStyle, Window, div, img, prelude::*, px, rgb,
 };
 use mezon_store::user_profile::CachedUserProfiles;
 use mezon_store::{
@@ -19,6 +19,9 @@ use crate::chat::file_type_icon::file_type_icon_for;
 use crate::chat::message::parts::FILE_NAME_COLOR;
 use crate::chat::message::{
     code_block_copy_overlay, interactive_link_text, resolve_message_link_url,
+};
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
 };
 use crate::components::primitives::{Avatar, Icon, IconName, Sizable, Size, h_flex, v_flex};
 use crate::image_cache::LruImageCache;
@@ -57,6 +60,7 @@ enum InboxInlineHighlight {
 
 #[derive(Clone)]
 pub(crate) struct NotificationRowView {
+    pub(crate) sender_user_id: Option<UserId>,
     sender_name: SharedString,
     avatar_url: Option<SharedString>,
     time_label: SharedString,
@@ -96,6 +100,7 @@ pub(crate) struct ProfileDependencies {
 
 #[derive(Clone)]
 pub(crate) struct TopicRowView {
+    pub(crate) sender_user_id: Option<UserId>,
     avatar_url: Option<SharedString>,
     reply_preview: TopicReplyPreview,
 }
@@ -541,6 +546,7 @@ pub(crate) fn build_notification_row_view(
     });
 
     NotificationRowView {
+        sender_user_id: parse_inbox_user_id(sender_id, cx),
         profile_dependencies,
         sender_name,
         avatar_url,
@@ -576,17 +582,31 @@ pub(crate) fn notification_sender_id(notification: &InboxNotification) -> &str {
         .unwrap_or(notification.sender_id.as_str())
 }
 
+fn parse_inbox_user_id(raw: &str, cx: &App) -> Option<UserId> {
+    parse_positive_user_id(raw).filter(|id| !mezon_store::is_anonymous_user_id(*id, cx))
+}
+
+fn topic_row_sender_id(resolved: UserId, topic: &TopicDiscussion, cx: &App) -> Option<UserId> {
+    if topic.last_sender_is_authoritative
+        && mezon_store::is_anonymous_sender_id(&topic.last_sender_id, cx)
+    {
+        return None;
+    }
+    (resolved.get() > 0 && !mezon_store::is_anonymous_user_id(resolved, cx)).then_some(resolved)
+}
+
 pub(crate) fn build_topic_row_view(topic: &TopicDiscussion, cx: &App) -> TopicRowView {
-    let avatar_url = TopicsStore::global(cx)
-        .read(cx)
-        .inbox_avatar(topic, cx)
-        .and_then(|(_, avatar)| {
-            let avatar = AppConfig::try_global(cx)
-                .map(|cfg| cfg.avatar_proxy(avatar))
-                .unwrap_or_else(|| avatar.to_string());
-            avatar_from(&avatar)
-        });
+    let topics = TopicsStore::global(cx);
+    let topics_ref = topics.read(cx);
+    let sender_user_id = topic_row_sender_id(topics_ref.inbox_display_sender(topic), topic, cx);
+    let avatar_url = topics_ref.inbox_avatar(topic, cx).and_then(|(_, avatar)| {
+        let avatar = AppConfig::try_global(cx)
+            .map(|cfg| cfg.avatar_proxy(avatar))
+            .unwrap_or_else(|| avatar.to_string());
+        avatar_from(&avatar)
+    });
     TopicRowView {
+        sender_user_id,
         avatar_url,
         reply_preview: topic.original_message_preview(),
     }
@@ -595,13 +615,22 @@ pub(crate) fn build_topic_row_view(topic: &TopicDiscussion, cx: &App) -> TopicRo
 fn render_avatar(
     url: Option<&SharedString>,
     size: Size,
+    frame: Option<&'static str>,
     avatar_cache: Entity<LruImageCache>,
 ) -> impl IntoElement {
-    let mut avatar = Avatar::new().with_size(size).image_cache(avatar_cache);
+    let avatar_px = match size {
+        Size::XSmall => px(20.),
+        Size::Small => px(40.),
+        Size::Medium => px(48.),
+        Size::Large => px(80.),
+    };
+    let mut avatar = Avatar::new()
+        .with_size(size)
+        .image_cache(avatar_cache.clone());
     if let Some(src) = url.filter(|s| !s.is_empty()) {
         avatar = avatar.src(src.clone());
     }
-    avatar
+    decorate_avatar(avatar, avatar_px, frame, avatar_cache)
 }
 
 fn render_mention_breadcrumb(theme: &Theme, breadcrumb: &MentionBreadcrumb) -> impl IntoElement {
@@ -1754,8 +1783,9 @@ pub(crate) fn render_message_head(
     sender_name: &SharedString,
     time_label: &SharedString,
     sender_name_color: Hsla,
+    pro_badge: Option<AnyElement>,
 ) -> impl IntoElement {
-    if time_label.is_empty() {
+    if time_label.is_empty() && pro_badge.is_none() {
         return div()
             .w_full()
             .min_w_0()
@@ -1781,16 +1811,21 @@ pub(crate) fn render_message_head(
                 .text_color(sender_name_color)
                 .child(sender_name.clone()),
         )
-        .child(
-            div()
-                .flex_none()
-                .ml_1()
-                .pt(px(4.))
-                .text_size(px(10.))
-                .line_height(px(20.))
-                .text_color(theme.tokens.text_secondary)
-                .child(time_label.clone()),
-        )
+        .when_some(pro_badge, |row, badge| {
+            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+        })
+        .when(!time_label.is_empty(), |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .ml_1()
+                    .pt(px(4.))
+                    .text_size(px(10.))
+                    .line_height(px(20.))
+                    .text_color(theme.tokens.text_secondary)
+                    .child(time_label.clone()),
+            )
+        })
         .into_any_element()
 }
 
@@ -1801,13 +1836,31 @@ pub fn render_notification_body(
     view: &NotificationRowView,
     avatar_cache: Entity<LruImageCache>,
     image_cache: Entity<LruImageCache>,
-    _cx: &App,
+    cx: &App,
 ) -> impl IntoElement {
     let is_for_you = notification.category == InboxCategory::ForYou;
     let is_mentions = notification.category == InboxCategory::Mentions;
     let is_messages = notification.category == InboxCategory::Messages;
     let attachment_label = mezon_i18n::t(locale, "message.clickToSeeAttachment");
     let direct_message_label = mezon_i18n::t(locale, "channelTopbar.directMessage");
+    let decor = view
+        .sender_user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let pro_badge = (is_mentions || is_messages)
+        .then_some(view.sender_user_id)
+        .flatten()
+        .and_then(|_| {
+            name_pro_badge(
+                (
+                    ElementId::Name(SharedString::new_static("inbox-msg-pro")),
+                    SharedString::from(notification.id.clone()),
+                ),
+                decor.pro,
+                locale,
+                cx,
+            )
+        });
 
     h_flex()
         .gap_4()
@@ -1816,6 +1869,7 @@ pub fn render_notification_body(
         .child(render_avatar(
             view.avatar_url.as_ref(),
             Size::Small,
+            decor.frame,
             avatar_cache.clone(),
         ))
         .child(
@@ -1889,6 +1943,7 @@ pub fn render_notification_body(
                                     &view.sender_name,
                                     &view.time_label,
                                     view.sender_name_color,
+                                    pro_badge,
                                 ))
                                 .when(
                                     view.body_is_attachment && view.attachment_link.is_empty(),
@@ -1932,8 +1987,12 @@ pub fn render_topic_body(
     _topic: &TopicDiscussion,
     view: &TopicRowView,
     avatar_cache: Entity<LruImageCache>,
-    _cx: &App,
+    cx: &App,
 ) -> impl IntoElement {
+    let decor = view
+        .sender_user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
     let topic_title = mezon_i18n::t(locale, "notification.topicAndYou");
     let replied_label = mezon_i18n::t(locale, "notification.repliedTo");
     let reply_text: SharedString = match &view.reply_preview {
@@ -1972,7 +2031,7 @@ pub fn render_topic_body(
         .items_start()
         .p_1()
         .pt_1()
-        .child(
+        .child(decorate_avatar(
             Avatar::new()
                 .src(
                     view.avatar_url
@@ -1981,8 +2040,11 @@ pub fn render_topic_body(
                 )
                 .fallback_src(TOPIC_DEFAULT_AVATAR)
                 .with_size(Size::Medium)
-                .image_cache(avatar_cache),
-        )
+                .image_cache(avatar_cache.clone()),
+            px(48.),
+            decor.frame,
+            avatar_cache,
+        ))
         .child(
             v_flex()
                 .flex_1()
@@ -2639,5 +2701,60 @@ mod tests {
             ranges[0].1,
             InboxInlineHighlight::Mention { is_role: false }
         );
+    }
+
+    #[gpui::test]
+    fn parse_inbox_user_id_and_topic_row_sender_id_filter_invalid_and_anonymous(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut cfg = AppConfig::dev_defaults();
+            cfg.anonymous_user_id = "9876".into();
+            AppConfig::init_global(std::sync::Arc::new(cfg), cx);
+
+            assert_eq!(parse_inbox_user_id("42", cx), Some(UserId(42)));
+            assert_eq!(parse_inbox_user_id("0", cx), None);
+            assert_eq!(parse_inbox_user_id("-1", cx), None);
+            assert_eq!(parse_inbox_user_id("", cx), None);
+            assert_eq!(parse_inbox_user_id("9876", cx), None);
+
+            let topic = TopicDiscussion {
+                id: "1".into(),
+                message_id: "2".into(),
+                clan_id: "3".into(),
+                channel_id: "4".into(),
+                creator_id: "10".into(),
+                last_sender_id: "20".into(),
+                last_sender_is_authoritative: false,
+                last_message_id: "5".into(),
+                content: String::new(),
+                last_message_content: String::new(),
+                last_message_attachments: Vec::new(),
+                last_message_timestamp: 0,
+                unread_count: 0,
+            };
+            assert_eq!(
+                topic_row_sender_id(UserId(10), &topic, cx),
+                Some(UserId(10))
+            );
+            assert_eq!(topic_row_sender_id(UserId(0), &topic, cx), None);
+            assert_eq!(topic_row_sender_id(UserId(9876), &topic, cx), None);
+
+            let mut auth_topic = topic.clone();
+            auth_topic.last_sender_is_authoritative = true;
+            assert_eq!(
+                topic_row_sender_id(UserId(20), &auth_topic, cx),
+                Some(UserId(20))
+            );
+
+            let mut auth_anon_topic = topic;
+            auth_anon_topic.last_sender_is_authoritative = true;
+            auth_anon_topic.last_sender_id = "9876".into();
+            assert_eq!(
+                topic_row_sender_id(UserId(9876), &auth_anon_topic, cx),
+                None
+            );
+            assert_eq!(topic_row_sender_id(UserId(10), &auth_anon_topic, cx), None);
+        });
     }
 }

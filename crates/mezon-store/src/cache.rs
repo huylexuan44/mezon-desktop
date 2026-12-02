@@ -98,7 +98,9 @@ impl<K: Eq + Hash + Clone, V> KeyedCache<K, V> {
 
     /// Like [`insert`], but never evicts any key in `protect` (e.g. active channel + topic).
     pub fn insert_protecting(&mut self, key: K, value: V, protect: &[&K]) {
-        self.order.retain(|k| k != &key);
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        }
         self.entries.insert(
             key.clone(),
             Entry {

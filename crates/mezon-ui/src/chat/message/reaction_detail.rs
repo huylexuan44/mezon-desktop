@@ -4,9 +4,14 @@ use gpui::{
 };
 use mezon_store::{
     AccountStore, BadgeService, ChannelId, ClanId, ClanList, ClanMembersStore, DirectKind,
-    DirectMessageStore, GroupMembersStore, MessageRef, MessagesEvent, MessagesStore, UserId,
+    DirectMessageStore, GroupMembersStore, MessageRef, MessagesEvent, MessagesStore, Settings,
+    UserId,
 };
 
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
+    subscribe_user_decor,
+};
 use crate::components::primitives::{Avatar, Icon, IconName};
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
@@ -18,7 +23,26 @@ pub struct UserReactionPanel {
     emoji_id: SharedString,
     emoji: SharedString,
     image_cache: Entity<LruImageCache>,
+    shown_user_ids: Vec<UserId>,
     _messages_sub: Subscription,
+    _decor_subs: Vec<Subscription>,
+}
+
+fn reaction_sender_ids(target: MessageRef, emoji_id: &str, emoji: &str, cx: &App) -> Vec<UserId> {
+    MessagesStore::global(cx)
+        .read(cx)
+        .reaction_view(target, emoji_id, emoji)
+        .map(|(_, senders)| {
+            senders
+                .iter()
+                .filter_map(|(sender_id, _)| parse_positive_user_id(sender_id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn reactors_contain_user(shown: &[UserId], matches: impl Fn(UserId) -> bool) -> bool {
+    shown.iter().any(|&id| matches(id))
 }
 
 impl UserReactionPanel {
@@ -30,19 +54,27 @@ impl UserReactionPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let store = MessagesStore::global(cx);
+        let shown_user_ids = reaction_sender_ids(target, &emoji_id, &emoji, cx);
         let messages_sub = cx.subscribe(&store, |this, _store, event: &MessagesEvent, cx| {
             if let MessagesEvent::Updated { message_id } = event
                 && (message_id.is_none() || *message_id == Some(this.target.id))
             {
+                this.shown_user_ids =
+                    reaction_sender_ids(this.target, &this.emoji_id, &this.emoji, cx);
                 cx.notify();
             }
+        });
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            reactors_contain_user(&this.shown_user_ids, matches)
         });
         Self {
             target,
             emoji_id,
             emoji,
             image_cache,
+            shown_user_ids,
             _messages_sub: messages_sub,
+            _decor_subs: decor_subs,
         }
     }
 }
@@ -138,6 +170,10 @@ impl Render for UserReactionPanel {
                     .child(self.emoji.clone()),
             );
 
+        let locale = Settings::try_global(cx)
+            .map(|settings| settings.read(cx).language.clone())
+            .unwrap_or_else(|| "en".to_string());
+
         let mut list = div()
             .id("reaction-users")
             .flex()
@@ -166,10 +202,17 @@ impl Render for UserReactionPanel {
             } else {
                 crate::util::imgproxy::avatar_url(cx, &avatar)
             };
-            let mut avatar_el = Avatar::new().size_px(px(32.));
+            let decor = uid.map(|id| resolve_user_decor(id, cx)).unwrap_or_default();
+            let mut avatar_el = Avatar::new()
+                .size_px(px(32.))
+                .image_cache(self.image_cache.clone());
             if !avatar_url.is_empty() {
                 avatar_el = avatar_el.src(avatar_url);
             }
+            let avatar_el =
+                decorate_avatar(avatar_el, px(32.), decor.frame, self.image_cache.clone());
+            let pro_badge =
+                uid.and_then(|_| name_pro_badge(("reaction-pro", index), decor.pro, &locale, cx));
 
             let is_own = current_uid.is_some_and(|u| u.get().to_string() == *sender_id);
             let remove = if is_own {
@@ -206,12 +249,23 @@ impl Render for UserReactionPanel {
                 .child(
                     div()
                         .flex_1()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .truncate()
+                        .min_w_0()
                         .max_w(px(150.))
-                        .text_color(theme.tokens.text_theme_primary)
-                        .child(display_name),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.tokens.text_theme_primary)
+                                .child(display_name),
+                        )
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
                 )
                 .child(
                     div()
@@ -296,5 +350,20 @@ pub fn emoji_error_fallback(
             .justify_center()
             .child(Icon::new(IconName::FileImage).size(size).text_color(color))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mezon_store::UserId;
+
+    use super::reactors_contain_user;
+
+    #[test]
+    fn reactors_contain_user_matches_shown_ids_only() {
+        let shown = vec![UserId(10), UserId(20)];
+        assert!(reactors_contain_user(&shown, |id| id == UserId(20)));
+        assert!(!reactors_contain_user(&shown, |id| id == UserId(30)));
+        assert!(!reactors_contain_user(&shown, |_| false));
     }
 }

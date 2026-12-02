@@ -19,11 +19,13 @@ use mezon_store::{
 use crate::app::shell::Shell;
 use crate::chat::clan_management_page::management_page;
 use crate::chat::message::format_channel_setting_relative_time_from_seconds;
+use crate::chat::profile_badges::{decorate_avatar, resolve_user_decor, subscribe_decorations};
 use crate::components::compositions::channel_row::channel_type_icon;
 use crate::components::primitives::{
     Avatar, ContextMenu, Icon, IconName, Input, InputEvent, InputState, PaginationButton,
     context_menu_at, pagination_button, pagination_items,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::router::{Route, Router};
 use crate::theme::ActiveTheme;
 use crate::util::text_utils::normalize_diacritics;
@@ -58,6 +60,16 @@ pub struct ClanChannelsPage {
     list_state: ListState,
     open_menu: Option<ChannelListMenuState>,
     pending_edit_channel: Option<ChannelId>,
+    avatar_cache: Entity<LruImageCache>,
+    _decor_sub: Option<Subscription>,
+}
+
+fn channel_rows_contain_user(rows: &[ChannelSetting], matches: impl Fn(UserId) -> bool) -> bool {
+    rows.iter().any(|row| {
+        matches(row.creator_id)
+            || matches(row.last_sender_id)
+            || row.user_ids.iter().take(3).any(|&id| matches(id))
+    })
 }
 
 #[derive(Clone)]
@@ -132,6 +144,10 @@ impl ClanChannelsPage {
         cx.observe(&PermissionStore::global(cx), |_, _, cx| cx.notify())
             .detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        let decor_sub = subscribe_decorations(cx, |this, matches| {
+            !this.expanded.is_empty() || channel_rows_contain_user(&this.cached_rows, matches)
+        });
+        let avatar_cache = shared_small_avatar_cache(cx);
         Self {
             clan_id: ClanId(0),
             settings,
@@ -152,6 +168,8 @@ impl ClanChannelsPage {
                 .suppress_hover_while_scrolling(),
             open_menu: None,
             pending_edit_channel: None,
+            avatar_cache,
+            _decor_sub: decor_sub,
         }
     }
 
@@ -415,12 +433,22 @@ impl ClanChannelsPage {
             .as_ref()
             .map(|member| member.avatar().to_string())
             .unwrap_or_default();
+        let decor = resolve_user_decor(user_id, cx);
+        let avatar_el = decorate_avatar(
+            Avatar::new()
+                .src(avatar)
+                .size_px(px(size))
+                .image_cache(self.avatar_cache.clone()),
+            px(size),
+            decor.frame,
+            self.avatar_cache.clone(),
+        );
         div()
             .id(format!("channel-avatar-{slot_id}-{}", user_id.get()))
             .when(tooltip, |element| {
                 element.tooltip(Tooltip::text(name.clone()))
             })
-            .child(Avatar::new().src(avatar).size_px(px(size)))
+            .child(avatar_el)
             .into_any_element()
     }
 
@@ -1306,5 +1334,32 @@ mod tests {
         assert!(has_channel_menu_actions(true, false, false));
         assert!(has_channel_menu_actions(false, true, false));
         assert!(has_channel_menu_actions(false, false, true));
+    }
+
+    #[test]
+    fn channel_rows_contain_user_checks_creator_last_sender_and_first_three_members() {
+        let row = ChannelSetting {
+            creator_id: UserId(1),
+            last_sender_id: UserId(2),
+            user_ids: vec![UserId(3), UserId(4), UserId(5), UserId(6)],
+            ..Default::default()
+        };
+        assert!(channel_rows_contain_user(
+            std::slice::from_ref(&row),
+            |id| { id == UserId(1) }
+        ));
+        assert!(channel_rows_contain_user(
+            std::slice::from_ref(&row),
+            |id| { id == UserId(2) }
+        ));
+        assert!(channel_rows_contain_user(
+            std::slice::from_ref(&row),
+            |id| { id == UserId(5) }
+        ));
+        assert!(!channel_rows_contain_user(
+            std::slice::from_ref(&row),
+            |id| id == UserId(6)
+        ));
+        assert!(!channel_rows_contain_user(&[row], |_| false));
     }
 }

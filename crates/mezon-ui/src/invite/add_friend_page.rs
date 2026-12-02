@@ -8,7 +8,11 @@ use mezon_store::{AppConfig, DirectMessageStore, FriendEvent, FriendStore, Setti
 use serde::Deserialize;
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::components::primitives::{Avatar, Button, ButtonVariants, v_flex};
+use crate::image_cache::shared_avatar_cache;
 use crate::router::{Route, Router, navigate, replace};
 use crate::theme::ActiveTheme;
 use crate::util::qr_image::{QrImage, QrImageOptions, build_qr_image};
@@ -51,6 +55,10 @@ pub struct AddFriendPage {
     _subscriptions: Vec<Subscription>,
 }
 
+fn target_matches_ids(target: Option<UserId>, matches: impl Fn(UserId) -> bool) -> bool {
+    target.is_some_and(matches)
+}
+
 impl AddFriendPage {
     pub fn new(settings: Entity<Settings>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(
@@ -68,6 +76,9 @@ impl AddFriendPage {
         let mut subscriptions = vec![subscription];
         subscriptions.push(cx.observe(&Router::global(cx), |this, _, cx| {
             this.sync_route(cx);
+        }));
+        subscriptions.extend(subscribe_user_decor(cx, |this, matches| {
+            target_matches_ids(this.target, matches)
         }));
         let mut page = Self {
             username: String::new(),
@@ -129,7 +140,6 @@ impl AddFriendPage {
                 target_size: 200,
                 min_module_scale: 2,
                 error_correction: qrcode::EcLevel::L,
-                clipboard_border: 0,
             },
         );
 
@@ -203,18 +213,30 @@ impl AddFriendPage {
 
 impl Render for AddFriendPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let avatar_cache = shared_avatar_cache(cx);
         let theme = cx.theme();
         let locale = self.settings.read(cx).language.clone();
         let adding = FriendStore::global(cx).read(cx).is_adding();
+        let decor = self
+            .target
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
 
-        let avatar = if self.avatar_url.is_empty() {
-            Avatar::new().size_px(px(80.)).into_any_element()
-        } else {
-            Avatar::new()
-                .src(self.avatar_url.clone())
-                .size_px(px(80.))
-                .into_any_element()
-        };
+        let mut avatar = Avatar::new()
+            .size_px(px(80.))
+            .image_cache(avatar_cache.clone());
+        if !self.avatar_url.is_empty() {
+            avatar = avatar.src(self.avatar_url.clone());
+        }
+        let avatar = decorate_avatar(avatar, px(80.), decor.frame, avatar_cache);
+        let pro_badge = self.target.and_then(|id| {
+            name_pro_badge(
+                ("add-friend-pro", id.get() as usize),
+                decor.pro,
+                &locale,
+                cx,
+            )
+        });
 
         let action = match self.relationship {
             Relationship::Checking => div()
@@ -257,10 +279,23 @@ impl Render for AddFriendPage {
                     .child(avatar)
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.tokens.text_theme_primary)
-                            .child(self.display_name.clone()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .max_w_full()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.tokens.text_theme_primary)
+                                    .child(self.display_name.clone()),
+                            )
+                            .when_some(pro_badge, |el, badge| {
+                                el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                            }),
                     )
                     .child(
                         div()
@@ -279,5 +314,20 @@ impl Render for AddFriendPage {
                     })
                     .child(action),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mezon_store::UserId;
+
+    use super::target_matches_ids;
+
+    #[test]
+    fn target_matches_ids_requires_matching_target() {
+        assert!(target_matches_ids(Some(UserId(10)), |id| id == UserId(10)));
+        assert!(!target_matches_ids(Some(UserId(10)), |id| id == UserId(20)));
+        assert!(!target_matches_ids(None, |id| id == UserId(10)));
+        assert!(!target_matches_ids(Some(UserId(10)), |_| false));
     }
 }

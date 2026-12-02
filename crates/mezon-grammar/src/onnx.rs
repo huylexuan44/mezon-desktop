@@ -6,7 +6,8 @@ use ort::session::Session;
 use ort::value::Tensor;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
 pub const INTENT_MIN_CONFIDENCE: f32 = 0.90;
 pub const ACCENT_MAX_CHARS: usize = 128;
@@ -107,8 +108,44 @@ fn accent_slot() -> &'static Mutex<SessionSlot> {
     ACCENT_SESSION.get_or_init(|| Mutex::new(SessionSlot::Pending))
 }
 
+fn lock_slot(slot: &Mutex<SessionSlot>) -> MutexGuard<'_, SessionSlot> {
+    match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            tracing::warn!("ONNX session mutex poisoned; disabling session");
+            slot.clear_poison();
+            let mut guard = poisoned.into_inner();
+            *guard = SessionSlot::Failed;
+            guard
+        }
+    }
+}
+
+fn guarded<T, E: std::fmt::Display>(kind: &str, f: impl FnOnce() -> Result<T, E>) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(err)) => {
+            tracing::warn!("Failed to load {kind} ONNX session: {err}");
+            None
+        }
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            tracing::warn!("{kind} ONNX session panicked while loading: {reason}");
+            None
+        }
+    }
+}
+
+fn load_session_guarded(kind: &str, bytes: &[u8]) -> Option<Session> {
+    guarded(kind, || load_session(bytes))
+}
+
 fn ensure_intent_session() -> Option<()> {
-    let mut guard = intent_slot().lock().unwrap();
+    let mut guard = lock_slot(intent_slot());
     match &*guard {
         SessionSlot::Ready(_) => return Some(()),
         SessionSlot::Failed => return None,
@@ -121,13 +158,12 @@ fn ensure_intent_session() -> Option<()> {
             return None;
         }
     };
-    match load_session(&bytes) {
-        Ok(session) => {
+    match load_session_guarded("intent", &bytes) {
+        Some(session) => {
             *guard = SessionSlot::Ready(session);
             Some(())
         }
-        Err(err) => {
-            tracing::warn!("Failed to load intent ONNX session: {err}");
+        None => {
             *guard = SessionSlot::Failed;
             None
         }
@@ -135,7 +171,7 @@ fn ensure_intent_session() -> Option<()> {
 }
 
 fn ensure_accent_session() -> Option<()> {
-    let mut guard = accent_slot().lock().unwrap();
+    let mut guard = lock_slot(accent_slot());
     match &*guard {
         SessionSlot::Ready(_) => return Some(()),
         SessionSlot::Failed => return None,
@@ -148,13 +184,12 @@ fn ensure_accent_session() -> Option<()> {
             return None;
         }
     };
-    match load_session(&bytes) {
-        Ok(session) => {
+    match load_session_guarded("accent", &bytes) {
+        Some(session) => {
             *guard = SessionSlot::Ready(session);
             Some(())
         }
-        Err(err) => {
-            tracing::warn!("Failed to load accent ONNX session: {err}");
+        None => {
             *guard = SessionSlot::Failed;
             None
         }
@@ -218,7 +253,7 @@ pub fn predict_dual(tokenizer: &VietnameseTokenizer, text: &str) -> Option<DualP
         Ok(t) => t,
         Err(_) => return None,
     };
-    let mut guard = intent_slot().lock().unwrap();
+    let mut guard = lock_slot(intent_slot());
     let SessionSlot::Ready(session) = &mut *guard else {
         return None;
     };
@@ -273,7 +308,7 @@ fn accent_logits(text: &str) -> Option<Vec<f32>> {
     let input_ids: Vec<i64> = text.chars().map(|ch| accent_char_id(ch) as i64).collect();
     let seq_len = input_ids.len();
     let input = Tensor::from_array(([1i64, seq_len as i64], input_ids)).ok()?;
-    let mut guard = accent_slot().lock().unwrap();
+    let mut guard = lock_slot(accent_slot());
     let SessionSlot::Ready(session) = &mut *guard else {
         return None;
     };
@@ -339,4 +374,57 @@ pub fn quick_replies_with_intent(
         top_k,
         Some(override_intent),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SessionSlot, guarded, lock_slot};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn poisoned_slot_reads_as_failed_and_is_cleared() {
+        let slot = Arc::new(Mutex::new(SessionSlot::Pending));
+        let poisoned_ref = Arc::clone(&slot);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = poisoned_ref.lock().unwrap();
+                panic!("simulated init panic");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert!(slot.is_poisoned());
+        let guard = lock_slot(&slot);
+        assert!(matches!(*guard, SessionSlot::Failed));
+        drop(guard);
+        assert!(!slot.is_poisoned());
+    }
+
+    #[test]
+    fn ready_slot_is_returned_unchanged() {
+        let slot = Mutex::new(SessionSlot::Pending);
+        let guard = lock_slot(&slot);
+        assert!(matches!(*guard, SessionSlot::Pending));
+        drop(guard);
+        assert!(!slot.is_poisoned());
+    }
+
+    #[test]
+    fn guarded_returns_none_on_panic() {
+        let result = guarded::<i32, &str>("test", || panic!("simulated load panic"));
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn guarded_returns_none_on_err() {
+        let result = guarded("test", || Err::<i32, &str>("simulated load error"));
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn guarded_returns_some_on_ok() {
+        let result = guarded("test", || Ok::<i32, &str>(5));
+        assert_eq!(result, Some(5));
+    }
 }

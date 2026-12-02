@@ -6,8 +6,10 @@ use gpui::{
 };
 use mezon_store::{ClanList, StickerEvent, StickerStore};
 
+use crate::chat::avatar_frames::{clan_frame_for_str, sync_category_frames};
+use crate::chat::profile_badges::decorate_avatar;
 use crate::components::primitives::{Icon, IconName};
-use crate::image_cache::LruImageCache;
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const RAIL_W: f32 = 44.;
@@ -40,6 +42,7 @@ struct StickerCategory {
     rail_id: SharedString,
     header_id: SharedString,
     logo: SharedString,
+    frame: Option<&'static str>,
     stickers: Vec<StickerCell>,
 }
 
@@ -65,7 +68,9 @@ pub struct StickerPanel {
     warmed_through: std::cell::Cell<usize>,
     list_dirty: bool,
     image_cache: Entity<LruImageCache>,
+    frame_cache: Entity<LruImageCache>,
     _sub: Option<Subscription>,
+    _clan_sub: Option<Subscription>,
 }
 
 impl EventEmitter<StickerPanelEvent> for StickerPanel {}
@@ -88,6 +93,19 @@ impl StickerPanel {
                 cx,
             )
         });
+        let frame_cache = shared_small_avatar_cache(cx);
+        let clan_sub = ClanList::try_global(cx).map(|store| {
+            cx.observe(&store, |this, _, cx| {
+                if sync_category_frames(
+                    &mut this.categories,
+                    |cat| &cat.key,
+                    |cat| &mut cat.frame,
+                    |id| clan_frame_for_str(id, cx),
+                ) {
+                    cx.notify();
+                }
+            })
+        });
         let mut panel = Self {
             query: String::new(),
             categories: Vec::new(),
@@ -104,7 +122,9 @@ impl StickerPanel {
             warmed_through: std::cell::Cell::new(0),
             list_dirty: true,
             image_cache,
+            frame_cache,
             _sub: sub,
+            _clan_sub: clan_sub,
         };
         panel.rebuild_snapshot(cx);
         panel
@@ -163,6 +183,7 @@ impl StickerPanel {
                                 sticker.clan_id
                             )),
                             logo,
+                            frame: clan_frame_for_str(&sticker.clan_id, cx),
                             stickers: vec![item],
                         })
                     }
@@ -294,7 +315,14 @@ impl Render for StickerPanel {
                 } else {
                     btn.hover(|s| s.bg(theme.tokens.bg_item_hover))
                 };
-                btn = btn.child(category_logo(&theme, &cat.logo, &cat.initial, 28.));
+                btn = btn.child(category_logo(
+                    &theme,
+                    &cat.logo,
+                    &cat.initial,
+                    28.,
+                    cat.frame,
+                    self.frame_cache.clone(),
+                ));
                 let key = cat.key.clone();
                 let btn = btn.on_click(move |_, _, cx| {
                     ent.update(cx, |this, cx| {
@@ -322,7 +350,13 @@ impl Render for StickerPanel {
                 let row = match this.rows.get(ix) {
                     Some(PickerRow::Header { cat_ix, collapsed }) => {
                         match this.categories.get(*cat_ix) {
-                            Some(cat) => render_header(&theme, cat, *collapsed, &list_entity),
+                            Some(cat) => render_header(
+                                &theme,
+                                cat,
+                                *collapsed,
+                                &this.frame_cache,
+                                &list_entity,
+                            ),
                             None => div().h(px(HEADER_PX)).into_any_element(),
                         }
                     }
@@ -391,6 +425,7 @@ fn render_header(
     theme: &Theme,
     cat: &StickerCategory,
     collapsed: bool,
+    frame_cache: &Entity<LruImageCache>,
     entity: &Entity<StickerPanel>,
 ) -> AnyElement {
     let ent = entity.clone();
@@ -408,7 +443,14 @@ fn render_header(
         .items_center()
         .gap_2()
         .cursor_pointer()
-        .child(category_logo(theme, &cat.logo, &cat.initial, 16.))
+        .child(category_logo(
+            theme,
+            &cat.logo,
+            &cat.initial,
+            16.,
+            cat.frame,
+            frame_cache.clone(),
+        ))
         .child(
             div()
                 .max_w(px(300.))
@@ -500,27 +542,31 @@ fn category_logo(
     logo: &SharedString,
     initial: &SharedString,
     size: f32,
+    frame: Option<&'static str>,
+    frame_cache: Entity<LruImageCache>,
 ) -> AnyElement {
-    if !logo.is_empty() {
-        return img(logo.clone())
+    let tile = if !logo.is_empty() {
+        img(logo.clone())
             .size(px(size))
             .aspect_square()
             .rounded_full()
             .object_fit(gpui::ObjectFit::Cover)
-            .into_any_element();
-    }
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(size))
-        .rounded_full()
-        .bg(theme.tokens.bg_active_member_channel)
-        .text_size(px(size * 0.42))
-        .font_weight(FontWeight::BOLD)
-        .text_color(theme.tokens.text_theme_primary)
-        .child(initial.clone())
-        .into_any_element()
+            .into_any_element()
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .rounded_full()
+            .bg(theme.tokens.bg_active_member_channel)
+            .text_size(px(size * 0.42))
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme.tokens.text_theme_primary)
+            .child(initial.clone())
+            .into_any_element()
+    };
+    decorate_avatar(tile, px(size), frame, frame_cache)
 }
 
 fn initial_letter(name: &str) -> String {

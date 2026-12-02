@@ -8,9 +8,12 @@ use mezon_store::{
     MISSION_SEND_MESSAGE, MISSION_VISIT, MessagesStore, OnboardingItem, OnboardingStore, Settings,
 };
 
+use crate::chat::avatar_frames::clan_frame_for_id;
 use crate::chat::clan_management_page::management_page;
+use crate::chat::profile_badges::decorate_avatar;
 use crate::clan::invite_people_modal::open_invite_people_modal;
 use crate::components::primitives::{Icon, IconName, h_flex, v_flex};
+use crate::image_cache::{LruImageCache, shared_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::imgproxy::proxied;
 use crate::util::theme::theme_is_light;
@@ -30,6 +33,7 @@ enum ContentState {
 pub struct ClanGuidePage {
     clan_id: ClanId,
     settings: Entity<Settings>,
+    avatar_cache: Entity<LruImageCache>,
 }
 
 impl ClanGuidePage {
@@ -46,6 +50,7 @@ impl ClanGuidePage {
         Self {
             clan_id: ClanId(0),
             settings,
+            avatar_cache: shared_avatar_cache(cx),
         }
     }
 
@@ -149,6 +154,12 @@ impl ClanGuidePage {
 
     fn render_header(&self, theme: &Theme, locale: &str, cx: &App) -> AnyElement {
         let logo = self.logo_url(cx);
+        let clan_frame = clan_frame_for_id(self.clan_id, cx);
+        let logo_radius = if clan_frame.is_some() {
+            px(56.)
+        } else {
+            px(24.)
+        };
         let clan_name = self.clan_name(locale, cx);
         let initial: SharedString = clan_name
             .chars()
@@ -160,6 +171,30 @@ impl ClanGuidePage {
         let invite_name = clan_name.clone();
         let invite_avatar = logo.clone();
         let invite_locale = locale.to_string();
+        let logo_tile = div()
+            .size(px(112.))
+            .rounded(logo_radius)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(logo.is_empty(), |element| {
+                element
+                    .bg(rgb(LOGO_PLACEHOLDER))
+                    .text_size(px(36.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.tokens.text_secondary)
+                    .child(initial)
+            })
+            .when(!logo.is_empty(), |element| {
+                element.child(
+                    img(proxied(cx, &logo, 224, 224, "fill"))
+                        .image_cache(&self.avatar_cache)
+                        .size_full()
+                        .rounded(logo_radius)
+                        .object_fit(ObjectFit::Cover),
+                )
+            });
         div()
             .flex()
             .flex_col()
@@ -173,28 +208,12 @@ impl ClanGuidePage {
                     .absolute()
                     .top(px(-48.))
                     .left_0()
-                    .size(px(112.))
-                    .rounded(px(24.))
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(logo.is_empty(), |element| {
-                        element
-                            .bg(rgb(LOGO_PLACEHOLDER))
-                            .text_size(px(36.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.tokens.text_secondary)
-                            .child(initial)
-                    })
-                    .when(!logo.is_empty(), |element| {
-                        element.child(
-                            img(proxied(cx, &logo, 224, 224, "fill"))
-                                .size_full()
-                                .rounded(px(24.))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                    }),
+                    .child(decorate_avatar(
+                        logo_tile,
+                        px(112.),
+                        clan_frame,
+                        self.avatar_cache.clone(),
+                    )),
             )
             .child(
                 h_flex()

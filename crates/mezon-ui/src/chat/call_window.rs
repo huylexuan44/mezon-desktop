@@ -6,15 +6,19 @@ use gpui::{
     deferred, div, img, prelude::*, px, rgb, rgba,
 };
 use mezon_store::{
-    AudioDeviceInfo, AudioStore, CallPeer, CallPhase, CallStore, ChannelId, DirectMessageStore,
-    MediaDevice, MediaFlags, Settings, VoiceRenderFrame,
+    AccountStore, AudioDeviceInfo, AudioStore, BadgeService, CallPeer, CallPhase, CallStore,
+    ChannelId, DirectMessageStore, MediaDevice, MediaFlags, Settings, UserId, VoiceRenderFrame,
 };
 
 use crate::app::shell::Shell;
 use crate::chat::media_permission_prompt::{
     media_access_missing, media_permission_badge, observe_media_access,
 };
+use crate::chat::profile_badges::{
+    UserDecor, decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::components::primitives::{Avatar, Icon, IconName};
+use crate::image_cache::{LruImageCache, shared_avatar_cache, shared_small_avatar_cache};
 use crate::router::{Route, Router};
 use crate::theme::{ActiveTheme, Theme};
 
@@ -86,14 +90,34 @@ fn dm_message_type(channel_id: i64, cx: &App) -> String {
         .unwrap_or_else(|| "3".into())
 }
 
+fn current_user_id(cx: &App) -> Option<UserId> {
+    if let Some(account_store) = AccountStore::try_global(cx)
+        && let Some(account) = account_store.read(cx).account.as_ref()
+        && account.user_id > 0
+    {
+        return Some(UserId(account.user_id));
+    }
+    BadgeService::try_global(cx).and_then(|badge| badge.read(cx).current_user_id(cx))
+}
+
 pub struct CallOverlay {
     call: Entity<CallStore>,
+    peer_user_id: Option<UserId>,
+    avatar_image_cache: Entity<LruImageCache>,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl CallOverlay {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let call = CallStore::global(cx);
-        cx.observe(&call, |_, call, cx| {
+        let incoming_peer = |store: &CallStore| {
+            matches!(store.phase(), CallPhase::Incoming)
+                .then(|| store.peer().map(|peer| UserId(peer.user_id)))
+                .flatten()
+        };
+        let peer_user_id = incoming_peer(call.read(cx));
+        cx.observe(&call, move |this, call, cx| {
+            this.peer_user_id = incoming_peer(call.read(cx));
             if call.update(cx, |store, _| store.take_mic_unavailable()) {
                 let locale = Settings::try_global(cx)
                     .map(|s| s.read(cx).language.clone())
@@ -107,7 +131,14 @@ impl CallOverlay {
         .detach();
         cx.observe(&Router::global(cx), |_, _, cx| cx.notify())
             .detach();
-        Self { call }
+        let decor_subs =
+            subscribe_user_decor(cx, |this, matches| this.peer_user_id.is_some_and(matches));
+        Self {
+            call,
+            peer_user_id,
+            avatar_image_cache: shared_avatar_cache(cx),
+            _decor_subs: decor_subs,
+        }
     }
 }
 
@@ -127,6 +158,8 @@ impl Render for CallOverlay {
         }
         let name = display_name(&peer);
         let avatar = peer.avatar.clone();
+        let peer_id = UserId(peer.user_id);
+        let decor = resolve_user_decor(peer_id, cx);
         let call = self.call.clone();
         let (card_bg, title_color, subtitle_color) = {
             let theme = cx.theme();
@@ -136,6 +169,12 @@ impl Render for CallOverlay {
             .map(|s| s.read(cx).language.clone())
             .unwrap_or_default();
         let incoming_label = mezon_i18n::t(&locale, "message.callLog.incomingCall").to_string();
+        let pro_badge = name_pro_badge(
+            ("call-incoming-pro", peer.user_id as usize),
+            decor.pro,
+            &locale,
+            cx,
+        );
 
         div()
             .absolute()
@@ -157,8 +196,32 @@ impl Render for CallOverlay {
                     .p_6()
                     .rounded_xl()
                     .bg(card_bg)
-                    .child(avatar_element(avatar.as_deref(), px(96.)))
-                    .child(div().text_color(title_color).text_xl().child(name))
+                    .child(avatar_element(
+                        avatar.as_deref(),
+                        px(96.),
+                        decor.frame,
+                        self.avatar_image_cache.clone(),
+                    ))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(title_color)
+                                    .text_xl()
+                                    .child(name),
+                            )
+                            .when_some(pro_badge, |row, badge| {
+                                row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                            }),
+                    )
                     .child(div().text_color(subtitle_color).child(incoming_label))
                     .child(
                         div()
@@ -199,6 +262,10 @@ impl Render for CallOverlay {
 
 pub struct CallPanelView {
     call: Entity<CallStore>,
+    peer_user_id: Option<UserId>,
+    local_user_id: Option<UserId>,
+    avatar_image_cache: Entity<LruImageCache>,
+    small_avatar_image_cache: Entity<LruImageCache>,
     input_devices: Vec<AudioDeviceInfo>,
     output_devices: Vec<AudioDeviceInfo>,
     default_input: Option<String>,
@@ -207,12 +274,17 @@ pub struct CallPanelView {
     enlarged: Option<CallTile>,
     _frame_pump: Option<gpui::Task<()>>,
     _audio_sub: Option<Subscription>,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl CallPanelView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let call = CallStore::global(cx);
+        let peer_user_id = call.read(cx).peer().map(|peer| UserId(peer.user_id));
+        let local_user_id = current_user_id(cx);
         cx.observe(&call, |this, call, cx| {
+            this.peer_user_id = call.read(cx).peer().map(|peer| UserId(peer.user_id));
+            this.local_user_id = current_user_id(cx);
             let (active, two_tile) = {
                 let store = call.read(cx);
                 (
@@ -260,8 +332,15 @@ impl CallPanelView {
             } else {
                 (Vec::new(), Vec::new(), None, None)
             };
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            this.peer_user_id.is_some_and(&matches) || this.local_user_id.is_some_and(&matches)
+        });
         let mut this = Self {
             call,
+            peer_user_id,
+            local_user_id,
+            avatar_image_cache: shared_avatar_cache(cx),
+            small_avatar_image_cache: shared_small_avatar_cache(cx),
             input_devices,
             output_devices,
             default_input,
@@ -270,6 +349,7 @@ impl CallPanelView {
             enlarged: None,
             _frame_pump: None,
             _audio_sub: audio_sub,
+            _decor_subs: decor_subs,
         };
         if !matches!(this.call.read(cx).phase(), CallPhase::Idle) {
             this.start_frame_pump(cx);
@@ -342,6 +422,10 @@ impl CallPanelView {
 
         let self_avatar_opt = (!self_avatar.is_empty()).then_some(self_avatar.as_str());
         let enlarged = if two_tile { self.enlarged } else { None };
+        let peer_decor = resolve_user_decor(UserId(peer.user_id), cx);
+        let local_decor = current_user_id(cx)
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
 
         let content = if two_tile {
             let locale = Settings::try_global(cx)
@@ -354,8 +438,13 @@ impl CallPanelView {
                 remote_frame,
                 &name,
                 avatar.as_deref(),
+                peer_decor,
                 remote.mic_on,
                 tile_layout(enlarged, CallTile::Remote),
+                &locale,
+                &self.avatar_image_cache,
+                &self.small_avatar_image_cache,
+                cx,
             );
             let local_tile = video_tile(
                 cx.entity(),
@@ -363,8 +452,13 @@ impl CallPanelView {
                 self_frame,
                 you_label,
                 self_avatar_opt,
+                local_decor,
                 local.mic_on,
                 tile_layout(enlarged, CallTile::Local),
+                &locale,
+                &self.avatar_image_cache,
+                &self.small_avatar_image_cache,
+                cx,
             );
             let stage = div().w_full().flex_1().min_h(px(0.));
             match enlarged {
@@ -386,7 +480,12 @@ impl CallPanelView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(avatar_element(avatar.as_deref(), px(72.)))
+                .child(avatar_element(
+                    avatar.as_deref(),
+                    px(72.),
+                    peer_decor.frame,
+                    self.avatar_image_cache.clone(),
+                ))
                 .when(
                     !remote.mic_on && matches!(phase, CallPhase::Connected),
                     |el| {
@@ -737,6 +836,16 @@ pub fn render_call_mini_bar(theme: &Theme, cx: &App) -> Option<gpui::AnyElement>
         name
     };
     let channel_id = peer.channel_id;
+    let peer_decor = resolve_user_decor(UserId(peer.user_id), cx);
+    let locale = Settings::try_global(cx)
+        .map(|s| s.read(cx).language.clone())
+        .unwrap_or_default();
+    let pro_badge = name_pro_badge(
+        ("call-mini-pro", peer.user_id as usize),
+        peer_decor.pro,
+        &locale,
+        cx,
+    );
     let hover_color = theme.text_primary;
     let call_hangup = call.clone();
 
@@ -782,10 +891,17 @@ pub fn render_call_mini_bar(theme: &Theme, cx: &App) -> Option<gpui::AnyElement>
                                 div()
                                     .id("call-mini-jump")
                                     .cursor_pointer()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
                                     .text_xs()
                                     .text_color(theme.text_secondary)
                                     .hover(move |s| s.text_color(hover_color))
-                                    .child(name)
+                                    .child(div().min_w_0().truncate().child(name))
+                                    .when_some(pro_badge, |row, badge| {
+                                        row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    })
                                     .on_click(move |_, _, cx| {
                                         let message_type = dm_message_type(channel_id, cx);
                                         crate::router::navigate(
@@ -823,20 +939,27 @@ fn display_name(peer: &CallPeer) -> String {
     }
 }
 
-fn avatar_element(avatar: Option<&str>, size: Pixels) -> gpui::AnyElement {
-    let mut element = Avatar::new().size_px(size);
+fn avatar_element(
+    avatar: Option<&str>,
+    size: Pixels,
+    frame: Option<&'static str>,
+    image_cache: Entity<LruImageCache>,
+) -> gpui::AnyElement {
+    let mut element = Avatar::new().size_px(size).image_cache(image_cache.clone());
     if let Some(url) = avatar
         && !url.is_empty()
     {
         element = element.src(url.to_string());
     }
-    element.into_any_element()
+    decorate_avatar(element, size, frame, image_cache)
 }
 
 fn frame_element(
     frame: Option<VoiceRenderFrame>,
     avatar: Option<&str>,
     avatar_size: Pixels,
+    avatar_frame: Option<&'static str>,
+    image_cache: Entity<LruImageCache>,
     fit: ObjectFit,
 ) -> gpui::AnyElement {
     match frame {
@@ -848,18 +971,24 @@ fn frame_element(
             .size_full()
             .object_fit(fit)
             .into_any_element(),
-        _ => avatar_element(avatar, avatar_size),
+        _ => avatar_element(avatar, avatar_size, avatar_frame, image_cache),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn video_tile(
     view: Entity<CallPanelView>,
     tile: CallTile,
     frame: Option<VoiceRenderFrame>,
     label: &str,
     avatar: Option<&str>,
+    decor: UserDecor,
     mic_on: bool,
     layout: TileLayout,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
+    small_avatar_cache: &Entity<LruImageCache>,
+    cx: &App,
 ) -> gpui::AnyElement {
     let (id, group) = match tile {
         CallTile::Remote => ("call-tile-remote", "call-tile-remote-group"),
@@ -870,6 +999,23 @@ fn video_tile(
         TileLayout::Main => (px(112.), ObjectFit::Contain, px(480.)),
         TileLayout::Pip => (px(40.), ObjectFit::Cover, px(PIP_TILE_WIDTH - 32.)),
     };
+    let image_cache = if avatar_size <= px(40.) {
+        small_avatar_cache.clone()
+    } else {
+        avatar_cache.clone()
+    };
+    let pro_badge = name_pro_badge(
+        (
+            "call-tile-pro",
+            match tile {
+                CallTile::Remote => 0usize,
+                CallTile::Local => 1usize,
+            },
+        ),
+        decor.pro,
+        locale,
+        cx,
+    );
     let hint_icon = if layout == TileLayout::Main {
         IconName::FullscreenExit
     } else {
@@ -912,7 +1058,14 @@ fn video_tile(
             .shadow_lg(),
     };
     tile_box
-        .child(frame_element(frame, avatar, avatar_size, fit))
+        .child(frame_element(
+            frame,
+            avatar,
+            avatar_size,
+            decor.frame,
+            image_cache,
+            fit,
+        ))
         .child(
             div()
                 .absolute()
@@ -936,7 +1089,10 @@ fn video_tile(
                             .text_color(rgb(0xffffff)),
                     )
                 })
-                .child(div().min_w_0().truncate().child(label.to_string())),
+                .child(div().min_w_0().truncate().child(label.to_string()))
+                .when_some(pro_badge, |el, badge| {
+                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .when(layout != TileLayout::Pip, |el| {
             el.child(

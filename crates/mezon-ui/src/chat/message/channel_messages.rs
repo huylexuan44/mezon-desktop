@@ -17,13 +17,14 @@ use gpui::{
 use ui::{ScrollAxes, Scrollbars, WithScrollbar};
 
 use mezon_store::{
-    BadgeService, BannedUsersStore, ChannelEvent, ChannelId, ChannelList, ChannelPermissionsEvent,
-    ChannelPermissionsStore, ClanId, ClanList, ClanMembersStore, DirectMessageStore,
-    EmbedDatePicker, EmbedInput, EmbedTextInput, Emoji, EmojiStore, GroupMembersStore, MessageCode,
-    MessageId, MessageRef, MessagesEvent, MessagesStore, PERMISSION_DELETE_MESSAGE,
-    PERMISSION_MANAGE_THREAD, PERMISSION_SEND_MESSAGE, PermissionStore, ProfileContext,
-    QUICK_MENU_TYPE_QUICK, QuickMenuStore, RolesEvent, RolesStore, Settings, SpriteAtlas,
-    TopicBadgeEvent, TopicBadgeStore, TopicsEvent, TopicsStore, UserId, UsersByUserStore,
+    AccountEvent, AccountStore, BadgeService, BannedUsersStore, ChannelEvent, ChannelId,
+    ChannelList, ChannelPermissionsEvent, ChannelPermissionsStore, ClanId, ClanList,
+    ClanMembersStore, DecorationEvent, DecorationStore, DirectMessageStore, EmbedDatePicker,
+    EmbedInput, EmbedTextInput, Emoji, EmojiStore, GroupMembersStore, MessageCode, MessageId,
+    MessageRef, MessagesEvent, MessagesStore, PERMISSION_DELETE_MESSAGE, PERMISSION_MANAGE_THREAD,
+    PERMISSION_SEND_MESSAGE, PermissionStore, ProfileContext, QUICK_MENU_TYPE_QUICK,
+    QuickMenuStore, RolesEvent, RolesStore, Settings, SpriteAtlas, TopicBadgeEvent,
+    TopicBadgeStore, TopicsEvent, TopicsStore, UserId, UsersByUserStore,
     message::{Message, composer_edit_source},
 };
 
@@ -1604,6 +1605,31 @@ pub struct ChannelMessages {
     _subs: Vec<Subscription>,
 }
 
+fn apply_decoration_event(memo: &mut RowMemo, event: &DecorationEvent) -> bool {
+    let DecorationEvent::Changed { user_ids } = event else {
+        return false;
+    };
+    let mut removed = false;
+    for user_id in user_ids {
+        if memo.decor.remove(user_id).is_some() {
+            removed = true;
+        }
+    }
+    removed
+}
+
+fn subscribe_decorations<T: 'static>(
+    decorations: &Entity<DecorationStore>,
+    row_memo: Rc<RefCell<RowMemo>>,
+    cx: &mut Context<T>,
+) -> Subscription {
+    cx.subscribe(decorations, move |_, _, event, cx| {
+        if apply_decoration_event(&mut row_memo.borrow_mut(), event) {
+            cx.notify();
+        }
+    })
+}
+
 impl ChannelMessages {
     pub fn register_as_active_timeline(entity: &Entity<Self>, cx: &mut App) {
         cx.set_global(ActiveTimeline(entity.downgrade()));
@@ -1642,6 +1668,7 @@ impl ChannelMessages {
     }
 
     pub fn new(settings: Entity<Settings>, cx: &mut Context<Self>) -> Self {
+        let row_memo = Rc::new(RefCell::new(RowMemo::default()));
         let mut subs: Vec<Subscription> = Vec::new();
         subs.push(cx.observe(&settings, |this, settings, cx| {
             this.cached_locale = settings.read(cx).language.clone().into();
@@ -1676,12 +1703,14 @@ impl ChannelMessages {
 
         let clan_members = ClanMembersStore::global(cx);
         let clan_members_observe = cx.observe(&clan_members, |this, _, cx| {
+            let mut memo = this.row_memo.borrow_mut();
+            memo.decor.clear();
             if !MessagesStore::global(cx).read(cx).is_dm() {
-                let mut memo = this.row_memo.borrow_mut();
                 memo.avatars.clear();
                 memo.display_names.clear();
                 memo.role_styles.clear();
             }
+            drop(memo);
             this.store_identity(Self::compute_identity(cx));
             this.refresh_derived_state(cx);
             cx.notify();
@@ -1723,6 +1752,25 @@ impl ChannelMessages {
                 cx.notify();
             }
         });
+
+        if let Some(decorations) = DecorationStore::try_global(cx) {
+            subs.push(subscribe_decorations(&decorations, row_memo.clone(), cx));
+        }
+        if let Some(account) = AccountStore::try_global(cx) {
+            let memo = row_memo.clone();
+            subs.push(cx.subscribe(&account, move |_, store, event, cx| {
+                if !matches!(event, AccountEvent::AccountLoaded) {
+                    return;
+                }
+                let Some(own_id) = store.read(cx).account.as_ref().map(|a| UserId(a.user_id))
+                else {
+                    return;
+                };
+                if memo.borrow_mut().decor.remove(&own_id).is_some() {
+                    cx.notify();
+                }
+            }));
+        }
 
         let roles_observe = cx.subscribe(&RolesStore::global(cx), |this, _, event, cx| {
             let RolesEvent::Changed { clan_id } = event else {
@@ -2278,7 +2326,7 @@ impl ChannelMessages {
             gif_reconcile_fingerprint: None,
             last_gif_reconcile: None,
             last_image_cache_sweep: None,
-            row_memo: Rc::new(RefCell::new(RowMemo::default())),
+            row_memo,
             row_memo_day: None,
             is_topic_box: false,
             topic_list_topic: None,
@@ -4106,6 +4154,7 @@ impl ChannelMessages {
         {
             let mut memo = self.row_memo.borrow_mut();
             memo.avatars.clear();
+            memo.decor.clear();
             memo.display_names.clear();
             memo.time_labels.clear();
             memo.rich_text.clear();
@@ -6756,5 +6805,137 @@ mod scroll_restore_tests {
                 want_restore: true,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod decoration_memo_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui::{AppContext as _, Subscription, TestAppContext};
+    use mezon_store::{DecorationEvent, DecorationStore, RealtimeDispatch, UserId};
+
+    use super::{RowMemo, apply_decoration_event, subscribe_decorations};
+    use crate::chat::profile_badges::UserDecor;
+
+    #[test]
+    fn apply_decoration_event_only_flags_ids_present_in_memo() {
+        let mut memo = RowMemo::default();
+        memo.decor.insert(
+            UserId(10),
+            UserDecor {
+                pro: true,
+                frame: Some("edu_1"),
+            },
+        );
+        memo.decor.insert(
+            UserId(20),
+            UserDecor {
+                pro: false,
+                frame: None,
+            },
+        );
+
+        assert!(!apply_decoration_event(
+            &mut memo,
+            &DecorationEvent::Changed {
+                user_ids: vec![UserId(99)],
+            },
+        ));
+        assert_eq!(memo.decor.len(), 2);
+
+        assert!(apply_decoration_event(
+            &mut memo,
+            &DecorationEvent::Changed {
+                user_ids: vec![UserId(99), UserId(10)],
+            },
+        ));
+        assert!(!memo.decor.contains_key(&UserId(10)));
+        assert!(memo.decor.contains_key(&UserId(20)));
+
+        assert!(!apply_decoration_event(
+            &mut memo,
+            &DecorationEvent::Invalidated
+        ));
+        assert!(memo.decor.contains_key(&UserId(20)));
+    }
+
+    #[gpui::test]
+    fn decoration_subscription_skips_notify_for_absent_ids(cx: &mut TestAppContext) {
+        struct Listener {
+            _sub: Subscription,
+        }
+
+        let memo = Rc::new(RefCell::new(RowMemo::default()));
+        memo.borrow_mut().decor.insert(
+            UserId(10),
+            UserDecor {
+                pro: true,
+                frame: Some("edu_1"),
+            },
+        );
+        memo.borrow_mut().decor.insert(
+            UserId(20),
+            UserDecor {
+                pro: true,
+                frame: Some("edu_2"),
+            },
+        );
+
+        let notifies = Arc::new(AtomicUsize::new(0));
+        let (store, _obs, _listener) = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let store = DecorationStore::init(api, cx);
+            let memo_for_sub = memo.clone();
+            let listener = cx.new(|cx| Listener {
+                _sub: subscribe_decorations(&store, memo_for_sub, cx),
+            });
+            let sink = notifies.clone();
+            let obs = cx.observe(&listener, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            (store, obs, listener)
+        });
+        cx.run_until_parked();
+        notifies.store(0, Ordering::SeqCst);
+
+        cx.update(|cx| {
+            store.update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(999)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.load(Ordering::SeqCst), 0);
+        assert_eq!(memo.borrow().decor.len(), 2);
+
+        cx.update(|cx| {
+            store.update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(10)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.load(Ordering::SeqCst), 1);
+        assert!(!memo.borrow().decor.contains_key(&UserId(10)));
+        assert!(memo.borrow().decor.contains_key(&UserId(20)));
+
+        cx.update(|cx| {
+            store.update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Invalidated);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.load(Ordering::SeqCst), 1);
+        assert!(memo.borrow().decor.contains_key(&UserId(20)));
     }
 }

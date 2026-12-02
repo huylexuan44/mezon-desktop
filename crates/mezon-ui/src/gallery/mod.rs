@@ -1,4 +1,4 @@
-use chrono::{Local, NaiveDate};
+use chrono::{Local, NaiveDate, TimeZone};
 use gpui::{
     App, AppContext, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     ListAlignment, ListState, MouseButton, MouseDownEvent, Render, SharedString, Subscription,
@@ -333,13 +333,14 @@ impl GalleryModal {
         if from.is_none() && to.is_none() {
             return;
         }
-        let (after, before) = calculate_timestamps(from, to);
+        let (after, before) = calculate_timestamps(from, to, &Local);
         self.applied_from_date = from;
         self.applied_to_date = to;
         self.viewport_autofill_remaining = MAX_VIEWPORT_AUTOFILL_PAGES;
         GalleryStore::global(cx).update(cx, |store, cx| {
             store.apply_date_filter(self.clan_id, self.channel_id, after, before, cx);
         });
+        self.close_calendar_pickers(cx);
         self.date_filter_open = false;
         cx.notify();
     }
@@ -392,12 +393,15 @@ impl GalleryModal {
                 picker.close(cx);
             });
             self.date_validation_error = None;
+        } else {
+            self.close_calendar_pickers(cx);
         }
         cx.notify();
     }
 
     fn close_date_filter_panel(&mut self, cx: &mut Context<Self>) {
         if self.date_filter_open {
+            self.close_calendar_pickers(cx);
             self.date_filter_open = false;
             cx.notify();
         }
@@ -1063,27 +1067,42 @@ fn format_date_label(date: NaiveDate) -> String {
     date.format(DATE_FMT).to_string()
 }
 
-fn start_of_day_ts(date: NaiveDate) -> u32 {
-    date.and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_utc().timestamp().try_into().ok())
+fn first_instant_of_day<Tz: TimeZone>(date: NaiveDate, tz: &Tz) -> Option<i64> {
+    (0..24).find_map(|hour| {
+        date.and_hms_opt(hour, 0, 0)?
+            .and_local_timezone(tz.clone())
+            .earliest()
+            .map(|dt| dt.timestamp())
+    })
+}
+
+fn start_of_day_ts<Tz: TimeZone>(date: NaiveDate, tz: &Tz) -> u32 {
+    first_instant_of_day(date, tz)
+        .and_then(|ts| ts.try_into().ok())
         .unwrap_or(0)
 }
 
-fn end_of_day_ts(date: NaiveDate) -> u32 {
-    date.and_hms_opt(23, 59, 59)
-        .and_then(|dt| dt.and_utc().timestamp().try_into().ok())
+fn end_of_day_ts<Tz: TimeZone>(date: NaiveDate, tz: &Tz) -> u32 {
+    date.succ_opt()
+        .and_then(|next| first_instant_of_day(next, tz))
+        .and_then(|ts| (ts - 1).try_into().ok())
         .unwrap_or(0)
 }
 
-fn calculate_timestamps(
+fn calculate_timestamps<Tz: TimeZone>(
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
+    tz: &Tz,
 ) -> (Option<u32>, Option<u32>) {
     match (from, to) {
-        (Some(start), Some(end)) if start == end => {
-            (Some(start_of_day_ts(start)), Some(end_of_day_ts(start)))
-        }
-        (from, to) => (from.map(start_of_day_ts), to.map(end_of_day_ts)),
+        (Some(start), Some(end)) if start == end => (
+            Some(start_of_day_ts(start, tz)),
+            Some(end_of_day_ts(start, tz)),
+        ),
+        (from, to) => (
+            from.map(|date| start_of_day_ts(date, tz)),
+            to.map(|date| end_of_day_ts(date, tz)),
+        ),
     }
 }
 
@@ -1102,6 +1121,7 @@ fn date_filter_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{FixedOffset, Utc};
 
     fn tile(id: i64) -> GalleryTile {
         GalleryTile {
@@ -1147,8 +1167,84 @@ mod tests {
 
         assert_eq!(draft, (Some(today), Some(today)));
         assert_eq!(
-            calculate_timestamps(draft.0, draft.1),
-            (Some(start_of_day_ts(today)), Some(end_of_day_ts(today)))
+            calculate_timestamps(draft.0, draft.1, &Local),
+            (
+                Some(start_of_day_ts(today, &Local)),
+                Some(end_of_day_ts(today, &Local))
+            )
+        );
+    }
+
+    fn utc_plus_7() -> FixedOffset {
+        FixedOffset::east_opt(7 * 3600).unwrap()
+    }
+
+    fn local_ts(tz: &FixedOffset, date: NaiveDate, hour: u32, minute: u32, second: u32) -> u32 {
+        date.and_hms_opt(hour, minute, second)
+            .unwrap()
+            .and_local_timezone(*tz)
+            .unwrap()
+            .timestamp() as u32
+    }
+
+    #[test]
+    fn single_day_filter_covers_the_whole_local_day_in_utc_plus_7() {
+        let tz = utc_plus_7();
+        let day = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let next_day = day.succ_opt().unwrap();
+
+        let (after, before) = calculate_timestamps(Some(day), Some(day), &tz);
+
+        assert_eq!(after, Some(1_795_626_000));
+        assert_eq!(before, Some(1_795_712_399));
+        assert_eq!(after, Some(local_ts(&tz, day, 0, 0, 0)));
+        assert_eq!(before, Some(local_ts(&tz, day, 23, 59, 59)));
+
+        let (after, before) = (after.unwrap(), before.unwrap());
+        let in_range = |ts: u32| after <= ts && ts <= before;
+        assert!(in_range(local_ts(&tz, day, 3, 0, 0)));
+        assert!(in_range(local_ts(&tz, day, 6, 59, 59)));
+        assert!(in_range(local_ts(&tz, day, 23, 30, 0)));
+        assert!(!in_range(local_ts(
+            &tz,
+            day.pred_opt().unwrap(),
+            23,
+            59,
+            59
+        )));
+        assert!(!in_range(local_ts(&tz, next_day, 3, 0, 0)));
+    }
+
+    #[test]
+    fn multi_day_filter_uses_local_boundaries_for_both_ends() {
+        let tz = utc_plus_7();
+        let from = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let to = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+
+        assert_eq!(
+            calculate_timestamps(Some(from), Some(to), &tz),
+            (
+                Some(local_ts(&tz, from, 0, 0, 0)),
+                Some(local_ts(&tz, to, 23, 59, 59))
+            )
+        );
+        assert_eq!(
+            calculate_timestamps(Some(from), None, &tz),
+            (Some(local_ts(&tz, from, 0, 0, 0)), None)
+        );
+        assert_eq!(
+            calculate_timestamps(None, Some(to), &tz),
+            (None, Some(local_ts(&tz, to, 23, 59, 59)))
+        );
+    }
+
+    #[test]
+    fn utc_filter_boundaries_are_unchanged() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+
+        assert_eq!(
+            calculate_timestamps(Some(day), Some(day), &Utc),
+            (Some(1_795_651_200), Some(1_795_737_599))
         );
     }
 

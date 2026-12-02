@@ -4,17 +4,21 @@ use gpui::{
     relative, size, uniform_list,
 };
 use mezon_store::{
-    ClanId, ClanMembersStore, ClanSound, PermissionStore, Settings, StickerEvent, StickerStore,
-    UserId, VoiceStore,
+    ClanId, ClanMembersStore, ClanSound, DecorationEvent, DecorationStore, PermissionStore,
+    Settings, StickerEvent, StickerStore, UserId, VoiceStore,
 };
 
 use super::sound_picker::{
     SoundEditTarget, SoundManagementPermissions, SoundPicker, SoundPickerEvent,
 };
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    UserDecor, decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
+};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, Sizable, Size, h_flex, v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::download::save_with_progress_toast;
 
@@ -33,8 +37,10 @@ struct SoundCardData {
     shortname: SharedString,
     src: SharedString,
     download_name: SharedString,
+    creator_id: Option<UserId>,
     creator_name: Option<SharedString>,
     creator_avatar: Option<SharedString>,
+    creator_decor: UserDecor,
     can_manage: bool,
 }
 
@@ -103,6 +109,7 @@ pub struct SoundSettingPage {
     clan_id_str: String,
     settings: Entity<Settings>,
     sticker_store: Entity<StickerStore>,
+    avatar_cache: Entity<LruImageCache>,
     scroll: ScrollHandle,
     grid_scroll: UniformListScrollHandle,
     grid_cells: Vec<SoundCardData>,
@@ -112,6 +119,7 @@ pub struct SoundSettingPage {
     _voice_observe: Subscription,
     _members_observe: Subscription,
     _perm_observe: Subscription,
+    _decor_sub: Option<Subscription>,
     _modal_sub: Option<Subscription>,
 }
 
@@ -150,12 +158,23 @@ impl SoundSettingPage {
             this.rebuild_sounds(cx);
             cx.notify();
         });
+        let avatar_cache = shared_small_avatar_cache(cx);
+        let decor_sub = DecorationStore::try_global(cx).map(|store| {
+            cx.subscribe(&store, |this, _, event: &DecorationEvent, cx| {
+                if let DecorationEvent::Changed { user_ids } = event
+                    && this.refresh_cell_decor(user_ids, cx)
+                {
+                    cx.notify();
+                }
+            })
+        });
 
         let mut this = Self {
             clan_id,
             clan_id_str,
             settings,
             sticker_store,
+            avatar_cache,
             scroll: ScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
             grid_cells: Vec::new(),
@@ -165,6 +184,7 @@ impl SoundSettingPage {
             _voice_observe: voice_observe,
             _members_observe: members_observe,
             _perm_observe: perm_observe,
+            _decor_sub: decor_sub,
             _modal_sub: None,
         };
         this.rebuild_sounds(cx);
@@ -195,6 +215,27 @@ impl SoundSettingPage {
             .iter()
             .map(|sound| self.card_data(sound, permissions.can_manage(&sound.creator_id), cx))
             .collect();
+    }
+
+    fn refresh_cell_decor(&mut self, changed_ids: &[UserId], cx: &App) -> bool {
+        if changed_ids.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        for card in &mut self.grid_cells {
+            let Some(user_id) = card.creator_id else {
+                continue;
+            };
+            if !changed_ids.contains(&user_id) {
+                continue;
+            }
+            let next = resolve_user_decor(user_id, cx);
+            if card.creator_decor != next {
+                card.creator_decor = next;
+                any_changed = true;
+            }
+        }
+        any_changed
     }
 
     fn creator_display(
@@ -228,13 +269,19 @@ impl SoundSettingPage {
 
     fn card_data(&self, sound: &ClanSound, can_manage: bool, cx: &App) -> SoundCardData {
         let (creator_name, creator_avatar) = self.creator_display(&sound.creator_id, cx);
+        let creator_id = parse_positive_user_id(&sound.creator_id);
+        let creator_decor = creator_id
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
         SoundCardData {
             id: SharedString::from(sound.id.clone()),
             shortname: SharedString::from(sound.shortname.clone()),
             src: SharedString::from(sound.src.clone()),
             download_name: sound_download_name(&sound.shortname, &sound.src),
+            creator_id,
             creator_name,
             creator_avatar,
+            creator_decor,
             can_manage,
         }
     }
@@ -371,6 +418,7 @@ impl SoundSettingPage {
     ) -> impl IntoElement {
         let row_count = self.grid_row_count();
         let list_entity = entity.clone();
+        let list_locale = SharedString::from(locale.to_string());
         let grid_height = px(row_count as f32 * SOUND_ROW_HEIGHT);
 
         let grid_list = uniform_list(
@@ -379,6 +427,7 @@ impl SoundSettingPage {
             move |range, _window, cx| {
                 let theme = cx.theme().clone();
                 let page = list_entity.read(cx);
+                let avatar_cache = page.avatar_cache.clone();
                 range
                     .map(|row_ix| {
                         render_sound_grid_row(
@@ -386,6 +435,8 @@ impl SoundSettingPage {
                             &page.grid_cells,
                             page.grid_columns,
                             &theme,
+                            &list_locale,
+                            &avatar_cache,
                             list_entity.clone(),
                             cx,
                         )
@@ -527,6 +578,8 @@ fn render_playbar(
 fn render_sound_card(
     sound: &SoundCardData,
     theme: &Theme,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
     entity: Entity<SoundSettingPage>,
     cx: &App,
 ) -> impl IntoElement {
@@ -540,6 +593,12 @@ fn render_sound_card(
     let download_url = sound.src.clone();
     let download_name = sound.download_name.clone();
     let play_url = url.clone();
+    let pro_badge = name_pro_badge(
+        SharedString::from(format!("sound-creator-pro-{sound_id}")),
+        sound.creator_decor.pro,
+        locale,
+        cx,
+    );
 
     v_flex()
         .id(SharedString::from(format!("sound-card-{sound_id}")))
@@ -682,31 +741,49 @@ fn render_sound_card(
                     .gap(px(4.0))
                     .mt(px(4.0))
                     .child({
-                        let mut avatar_el = Avatar::new().size_px(px(16.0));
+                        let mut avatar_el = Avatar::new()
+                            .size_px(px(16.0))
+                            .image_cache(avatar_cache.clone());
                         if !avatar.is_empty() {
                             avatar_el = avatar_el.src(avatar);
                         }
-                        div().flex_shrink_0().child(avatar_el)
+                        div().flex_shrink_0().child(decorate_avatar(
+                            avatar_el,
+                            px(16.0),
+                            sound.creator_decor.frame,
+                            avatar_cache.clone(),
+                        ))
                     })
                     .child(
-                        div()
+                        h_flex()
                             .min_w(px(0.0))
-                            .max_w(px(80.0))
-                            .text_xs()
-                            .text_color(theme.tokens.text_theme_primary)
-                            .truncate()
-                            .whitespace_nowrap()
-                            .child(name),
+                            .items_center()
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .max_w(px(80.0))
+                                    .text_xs()
+                                    .text_color(theme.tokens.text_theme_primary)
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .child(name),
+                            )
+                            .when_some(pro_badge, |el, badge| {
+                                el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                            }),
                     ),
             )
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_sound_grid_row(
     row_ix: usize,
     grid_cells: &[SoundCardData],
     grid_columns: usize,
     theme: &Theme,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
     entity: Entity<SoundSettingPage>,
     cx: &App,
 ) -> AnyElement {
@@ -720,7 +797,10 @@ fn render_sound_grid_row(
         .items_start();
 
     for sound in &grid_cells[start..end] {
-        row = row.child(render_sound_card(sound, theme, entity.clone(), cx).into_any_element());
+        row = row.child(
+            render_sound_card(sound, theme, locale, avatar_cache, entity.clone(), cx)
+                .into_any_element(),
+        );
     }
 
     row.into_any_element()

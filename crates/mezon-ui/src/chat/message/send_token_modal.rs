@@ -12,10 +12,14 @@ use mezon_store::{
 };
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::command_palette::SEARCH_CTRLK_DEBOUNCE_MS;
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, FocusCycle, Icon, IconName, Input, InputEvent, InputState,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::ActiveTheme;
 
 use mezon_store::TOKEN_DECIMAL_FACTOR as DECIMAL_FACTOR;
@@ -26,9 +30,20 @@ const RECIPIENT_MENU_MAX_PX: f32 = RECIPIENT_ROW_PX * 5.;
 #[derive(Clone)]
 struct Candidate {
     id: String,
+    user_id: Option<UserId>,
     username: SharedString,
     avatar: SharedString,
     filter_key: String,
+}
+
+fn parse_candidate_user_id(raw: &str) -> Option<UserId> {
+    raw.parse::<i64>().ok().filter(|id| *id > 0).map(UserId)
+}
+
+fn candidates_contain_user(candidates: &[Candidate], matches: impl Fn(UserId) -> bool) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| candidate.user_id.is_some_and(&matches))
 }
 
 struct Candidates {
@@ -51,11 +66,13 @@ pub struct SendTokenModal {
     sending: bool,
     suppress_search_change: bool,
     amount_reformat_queued: bool,
+    avatar_cache: Entity<LruImageCache>,
     _search_task: Task<()>,
     _search_sub: Subscription,
     _search_blur_sub: Subscription,
     _amount_sub: Subscription,
     _users_sub: Option<Subscription>,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl Focusable for SendTokenModal {
@@ -70,9 +87,9 @@ impl SendTokenModal {
         prefill: Option<(String, String)>,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Option<Entity<Self>> {
         if Shell::global(cx).read(cx).has_modal() {
-            return;
+            return None;
         }
         if let Some(wallet) = WalletStore::try_global(cx)
             && !wallet.read(cx).is_available()
@@ -94,7 +111,7 @@ impl SendTokenModal {
                     .placeholder(tr(
                         "userProfile.statusProfile.sendTokenModal.placeholders.amountPlaceholder",
                     ))
-                    .validate(|candidate, _| digit_count(candidate) <= MAX_AMOUNT_DIGITS)
+                    .validate(|candidate, _| accepts_amount_input(candidate))
             });
             let note = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -180,6 +197,11 @@ impl SendTokenModal {
                 },
             );
 
+            let decor_subs = subscribe_user_decor(cx, |this, matches| {
+                this.dropdown_open && candidates_contain_user(&this.visible, matches)
+            });
+            let avatar_cache = shared_small_avatar_cache(cx);
+
             let mut this = Self {
                 focus_handle: cx.focus_handle(),
                 locale,
@@ -195,11 +217,13 @@ impl SendTokenModal {
                 sending: false,
                 suppress_search_change: false,
                 amount_reformat_queued: false,
+                avatar_cache,
                 _search_task: Task::ready(()),
                 _search_sub: search_sub,
                 _search_blur_sub: search_blur_sub,
                 _amount_sub: amount_sub,
                 _users_sub: users_sub,
+                _decor_subs: decor_subs,
             };
             this.note
                 .update(cx, |input, cx| input.set_value(default_note, window, cx));
@@ -211,7 +235,8 @@ impl SendTokenModal {
         });
         let focus_handle = view.read(cx).focus_handle.clone();
         window.focus(&focus_handle, cx);
-        Shell::global(cx).update(cx, |shell, cx| shell.show_modal(view.into(), cx));
+        Shell::global(cx).update(cx, |shell, cx| shell.show_modal(view.clone().into(), cx));
+        Some(view)
     }
 
     fn build_candidates(cx: &App) -> Candidates {
@@ -279,8 +304,10 @@ impl SendTokenModal {
         } else {
             SharedString::from(crate::util::imgproxy::avatar_url(cx, avatar_url))
         };
+        let user_id = parse_candidate_user_id(&id);
         out.push(Candidate {
             id,
+            user_id,
             username: SharedString::from(username.to_string()),
             avatar,
             filter_key: format!("{username} {display_name}").to_lowercase(),
@@ -309,6 +336,19 @@ impl SendTokenModal {
 
     fn close(cx: &mut App) {
         Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
+    }
+
+    fn close_unless_sending(&self, cx: &mut App) {
+        if !self.sending {
+            Self::close(cx);
+        }
+    }
+
+    fn set_sending(&mut self, sending: bool, cx: &mut App) {
+        self.sending = sending;
+        Shell::global(cx).update(cx, |shell, _| {
+            shell.set_modal_backdrop_dismissible(!sending)
+        });
     }
 
     fn select_recipient(
@@ -414,7 +454,7 @@ impl SendTokenModal {
             })
             .unwrap_or_default();
 
-        self.sending = true;
+        self.set_sending(true, cx);
         self.error = None;
         cx.notify();
 
@@ -433,7 +473,7 @@ impl SendTokenModal {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.sending = false;
+                this.set_sending(false, cx);
                 match result {
                     Ok(_) => {
                         if let Some(user_id) = recipient_user_id {
@@ -525,7 +565,9 @@ impl Render for SendTokenModal {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.tokens.bg_item_hover))
-                    .on_click(|_: &ClickEvent, _window, cx| Self::close(cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_unless_sending(cx)
+                    }))
                     .child(
                         Icon::new(IconName::Close)
                             .size(px(20.))
@@ -590,7 +632,14 @@ impl Render for SendTokenModal {
                         let this = entity.read(cx);
                         range
                             .map(|ix| match this.visible.get(ix) {
-                                Some(candidate) => recipient_row(candidate, &entity, theme),
+                                Some(candidate) => recipient_row(
+                                    candidate,
+                                    &entity,
+                                    theme,
+                                    &this.locale,
+                                    &this.avatar_cache,
+                                    cx,
+                                ),
                                 None => div().h(px(RECIPIENT_ROW_PX)).into_any_element(),
                             })
                             .collect::<Vec<_>>()
@@ -679,7 +728,10 @@ impl Render for SendTokenModal {
                     .label(tk(
                         "userProfile.statusProfile.sendTokenModal.buttons.cancel",
                     ))
-                    .on_click(|_: &ClickEvent, _window, cx| Self::close(cx)),
+                    .disabled(self.sending)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_unless_sending(cx)
+                    })),
             )
             .child(
                 Button::new("send-token-submit")
@@ -705,7 +757,7 @@ impl Render for SendTokenModal {
                     cx.notify();
                     return;
                 }
-                Self::close(cx);
+                this.close_unless_sending(cx);
             }))
             .occlude()
             .w(px(480.))
@@ -730,6 +782,13 @@ impl Render for SendTokenModal {
 
 fn digit_count(raw: &str) -> usize {
     raw.chars().filter(|c| c.is_ascii_digit()).count()
+}
+
+fn accepts_amount_input(candidate: &str) -> bool {
+    candidate
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+        && digit_count(candidate) <= MAX_AMOUNT_DIGITS
 }
 
 fn parse_whole_token_amount(raw: &str) -> i64 {
@@ -763,7 +822,7 @@ fn amount_reformat_target(raw: &str, composing: bool, locale: &str) -> Option<St
 }
 
 fn format_amount_input(raw: &str, locale: &str) -> String {
-    if raw.is_empty() {
+    if digit_count(raw) == 0 {
         return String::new();
     }
     group_digits(parse_whole_token_amount(raw), group_separator(locale))
@@ -801,9 +860,33 @@ fn recipient_row(
     candidate: &Candidate,
     entity: &Entity<SendTokenModal>,
     theme: &crate::theme::Theme,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
+    cx: &App,
 ) -> AnyElement {
     let id = candidate.id.clone();
     let username = candidate.username.clone();
+    let decor = candidate
+        .user_id
+        .map(|uid| resolve_user_decor(uid, cx))
+        .unwrap_or_default();
+    let avatar = decorate_avatar(
+        Avatar::new()
+            .src(candidate.avatar.clone())
+            .size_px(px(28.))
+            .image_cache(avatar_cache.clone()),
+        px(28.),
+        decor.frame,
+        avatar_cache.clone(),
+    );
+    let pro_badge = candidate.user_id.and_then(|uid| {
+        name_pro_badge(
+            ("send-token-pro", uid.get() as usize),
+            decor.pro,
+            locale,
+            cx,
+        )
+    });
     div()
         .id(SharedString::from(format!(
             "send-token-user-{}",
@@ -826,12 +909,25 @@ fn recipient_row(
                 });
             }
         })
-        .child(Avatar::new().src(candidate.avatar.clone()).size_px(px(28.)))
+        .child(avatar)
         .child(
             div()
-                .text_sm()
-                .text_color(theme.tokens.text_secondary)
-                .child(candidate.username.clone()),
+                .flex()
+                .flex_row()
+                .items_center()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.tokens.text_secondary)
+                        .child(candidate.username.clone()),
+                )
+                .when_some(pro_badge, |el, badge| {
+                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .into_any_element()
 }
@@ -860,9 +956,89 @@ fn order_visible(candidates: &Candidates, needle: &str, hits: &HashSet<String>) 
 mod tests {
     use super::{
         Candidate, Candidates, DECIMAL_FACTOR, HashSet, MAX_AMOUNT_DIGITS, SharedString, UserId,
-        amount_exceeds_balance, amount_reformat_target, digit_count, format_amount_input,
-        format_thousands, fresh_hits, order_visible, parse_whole_token_amount,
+        accepts_amount_input, amount_exceeds_balance, amount_reformat_target,
+        candidates_contain_user, digit_count, format_amount_input, format_thousands, fresh_hits,
+        order_visible, parse_candidate_user_id, parse_whole_token_amount,
     };
+    use super::{SendTokenModal, Shell};
+    use gpui::{EntityInputHandler, TestAppContext};
+
+    #[test]
+    fn the_amount_field_accepts_only_digits_and_group_separators() {
+        assert!(accepts_amount_input(""));
+        assert!(accepts_amount_input("1234"));
+        assert!(accepts_amount_input("1.234"));
+        assert!(accepts_amount_input("1,234"));
+        assert!(!accepts_amount_input("a"));
+        assert!(!accepts_amount_input("12a"));
+        assert!(!accepts_amount_input("-5"));
+        assert!(!accepts_amount_input("1 234"));
+        assert!(!accepts_amount_input("1e3"));
+        assert!(!accepts_amount_input("١٢"));
+        assert!(accepts_amount_input(&"9".repeat(MAX_AMOUNT_DIGITS)));
+        assert!(!accepts_amount_input(&"9".repeat(MAX_AMOUNT_DIGITS + 1)));
+    }
+
+    #[gpui::test]
+    fn typing_letters_into_the_amount_field_is_ignored(cx: &mut TestAppContext) {
+        cx.update(Shell::init);
+        let cx = cx.add_empty_window();
+        let modal = cx
+            .update(|window, cx| SendTokenModal::open("en".into(), None, window, cx))
+            .expect("no other modal is open");
+        let amount = modal.read_with(cx, |modal, _| modal.amount.clone());
+        let type_text = |text: &str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                amount.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, text, window, cx)
+                })
+            });
+            cx.run_until_parked();
+        };
+
+        type_text("a", cx);
+        assert_eq!(
+            amount.read_with(cx, |input, _| input.value().to_string()),
+            ""
+        );
+        type_text("5", cx);
+        type_text("x", cx);
+        assert_eq!(
+            amount.read_with(cx, |input, _| input.value().to_string()),
+            "5"
+        );
+        cx.update(|window, cx| {
+            amount.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "e", None, window, cx)
+            })
+        });
+        assert_eq!(
+            amount.read_with(cx, |input, _| input.value().to_string()),
+            "5"
+        );
+    }
+
+    #[gpui::test]
+    fn the_modal_stays_open_until_an_in_flight_transfer_settles(cx: &mut TestAppContext) {
+        let shell = cx.update(Shell::init);
+        let cx = cx.add_empty_window();
+        let modal = cx
+            .update(|window, cx| SendTokenModal::open("en".into(), None, window, cx))
+            .expect("no other modal is open");
+
+        modal.update(cx, |modal, cx| modal.set_sending(true, cx));
+        assert!(!shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible()));
+        modal.update(cx, |modal, cx| modal.close_unless_sending(cx));
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.modal_view_id()),
+            Some(modal.entity_id())
+        );
+
+        modal.update(cx, |modal, cx| modal.set_sending(false, cx));
+        assert!(shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible()));
+        modal.update(cx, |modal, cx| modal.close_unless_sending(cx));
+        assert!(!shell.read_with(cx, |shell, _| shell.has_modal()));
+    }
 
     #[test]
     fn keeps_digits_like_the_react_handler() {
@@ -986,7 +1162,18 @@ mod tests {
     #[test]
     fn clearing_the_amount_field_stays_empty() {
         assert_eq!(format_amount_input("", "vi"), "");
-        assert_eq!(format_amount_input("abc", "vi"), "0");
+    }
+
+    #[test]
+    fn typing_only_non_digits_leaves_the_amount_field_empty() {
+        assert_eq!(format_amount_input("a", "vi"), "");
+        assert_eq!(format_amount_input("abc", "en"), "");
+        assert_eq!(format_amount_input("0", "vi"), "0");
+        assert_eq!(format_amount_input("a1", "vi"), "1");
+        assert_eq!(
+            amount_reformat_target("a", false, "vi"),
+            Some(String::new())
+        );
     }
 
     #[test]
@@ -999,6 +1186,7 @@ mod tests {
     fn candidate(id: &str, username: &str, display_name: &str) -> Candidate {
         Candidate {
             id: id.into(),
+            user_id: parse_candidate_user_id(id),
             username: username.into(),
             avatar: SharedString::default(),
             filter_key: format!("{username} {display_name}").to_lowercase(),
@@ -1077,5 +1265,22 @@ mod tests {
         };
         let stale = fresh_hits("bot-r", "bot", &[UserId(2), UserId(3)]);
         assert_eq!(ids(&order_visible(&candidates, "bot-r", &stale)), ["2"]);
+    }
+
+    #[test]
+    fn candidate_user_id_parsing_and_matching_skip_invalid_ids() {
+        assert_eq!(parse_candidate_user_id("12"), Some(UserId(12)));
+        assert_eq!(parse_candidate_user_id("0"), None);
+        assert_eq!(parse_candidate_user_id("-5"), None);
+        assert_eq!(parse_candidate_user_id("abc"), None);
+
+        let visible = vec![
+            candidate("12", "alice", "Alice"),
+            candidate("0", "zero", ""),
+        ];
+        assert!(candidates_contain_user(&visible, |id| id == UserId(12)));
+        assert!(!candidates_contain_user(&visible, |id| id == UserId(99)));
+        assert!(!candidates_contain_user(&visible, |id| id == UserId(0)));
+        assert!(!candidates_contain_user(&visible, |_| false));
     }
 }

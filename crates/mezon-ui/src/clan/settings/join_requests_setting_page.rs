@@ -1,6 +1,6 @@
 use gpui::{
-    Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    App, Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div,
+    prelude::*, px,
 };
 use mezon_store::{
     CLAN_JOIN_MODE_INSTANT, CLAN_JOIN_MODE_REQUEST_APPROVAL, ClanId, ClanList, JoinPendingItem,
@@ -9,18 +9,27 @@ use mezon_store::{
 use ui::utils::{DateTimeType, format_distance_from_now};
 
 use crate::app::shell::Shell;
-use crate::components::primitives::{
-    Avatar, Button, ButtonVariants, Sizable, Size, h_flex, v_flex,
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
 };
+use crate::components::primitives::{
+    Avatar, Button, ButtonVariants, Sizable, Size, UnsavedChangesBar, h_flex, v_flex,
+};
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const PAGE_LIMIT: i32 = 50;
+
+fn join_requests_contain_user(items: &[JoinPendingItem], matches: impl Fn(UserId) -> bool) -> bool {
+    items.iter().any(|item| matches(item.user_id))
+}
 
 pub struct JoinRequestsSettingPage {
     clan_id: ClanId,
     clan_list: Entity<ClanList>,
     settings: Entity<Settings>,
-    join_mode: i32,
+    saved_join_mode: i32,
+    draft_join_mode: i32,
     saving_join_mode: bool,
     items: Vec<JoinPendingItem>,
     cursor: String,
@@ -28,8 +37,9 @@ pub struct JoinRequestsSettingPage {
     loading_more: bool,
     fetch_failed: bool,
     reviewing_user: Option<UserId>,
+    avatar_cache: Entity<LruImageCache>,
     _clan_sub: Subscription,
-    _join_mode_task: Option<Task<()>>,
+    _decor_subs: Vec<Subscription>,
     _fetch_task: Option<Task<()>>,
     _review_task: Option<Task<()>>,
 }
@@ -41,7 +51,7 @@ impl JoinRequestsSettingPage {
         settings: Entity<Settings>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let join_mode = clan_list
+        let saved_join_mode = clan_list
             .read(cx)
             .clan_by_id(clan_id)
             .map(|c| c.join_mode)
@@ -51,17 +61,25 @@ impl JoinRequestsSettingPage {
                 return;
             }
             if let Some(clan) = list.read(cx).clan_by_id(clan_id)
-                && this.join_mode != clan.join_mode
+                && sync_join_mode(
+                    &mut this.draft_join_mode,
+                    &mut this.saved_join_mode,
+                    clan.join_mode,
+                )
             {
-                this.join_mode = clan.join_mode;
                 cx.notify();
             }
+        });
+        let avatar_cache = shared_small_avatar_cache(cx);
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            join_requests_contain_user(&this.items, matches)
         });
         let mut this = Self {
             clan_id,
             clan_list,
             settings,
-            join_mode,
+            saved_join_mode,
+            draft_join_mode: saved_join_mode,
             saving_join_mode: false,
             items: Vec::new(),
             cursor: String::new(),
@@ -69,8 +87,9 @@ impl JoinRequestsSettingPage {
             loading_more: false,
             fetch_failed: false,
             reviewing_user: None,
+            avatar_cache,
             _clan_sub: clan_sub,
-            _join_mode_task: None,
+            _decor_subs: decor_subs,
             _fetch_task: None,
             _review_task: None,
         };
@@ -79,54 +98,77 @@ impl JoinRequestsSettingPage {
     }
 
     pub fn release(&mut self) {
-        self._join_mode_task.take();
         self._fetch_task.take();
         self._review_task.take();
     }
 
-    fn set_join_mode(&mut self, next_mode: i32, cx: &mut Context<Self>) {
-        if self.saving_join_mode || self.join_mode == next_mode {
+    pub fn should_show_save_bar(&self) -> bool {
+        self.draft_join_mode != self.saved_join_mode
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving_join_mode
+    }
+
+    pub fn select_join_mode(&mut self, next_mode: i32, cx: &mut Context<Self>) {
+        if self.saving_join_mode || self.draft_join_mode == next_mode {
             return;
         }
-        let prev_mode = self.join_mode;
-        self.join_mode = next_mode;
+        self.draft_join_mode = next_mode;
+        cx.notify();
+    }
+
+    pub fn reset_join_mode(&mut self, cx: &mut Context<Self>) {
+        if self.saving_join_mode || self.draft_join_mode == self.saved_join_mode {
+            return;
+        }
+        self.draft_join_mode = self.saved_join_mode;
+        cx.notify();
+    }
+
+    pub fn save_join_mode(&mut self, cx: &mut Context<Self>) {
+        if self.saving_join_mode || self.draft_join_mode == self.saved_join_mode {
+            return;
+        }
+        let target_mode = self.draft_join_mode;
         self.saving_join_mode = true;
         cx.notify();
 
         let clan_id = self.clan_id;
         let locale = self.settings.read(cx).language.clone();
-        self._join_mode_task = Some(cx.spawn(async move |this, cx| {
-            let task = this
-                .update(cx, |this, cx| {
-                    this.clan_list.update(cx, |store, cx| {
-                        store.update_join_mode(clan_id, next_mode, cx)
-                    })
-                })
-                .ok();
-            let Some(task) = task else {
-                return;
-            };
-            let result = task.await;
-            let failed = result.is_err();
+        let save_task = self.clan_list.update(cx, |store, cx| {
+            store.update_join_mode(clan_id, target_mode, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = save_task.await;
+            let succeeded = result.is_ok();
+            if let Err(err) = &result {
+                tracing::error!("update join_mode failed: {err}");
+            }
             let _ = this.update(cx, |this, cx| {
                 this.saving_join_mode = false;
-                if let Err(err) = &result {
-                    tracing::error!("update join_mode failed: {err}");
-                    this.join_mode = prev_mode;
+                if succeeded {
+                    this.saved_join_mode = target_mode;
                 }
                 cx.notify();
             });
-            if failed {
-                cx.update(|cx| {
-                    Shell::global(cx).update(cx, |shell, cx| {
-                        let message =
-                            mezon_i18n::t(&locale, "clanOverviewSetting.toast.saveError")
-                                .to_string();
+            cx.update(|cx| {
+                Shell::global(cx).update(cx, |shell, cx| {
+                    if succeeded {
+                        shell.success(
+                            mezon_i18n::t(&locale, "clanOverviewSetting.toast.saveSuccess")
+                                .to_string(),
+                            cx,
+                        );
+                    } else {
+                        let message = mezon_i18n::t(&locale, "clanOverviewSetting.toast.saveError")
+                            .to_string();
                         shell.error(message, cx);
-                    });
+                    }
                 });
-            }
-        }));
+            });
+        })
+        .detach();
     }
 
     fn fetch_requests(&mut self, next_cursor: String, append: bool, cx: &mut Context<Self>) {
@@ -274,7 +316,7 @@ impl JoinRequestsSettingPage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected = self.join_mode == mode;
+        let selected = self.draft_join_mode == mode;
         let disabled = self.saving_join_mode;
         let indicator_border = if selected {
             theme.text_primary
@@ -307,7 +349,7 @@ impl JoinRequestsSettingPage {
                 el.cursor_pointer().hover(|s| s.bg(theme.bg_hover))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_join_mode(mode, cx);
+                this.select_join_mode(mode, cx);
             }))
             .child(
                 div()
@@ -377,10 +419,20 @@ impl JoinRequestsSettingPage {
             None
         };
         let subtitle = Self::format_requested_subtitle(item.create_time_seconds, locale);
-        let mut avatar = Avatar::new().size_px(px(40.0));
+        let decor = resolve_user_decor(user_id, cx);
+        let mut avatar = Avatar::new()
+            .size_px(px(40.0))
+            .image_cache(self.avatar_cache.clone());
         if !item.avatar_url.is_empty() {
             avatar = avatar.src(item.avatar_url.clone());
         }
+        let avatar = decorate_avatar(avatar, px(40.0), decor.frame, self.avatar_cache.clone());
+        let pro_badge = name_pro_badge(
+            ("join-request-pro", user_id.get() as usize),
+            decor.pro,
+            locale,
+            cx,
+        );
         let any_busy = self.reviewing_user.is_some();
 
         h_flex()
@@ -412,13 +464,24 @@ impl JoinRequestsSettingPage {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(primary_name),
+                                        h_flex()
+                                            .min_w(px(0.0))
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.0))
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .child(primary_name),
+                                            )
+                                            .when_some(pro_badge, |el, badge| {
+                                                el.child(
+                                                    div().ml(px(4.)).flex_shrink_0().child(badge),
+                                                )
+                                            }),
                                     )
                                     .when_some(secondary_username, |el, username| {
                                         el.child(
@@ -432,7 +495,9 @@ impl JoinRequestsSettingPage {
                                     }),
                             )
                             .when_some(subtitle, |el, sub| {
-                                el.child(div().text_xs().text_color(theme.text_secondary).child(sub))
+                                el.child(
+                                    div().text_xs().text_color(theme.text_secondary).child(sub),
+                                )
                             }),
                     ),
             )
@@ -487,9 +552,7 @@ impl Render for JoinRequestsSettingPage {
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.text_primary)
                     .mb(px(4.0))
-                    .child(
-                        mezon_i18n::t(&locale, "clanSettings.joinMode.title").to_uppercase(),
-                    ),
+                    .child(mezon_i18n::t(&locale, "clanSettings.joinMode.title").to_uppercase()),
             )
             .child(self.render_join_mode_option(
                 "join-mode-instant",
@@ -638,7 +701,11 @@ impl Render for JoinRequestsSettingPage {
 
         v_flex()
             .w_full()
-            .pb(px(32.0))
+            .pb(px(if self.should_show_save_bar() {
+                96.0
+            } else {
+                32.0
+            }))
             .child(join_mode_section)
             .child(
                 v_flex()
@@ -649,5 +716,113 @@ impl Render for JoinRequestsSettingPage {
                     .child(header)
                     .child(body),
             )
+    }
+}
+
+pub fn render_join_requests_save_bar(
+    page: Entity<JoinRequestsSettingPage>,
+    locale: &str,
+    _theme: &Theme,
+    cx: &App,
+) -> impl IntoElement {
+    let saving = page.read(cx).is_saving();
+    let reset = page.clone();
+    let save = page.clone();
+    UnsavedChangesBar::new(
+        mezon_i18n::t(locale, "clanSettings.modalSaveChanges.title"),
+        Button::new("join-requests-reset")
+            .label(mezon_i18n::t(locale, "clanSettings.modalSaveChanges.reset"))
+            .ghost()
+            .disabled(saving)
+            .on_click(move |_, _, cx| {
+                reset.update(cx, |page, cx| page.reset_join_mode(cx));
+            }),
+        Button::new("join-requests-save")
+            .label(mezon_i18n::t(
+                locale,
+                "clanSettings.modalSaveChanges.saveChanges",
+            ))
+            .primary()
+            .disabled(saving)
+            .on_click(move |_, _, cx| {
+                save.update(cx, |page, cx| page.save_join_mode(cx));
+            }),
+    )
+}
+
+fn sync_join_mode(draft: &mut i32, saved: &mut i32, incoming: i32) -> bool {
+    if *saved == incoming {
+        return false;
+    }
+    if *draft == *saved {
+        *draft = incoming;
+    }
+    *saved = incoming;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use mezon_store::{
+        CLAN_JOIN_MODE_INSTANT, CLAN_JOIN_MODE_REQUEST_APPROVAL, ClanId, JoinPendingItem, UserId,
+    };
+
+    use super::{join_requests_contain_user, sync_join_mode};
+
+    #[test]
+    fn sync_join_mode_updates_clean_draft() {
+        let mut draft = CLAN_JOIN_MODE_INSTANT;
+        let mut saved = CLAN_JOIN_MODE_INSTANT;
+        assert!(sync_join_mode(
+            &mut draft,
+            &mut saved,
+            CLAN_JOIN_MODE_REQUEST_APPROVAL
+        ));
+        assert_eq!(draft, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+        assert_eq!(saved, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+    }
+
+    #[test]
+    fn sync_join_mode_preserves_unsaved_draft() {
+        let mut draft = CLAN_JOIN_MODE_REQUEST_APPROVAL;
+        let mut saved = CLAN_JOIN_MODE_INSTANT;
+        assert!(!sync_join_mode(
+            &mut draft,
+            &mut saved,
+            CLAN_JOIN_MODE_INSTANT
+        ));
+        assert_eq!(draft, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+        assert_eq!(saved, CLAN_JOIN_MODE_INSTANT);
+    }
+
+    #[test]
+    fn sync_join_mode_clears_dirty_state_when_incoming_matches_draft() {
+        let mut draft = CLAN_JOIN_MODE_REQUEST_APPROVAL;
+        let mut saved = CLAN_JOIN_MODE_INSTANT;
+        assert!(sync_join_mode(
+            &mut draft,
+            &mut saved,
+            CLAN_JOIN_MODE_REQUEST_APPROVAL
+        ));
+        assert_eq!(draft, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+        assert_eq!(saved, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+    }
+
+    #[test]
+    fn join_requests_contain_user_matches_pending_requesters_only() {
+        let items = vec![JoinPendingItem {
+            id: 1,
+            clan_id: ClanId(1),
+            user_id: UserId(21),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            avatar_url: String::new(),
+            channel_id: 0,
+            invite_id: 0,
+            create_time_seconds: 0,
+        }];
+        assert!(join_requests_contain_user(&items, |id| id == UserId(21)));
+        assert!(!join_requests_contain_user(&items, |id| id == UserId(22)));
+        assert!(!join_requests_contain_user(&items, |_| false));
     }
 }

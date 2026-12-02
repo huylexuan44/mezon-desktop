@@ -3,12 +3,15 @@ use crate::components::primitives::{Icon, IconName};
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, SharedString, Task, UniformListScrollHandle,
-    Window, div, img, prelude::*, px, relative, uniform_list,
+    App, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window, div, img, prelude::*, px, relative, uniform_list,
 };
-use mezon_store::{MessageId, MessagesStore, PollAnswerView, PollVoter};
+use mezon_store::{MessageId, MessagesStore, PollAnswerView, PollVoter, UserId};
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
 
@@ -34,6 +37,18 @@ pub struct PollDetailModal {
     voter_scroll: UniformListScrollHandle,
     image_cache: Entity<LruImageCache>,
     _fetch: Task<()>,
+    _decor_subs: Vec<Subscription>,
+}
+
+fn voters_contain_user(
+    voters_by_answer: Option<&[Arc<[PollVoter]>]>,
+    matches: impl Fn(UserId) -> bool,
+) -> bool {
+    voters_by_answer.is_some_and(|by_answer| {
+        by_answer
+            .iter()
+            .any(|voters| voters.iter().any(|voter| matches(voter.user_id)))
+    })
 }
 
 impl Focusable for PollDetailModal {
@@ -85,6 +100,9 @@ impl PollDetailModal {
                     cx.notify();
                 });
             });
+            let decor_subs = subscribe_user_decor(cx, |this, matches| {
+                voters_contain_user(this.voters_by_answer.as_deref(), matches)
+            });
             Self {
                 focus_handle: cx.focus_handle(),
                 locale,
@@ -99,6 +117,7 @@ impl PollDetailModal {
                 voter_scroll: UniformListScrollHandle::new(),
                 image_cache,
                 _fetch: fetch,
+                _decor_subs: decor_subs,
             }
         });
 
@@ -214,11 +233,13 @@ impl Render for PollDetailModal {
         } else {
             let rows: Arc<[PollVoter]> = voters.cloned().unwrap_or_default();
             let count = rows.len();
+            let voter_locale = locale.clone();
+            let image_cache = self.image_cache.clone();
             let list = uniform_list("poll-detail-voters", count, move |range, _window, cx| {
                 let theme = cx.theme().clone();
                 range
                     .map(|ix| match rows.get(ix) {
-                        Some(voter) => render_voter(voter, &theme),
+                        Some(voter) => render_voter(voter, &theme, &voter_locale, &image_cache, cx),
                         None => div().h(px(VOTER_ROW_PX)).into_any_element(),
                     })
                     .collect::<Vec<_>>()
@@ -315,8 +336,33 @@ impl Render for PollDetailModal {
     }
 }
 
-fn render_voter(voter: &PollVoter, theme: &crate::theme::Theme) -> gpui::AnyElement {
+fn render_voter(
+    voter: &PollVoter,
+    theme: &crate::theme::Theme,
+    locale: &str,
+    image_cache: &Entity<LruImageCache>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let decor = resolve_user_decor(voter.user_id, cx);
+    let avatar = decorate_avatar(
+        img(voter.avatar_proxied.clone())
+            .size(px(40.))
+            .rounded_full()
+            .flex_shrink_0(),
+        px(40.),
+        decor.frame,
+        image_cache.clone(),
+    );
+    let pro_badge = name_pro_badge(
+        ("poll-voter-pro", voter.user_id.0 as usize),
+        decor.pro,
+        locale,
+        cx,
+    );
+
     div()
+        .h(px(VOTER_ROW_PX))
+        .px(px(6.))
         .flex()
         .flex_row()
         .items_center()
@@ -324,12 +370,7 @@ fn render_voter(voter: &PollVoter, theme: &crate::theme::Theme) -> gpui::AnyElem
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .child(
-            img(voter.avatar_proxied.clone())
-                .size(px(40.))
-                .rounded_full()
-                .flex_shrink_0(),
-        )
+        .child(avatar)
         .child(
             div()
                 .flex()
@@ -338,11 +379,22 @@ fn render_voter(voter: &PollVoter, theme: &crate::theme::Theme) -> gpui::AnyElem
                 .min_w_0()
                 .child(
                     div()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.tokens.text_secondary)
-                        .child(voter.display_name.clone()),
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.tokens.text_secondary)
+                                .child(voter.display_name.clone()),
+                        )
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
                 )
                 .child(
                     div()
@@ -353,4 +405,32 @@ fn render_voter(voter: &PollVoter, theme: &crate::theme::Theme) -> gpui::AnyElem
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::SharedString;
+    use mezon_store::{PollVoter, UserId};
+
+    use super::voters_contain_user;
+
+    fn voter(id: i64) -> PollVoter {
+        PollVoter {
+            user_id: UserId(id),
+            display_name: SharedString::default(),
+            username: SharedString::default(),
+            avatar_proxied: SharedString::default(),
+        }
+    }
+
+    #[test]
+    fn voters_contain_user_checks_loaded_answers() {
+        let answers = vec![Arc::from([voter(10)]), Arc::from([voter(20)])];
+        assert!(!voters_contain_user(None, |id| id == UserId(10)));
+        assert!(voters_contain_user(Some(&answers), |id| id == UserId(20)));
+        assert!(!voters_contain_user(Some(&answers), |id| id == UserId(30)));
+        assert!(!voters_contain_user(Some(&answers), |_| false));
+    }
 }
