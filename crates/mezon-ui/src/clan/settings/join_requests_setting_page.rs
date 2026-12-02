@@ -9,12 +9,20 @@ use mezon_store::{
 use ui::utils::{DateTimeType, format_distance_from_now};
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Sizable, Size, UnsavedChangesBar, h_flex, v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const PAGE_LIMIT: i32 = 50;
+
+fn join_requests_contain_user(items: &[JoinPendingItem], matches: impl Fn(UserId) -> bool) -> bool {
+    items.iter().any(|item| matches(item.user_id))
+}
 
 pub struct JoinRequestsSettingPage {
     clan_id: ClanId,
@@ -29,7 +37,9 @@ pub struct JoinRequestsSettingPage {
     loading_more: bool,
     fetch_failed: bool,
     reviewing_user: Option<UserId>,
+    avatar_cache: Entity<LruImageCache>,
     _clan_sub: Subscription,
+    _decor_subs: Vec<Subscription>,
     _fetch_task: Option<Task<()>>,
     _review_task: Option<Task<()>>,
 }
@@ -60,6 +70,10 @@ impl JoinRequestsSettingPage {
                 cx.notify();
             }
         });
+        let avatar_cache = shared_small_avatar_cache(cx);
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            join_requests_contain_user(&this.items, matches)
+        });
         let mut this = Self {
             clan_id,
             clan_list,
@@ -73,7 +87,9 @@ impl JoinRequestsSettingPage {
             loading_more: false,
             fetch_failed: false,
             reviewing_user: None,
+            avatar_cache,
             _clan_sub: clan_sub,
+            _decor_subs: decor_subs,
             _fetch_task: None,
             _review_task: None,
         };
@@ -403,10 +419,20 @@ impl JoinRequestsSettingPage {
             None
         };
         let subtitle = Self::format_requested_subtitle(item.create_time_seconds, locale);
-        let mut avatar = Avatar::new().size_px(px(40.0));
+        let decor = resolve_user_decor(user_id, cx);
+        let mut avatar = Avatar::new()
+            .size_px(px(40.0))
+            .image_cache(self.avatar_cache.clone());
         if !item.avatar_url.is_empty() {
             avatar = avatar.src(item.avatar_url.clone());
         }
+        let avatar = decorate_avatar(avatar, px(40.0), decor.frame, self.avatar_cache.clone());
+        let pro_badge = name_pro_badge(
+            ("join-request-pro", user_id.get() as usize),
+            decor.pro,
+            locale,
+            cx,
+        );
         let any_busy = self.reviewing_user.is_some();
 
         h_flex()
@@ -438,13 +464,24 @@ impl JoinRequestsSettingPage {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(primary_name),
+                                        h_flex()
+                                            .min_w(px(0.0))
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.0))
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .child(primary_name),
+                                            )
+                                            .when_some(pro_badge, |el, badge| {
+                                                el.child(
+                                                    div().ml(px(4.)).flex_shrink_0().child(badge),
+                                                )
+                                            }),
                                     )
                                     .when_some(secondary_username, |el, username| {
                                         el.child(
@@ -458,7 +495,9 @@ impl JoinRequestsSettingPage {
                                     }),
                             )
                             .when_some(subtitle, |el, sub| {
-                                el.child(div().text_xs().text_color(theme.text_secondary).child(sub))
+                                el.child(
+                                    div().text_xs().text_color(theme.text_secondary).child(sub),
+                                )
                             }),
                     ),
             )
@@ -513,9 +552,7 @@ impl Render for JoinRequestsSettingPage {
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.text_primary)
                     .mb(px(4.0))
-                    .child(
-                        mezon_i18n::t(&locale, "clanSettings.joinMode.title").to_uppercase(),
-                    ),
+                    .child(mezon_i18n::t(&locale, "clanSettings.joinMode.title").to_uppercase()),
             )
             .child(self.render_join_mode_option(
                 "join-mode-instant",
@@ -726,9 +763,11 @@ fn sync_join_mode(draft: &mut i32, saved: &mut i32, incoming: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use mezon_store::{CLAN_JOIN_MODE_INSTANT, CLAN_JOIN_MODE_REQUEST_APPROVAL};
+    use mezon_store::{
+        CLAN_JOIN_MODE_INSTANT, CLAN_JOIN_MODE_REQUEST_APPROVAL, ClanId, JoinPendingItem, UserId,
+    };
 
-    use super::sync_join_mode;
+    use super::{join_requests_contain_user, sync_join_mode};
 
     #[test]
     fn sync_join_mode_updates_clean_draft() {
@@ -767,5 +806,23 @@ mod tests {
         ));
         assert_eq!(draft, CLAN_JOIN_MODE_REQUEST_APPROVAL);
         assert_eq!(saved, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+    }
+
+    #[test]
+    fn join_requests_contain_user_matches_pending_requesters_only() {
+        let items = vec![JoinPendingItem {
+            id: 1,
+            clan_id: ClanId(1),
+            user_id: UserId(21),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            avatar_url: String::new(),
+            channel_id: 0,
+            invite_id: 0,
+            create_time_seconds: 0,
+        }];
+        assert!(join_requests_contain_user(&items, |id| id == UserId(21)));
+        assert!(!join_requests_contain_user(&items, |id| id == UserId(22)));
+        assert!(!join_requests_contain_user(&items, |_| false));
     }
 }

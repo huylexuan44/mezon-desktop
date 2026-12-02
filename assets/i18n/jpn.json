@@ -1486,6 +1486,7 @@
   "clanMenu.menu.watchMenu.browseChannels": "チャンネルを閲覧",
   "clanMenu.menu.watchMenu.markAsRead": "既読にする",
   "clanMenu.menu.watchMenu.title": "",
+  "clanMenu.modalPanel.clanIsPro": "クランはProになりました！",
   "clanMenu.modalPanel.clanSettings": "クラン設定",
   "clanMenu.modalPanel.createCategory": "カテゴリを作成",
   "clanMenu.modalPanel.invitePeople": "人を招待",

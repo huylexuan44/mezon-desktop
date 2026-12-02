@@ -9,10 +9,13 @@ use mezon_store::{
 };
 
 use crate::app::shell::Shell;
+use crate::chat::avatar_frames::clan_frame_id;
+use crate::chat::profile_badges::decorate_avatar;
 use crate::components::primitives::{
     Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, Sizable, Size, Spinner,
     Switch, TriggerBounds, UnsavedChangesBar, h_flex, v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 fn section_heading_xs(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
@@ -98,6 +101,8 @@ pub struct OverviewSettingPage {
     logo_uploading: bool,
     banner_uploading: bool,
     system_loading: bool,
+    avatar_cache: Entity<LruImageCache>,
+    clan_frame: Option<&'static str>,
     _name_sub: Option<Subscription>,
     _clan_sub: Subscription,
     _clan_event_sub: Subscription,
@@ -128,6 +133,11 @@ impl OverviewSettingPage {
 
         let name_valid = is_valid_clan_name(&draft.clan_name)
             || draft.clan_name.trim() == saved_draft.clan_name.trim();
+        let avatar_cache = shared_avatar_cache(cx);
+        let clan_frame = clan_list
+            .read(cx)
+            .clan_by_id(clan_id)
+            .and_then(|clan| clan_frame_id(clan.pro_plan, clan.frame));
 
         let mut this = Self {
             clan_id,
@@ -148,6 +158,8 @@ impl OverviewSettingPage {
             logo_uploading: false,
             banner_uploading: false,
             system_loading: true,
+            avatar_cache,
+            clan_frame,
             _name_sub: None,
             _clan_event_sub: cx.subscribe(&clan_list, |this, _, event: &ClanEvent, cx| {
                 if matches!(event, ClanEvent::Updated(id) if *id == this.clan_id) {
@@ -159,7 +171,11 @@ impl OverviewSettingPage {
                     return;
                 };
                 let prevent_anonymous = clan.prevent_anonymous;
+                let next_frame = clan_frame_id(clan.pro_plan, clan.frame);
+                let frame_changed = this.clan_frame != next_frame;
+                this.clan_frame = next_frame;
                 if sync_prevent_anonymous(&mut this.draft, &mut this.saved_draft, prevent_anonymous)
+                    || frame_changed
                 {
                     cx.notify();
                 }
@@ -707,9 +723,7 @@ impl OverviewSettingPage {
             .unwrap_or(logo);
 
         let avatar = div()
-            .absolute()
-            .top_0()
-            .left_0()
+            .relative()
             .size(px(100.0))
             .rounded_full()
             .border_1()
@@ -721,6 +735,7 @@ impl OverviewSettingPage {
             .when(has_logo, |el| {
                 el.child(
                     img(logo_preview)
+                        .image_cache(&self.avatar_cache)
                         .size_full()
                         .rounded_full()
                         .object_fit(gpui::ObjectFit::Cover),
@@ -743,7 +758,12 @@ impl OverviewSettingPage {
             .flex_shrink_0()
             .w(px(115.0))
             .h(px(100.0))
-            .child(avatar)
+            .child(div().absolute().top_0().left_0().child(decorate_avatar(
+                avatar,
+                px(100.0),
+                self.clan_frame,
+                self.avatar_cache.clone(),
+            )))
             .child(
                 div()
                     .id("clan-logo-action")

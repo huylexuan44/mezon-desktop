@@ -15,6 +15,7 @@ use crate::GoBack;
 use crate::GoForward;
 use crate::app::shell::Shell;
 use crate::app::window_controls;
+use crate::chat::profile_badges::subscribe_user_decor;
 use crate::components::primitives::MentionLabels;
 use crate::components::primitives::{ContextMenu, Icon, IconName, Tooltip, context_menu_at};
 use crate::router::{Route, Router};
@@ -102,6 +103,7 @@ pub struct ClanSidebar {
     _account_sub: Subscription,
     _friend_sub: Subscription,
     _notification_sub: Subscription,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl ClanSidebar {
@@ -189,6 +191,9 @@ impl ClanSidebar {
         );
         let initial_can_go_back = router_view.can_go_back();
         let initial_can_go_forward = router_view.can_go_forward();
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            this.direct_unread.contains_user(matches)
+        });
         let mut this = Self {
             clan_list,
             settings,
@@ -235,6 +240,7 @@ impl ClanSidebar {
             _account_sub: account_sub,
             _friend_sub: friend_sub,
             _notification_sub: notification_sub,
+            _decor_subs: decor_subs,
         };
         let clan_list_handle = this.clan_list.clone();
         this.sync_rows(clan_list_handle.read(cx), cx);
@@ -494,7 +500,9 @@ impl Render for ClanSidebar {
         })
         .size_full();
 
-        let unread_list = self.direct_unread.render();
+        let unread_list = self
+            .direct_unread
+            .render(self.frame_image_cache.clone(), cx);
         let mention_targets = self.current_mention_targets();
 
         let sidebar_for_menu = sidebar.clone();

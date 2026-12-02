@@ -16,6 +16,7 @@ use super::channel_messages::ChannelMessages;
 use super::gif_video::GifVideoView;
 use super::video_player::VideoPlayerView;
 use crate::chat::mention_input::MentionInput;
+use crate::chat::profile_badges::UserDecor;
 use crate::components::primitives::{DatePicker, TextArea};
 use crate::image_cache::LruImageCache;
 use crate::theme::Theme;
@@ -43,6 +44,7 @@ pub enum WelcomeContext {
         username: SharedString,
     },
     Direct {
+        peer_user_id: Option<UserId>,
         display_name: SharedString,
         username: SharedString,
         avatar: SharedString,
@@ -144,6 +146,7 @@ pub struct RowMemo {
     /// failed resolution so the per-message fallback is used without a
     /// store lookup every frame.
     pub avatars: HashMap<UserId, Option<(SharedString, SharedString)>>,
+    pub decor: HashMap<UserId, UserDecor>,
     /// (clan, sender) -> resolved display name for head/avatar rows.
     pub display_names: HashMap<(Option<ClanId>, UserId), SharedString>,
     /// (clan, sender) -> resolved username colour + role icon for head rows.
@@ -168,6 +171,21 @@ pub struct RowMemo {
 pub const ROW_MEMO_CAPACITY: usize = 4096;
 
 impl RowMemo {
+    pub fn user_decor(&mut self, user_id: UserId, cx: &App) -> UserDecor {
+        if user_id.get() <= 0 {
+            return UserDecor::default();
+        }
+        if let Some(&cached) = self.decor.get(&user_id) {
+            return cached;
+        }
+        let decor = crate::chat::profile_badges::resolve_user_decor(user_id, cx);
+        if self.decor.len() >= ROW_MEMO_CAPACITY {
+            self.decor.clear();
+        }
+        self.decor.insert(user_id, decor);
+        decor
+    }
+
     pub fn remember_role_style(
         &mut self,
         key: (Option<ClanId>, UserId),
@@ -214,6 +232,12 @@ impl RowMemo {
             );
         }
         label
+    }
+}
+
+impl RowCtx<'_> {
+    pub(super) fn user_decor(&self, user_id: UserId) -> UserDecor {
+        self.row_memo.borrow_mut().user_decor(user_id, self.app)
     }
 }
 
@@ -313,5 +337,25 @@ mod tests {
 
         assert_eq!(first.as_ref(), "16:12");
         assert_eq!(second.as_ref(), "16:12");
+    }
+
+    #[gpui::test]
+    fn user_decor_skips_non_positive_caches_positive_and_clears_at_capacity(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut memo = RowMemo::default();
+            assert_eq!(memo.user_decor(UserId(0), cx), UserDecor::default());
+            assert_eq!(memo.user_decor(UserId(-1), cx), UserDecor::default());
+            assert!(memo.decor.is_empty());
+
+            assert_eq!(memo.user_decor(UserId(42), cx), UserDecor::default());
+            assert_eq!(memo.decor.get(&UserId(42)), Some(&UserDecor::default()));
+
+            for index in 0..ROW_MEMO_CAPACITY {
+                memo.user_decor(UserId(index as i64 + 100), cx);
+            }
+            assert_eq!(memo.decor.len(), 1);
+        });
     }
 }

@@ -12,7 +12,7 @@ use gpui::{
 };
 use mezon_store::{
     AppConfig, ChannelAttachment, ChannelId, ChannelList, ClanId, DirectMessageStore, GalleryStore,
-    Settings, UploaderInfo, copy_media_url_to_clipboard, fetch_channel_attachments,
+    Settings, UploaderInfo, UserId, copy_media_url_to_clipboard, fetch_channel_attachments,
     initial_page_has_more, next_page_has_more, older_page_cursor, older_page_has_more,
     open_media_url_external, resolve_attachment_uploader,
 };
@@ -26,6 +26,9 @@ use crate::app::shell::Shell;
 use crate::app::title_bar::TitleBar;
 use crate::app::window_controls;
 use crate::chat::message::{VideoActivation, VideoFullscreenMode, VideoLayout, VideoPlayerView};
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::components::primitives::{Avatar, Icon, IconName, Spinner};
 use crate::components::primitives::{ContextMenu, context_menu_at};
 use crate::image_cache::{
@@ -289,6 +292,11 @@ pub struct ImageViewer {
     last_trim: Option<Instant>,
     closing: bool,
     _release: Subscription,
+    _decor_subs: Vec<Subscription>,
+}
+
+fn viewer_current_matches_user(current: Option<UserId>, matches: impl Fn(UserId) -> bool) -> bool {
+    current.is_some_and(matches)
 }
 
 impl ImageViewer {
@@ -346,6 +354,9 @@ impl ImageViewer {
             cx,
         );
         let title_bar = cx.new(|cx| TitleBar::new(request.settings.clone(), cx));
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            viewer_current_matches_user(this.current().map(|a| a.uploader_id), matches)
+        });
         let mut this = Self {
             focus_handle,
             clan_id: request.clan_id,
@@ -382,6 +393,7 @@ impl ImageViewer {
             last_trim: None,
             closing: false,
             _release: release,
+            _decor_subs: decor_subs,
         };
         this.set_request(request, window, cx);
         this
@@ -1641,6 +1653,9 @@ impl ImageViewer {
         let uploader = att.map(|a| a.uploader_name.clone()).unwrap_or_default();
         let is_anonymous =
             att.is_some_and(|a| mezon_store::is_anonymous_user_id(a.uploader_id, cx));
+        let decor = att
+            .map(|a| resolve_user_decor(a.uploader_id, cx))
+            .unwrap_or_default();
         let avatar_widget = {
             let mut avatar = Avatar::new().size_px(px(32.)).anonymous(is_anonymous);
             if let Some(att) = att.filter(|_| !is_anonymous) {
@@ -1656,7 +1671,7 @@ impl ImageViewer {
                     avatar = avatar.src(raw);
                 }
             }
-            avatar
+            decorate_avatar(avatar, px(32.), decor.frame, self.image_cache.clone())
         };
         let timestamp = att.map(|a| a.viewer_timestamp.clone()).unwrap_or_default();
         let counter = if self.attachments.is_empty() {
@@ -1664,7 +1679,14 @@ impl ImageViewer {
         } else {
             format!("{} / {}", self.index + 1, self.attachments.len()).into()
         };
-        let _ = locale;
+        let pro_badge = att.and_then(|a| {
+            name_pro_badge(
+                ("image-viewer-uploader-pro", a.uploader_id.get() as usize),
+                decor.pro,
+                locale,
+                cx,
+            )
+        });
 
         let user_block = div()
             .flex()
@@ -1678,7 +1700,23 @@ impl ImageViewer {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .child(div().text_size(px(13.)).child(uploader))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .child(uploader),
+                            )
+                            .when_some(pro_badge, |el, badge| {
+                                el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                            }),
+                    )
                     .child(
                         div()
                             .text_size(px(11.))
@@ -1943,4 +1981,19 @@ fn video_display_size(att: &ChannelAttachment) -> (f32, f32) {
     w *= scale;
     h *= scale;
     (w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use mezon_store::UserId;
+
+    use super::viewer_current_matches_user;
+
+    #[test]
+    fn viewer_current_matches_user_checks_active_uploader() {
+        assert!(viewer_current_matches_user(Some(UserId(42)), |id| id == UserId(42)));
+        assert!(!viewer_current_matches_user(Some(UserId(42)), |id| id == UserId(99)));
+        assert!(!viewer_current_matches_user(None, |id| id == UserId(42)));
+        assert!(!viewer_current_matches_user(Some(UserId(42)), |_| false));
+    }
 }

@@ -21,9 +21,11 @@ use super::permissions_tab::{
 };
 use super::remote_members;
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{name_pro_badge, resolve_user_decor, subscribe_decorations};
 use crate::components::primitives::{
     Checkbox, Icon, IconName, Input, InputEvent, InputState, TabBar, h_flex, v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const SEARCH_DEBOUNCE_MS: u64 = 300;
@@ -54,6 +56,10 @@ fn candidate_rows(role_count: usize, member_count: usize) -> Vec<CandidateRow> {
 
 fn appended_rows(old: &[CandidateRow], new: &[CandidateRow]) -> Option<usize> {
     (new.len() > old.len() && new.starts_with(old)).then(|| new.len() - old.len())
+}
+
+fn add_mem_role_contains_user(member_ids: &[UserId], matches: impl Fn(UserId) -> bool) -> bool {
+    member_ids.iter().any(|&id| matches(id))
 }
 
 pub(super) enum AddMemRoleEvent {
@@ -89,6 +95,7 @@ pub struct AddMemRoleModal {
     rows_query: String,
     list_state: ListState,
     focus_handle: FocusHandle,
+    avatar_cache: Entity<LruImageCache>,
     _debounce: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -227,6 +234,12 @@ impl AddMemRoleModal {
                 }
             }));
         }
+        if let Some(sub) = subscribe_decorations(cx, |this, matches| {
+            add_mem_role_contains_user(&this.member_ids, matches)
+        }) {
+            subs.push(sub);
+        }
+        let avatar_cache = shared_small_avatar_cache(cx);
 
         let (excluded_user_ids, excluded_role_ids, selected_user_ids, selected_role_ids) =
             match everyone_kind {
@@ -256,6 +269,7 @@ impl AddMemRoleModal {
                 .smooth_line_scroll()
                 .suppress_hover_while_scrolling(),
             focus_handle: cx.focus_handle(),
+            avatar_cache,
             _debounce: Task::ready(()),
             _subs: subs,
         };
@@ -597,6 +611,8 @@ impl AddMemRoleModal {
                 .into();
         let clan_id = self.clan_id;
         let modal = cx.entity();
+        let list_locale = SharedString::from(locale.to_string());
+        let avatar_cache = self.avatar_cache.clone();
 
         div()
             .w_full()
@@ -636,7 +652,10 @@ impl AddMemRoleModal {
                                     &row,
                                     selected_members.contains(user_id),
                                     &theme,
+                                    &list_locale,
+                                    avatar_cache.clone(),
                                     modal.clone(),
+                                    cx,
                                 )
                                 .into_any_element()
                             }
@@ -698,9 +717,19 @@ fn render_member_candidate(
     row: &MemberRow,
     checked: bool,
     theme: &Theme,
+    locale: &str,
+    avatar_cache: Entity<LruImageCache>,
     modal: Entity<AddMemRoleModal>,
+    cx: &App,
 ) -> impl IntoElement {
     let user_id = row.user_id;
+    let decor = resolve_user_decor(user_id, cx);
+    let pro_badge = name_pro_badge(
+        ("add-mem-role-member-pro", user_id.get() as usize),
+        decor.pro,
+        locale,
+        cx,
+    );
     h_flex()
         .id(("add-mem-role-member", user_id.get() as u64))
         .h(px(MEMBER_ROW_HEIGHT))
@@ -713,14 +742,22 @@ fn render_member_candidate(
         .cursor_pointer()
         .hover(|style| style.bg(theme.tokens.bg_item_hover))
         .child(Checkbox::new(("add-mem-role-member-check", user_id.get() as u64)).checked(checked))
-        .child(member_avatar(row, px(24.0)))
+        .child(member_avatar(row, px(24.0), decor.frame, avatar_cache))
         .child(
-            div()
+            h_flex()
                 .min_w_0()
-                .truncate()
-                .text_sm()
-                .text_color(theme.tokens.text_secondary)
-                .child(row.name.clone()),
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.tokens.text_secondary)
+                        .child(row.name.clone()),
+                )
+                .when_some(pro_badge, |el, badge| {
+                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .child(
             div()
@@ -873,7 +910,7 @@ impl Render for AddMemRoleModal {
 
 #[cfg(test)]
 mod tests {
-    use super::{CandidateRow, appended_rows, candidate_rows};
+    use super::{CandidateRow, UserId, add_mem_role_contains_user, appended_rows, candidate_rows};
 
     #[test]
     fn both_sections_share_one_flat_row_model() {
@@ -938,5 +975,13 @@ mod tests {
         let b = candidate_rows(3, 2);
         assert_eq!(a.len(), b.len());
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn add_mem_role_contains_user_matches_candidate_ids_only() {
+        let member_ids = vec![UserId(3), UserId(7)];
+        assert!(add_mem_role_contains_user(&member_ids, |id| id == UserId(7)));
+        assert!(!add_mem_role_contains_user(&member_ids, |id| id == UserId(8)));
+        assert!(!add_mem_role_contains_user(&member_ids, |_| false));
     }
 }

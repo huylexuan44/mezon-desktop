@@ -5,8 +5,10 @@ use gpui::{
     FontWeight, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, div,
     img, prelude::*, px, uniform_list,
 };
-use mezon_store::{StickerEvent, StickerStore, VoiceStore};
+use mezon_store::{ClanList, StickerEvent, StickerStore, VoiceStore};
 
+use crate::chat::avatar_frames::{clan_frame_for_str, sync_category_frames};
+use crate::chat::profile_badges::decorate_avatar;
 use crate::components::primitives::{Icon, IconName};
 use crate::image_cache::{
     AVATAR_ENTRY_MAX_BYTES, AVATAR_IMAGE_CACHE_BYTES, AVATAR_IMAGE_CACHE_CAPACITY, LruImageCache,
@@ -31,6 +33,7 @@ struct SoundCategory {
     name: SharedString,
     rail_id: SharedString,
     logo: SharedString,
+    frame: Option<&'static str>,
     sounds: Vec<PickerSound>,
 }
 
@@ -54,6 +57,7 @@ pub struct VoiceSoundPicker {
     image_cache: Entity<LruImageCache>,
     _sticker_sub: Option<Subscription>,
     _voice_observe: Subscription,
+    _clan_sub: Option<Subscription>,
 }
 
 impl EventEmitter<VoiceSoundPickerEvent> for VoiceSoundPicker {}
@@ -84,6 +88,18 @@ impl VoiceSoundPicker {
                 cx,
             )
         });
+        let clan_sub = ClanList::try_global(cx).map(|store| {
+            cx.observe(&store, |this, _, cx| {
+                if sync_category_frames(
+                    &mut this.categories,
+                    |cat| cat.clan_id.as_ref(),
+                    |cat| &mut cat.frame,
+                    |id| clan_frame_for_str(id, cx),
+                ) {
+                    cx.notify();
+                }
+            })
+        });
         let mut picker = Self {
             focus_handle: cx.focus_handle(),
             categories: Vec::new(),
@@ -95,6 +111,7 @@ impl VoiceSoundPicker {
             image_cache,
             _sticker_sub: sticker_sub,
             _voice_observe: voice_observe,
+            _clan_sub: clan_sub,
         };
         picker.rebuild_snapshot(cx);
         picker
@@ -119,6 +136,7 @@ impl VoiceSoundPicker {
                         name: sound.clan_name.clone().into(),
                         rail_id: SharedString::from(format!("voice-sound-rail-{}", sound.clan_id)),
                         logo: sound.logo.clone().into(),
+                        frame: clan_frame_for_str(&sound.clan_id, cx),
                         sounds: vec![item],
                     }),
                 }
@@ -176,18 +194,32 @@ impl Render for VoiceSoundPicker {
             let ent = entity.clone();
             let clan_id = cat.clan_id.to_string();
             let active = self.selected.as_deref() == Some(cat.clan_id.as_ref());
-            let mut btn = div()
+            let btn = div()
                 .id(cat.rail_id.clone())
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(28.))
-                .cursor_pointer()
+                .cursor_pointer();
+            let mut tile = div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
                 .overflow_hidden();
-            if active {
-                btn = btn.rounded(px(16.)).bg(gpui::rgb(ACCENT_BLUE));
+            if cat.frame.is_some() {
+                tile = tile.rounded_full();
+                if active {
+                    tile = tile.bg(gpui::rgb(ACCENT_BLUE));
+                } else {
+                    tile = tile
+                        .bg(theme.bg_secondary)
+                        .hover(|s| s.bg(gpui::rgb(ACCENT_BLUE)));
+                }
+            } else if active {
+                tile = tile.rounded(px(16.)).bg(gpui::rgb(ACCENT_BLUE));
             } else {
-                btn = btn
+                tile = tile
                     .rounded(px(24.))
                     .bg(theme.bg_secondary)
                     .hover(|s| s.rounded(px(16.)).bg(gpui::rgb(ACCENT_BLUE)));
@@ -196,14 +228,16 @@ impl Render for VoiceSoundPicker {
                 let mut logo = img(cat.logo.clone())
                     .size_full()
                     .object_fit(gpui::ObjectFit::Cover);
-                if active {
+                if cat.frame.is_some() {
+                    logo = logo.rounded_full();
+                } else if active {
                     logo = logo.rounded(px(16.));
                 } else {
                     logo = logo.rounded(px(24.)).hover(|s| s.rounded(px(16.)));
                 }
-                btn = btn.child(logo);
+                tile = tile.child(logo);
             } else {
-                btn = btn.child(
+                tile = tile.child(
                     div()
                         .text_size(px(14.))
                         .font_weight(FontWeight::BOLD)
@@ -215,6 +249,12 @@ impl Render for VoiceSoundPicker {
                         .child(initial_letter(&cat.name)),
                 );
             }
+            let btn = btn.child(decorate_avatar(
+                tile,
+                px(28.),
+                cat.frame,
+                self.image_cache.clone(),
+            ));
             let btn = btn.on_click(move |_, _, cx| {
                 ent.update(cx, |this, cx| {
                     this.selected = Some(clan_id.clone());
@@ -240,7 +280,13 @@ impl Render for VoiceSoundPicker {
                 .map(|ix| match this.rows.get(ix) {
                     Some(PickerRow::Header { cat_ix, collapsed }) => {
                         match this.categories.get(*cat_ix) {
-                            Some(cat) => render_header(&theme, cat, *collapsed, &list_entity),
+                            Some(cat) => render_header(
+                                &theme,
+                                cat,
+                                *collapsed,
+                                &this.image_cache,
+                                &list_entity,
+                            ),
                             None => div().h(px(ROW_PX)).into_any_element(),
                         }
                     }
@@ -321,6 +367,7 @@ fn render_header(
     theme: &Theme,
     cat: &SoundCategory,
     collapsed: bool,
+    image_cache: &Entity<LruImageCache>,
     entity: &Entity<VoiceSoundPicker>,
 ) -> AnyElement {
     let ent = entity.clone();
@@ -350,6 +397,7 @@ fn render_header(
             .child(initial_letter(&cat.name))
             .into_any_element()
     };
+    let logo = decorate_avatar(logo, px(16.), cat.frame, image_cache.clone());
     div()
         .id(SharedString::from(format!(
             "voice-sound-cat-{}",

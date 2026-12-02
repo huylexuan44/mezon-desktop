@@ -1140,6 +1140,7 @@ impl Shell {
             avatar_cache,
             acknowledged: false,
             pending: false,
+            _decor_sub: TransferOwnerModal::subscribe_decor(cx),
         });
         let focus_handle = view.read(cx).focus_handle.clone();
         window.focus(&focus_handle, cx);

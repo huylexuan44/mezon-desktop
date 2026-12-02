@@ -53,6 +53,10 @@ use crate::chat::member_list::{
 };
 use crate::chat::message::CreatePollModal;
 use crate::chat::message::MessageBuzzModal;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
+    subscribe_decorations,
+};
 use crate::chat::role_style::role_fallback_color;
 use crate::components::compositions::channel_row::{channel_type_icon, voice_busy_tag};
 use crate::components::primitives::{Avatar, Icon, IconName, ToastKind};
@@ -432,6 +436,15 @@ impl Suggestion {
             2
         }
     }
+}
+
+fn suggestions_contain_user(suggestions: &[Suggestion], matches: impl Fn(UserId) -> bool) -> bool {
+    suggestions.iter().any(|suggestion| match suggestion {
+        Suggestion::Member(member, _) => {
+            parse_positive_user_id(&member.user_id).is_some_and(&matches)
+        }
+        _ => false,
+    })
 }
 
 fn resolve_suggestion_media(items: &mut [Suggestion], cx: &App) {
@@ -1248,6 +1261,9 @@ impl MentionInput {
             },
         );
         let mut store_subs = Self::subscribe_pool_sources(cx);
+        store_subs.extend(subscribe_decorations(cx, |this, matches| {
+            this.popup_visible() && suggestions_contain_user(&this.suggestions, matches)
+        }));
         let owner = cx.entity_id().as_u64();
         store_subs.push(cx.on_release(move |this, cx| {
             if this.remote_session
@@ -3751,6 +3767,7 @@ impl MentionInput {
         suggestion: &Suggestion,
         voice_busy: bool,
         entity: &Entity<MentionInput>,
+        cx: &App,
     ) -> AnyElement {
         let text_primary = theme.tokens.text_theme_primary;
         let text_muted = theme.text_muted;
@@ -3759,6 +3776,7 @@ impl MentionInput {
         let query = self.active_query.clone();
 
         let mut display_color = Hsla::from(text_primary);
+        let mut pro_badge: Option<AnyElement> = None;
         let (leading, display, secondary): (Option<AnyElement>, SharedString, SharedString) =
             match suggestion {
                 Suggestion::Here => (
@@ -3767,6 +3785,10 @@ impl MentionInput {
                     mezon_i18n::t(locale, "messageBox.suggestions.notifyEveryone").into(),
                 ),
                 Suggestion::Member(member, avatar_src) => {
+                    let user_id = parse_positive_user_id(&member.user_id);
+                    let decor = user_id
+                        .map(|id| resolve_user_decor(id, cx))
+                        .unwrap_or_default();
                     let mut avatar = Avatar::new()
                         .size_px(px(20.))
                         .image_cache(self.avatar_cache.clone());
@@ -3775,8 +3797,16 @@ impl MentionInput {
                             .src(avatar_src.clone())
                             .fallback_src(member.avatar_raw.clone());
                     }
+                    pro_badge = user_id.and_then(|_| {
+                        name_pro_badge(("mention-suggestion-pro", index), decor.pro, locale, cx)
+                    });
                     (
-                        Some(avatar.into_any_element()),
+                        Some(decorate_avatar(
+                            avatar,
+                            px(20.),
+                            decor.frame,
+                            self.avatar_cache.clone(),
+                        )),
                         member.display.clone().into(),
                         format!("@{}", member.username.to_lowercase()).into(),
                     )
@@ -3903,12 +3933,22 @@ impl MentionInput {
                     .when_some(leading, |row, leading| row.child(leading))
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(display_color)
-                            .child(highlighted_label(display, &query)),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(display_color)
+                                    .child(highlighted_label(display, &query)),
+                            )
+                            .when_some(pro_badge, |row, badge| {
+                                row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                            }),
                     )
                     .when(voice_busy, |row| row.child(voice_busy_tag(theme))),
             )
@@ -4008,7 +4048,7 @@ impl MentionInput {
                                     _ => false,
                                 };
                                 this.render_suggestion_row(
-                                    theme, &locale, ix, suggestion, voice_busy, &entity,
+                                    theme, &locale, ix, suggestion, voice_busy, &entity, cx,
                                 )
                             }
                             None => div().h(px(MENTION_ROW_PX)).into_any_element(),
@@ -5955,5 +5995,33 @@ mod search_trigger_ranking_tests {
     fn plain_member_suggestions_keep_their_limit() {
         let pool = clan_pool();
         assert_eq!(filter_members_for_search(&pool, "ha", 3).len(), 3);
+    }
+
+    #[test]
+    fn mention_decor_helpers_filter_member_ids() {
+        use gpui::SharedString;
+        use mezon_store::UserId;
+        use std::rc::Rc;
+
+        use super::{RoleSuggestRaw, Suggestion, suggestions_contain_user};
+
+        let mut member = raw("Alice", "alice");
+        member.user_id = "42".to_string();
+        let role = Rc::new(RoleSuggestRaw {
+            role_id: "99".to_string(),
+            title: "Mods".to_string(),
+            title_lc: "mods".to_string(),
+            title_norm: "mods".to_string(),
+            icon_src: SharedString::default(),
+            color: gpui::hsla(0., 0., 1., 1.),
+        });
+        let suggestions = vec![
+            Suggestion::Here,
+            Suggestion::Role(role),
+            Suggestion::Member(Rc::new(member), SharedString::default()),
+        ];
+        assert!(suggestions_contain_user(&suggestions, |id| id == UserId(42)));
+        assert!(!suggestions_contain_user(&suggestions, |id| id == UserId(99)));
+        assert!(!suggestions_contain_user(&suggestions, |_| false));
     }
 }

@@ -23,6 +23,7 @@ use super::role_list_side_bar::{
 };
 use crate::app::shell::Shell;
 use crate::chat::message::ReactionPicker;
+use crate::chat::profile_badges::subscribe_decorations_with_cx;
 
 fn rebase_permission_draft(
     draft: &HashSet<i64>,
@@ -122,6 +123,7 @@ pub struct RoleSettingPage {
     pub(super) _icon_upload_task: Option<Task<()>>,
     _roles_sub: Subscription,
     _permissions_sub: Subscription,
+    _decor_sub: Option<Subscription>,
 }
 
 impl RoleSettingPage {
@@ -214,6 +216,31 @@ impl RoleSettingPage {
             },
         );
         let permissions_sub = cx.subscribe(&PermissionStore::global(cx), |_, _, _, cx| cx.notify());
+        let decor_sub = subscribe_decorations_with_cx(cx, |this, matches, cx| {
+            if this.mode != RolePageMode::Edit || this.edit_tab != RoleEditTab::ManageMembers {
+                return false;
+            }
+            let Some(role_id) = this.selected_role_id else {
+                return false;
+            };
+            if RolesStore::try_global(cx).is_some_and(|store| {
+                store
+                    .read(cx)
+                    .role_users(role_id)
+                    .iter()
+                    .any(|user| matches(user.id))
+            }) {
+                return true;
+            }
+            this.add_members_popover_open
+                && ClanMembersStore::try_global(cx).is_some_and(|store| {
+                    store
+                        .read(cx)
+                        .member_ids(this.clan_id)
+                        .iter()
+                        .any(|&id| matches(id))
+                })
+        });
 
         Self {
             clan_id,
@@ -272,6 +299,7 @@ impl RoleSettingPage {
             _icon_upload_task: None,
             _roles_sub: roles_sub,
             _permissions_sub: permissions_sub,
+            _decor_sub: decor_sub,
         }
     }
 

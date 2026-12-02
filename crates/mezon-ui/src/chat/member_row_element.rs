@@ -4,8 +4,8 @@ use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase,
     Element, ElementId, Font, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, Pixels, Point,
-    SharedString, Style, TextAlign, TextRun, TransformationMatrix, TruncateFrom, Window, fill,
-    point, px, radians, size,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, TransformationMatrix, TruncateFrom,
+    Window, fill, point, px, radians, size,
 };
 
 use crate::components::primitives::IconName;
@@ -18,6 +18,7 @@ const NAME_FONT_SIZE: Pixels = px(16.);
 const STATUS_FONT_SIZE: Pixels = px(12.);
 const OWNER_ICON_SIZE: Pixels = px(16.);
 const OWNER_GAP: Pixels = px(4.);
+const PRO_BADGE_GAP: Pixels = px(4.);
 const DOT_SIZE: Pixels = px(12.);
 const DOT_BORDER: Pixels = px(2.);
 const DOT_INNER: Pixels = px(8.);
@@ -42,6 +43,7 @@ pub struct MemberRowElement {
     element_id: ElementId,
     name: SharedString,
     avatar: Option<AnyElement>,
+    pro_badge: Option<AnyElement>,
     name_color: Hsla,
     dot: RowDot,
     owner_icon: Option<Hsla>,
@@ -57,6 +59,7 @@ impl MemberRowElement {
             element_id: id.into(),
             name,
             avatar: Some(avatar),
+            pro_badge: None,
             name_color: gpui::black(),
             dot: RowDot::None,
             owner_icon: None,
@@ -65,6 +68,11 @@ impl MemberRowElement {
             on_click: None,
             on_right_click: None,
         }
+    }
+
+    pub fn pro_badge(mut self, badge: Option<AnyElement>) -> Self {
+        self.pro_badge = badge;
+        self
     }
 
     pub fn name_color(mut self, color: Hsla) -> Self {
@@ -173,9 +181,30 @@ fn truncate_to_width(
     text
 }
 
+pub struct MemberRowPrepaint {
+    hitbox: Hitbox,
+    name_line: ShapedLine,
+    name_y: Pixels,
+    name_line_height: Pixels,
+    name_max_width: Pixels,
+    pro_badge_advance: Pixels,
+}
+
+fn name_budget(row_width: Pixels, pro_badge_width: Option<Pixels>, has_owner_icon: bool) -> Pixels {
+    let text_x = H_PADDING + AVATAR_SIZE + GAP;
+    let mut budget = (row_width - text_x - H_PADDING).max(px(0.));
+    if let Some(badge_width) = pro_badge_width {
+        budget = (budget - PRO_BADGE_GAP - badge_width).max(px(0.));
+    }
+    if has_owner_icon {
+        budget = (budget - OWNER_GAP - OWNER_ICON_SIZE).max(px(0.));
+    }
+    budget
+}
+
 impl Element for MemberRowElement {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = MemberRowPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.element_id.clone())
@@ -210,13 +239,13 @@ impl Element for MemberRowElement {
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Hitbox {
+    ) -> MemberRowPrepaint {
         let avatar_origin = point(
             bounds.origin.x + H_PADDING,
             bounds.origin.y + (ROW_HEIGHT - AVATAR_SIZE) / 2.,
@@ -232,7 +261,54 @@ impl Element for MemberRowElement {
                 cx,
             );
         }
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+
+        let badge_size = self
+            .pro_badge
+            .as_mut()
+            .map(|badge| badge.layout_as_root(AvailableSpace::min_size(), window, cx));
+
+        let name_line_height = line_height(window, NAME_FONT_SIZE);
+        let status_line_height = line_height(window, STATUS_FONT_SIZE);
+        let name_y = if self.status.is_some() {
+            let total = name_line_height + status_line_height;
+            bounds.origin.y + (ROW_HEIGHT - total) / 2.
+        } else {
+            bounds.origin.y + (ROW_HEIGHT - name_line_height) / 2.
+        };
+        let name_max_width = name_budget(
+            bounds.size.width,
+            badge_size.map(|s| s.width),
+            self.owner_icon.is_some(),
+        );
+        let name_line = match global_id {
+            Some(global_id) => {
+                window.with_element_state::<RowTextCache, _>(global_id, |state, window| {
+                    let mut cache = state.unwrap_or_default();
+                    let line = self.shape_name_line(&mut cache, name_max_width, window, cx);
+                    (line, cache)
+                })
+            }
+            None => self.shape_name_line(&mut RowTextCache::default(), name_max_width, window, cx),
+        };
+
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        if let (Some(badge), Some(badge_size)) = (&mut self.pro_badge, badge_size) {
+            let badge_origin = point(
+                bounds.origin.x + H_PADDING + AVATAR_SIZE + GAP + name_line.width() + PRO_BADGE_GAP,
+                name_y + (name_line_height - badge_size.height) / 2.,
+            );
+            badge.prepaint_at(badge_origin, window, cx);
+        }
+
+        MemberRowPrepaint {
+            hitbox,
+            name_line,
+            name_y,
+            name_line_height,
+            name_max_width,
+            pro_badge_advance: badge_size.map_or(px(0.), |s| PRO_BADGE_GAP + s.width),
+        }
     }
 
     fn paint(
@@ -241,12 +317,13 @@ impl Element for MemberRowElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         let left = bounds.origin.x;
         let top = bounds.origin.y;
+        let hitbox = &prepaint.hitbox;
 
         window.set_cursor_style(CursorStyle::PointingHand, hitbox);
 
@@ -317,48 +394,55 @@ impl Element for MemberRowElement {
             }
         }
 
+        let text_x = H_PADDING + AVATAR_SIZE + GAP;
+        let name_clip = ContentMask {
+            bounds: Bounds {
+                origin: point(left + text_x, top),
+                size: size(prepaint.name_max_width, ROW_HEIGHT),
+            },
+        };
+        window.with_content_mask(Some(name_clip), |window| {
+            let _ = prepaint.name_line.paint(
+                point(left + text_x, prepaint.name_y),
+                prepaint.name_line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        });
+
+        if let Some(badge) = &mut self.pro_badge {
+            badge.paint(window, cx);
+        }
+
         match global_id {
             Some(global_id) => {
                 window.with_element_state::<RowTextCache, _>(global_id, |state, window| {
                     let mut cache = state.unwrap_or_default();
-                    self.paint_text(&mut cache, bounds, window, cx);
+                    self.paint_trailing_and_status(&mut cache, bounds, prepaint, window, cx);
                     ((), cache)
                 });
             }
-            None => self.paint_text(&mut RowTextCache::default(), bounds, window, cx),
+            None => self.paint_trailing_and_status(
+                &mut RowTextCache::default(),
+                bounds,
+                prepaint,
+                window,
+                cx,
+            ),
         }
     }
 }
 
 impl MemberRowElement {
-    fn paint_text(
-        &mut self,
+    fn shape_name_line(
+        &self,
         cache: &mut RowTextCache,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let left = bounds.origin.x;
-        let top = bounds.origin.y;
-        let width = bounds.size.width;
-        let text_x = H_PADDING + AVATAR_SIZE + GAP;
-
-        let name_line_height = line_height(window, NAME_FONT_SIZE);
-        let status_line_height = line_height(window, STATUS_FONT_SIZE);
-        let (name_y, status_y) = if self.status.is_some() {
-            let total = name_line_height + status_line_height;
-            let block_top = top + (ROW_HEIGHT - total) / 2.;
-            (block_top, block_top + name_line_height)
-        } else {
-            (top + (ROW_HEIGHT - name_line_height) / 2., top)
-        };
-
-        let text_system = window.text_system().clone();
-
-        let mut name_max_width = (width - text_x - H_PADDING).max(px(0.));
-        if self.owner_icon.is_some() {
-            name_max_width = (name_max_width - OWNER_GAP - OWNER_ICON_SIZE).max(px(0.));
-        }
+        name_max_width: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> ShapedLine {
         let mut name_run = window.text_style().to_run(self.name.len());
         name_run.color = self.name_color;
         name_run.font.weight = FontWeight::MEDIUM;
@@ -371,34 +455,35 @@ impl MemberRowElement {
             cx,
         );
         name_run.len = name_text.len();
-        let name_line = text_system.shape_line(
+        window.text_system().shape_line(
             name_text,
             NAME_FONT_SIZE,
             std::slice::from_ref(&name_run),
             None,
-        );
-        let name_clip = ContentMask {
-            bounds: Bounds {
-                origin: point(left + text_x, top),
-                size: size(name_max_width, ROW_HEIGHT),
-            },
-        };
-        window.with_content_mask(Some(name_clip), |window| {
-            let _ = name_line.paint(
-                point(left + text_x, name_y),
-                name_line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        });
+        )
+    }
+
+    fn paint_trailing_and_status(
+        &mut self,
+        cache: &mut RowTextCache,
+        bounds: Bounds<Pixels>,
+        prepaint: &MemberRowPrepaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let left = bounds.origin.x;
+        let top = bounds.origin.y;
+        let width = bounds.size.width;
+        let text_x = H_PADDING + AVATAR_SIZE + GAP;
 
         if let Some(color) = self.owner_icon {
             let owner_bounds = Bounds {
                 origin: point(
-                    left + text_x + name_line.width() + OWNER_GAP,
-                    name_y + (name_line_height - OWNER_ICON_SIZE) / 2.,
+                    left + text_x
+                        + prepaint.name_line.width()
+                        + prepaint.pro_badge_advance
+                        + OWNER_GAP,
+                    prepaint.name_y + (prepaint.name_line_height - OWNER_ICON_SIZE) / 2.,
                 ),
                 size: size(OWNER_ICON_SIZE, OWNER_ICON_SIZE),
             };
@@ -413,6 +498,9 @@ impl MemberRowElement {
         }
 
         if let Some((text, color)) = self.status.clone() {
+            let status_line_height = line_height(window, STATUS_FONT_SIZE);
+            let status_y = prepaint.name_y + prepaint.name_line_height;
+            let text_system = window.text_system().clone();
             let mut status_text_x = left + text_x;
             if let Some((icon, icon_color)) = self.status_icon {
                 let icon_bounds = Bounds {
@@ -487,7 +575,10 @@ impl IntoElement for MemberRowElement {
 mod tests {
     use gpui::{Font, FontWeight, SharedString, TestAppContext, font, px};
 
-    use super::{ELLIPSIS, NAME_FONT_SIZE, TruncatedLine, truncate_to_width};
+    use super::{
+        ELLIPSIS, NAME_FONT_SIZE, OWNER_GAP, OWNER_ICON_SIZE, PRO_BADGE_GAP, TruncatedLine,
+        name_budget, truncate_to_width,
+    };
 
     const LONG_NAME: &str = "phuong.nguyenhonghang.wider";
 
@@ -544,5 +635,15 @@ mod tests {
 
         truncate(&mut slot, px(4000.), &medium(), cx);
         assert_eq!(slot.as_ref().unwrap().font, medium());
+    }
+
+    #[test]
+    fn name_budget_reserves_pro_badge_and_owner_icon() {
+        let base = name_budget(px(245.), None, false);
+        let with_badge = name_budget(px(245.), Some(px(28.)), false);
+        let with_both = name_budget(px(245.), Some(px(28.)), true);
+        assert_eq!(base - with_badge, PRO_BADGE_GAP + px(28.));
+        assert_eq!(with_badge - with_both, OWNER_GAP + OWNER_ICON_SIZE);
+        assert_eq!(name_budget(px(20.), Some(px(28.)), true), px(0.));
     }
 }

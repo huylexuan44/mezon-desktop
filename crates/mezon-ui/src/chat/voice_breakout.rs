@@ -11,6 +11,7 @@ use mezon_store::{BreakoutInvite, BreakoutRule, ChannelId, ClanId, UserId, Voice
 use mezon_widgets::{Icon, IconName};
 
 use crate::Shell;
+use crate::chat::profile_badges::{name_pro_badge, resolve_user_decor, subscribe_user_decor};
 use crate::components::primitives::{Button, ButtonVariants, Checkbox, Radio, h_flex, v_flex};
 use crate::theme::ActiveTheme;
 
@@ -548,6 +549,7 @@ pub struct BreakoutRoomsModal {
     _observe: Subscription,
     _channel_observe: Option<Subscription>,
     _members_observe: Option<Subscription>,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl BreakoutRoomsModal {
@@ -592,6 +594,13 @@ impl BreakoutRoomsModal {
                     },
                 )
             });
+            let decor_subs = subscribe_user_decor(cx, |this, matches| {
+                this.participants.iter().any(|(uid, _)| matches(*uid))
+                    || this
+                        .hosted_room_statuses
+                        .iter()
+                        .any(|(_, _, members)| members.iter().any(|(uid, _)| matches(*uid)))
+            });
             let mut modal = Self {
                 focus_handle: cx.focus_handle(),
                 _observe: cx.observe(&voice, |this: &mut Self, voice, cx| {
@@ -615,6 +624,7 @@ impl BreakoutRoomsModal {
                 }),
                 _channel_observe: channel_observe,
                 _members_observe: members_observe,
+                _decor_subs: decor_subs,
                 voice,
                 rooms: initial_rooms,
                 room_members: Vec::new(),
@@ -1204,12 +1214,13 @@ impl BreakoutRoomsModal {
 
     fn render_menu_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = RowColors::new(cx);
+        let loc = locale(cx);
         range
             .map(|ix| {
                 self.menu_items
                     .get(ix)
                     .copied()
-                    .and_then(|item| self.render_menu_row(item, colors, cx))
+                    .and_then(|item| self.render_menu_row(item, colors, &loc, cx))
                     .unwrap_or_else(|| div().h(px(MENU_ROW_HEIGHT)).into_any_element())
             })
             .collect()
@@ -1219,6 +1230,7 @@ impl BreakoutRoomsModal {
         &self,
         item: usize,
         colors: RowColors,
+        loc: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let row = |id: ElementId| {
@@ -1236,19 +1248,33 @@ impl BreakoutRoomsModal {
         if let Some(room) = self.assigning_room {
             let (user_id, name) = self.participants.get(item)?.clone();
             let checked = self.assigned_room(user_id) == Some(room);
+            let pro_badge = name_pro_badge(
+                ("breakout-assign-pro", user_id.0 as usize),
+                resolve_user_decor(user_id, cx).pro,
+                loc,
+                cx,
+            );
             return Some(
                 row(("breakout-assign-user", user_id.0 as u64).into())
                     .child(
                         Checkbox::new(("breakout-assign-check", user_id.0 as u64)).checked(checked),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(colors.text_primary)
-                            .child(name),
+                            .items_center()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(colors.text_primary)
+                                    .child(name),
+                            )
+                            .when_some(pro_badge, |row, badge| {
+                                row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                            }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_user_room(user_id, room, cx);
@@ -1283,17 +1309,31 @@ impl BreakoutRoomsModal {
             .get(self.assigned_room(other_id)? as usize)?
             .name
             .clone();
+        let pro_badge = name_pro_badge(
+            ("breakout-exchange-pro", other_id.0 as usize),
+            resolve_user_decor(other_id, cx).pro,
+            loc,
+            cx,
+        );
         Some(
             row(("breakout-exchange-target", other_id.0 as u64).into())
                 .justify_between()
                 .child(
-                    div()
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(colors.text_primary)
-                        .child(other_name),
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(colors.text_primary)
+                                .child(other_name),
+                        )
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
                 )
                 .child(
                     div()
@@ -1561,13 +1601,14 @@ impl BreakoutRoomsModal {
 
     fn render_room_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = RowColors::new(cx);
-        let labels = RoomRowLabels::new(&locale(cx));
+        let loc = locale(cx);
+        let labels = RoomRowLabels::new(&loc);
         let total_assigned = self.assigned_participant_count();
         range
             .map(|ix| match self.room_rows.get(ix).copied() {
                 Some(ListRow::Room(idx)) => self.render_room_header(idx, colors, &labels, cx),
                 Some(ListRow::Member(idx, member)) => {
-                    self.render_room_member(idx, member, total_assigned, colors, &labels, cx)
+                    self.render_room_member(idx, member, total_assigned, colors, &labels, &loc, cx)
                 }
                 None => div().h(px(ROOM_ROW_HEIGHT)).into_any_element(),
             })
@@ -1699,6 +1740,7 @@ impl BreakoutRoomsModal {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_room_member(
         &self,
         room_idx: usize,
@@ -1706,6 +1748,7 @@ impl BreakoutRoomsModal {
         total_assigned: usize,
         colors: RowColors,
         labels: &RoomRowLabels,
+        loc: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some((members, (uid, uname))) = self.room_members.get(room_idx).and_then(|members| {
@@ -1716,6 +1759,12 @@ impl BreakoutRoomsModal {
         }) else {
             return div().h(px(ROOM_ROW_HEIGHT)).into_any_element();
         };
+        let pro_badge = name_pro_badge(
+            ("breakout-assigned-pro", uid.0 as usize),
+            resolve_user_decor(uid, cx).pro,
+            loc,
+            cx,
+        );
         let user_hovered = self.hovered_user == Some(uid)
             || self.moving_user == Some(uid)
             || self.exchanging_user == Some(uid);
@@ -1747,13 +1796,21 @@ impl BreakoutRoomsModal {
                 }
             }))
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(colors.text_primary)
-                    .child(uname),
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(colors.text_primary)
+                            .child(uname),
+                    )
+                    .when_some(pro_badge, |row, badge| {
+                        row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                    }),
             )
             .when(user_hovered, |el| {
                 el.child(
@@ -1919,18 +1976,25 @@ impl BreakoutRoomsModal {
 
     fn render_hosted_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = RowColors::new(cx);
+        let loc = locale(cx);
         range
             .map(|ix| {
                 self.hosted_rows
                     .get(ix)
                     .copied()
-                    .and_then(|row| self.render_hosted_row(row, colors))
+                    .and_then(|row| self.render_hosted_row(row, colors, &loc, cx))
                     .unwrap_or_else(|| div().h(px(HOSTED_ROW_HEIGHT)).into_any_element())
             })
             .collect()
     }
 
-    fn render_hosted_row(&self, row: ListRow, colors: RowColors) -> Option<AnyElement> {
+    fn render_hosted_row(
+        &self,
+        row: ListRow,
+        colors: RowColors,
+        loc: &str,
+        cx: &App,
+    ) -> Option<AnyElement> {
         match row {
             ListRow::Room(idx) => {
                 let (_, room_name, members) = self.hosted_room_statuses.get(idx)?;
@@ -1977,6 +2041,12 @@ impl BreakoutRoomsModal {
             }
             ListRow::Member(idx, member) => {
                 let (uid, name) = self.hosted_room_statuses.get(idx)?.2.get(member)?;
+                let pro_badge = name_pro_badge(
+                    ("breakout-hosted-pro", uid.0 as usize),
+                    resolve_user_decor(*uid, cx).pro,
+                    loc,
+                    cx,
+                );
                 Some(
                     h_flex()
                         .id(("breakout-hosted-member", uid.0 as u64))
@@ -1987,13 +2057,21 @@ impl BreakoutRoomsModal {
                         .items_center()
                         .child(div().size(px(8.)).rounded_full().bg(colors.online))
                         .child(
-                            div()
+                            h_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(colors.text_primary)
-                                .child(name.clone()),
+                                .items_center()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(colors.text_primary)
+                                        .child(name.clone()),
+                                )
+                                .when_some(pro_badge, |row, badge| {
+                                    row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                }),
                         )
                         .into_any_element(),
                 )
