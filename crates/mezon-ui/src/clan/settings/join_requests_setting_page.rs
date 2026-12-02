@@ -1,6 +1,6 @@
 use gpui::{
-    Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    App, Context, Entity, FontWeight, Render, SharedString, Subscription, Task, Window, div,
+    prelude::*, px,
 };
 use mezon_store::{
     CLAN_JOIN_MODE_INSTANT, CLAN_JOIN_MODE_REQUEST_APPROVAL, ClanId, ClanList, JoinPendingItem,
@@ -10,7 +10,7 @@ use ui::utils::{DateTimeType, format_distance_from_now};
 
 use crate::app::shell::Shell;
 use crate::components::primitives::{
-    Avatar, Button, ButtonVariants, Sizable, Size, h_flex, v_flex,
+    Avatar, Button, ButtonVariants, Sizable, Size, UnsavedChangesBar, h_flex, v_flex,
 };
 use crate::theme::{ActiveTheme, Theme};
 
@@ -20,7 +20,8 @@ pub struct JoinRequestsSettingPage {
     clan_id: ClanId,
     clan_list: Entity<ClanList>,
     settings: Entity<Settings>,
-    join_mode: i32,
+    saved_join_mode: i32,
+    draft_join_mode: i32,
     saving_join_mode: bool,
     items: Vec<JoinPendingItem>,
     cursor: String,
@@ -41,7 +42,7 @@ impl JoinRequestsSettingPage {
         settings: Entity<Settings>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let join_mode = clan_list
+        let saved_join_mode = clan_list
             .read(cx)
             .clan_by_id(clan_id)
             .map(|c| c.join_mode)
@@ -51,9 +52,12 @@ impl JoinRequestsSettingPage {
                 return;
             }
             if let Some(clan) = list.read(cx).clan_by_id(clan_id)
-                && this.join_mode != clan.join_mode
+                && sync_join_mode(
+                    &mut this.draft_join_mode,
+                    &mut this.saved_join_mode,
+                    clan.join_mode,
+                )
             {
-                this.join_mode = clan.join_mode;
                 cx.notify();
             }
         });
@@ -61,7 +65,8 @@ impl JoinRequestsSettingPage {
             clan_id,
             clan_list,
             settings,
-            join_mode,
+            saved_join_mode,
+            draft_join_mode: saved_join_mode,
             saving_join_mode: false,
             items: Vec::new(),
             cursor: String::new(),
@@ -84,12 +89,35 @@ impl JoinRequestsSettingPage {
         self._review_task.take();
     }
 
-    fn set_join_mode(&mut self, next_mode: i32, cx: &mut Context<Self>) {
-        if self.saving_join_mode || self.join_mode == next_mode {
+    pub fn should_show_save_bar(&self) -> bool {
+        self.draft_join_mode != self.saved_join_mode
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving_join_mode
+    }
+
+    pub fn select_join_mode(&mut self, next_mode: i32, cx: &mut Context<Self>) {
+        if self.saving_join_mode || self.draft_join_mode == next_mode {
             return;
         }
-        let prev_mode = self.join_mode;
-        self.join_mode = next_mode;
+        self.draft_join_mode = next_mode;
+        cx.notify();
+    }
+
+    pub fn reset_join_mode(&mut self, cx: &mut Context<Self>) {
+        if self.saving_join_mode || self.draft_join_mode == self.saved_join_mode {
+            return;
+        }
+        self.draft_join_mode = self.saved_join_mode;
+        cx.notify();
+    }
+
+    pub fn save_join_mode(&mut self, cx: &mut Context<Self>) {
+        if self.saving_join_mode || self.draft_join_mode == self.saved_join_mode {
+            return;
+        }
+        let target_mode = self.draft_join_mode;
         self.saving_join_mode = true;
         cx.notify();
 
@@ -99,7 +127,7 @@ impl JoinRequestsSettingPage {
             let task = this
                 .update(cx, |this, cx| {
                     this.clan_list.update(cx, |store, cx| {
-                        store.update_join_mode(clan_id, next_mode, cx)
+                        store.update_join_mode(clan_id, target_mode, cx)
                     })
                 })
                 .ok();
@@ -107,25 +135,34 @@ impl JoinRequestsSettingPage {
                 return;
             };
             let result = task.await;
-            let failed = result.is_err();
+            let succeeded = result.is_ok();
             let _ = this.update(cx, |this, cx| {
                 this.saving_join_mode = false;
-                if let Err(err) = &result {
-                    tracing::error!("update join_mode failed: {err}");
-                    this.join_mode = prev_mode;
+                match &result {
+                    Ok(()) => {
+                        this.saved_join_mode = target_mode;
+                    }
+                    Err(err) => {
+                        tracing::error!("update join_mode failed: {err}");
+                    }
                 }
                 cx.notify();
             });
-            if failed {
-                cx.update(|cx| {
-                    Shell::global(cx).update(cx, |shell, cx| {
-                        let message =
-                            mezon_i18n::t(&locale, "clanOverviewSetting.toast.saveError")
-                                .to_string();
+            cx.update(|cx| {
+                Shell::global(cx).update(cx, |shell, cx| {
+                    if succeeded {
+                        shell.success(
+                            mezon_i18n::t(&locale, "clanOverviewSetting.toast.saveSuccess")
+                                .to_string(),
+                            cx,
+                        );
+                    } else {
+                        let message = mezon_i18n::t(&locale, "clanOverviewSetting.toast.saveError")
+                            .to_string();
                         shell.error(message, cx);
-                    });
+                    }
                 });
-            }
+            });
         }));
     }
 
@@ -274,7 +311,7 @@ impl JoinRequestsSettingPage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected = self.join_mode == mode;
+        let selected = self.draft_join_mode == mode;
         let disabled = self.saving_join_mode;
         let indicator_border = if selected {
             theme.text_primary
@@ -307,7 +344,7 @@ impl JoinRequestsSettingPage {
                 el.cursor_pointer().hover(|s| s.bg(theme.bg_hover))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_join_mode(mode, cx);
+                this.select_join_mode(mode, cx);
             }))
             .child(
                 div()
@@ -638,7 +675,11 @@ impl Render for JoinRequestsSettingPage {
 
         v_flex()
             .w_full()
-            .pb(px(32.0))
+            .pb(px(if self.should_show_save_bar() {
+                96.0
+            } else {
+                32.0
+            }))
             .child(join_mode_section)
             .child(
                 v_flex()
@@ -649,5 +690,93 @@ impl Render for JoinRequestsSettingPage {
                     .child(header)
                     .child(body),
             )
+    }
+}
+
+pub fn render_join_requests_save_bar(
+    page: Entity<JoinRequestsSettingPage>,
+    locale: &str,
+    _theme: &Theme,
+    cx: &App,
+) -> impl IntoElement {
+    let saving = page.read(cx).is_saving();
+    let reset = page.clone();
+    let save = page.clone();
+    UnsavedChangesBar::new(
+        mezon_i18n::t(locale, "clanSettings.modalSaveChanges.title"),
+        Button::new("join-requests-reset")
+            .label(mezon_i18n::t(locale, "clanSettings.modalSaveChanges.reset"))
+            .ghost()
+            .disabled(saving)
+            .on_click(move |_, _, cx| {
+                reset.update(cx, |page, cx| page.reset_join_mode(cx));
+            }),
+        Button::new("join-requests-save")
+            .label(mezon_i18n::t(
+                locale,
+                "clanSettings.modalSaveChanges.saveChanges",
+            ))
+            .primary()
+            .disabled(saving)
+            .on_click(move |_, _, cx| {
+                save.update(cx, |page, cx| page.save_join_mode(cx));
+            }),
+    )
+}
+
+fn sync_join_mode(draft: &mut i32, saved: &mut i32, incoming: i32) -> bool {
+    if *saved == incoming {
+        return false;
+    }
+    if *draft == *saved {
+        *draft = incoming;
+    }
+    *saved = incoming;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use mezon_store::{CLAN_JOIN_MODE_INSTANT, CLAN_JOIN_MODE_REQUEST_APPROVAL};
+
+    use super::sync_join_mode;
+
+    #[test]
+    fn sync_join_mode_updates_clean_draft() {
+        let mut draft = CLAN_JOIN_MODE_INSTANT;
+        let mut saved = CLAN_JOIN_MODE_INSTANT;
+        assert!(sync_join_mode(
+            &mut draft,
+            &mut saved,
+            CLAN_JOIN_MODE_REQUEST_APPROVAL
+        ));
+        assert_eq!(draft, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+        assert_eq!(saved, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+    }
+
+    #[test]
+    fn sync_join_mode_preserves_unsaved_draft() {
+        let mut draft = CLAN_JOIN_MODE_REQUEST_APPROVAL;
+        let mut saved = CLAN_JOIN_MODE_INSTANT;
+        assert!(!sync_join_mode(
+            &mut draft,
+            &mut saved,
+            CLAN_JOIN_MODE_INSTANT
+        ));
+        assert_eq!(draft, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+        assert_eq!(saved, CLAN_JOIN_MODE_INSTANT);
+    }
+
+    #[test]
+    fn sync_join_mode_clears_dirty_state_when_incoming_matches_draft() {
+        let mut draft = CLAN_JOIN_MODE_REQUEST_APPROVAL;
+        let mut saved = CLAN_JOIN_MODE_INSTANT;
+        assert!(sync_join_mode(
+            &mut draft,
+            &mut saved,
+            CLAN_JOIN_MODE_REQUEST_APPROVAL
+        ));
+        assert_eq!(draft, CLAN_JOIN_MODE_REQUEST_APPROVAL);
+        assert_eq!(saved, CLAN_JOIN_MODE_REQUEST_APPROVAL);
     }
 }
