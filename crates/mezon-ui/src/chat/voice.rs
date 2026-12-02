@@ -31,7 +31,7 @@ use crate::chat::screen_draw::{render_draw_toolbox, render_screen_draw_overlay};
 use crate::components::compositions::channel_row::channel_type_icon;
 use crate::components::primitives::{
     Avatar, ContextMenu, Icon, IconName, InputState, Sizable, Size, Slider, SliderEvent,
-    SliderState, Spinner, context_menu_at, h_flex, v_flex,
+    SliderState, Spinner, TriggerBounds, context_menu_at, h_flex, v_flex,
 };
 use crate::theme::{ActiveTheme, Theme};
 use ui::{
@@ -1528,6 +1528,7 @@ fn join_role_button(
             })
     };
 
+    let trigger_bounds = TriggerBounds::new();
     let menu = menu_open.then(|| {
         deferred(
             div()
@@ -1546,9 +1547,9 @@ fn join_role_button(
                 .occlude()
                 .on_mouse_down_out({
                     let voice = voice.clone();
-                    move |_, _, cx| {
+                    trigger_bounds.dismiss_outside(move |_, _, cx| {
                         voice.update(cx, |store, cx| store.close_join_role_menu(cx));
-                    }
+                    })
                 })
                 .child(role_row("voice-join-role-speaker", SfuRole::Speaker))
                 .child(role_row("voice-join-role-audience", SfuRole::Audience)),
@@ -1584,6 +1585,7 @@ fn join_role_button(
                 .child(
                     div()
                         .id("voice-join-role-toggle")
+                        .relative()
                         .w(px(40.))
                         .h_full()
                         .flex()
@@ -1601,6 +1603,7 @@ fn join_role_button(
                                 .size(px(16.))
                                 .text_color(gpui::rgb(0xffffff)),
                         )
+                        .when(menu_open, |toggle| toggle.child(trigger_bounds.tracker()))
                         .on_click({
                             let voice = voice.clone();
                             move |_, _, cx| {
@@ -2416,141 +2419,143 @@ fn render_in_call<H: CallLayoutHost>(
                 ))
         });
 
-    let waiting_banner = (!room.external).then(|| {
-        let store = voice.read(cx);
-        let waiting = store.waiting_users();
-        if waiting.is_empty() {
-            return None;
-        }
-        let busy_user = store.waiting_reviewing_user();
-        let wants_label = mezon_i18n::t(locale, "channelVoice.waiting.wantsToJoin").to_string();
-        let admit_label = mezon_i18n::t(locale, "channelVoice.waiting.admit").to_string();
-        let decline_label = mezon_i18n::t(locale, "channelVoice.waiting.decline").to_string();
-        let cards: Vec<AnyElement> = waiting
-            .iter()
-            .map(|u| {
-                let uid = u.user_id;
-                let label = if !u.display_name.trim().is_empty() {
-                    u.display_name.clone()
-                } else if !u.username.trim().is_empty() {
-                    u.username.clone()
-                } else {
-                    uid.to_string()
-                };
-                let avatar_url = guest_avatar_url(cx, &u.avatar, 80);
-                let mut avatar = Avatar::new().size_px(px(32.));
-                if !avatar_url.is_empty() {
-                    avatar = avatar.src(avatar_url);
-                }
-                if !u.avatar.is_empty() {
-                    avatar = avatar.fallback_src(u.avatar.clone());
-                }
-                let is_disabled = busy_user.is_some();
-                let admit_voice = voice.clone();
-                let decline_voice = voice.clone();
-                h_flex()
-                    .w(px(380.))
+    let waiting_banner = (!room.external)
+        .then(|| {
+            let store = voice.read(cx);
+            let waiting = store.waiting_users();
+            if waiting.is_empty() {
+                return None;
+            }
+            let busy_user = store.waiting_reviewing_user();
+            let wants_label = mezon_i18n::t(locale, "channelVoice.waiting.wantsToJoin").to_string();
+            let admit_label = mezon_i18n::t(locale, "channelVoice.waiting.admit").to_string();
+            let decline_label = mezon_i18n::t(locale, "channelVoice.waiting.decline").to_string();
+            let cards: Vec<AnyElement> = waiting
+                .iter()
+                .map(|u| {
+                    let uid = u.user_id;
+                    let label = if !u.display_name.trim().is_empty() {
+                        u.display_name.clone()
+                    } else if !u.username.trim().is_empty() {
+                        u.username.clone()
+                    } else {
+                        uid.to_string()
+                    };
+                    let avatar_url = guest_avatar_url(cx, &u.avatar, 80);
+                    let mut avatar = Avatar::new().size_px(px(32.));
+                    if !avatar_url.is_empty() {
+                        avatar = avatar.src(avatar_url);
+                    }
+                    if !u.avatar.is_empty() {
+                        avatar = avatar.fallback_src(u.avatar.clone());
+                    }
+                    let is_disabled = busy_user.is_some();
+                    let admit_voice = voice.clone();
+                    let decline_voice = voice.clone();
+                    h_flex()
+                        .w(px(380.))
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .bg(theme.bg_floating)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(avatar)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.text_secondary)
+                                                .child(wants_label.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(("voice-wait-decline", uid as u64))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(theme.danger_text)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.danger_text)
+                                        .when(!is_disabled, |el| {
+                                            el.cursor_pointer().on_click(move |_, _, cx| {
+                                                decline_voice.update(cx, |store, cx| {
+                                                    store.review_waiting_user(uid, false, cx);
+                                                });
+                                            })
+                                        })
+                                        .when(is_disabled, |el| el.opacity(0.5))
+                                        .child(decline_label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("voice-wait-admit", uid as u64))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(theme.status_online)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(gpui::rgb(0xffffff))
+                                        .when(!is_disabled, |el| {
+                                            el.cursor_pointer().on_click(move |_, _, cx| {
+                                                admit_voice.update(cx, |store, cx| {
+                                                    store.review_waiting_user(uid, true, cx);
+                                                });
+                                            })
+                                        })
+                                        .when(is_disabled, |el| el.opacity(0.5))
+                                        .child(admit_label.clone()),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            Some(
+                div()
+                    .absolute()
+                    .top(px(76.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.))
-                    .bg(theme.bg_floating)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(avatar)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child(label),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(theme.text_secondary)
-                                            .child(wants_label.clone()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id(("voice-wait-decline", uid as u64))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(theme.danger_text)
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.danger_text)
-                                    .when(!is_disabled, |el| {
-                                        el.cursor_pointer().on_click(move |_, _, cx| {
-                                            decline_voice.update(cx, |store, cx| {
-                                                store.review_waiting_user(uid, false, cx);
-                                            });
-                                        })
-                                    })
-                                    .when(is_disabled, |el| el.opacity(0.5))
-                                    .child(decline_label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id(("voice-wait-admit", uid as u64))
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .bg(theme.status_online)
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(gpui::rgb(0xffffff))
-                                    .when(!is_disabled, |el| {
-                                        el.cursor_pointer().on_click(move |_, _, cx| {
-                                            admit_voice.update(cx, |store, cx| {
-                                                store.review_waiting_user(uid, true, cx);
-                                            });
-                                        })
-                                    })
-                                    .when(is_disabled, |el| el.opacity(0.5))
-                                    .child(admit_label.clone()),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        Some(
-            div()
-                .absolute()
-                .top(px(76.))
-                .left_0()
-                .right_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .children(cards)
-                .into_any_element(),
-        )
-    }).flatten();
+                    .gap_2()
+                    .children(cards)
+                    .into_any_element(),
+            )
+        })
+        .flatten();
 
     div()
         .relative()
