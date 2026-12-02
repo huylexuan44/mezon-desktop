@@ -1,23 +1,95 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures::StreamExt;
+use futures::channel::{mpsc, oneshot};
 use futures::future::LocalBoxFuture;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task};
 use mezon_client::{AppApi, ConnectionStatus, RealtimeEvent};
 use mezon_proto::api;
+use serde::{Deserialize, Serialize};
 
 use crate::KeyedCache;
 use crate::account::{AccountEvent, AccountStore};
 use crate::clan_members::{ClanMembersEvent, ClanMembersStore};
+use crate::direct::{DirectEvent, DirectKind, DirectMessageStore};
 use crate::group_members::{GroupMember, GroupMembersEvent, GroupMembersStore};
-use crate::ids::{ClanId, UserId};
+use crate::ids::{ChannelId, ClanId, UserId};
+use crate::messages::{MessagesEvent, MessagesStore};
 use crate::realtime::{RealtimeDispatch, RealtimeKind};
 
 const MAX_CACHED_DECORATIONS: usize = 4096;
 const MAX_LIST_BATCH_SIZE: usize = 500;
 const ERROR_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+const STREAM_MODE_DM: i32 = 4;
+const DECORATION_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const PERSIST_DEBOUNCE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Decoration {
+    pub frame: i32,
+    pub pro: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedDecoration {
+    decoration: Decoration,
+    fetched_unix: u64,
+}
+
+impl CachedDecoration {
+    fn fetched_now(decoration: Decoration) -> Self {
+        Self {
+            decoration,
+            fetched_unix: unix_now(),
+        }
+    }
+
+    fn is_within_ttl(&self, now_unix: u64) -> bool {
+        now_unix
+            .checked_sub(self.fetched_unix)
+            .is_some_and(|age| age < DECORATION_TTL.as_secs())
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedDecorations {
+    owner: i64,
+    entries: Vec<(i64, i32, bool, u64)>,
+}
+
+enum PersistOp {
+    Read(oneshot::Sender<Option<PersistedDecorations>>),
+    Write(PersistedDecorations),
+    Delete,
+}
+
+struct Persistence {
+    ops: mpsc::UnboundedSender<PersistOp>,
+    _worker: Task<()>,
+}
+
+impl Persistence {
+    fn spawn(path: PathBuf, cx: &App) -> Self {
+        let (ops, mut queue) = mpsc::unbounded();
+        let worker = cx.background_executor().spawn(async move {
+            while let Some(op) = queue.next().await {
+                apply_persist_op(&path, op);
+            }
+        });
+        Self {
+            ops,
+            _worker: worker,
+        }
+    }
+
+    fn send(&self, op: PersistOp) {
+        let _ = self.ops.unbounded_send(op);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecorationEvent {
@@ -36,7 +108,7 @@ type UpdateRequest =
 type Clock = Rc<dyn Fn() -> Instant>;
 
 pub struct DecorationStore {
-    cache: KeyedCache<UserId, i32>,
+    cache: KeyedCache<UserId, CachedDecoration>,
     clan_cache: KeyedCache<ClanId, ()>,
     clan_tasks: HashMap<ClanId, Task<()>>,
     clan_failed_at: HashMap<ClanId, Instant>,
@@ -48,6 +120,12 @@ pub struct DecorationStore {
     failed_at: HashMap<UserId, Instant>,
     fetch_task: Option<Task<()>>,
     reset_generation: u64,
+    unresolved_open_dm: Option<ChannelId>,
+    connected_since_reset: bool,
+    persistence: Option<Persistence>,
+    persist_owner: Option<UserId>,
+    persist_load: Option<(UserId, Task<()>)>,
+    persist_debounce: Option<Task<()>>,
     list_request: ListRequest,
     update_request: UpdateRequest,
     now: Clock,
@@ -63,6 +141,16 @@ impl EventEmitter<DecorationEvent> for DecorationStore {}
 impl DecorationStore {
     pub fn init(api: Arc<AppApi>, cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|cx| Self::new(api, cx));
+        cx.set_global(GlobalDecorationStore(entity.clone()));
+        entity
+    }
+
+    pub fn init_persistent(api: Arc<AppApi>, cx: &mut App) -> Entity<Self> {
+        let entity = cx.new(|cx| {
+            let mut store = Self::new(api, cx);
+            store.enable_persistence(persist_path(), cx);
+            store
+        });
         cx.set_global(GlobalDecorationStore(entity.clone()));
         entity
     }
@@ -113,6 +201,12 @@ impl DecorationStore {
             failed_at: HashMap::new(),
             fetch_task: None,
             reset_generation: 0,
+            unresolved_open_dm: None,
+            connected_since_reset: false,
+            persistence: None,
+            persist_owner: None,
+            persist_load: None,
+            persist_debounce: None,
             list_request,
             update_request,
             now,
@@ -145,7 +239,7 @@ impl DecorationStore {
                 if connected && !was_connected {
                     was_connected = true;
                     if this
-                        .update(cx, |this, cx| this.handle_invalidated(cx))
+                        .update(cx, |this, cx| this.handle_connected(cx))
                         .is_err()
                     {
                         break;
@@ -179,19 +273,68 @@ impl DecorationStore {
                 this.ensure(member_ids, cx);
             }));
         }
+        if let Some(direct_messages) = DirectMessageStore::try_global(cx) {
+            subscriptions.push(cx.subscribe(&direct_messages, |this, store, event, cx| {
+                let DirectEvent::Changed { channel_id } = event else {
+                    return;
+                };
+                let Some(open_id) = this.unresolved_open_dm else {
+                    return;
+                };
+                if channel_id.is_some_and(|id| id != open_id) {
+                    return;
+                }
+                let still_open = MessagesStore::try_global(cx)
+                    .is_some_and(|messages| messages.read(cx).active_channel_id() == Some(open_id));
+                if !still_open {
+                    this.unresolved_open_dm = None;
+                    return;
+                }
+                let Some(channel) = store.read(cx).find(open_id) else {
+                    return;
+                };
+                if channel.kind != DirectKind::Dm {
+                    this.unresolved_open_dm = None;
+                    return;
+                }
+                if let Some(peer) = channel.peer_user_id {
+                    this.unresolved_open_dm = None;
+                    this.ensure([peer], cx);
+                }
+            }));
+        }
         if let Some(account_store) = AccountStore::try_global(cx) {
             subscriptions.push(cx.subscribe(&account_store, |this, store, event, cx| {
                 if !matches!(event, AccountEvent::AccountLoaded) {
                     return;
                 }
-                let own_pro_id = store
+                let Some((own_id, pro_plan)) = store
                     .read(cx)
                     .account
                     .as_ref()
-                    .filter(|account| account.pro_plan && account.user_id > 0)
-                    .map(|account| UserId(account.user_id));
-                if let Some(user_id) = own_pro_id {
-                    this.ensure([user_id], cx);
+                    .filter(|account| account.user_id > 0)
+                    .map(|account| (UserId(account.user_id), account.pro_plan))
+                else {
+                    return;
+                };
+                this.load_persisted(own_id, cx);
+                if pro_plan {
+                    this.enqueue([own_id], cx);
+                }
+            }));
+        }
+        if let Some(messages) = MessagesStore::try_global(cx) {
+            subscriptions.push(cx.subscribe(&messages, |this, store, event, cx| {
+                if !matches!(event, MessagesEvent::Reset { .. }) {
+                    return;
+                }
+                let messages = store.read(cx);
+                let active_id = messages.active_channel_id();
+                let peer = open_dm_peer(active_id, cx);
+                let open_dm = messages.is_dm() && messages.mode() == STREAM_MODE_DM;
+                this.unresolved_open_dm = active_id.filter(|_| open_dm && peer.is_none());
+                if let Some(peer) = peer {
+                    this.ensure([peer], cx);
                 }
             }));
         }
@@ -202,11 +345,35 @@ impl DecorationStore {
         if user_id.get() <= 0 {
             return None;
         }
-        self.cache.get(&user_id).copied()
+        self.cache
+            .get(&user_id)
+            .map(|cached| cached.decoration.frame)
+    }
+
+    pub fn pro(&self, user_id: UserId) -> Option<bool> {
+        if user_id.get() <= 0 {
+            return None;
+        }
+        self.cache.get(&user_id).map(|cached| cached.decoration.pro)
+    }
+
+    fn is_user_fresh(&self, user_id: &UserId, now_unix: u64) -> bool {
+        self.cache
+            .get(user_id)
+            .is_some_and(|cached| cached.is_within_ttl(now_unix))
+            && !self.cache.is_invalidated(user_id)
     }
 
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.reset_generation = self.reset_generation.wrapping_add(1);
+        self.unresolved_open_dm = None;
+        self.connected_since_reset = false;
+        self.persist_owner = None;
+        self.persist_load = None;
+        self.persist_debounce = None;
+        if let Some(persistence) = &self.persistence {
+            persistence.send(PersistOp::Delete);
+        }
         self.cache.clear();
         self.clan_cache.clear();
         self.clan_tasks.clear();
@@ -248,10 +415,32 @@ impl DecorationStore {
     }
 
     pub fn ensure(&mut self, ids: impl IntoIterator<Item = UserId>, cx: &mut Context<Self>) {
+        let own = own_account_info(cx);
+        let roster = ClanMembersStore::try_global(cx);
+        let wanted: Vec<UserId> = ids
+            .into_iter()
+            .filter(|&id| match own {
+                Some((own_id, own_pro)) if own_id == id => own_pro,
+                _ => !roster
+                    .as_ref()
+                    .is_some_and(|store| store.read(cx).is_known_non_pro(id)),
+            })
+            .collect();
+        self.enqueue(wanted, cx);
+    }
+
+    pub fn ensure_own(&mut self, cx: &mut Context<Self>) {
+        if let Some(own_id) = own_user_id(cx) {
+            self.enqueue([own_id], cx);
+        }
+    }
+
+    fn enqueue(&mut self, ids: impl IntoIterator<Item = UserId>, cx: &mut Context<Self>) {
         let now = (self.now)();
+        let now_unix = unix_now();
         for id in ids {
             if id.get() <= 0
-                || self.cache.is_fresh(&id, crate::CACHE_TTL)
+                || self.is_user_fresh(&id, now_unix)
                 || self.in_flight.contains(&id)
                 || self.pending_set.contains(&id)
                 || self.in_cooldown(id, now)
@@ -280,7 +469,14 @@ impl DecorationStore {
                 } else {
                     return;
                 };
-                this.upsert_single(user_id, saved.frame, cx);
+                this.upsert_single(
+                    user_id,
+                    Decoration {
+                        frame: saved.frame,
+                        pro: saved.pro_plan,
+                    },
+                    cx,
+                );
             })?;
             Ok(())
         })
@@ -299,6 +495,7 @@ impl DecorationStore {
 
     fn take_next_chunk(&mut self) -> Vec<UserId> {
         let now = (self.now)();
+        let now_unix = unix_now();
         let mut chunk = Vec::new();
         while chunk.len() < MAX_LIST_BATCH_SIZE {
             let Some(id) = self.pending.pop_front() else {
@@ -306,7 +503,7 @@ impl DecorationStore {
             };
             self.pending_set.remove(&id);
             if id.get() <= 0
-                || self.cache.is_fresh(&id, crate::CACHE_TTL)
+                || self.is_user_fresh(&id, now_unix)
                 || self.in_flight.contains(&id)
                 || self.in_cooldown(id, now)
             {
@@ -378,17 +575,25 @@ impl DecorationStore {
         }
         match result {
             Ok(list) => {
-                let returned: HashMap<UserId, i32> = list
+                let returned: HashMap<UserId, Decoration> = list
                     .decorations
                     .into_iter()
                     .filter(|item| item.user_id > 0)
-                    .map(|item| (UserId(item.user_id), item.frame))
+                    .map(|item| {
+                        (
+                            UserId(item.user_id),
+                            Decoration {
+                                frame: item.frame,
+                                pro: item.pro_plan,
+                            },
+                        )
+                    })
                     .collect();
                 let own_id = own_user_id(cx);
                 let mut changed_ids = Vec::new();
                 for &id in chunk {
-                    let frame = returned.get(&id).copied().unwrap_or(0);
-                    if self.upsert_frame(id, frame, own_id.as_ref()) {
+                    let decoration = returned.get(&id).copied().unwrap_or_default();
+                    if self.upsert_decoration(id, decoration, own_id.as_ref()) {
                         changed_ids.push(id);
                     }
                 }
@@ -398,6 +603,7 @@ impl DecorationStore {
                     });
                     cx.notify();
                 }
+                self.schedule_persist(cx);
             }
             Err(err) => {
                 tracing::warn!("list_user_decorations failed: {err}");
@@ -415,6 +621,7 @@ impl DecorationStore {
         let own_pro_id = own_account_info(cx)
             .filter(|&(_, pro)| pro)
             .map(|(id, _)| id);
+        let now_unix = unix_now();
         let missing_pro_ids: Vec<UserId> = ClanMembersStore::try_global(cx)
             .map(|store| {
                 store
@@ -424,13 +631,13 @@ impl DecorationStore {
                     .filter_map(|member| {
                         let id = member.id();
                         let is_pro = member.user.pro_plan || own_pro_id == Some(id);
-                        (is_pro && !self.cache.is_fresh(&id, crate::CACHE_TTL)).then_some(id)
+                        (is_pro && !self.is_user_fresh(&id, now_unix)).then_some(id)
                     })
                     .collect()
             })
             .unwrap_or_default();
         if !missing_pro_ids.is_empty() {
-            self.ensure(missing_pro_ids, cx);
+            self.enqueue(missing_pro_ids, cx);
         }
     }
 
@@ -479,7 +686,14 @@ impl DecorationStore {
                     if self.mutated_since(id, start_seq) {
                         continue;
                     }
-                    if self.upsert_frame(id, item.frame, own_id.as_ref()) {
+                    if self.upsert_decoration(
+                        id,
+                        Decoration {
+                            frame: item.frame,
+                            pro: item.pro_plan,
+                        },
+                        own_id.as_ref(),
+                    ) {
                         changed_ids.push(id);
                     }
                 }
@@ -510,7 +724,7 @@ impl DecorationStore {
                     if self.mutated_since(id, start_seq) {
                         continue;
                     }
-                    if self.upsert_frame(id, 0, own_id.as_ref()) {
+                    if self.upsert_decoration(id, Decoration::default(), own_id.as_ref()) {
                         changed_ids.push(id);
                     }
                 }
@@ -523,6 +737,7 @@ impl DecorationStore {
                     });
                     cx.notify();
                 }
+                self.schedule_persist(cx);
             }
             Err(err) => {
                 tracing::warn!(
@@ -540,29 +755,38 @@ impl DecorationStore {
         }
     }
 
-    fn upsert_frame(&mut self, user_id: UserId, frame: i32, own_id: Option<&UserId>) -> bool {
-        let prev = self.cache.get(&user_id).copied();
+    fn upsert_decoration(
+        &mut self,
+        user_id: UserId,
+        decoration: Decoration,
+        own_id: Option<&UserId>,
+    ) -> bool {
         self.failed_at.remove(&user_id);
-        if prev == Some(frame) {
+        let fetched = CachedDecoration::fetched_now(decoration);
+        if let Some(cached) = self.cache.get_mut(&user_id)
+            && cached.decoration == decoration
+        {
+            *cached = fetched;
             self.cache.mark_fetched(&user_id);
             return false;
         }
-        self.cache.insert(user_id, frame, own_id);
+        self.cache.insert(user_id, fetched, own_id);
         true
     }
 
-    fn upsert_single(&mut self, user_id: UserId, frame: i32, cx: &mut Context<Self>) {
+    fn upsert_single(&mut self, user_id: UserId, decoration: Decoration, cx: &mut Context<Self>) {
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         if !self.clan_tasks.is_empty() {
             self.user_mutation_seq.insert(user_id, self.mutation_seq);
         }
         let own_id = own_user_id(cx);
-        if self.upsert_frame(user_id, frame, own_id.as_ref()) {
+        if self.upsert_decoration(user_id, decoration, own_id.as_ref()) {
             cx.emit(DecorationEvent::Changed {
                 user_ids: vec![user_id],
             });
             cx.notify();
         }
+        self.schedule_persist(cx);
     }
 
     fn handle_event(&mut self, event: &RealtimeEvent, cx: &mut Context<Self>) {
@@ -572,21 +796,230 @@ impl DecorationStore {
         if e.user_id <= 0 {
             return;
         }
-        self.upsert_single(UserId(e.user_id), e.frame, cx);
+        self.upsert_single(
+            UserId(e.user_id),
+            Decoration {
+                frame: e.frame,
+                pro: e.pro_plan,
+            },
+            cx,
+        );
+    }
+
+    fn handle_connected(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.connected_since_reset, true) {
+            self.cache.mark_all_stale();
+        }
+        self.restart_fetches(cx);
     }
 
     fn handle_invalidated(&mut self, cx: &mut Context<Self>) {
         self.cache.mark_all_stale();
+        self.restart_fetches(cx);
+    }
+
+    fn restart_fetches(&mut self, cx: &mut Context<Self>) {
         self.failed_at.clear();
         self.clan_cache.mark_all_stale();
         self.clan_failed_at.clear();
         self.clan_tasks.clear();
         cx.emit(DecorationEvent::Invalidated);
-        if let Some((own_id, pro_plan)) = own_account_info(cx)
-            && (pro_plan || self.cache.contains(&own_id))
-        {
-            self.ensure([own_id], cx);
+        if let Some((own_id, true)) = own_account_info(cx) {
+            self.enqueue([own_id], cx);
         }
+    }
+
+    fn enable_persistence(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.persistence = Some(Persistence::spawn(path, cx));
+        if let Some(owner) = own_user_id(cx) {
+            self.load_persisted(owner, cx);
+        }
+    }
+
+    fn load_persisted(&mut self, owner: UserId, cx: &mut Context<Self>) {
+        let loading = self.persist_load.as_ref().map(|(loading, _)| *loading);
+        if self.persistence.is_none() || self.persist_owner == Some(owner) || loading == Some(owner)
+        {
+            return;
+        }
+        if self.persist_owner.take().is_some() {
+            self.persist_debounce = None;
+            self.cache.clear();
+            self.restart_fetches(cx);
+            cx.notify();
+        }
+        let (reply, loaded) = oneshot::channel();
+        if let Some(persistence) = &self.persistence {
+            persistence.send(PersistOp::Read(reply));
+        }
+        let generation = self.reset_generation;
+        let task = cx.spawn(async move |this, cx| {
+            let persisted = loaded.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                if this.reset_generation != generation {
+                    return;
+                }
+                this.persist_load = None;
+                this.persist_owner = Some(owner);
+                let fetched_while_loading = this.cache.iter().any(|(user_id, _)| *user_id != owner);
+                let foreign_file = persisted
+                    .as_ref()
+                    .is_some_and(|persisted| persisted.owner != owner.get());
+                if let Some(persisted) =
+                    persisted.filter(|persisted| persisted.owner == owner.get())
+                {
+                    this.merge_persisted(owner, persisted.entries, cx);
+                }
+                if fetched_while_loading || foreign_file {
+                    this.schedule_persist(cx);
+                }
+            });
+        });
+        self.persist_load = Some((owner, task));
+    }
+
+    fn merge_persisted(
+        &mut self,
+        owner: UserId,
+        entries: Vec<(i64, i32, bool, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let now_unix = unix_now();
+        let mut loaded: Vec<(UserId, CachedDecoration)> = entries
+            .into_iter()
+            .filter(|&(user_id, ..)| user_id > 0 && user_id != owner.get())
+            .map(|(user_id, frame, pro, fetched_unix)| {
+                (
+                    UserId(user_id),
+                    CachedDecoration {
+                        decoration: Decoration { frame, pro },
+                        fetched_unix,
+                    },
+                )
+            })
+            .filter(|(user_id, cached)| {
+                cached.is_within_ttl(now_unix) && !self.cache.contains(user_id)
+            })
+            .collect();
+        loaded.sort_unstable_by_key(|(_, cached)| cached.fetched_unix);
+        let room = MAX_CACHED_DECORATIONS.saturating_sub(self.cache.len());
+        let skipped = loaded.len().saturating_sub(room);
+        let mut user_ids = Vec::with_capacity(loaded.len() - skipped);
+        for (user_id, cached) in loaded.into_iter().skip(skipped) {
+            self.cache.insert(user_id, cached, None);
+            user_ids.push(user_id);
+        }
+        if !user_ids.is_empty() {
+            cx.emit(DecorationEvent::Changed { user_ids });
+            cx.notify();
+        }
+    }
+
+    fn schedule_persist(&mut self, cx: &mut Context<Self>) {
+        if self.persistence.is_none()
+            || self.persist_owner.is_none()
+            || self.persist_debounce.is_some()
+        {
+            return;
+        }
+        self.persist_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PERSIST_DEBOUNCE).await;
+            let _ = this.update(cx, |this, _| {
+                this.persist_debounce = None;
+                this.write_snapshot();
+            });
+        }));
+    }
+
+    fn write_snapshot(&self) {
+        let (Some(persistence), Some(owner)) = (self.persistence.as_ref(), self.persist_owner)
+        else {
+            return;
+        };
+        let now_unix = unix_now();
+        let entries = self
+            .cache
+            .iter()
+            .filter(|&(user_id, cached)| *user_id != owner && cached.is_within_ttl(now_unix))
+            .map(|(user_id, cached)| {
+                (
+                    user_id.get(),
+                    cached.decoration.frame,
+                    cached.decoration.pro,
+                    cached.fetched_unix,
+                )
+            })
+            .collect();
+        persistence.send(PersistOp::Write(PersistedDecorations {
+            owner: owner.get(),
+            entries,
+        }));
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn persist_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mezon")
+        .join("user_decorations.json")
+}
+
+fn apply_persist_op(path: &Path, op: PersistOp) {
+    match op {
+        PersistOp::Read(reply) => {
+            let _ = reply.send(read_persisted(path));
+        }
+        PersistOp::Write(snapshot) => write_persisted(path, &snapshot),
+        PersistOp::Delete => {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!("Failed to delete user decoration cache: {err}");
+            }
+        }
+    }
+}
+
+fn read_persisted(path: &Path) -> Option<PersistedDecorations> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Failed to read user decoration cache: {err}");
+            }
+            return None;
+        }
+    };
+    serde_json::from_slice(&data)
+        .inspect_err(|err| tracing::warn!("Failed to parse user decoration cache: {err}"))
+        .ok()
+}
+
+fn write_persisted(path: &Path, snapshot: &PersistedDecorations) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let data = match serde_json::to_vec(snapshot) {
+        Ok(data) => data,
+        Err(err) => {
+            tracing::warn!("Failed to serialize user decoration cache: {err}");
+            return;
+        }
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Err(err) = std::fs::write(&tmp, &data) {
+        tracing::warn!("Failed to write user decoration cache: {err}");
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        tracing::warn!("Failed to commit user decoration cache: {err}");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -603,6 +1036,15 @@ fn own_account_info(cx: &App) -> Option<(UserId, bool)> {
 
 fn own_user_id(cx: &App) -> Option<UserId> {
     own_account_info(cx).map(|(id, _)| id)
+}
+
+fn open_dm_peer(channel_id: Option<ChannelId>, cx: &App) -> Option<UserId> {
+    let channel_id = channel_id?;
+    DirectMessageStore::try_global(cx)?
+        .read(cx)
+        .find(channel_id)
+        .filter(|channel| channel.kind == DirectKind::Dm)
+        .and_then(|channel| channel.peer_user_id)
 }
 
 #[cfg(test)]
@@ -631,13 +1073,25 @@ mod tests {
 
     impl FakeServer {
         fn answer_list(&mut self, items: &[(i64, i32)]) {
+            let items_with_pro: Vec<(i64, i32, bool)> = items
+                .iter()
+                .map(|&(user_id, frame)| (user_id, frame, false))
+                .collect();
+            self.answer_list_with_pro(&items_with_pro);
+        }
+
+        fn answer_list_with_pro(&mut self, items: &[(i64, i32, bool)]) {
             let reply = self
                 .list_replies
                 .pop_front()
                 .expect("a list request is waiting");
             let decorations = items
                 .iter()
-                .map(|&(user_id, frame)| api::UserDecoration { user_id, frame })
+                .map(|&(user_id, frame, pro_plan)| api::UserDecoration {
+                    user_id,
+                    frame,
+                    pro_plan,
+                })
                 .collect();
             let _ = reply.send(Ok(api::UserDecorationList { decorations }));
         }
@@ -651,11 +1105,19 @@ mod tests {
         }
 
         fn answer_update(&mut self, user_id: i64, frame: i32) {
+            self.answer_update_with_pro(user_id, frame, false);
+        }
+
+        fn answer_update_with_pro(&mut self, user_id: i64, frame: i32, pro_plan: bool) {
             let reply = self
                 .update_replies
                 .pop_front()
                 .expect("an update request is waiting");
-            let _ = reply.send(Ok(api::UserDecoration { user_id, frame }));
+            let _ = reply.send(Ok(api::UserDecoration {
+                user_id,
+                frame,
+                pro_plan,
+            }));
         }
     }
 
@@ -926,6 +1388,7 @@ mod tests {
             realtime::UserDecorationUpdatedEvent {
                 user_id: 8,
                 frame: 0,
+                pro_plan: false,
             },
         ));
         cx.run_until_parked();
@@ -948,6 +1411,7 @@ mod tests {
             realtime::UserDecorationUpdatedEvent {
                 user_id: 7,
                 frame: 5,
+                pro_plan: false,
             },
         ));
         cx.run_until_parked();
@@ -966,6 +1430,7 @@ mod tests {
             realtime::UserDecorationUpdatedEvent {
                 user_id: 7,
                 frame: 5,
+                pro_plan: false,
             },
         ));
         cx.run_until_parked();
@@ -976,6 +1441,7 @@ mod tests {
             realtime::UserDecorationUpdatedEvent {
                 user_id: 7,
                 frame: 0,
+                pro_plan: false,
             },
         ));
         cx.run_until_parked();
@@ -994,6 +1460,7 @@ mod tests {
             realtime::UserDecorationUpdatedEvent {
                 user_id: 7,
                 frame: 0,
+                pro_plan: false,
             },
         ));
         cx.run_until_parked();
@@ -1006,8 +1473,22 @@ mod tests {
         let h = Harness::new(cx);
 
         h.store.update(cx, |store, _| {
-            store.cache.insert(UserId(1), 5, None);
-            store.cache.insert(UserId(2), 3, None);
+            store.cache.insert(
+                UserId(1),
+                CachedDecoration::fetched_now(Decoration {
+                    frame: 5,
+                    pro: false,
+                }),
+                None,
+            );
+            store.cache.insert(
+                UserId(2),
+                CachedDecoration::fetched_now(Decoration {
+                    frame: 3,
+                    pro: false,
+                }),
+                None,
+            );
             store.cache.mark_all_stale();
         });
         h.notifies.store(0, Ordering::SeqCst);
@@ -1078,7 +1559,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn reconnect_and_lagged_mark_stale_emit_invalidated_and_refetch_own_id(
+    fn first_connect_keeps_entries_and_later_reconnect_and_lagged_mark_stale_and_refetch_own_id(
         cx: &mut TestAppContext,
     ) {
         let account_holder: Rc<RefCell<Option<Entity<AccountStore>>>> = Rc::new(RefCell::new(None));
@@ -1102,8 +1583,22 @@ mod tests {
         let _ = &account_holder;
 
         h.store.update(cx, |store, cx| {
-            store.cache.insert(UserId(42), 5, Some(&UserId(42)));
-            store.cache.insert(UserId(99), 7, Some(&UserId(42)));
+            store.cache.insert(
+                UserId(42),
+                CachedDecoration::fetched_now(Decoration {
+                    frame: 5,
+                    pro: false,
+                }),
+                Some(&UserId(42)),
+            );
+            store.cache.insert(
+                UserId(99),
+                CachedDecoration::fetched_now(Decoration {
+                    frame: 7,
+                    pro: false,
+                }),
+                Some(&UserId(42)),
+            );
             store.failed_at.insert(UserId(42), h.clock.get());
             let _ = cx;
         });
@@ -1113,10 +1608,23 @@ mod tests {
         cx.run_until_parked();
 
         h.store.read_with(cx, |store, _| {
+            assert!(store.is_user_fresh(&UserId(42), unix_now()));
+            assert!(store.is_user_fresh(&UserId(99), unix_now()));
+            assert!(store.failed_at.is_empty());
+        });
+        assert_eq!(h.take_events(), vec![DecorationEvent::Invalidated]);
+        assert!(h.server.borrow().list_calls.is_empty());
+
+        h.api.set_status(ConnectionStatus::Disconnected);
+        cx.run_until_parked();
+        h.api.set_status(ConnectionStatus::Connected);
+        cx.run_until_parked();
+
+        h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(42)), Some(5));
             assert_eq!(store.frame(UserId(99)), Some(7));
-            assert!(!store.cache.is_fresh(&UserId(42), crate::CACHE_TTL));
-            assert!(!store.cache.is_fresh(&UserId(99), crate::CACHE_TTL));
+            assert!(!store.is_user_fresh(&UserId(42), unix_now()));
+            assert!(!store.is_user_fresh(&UserId(99), unix_now()));
         });
         assert_eq!(h.take_events(), vec![DecorationEvent::Invalidated]);
         assert_eq!(h.server.borrow().list_calls, vec![(vec![42], None)]);
@@ -1139,7 +1647,7 @@ mod tests {
         cx.run_until_parked();
 
         h.store.read_with(cx, |store, _| {
-            assert!(!store.cache.is_fresh(&UserId(42), crate::CACHE_TTL));
+            assert!(!store.is_user_fresh(&UserId(42), unix_now()));
         });
         assert_eq!(h.take_events(), vec![DecorationEvent::Invalidated]);
         assert_eq!(
@@ -1150,6 +1658,25 @@ mod tests {
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(42)), Some(12));
+        });
+
+        h.api.set_status(ConnectionStatus::Disconnected);
+        cx.run_until_parked();
+        h.store.update(cx, |store, cx| {
+            store.reset(cx);
+            store.cache.insert(
+                UserId(99),
+                CachedDecoration::fetched_now(Decoration {
+                    frame: 7,
+                    pro: false,
+                }),
+                None,
+            );
+        });
+        h.api.set_status(ConnectionStatus::Connected);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert!(store.is_user_fresh(&UserId(99), unix_now()));
         });
     }
 
@@ -1310,7 +1837,14 @@ mod tests {
         let clan_members = clan_holder.borrow().clone().unwrap();
 
         h.store.update(cx, |store, _| {
-            store.cache.insert(UserId(13), 5, None);
+            store.cache.insert(
+                UserId(13),
+                CachedDecoration::fetched_now(Decoration {
+                    frame: 5,
+                    pro: false,
+                }),
+                None,
+            );
             store.cache.mark_all_stale();
         });
         h.notifies.store(0, Ordering::SeqCst);
@@ -1492,12 +2026,14 @@ mod tests {
             realtime::UserDecorationUpdatedEvent {
                 user_id: 10,
                 frame: 9,
+                pro_plan: false,
             },
         ));
         h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
             realtime::UserDecorationUpdatedEvent {
                 user_id: 12,
                 frame: 7,
+                pro_plan: false,
             },
         ));
         let save_task = h.store.update(cx, |store, cx| store.save(15, cx));
@@ -1740,5 +2276,870 @@ mod tests {
             assert_eq!(store.frame(UserId(10)), Some(8));
             assert_eq!(store.frame(UserId(12)), Some(0));
         });
+    }
+
+    fn harness_with_account(cx: &mut TestAppContext, user_id: i64) -> Harness {
+        Harness::build(cx, move |cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            let store = AccountStore::init(api, cx);
+            store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id,
+                    username: "me".into(),
+                    ..Default::default()
+                });
+            });
+        })
+    }
+
+    fn temp_cache_path(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("mezon-decoration-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("user_decorations.json")
+    }
+
+    #[gpui::test]
+    fn persisted_entries_load_for_their_owner_for_seven_days_and_are_written_back(
+        cx: &mut TestAppContext,
+    ) {
+        let path = temp_cache_path("load");
+        let now = unix_now();
+        let day = 24 * 60 * 60;
+        write_persisted(
+            &path,
+            &PersistedDecorations {
+                owner: 42,
+                entries: vec![
+                    (70, 3, true, now - 6 * day),
+                    (71, 2, false, now - 8 * day),
+                    (42, 9, true, now),
+                ],
+            },
+        );
+        let h = harness_with_account(cx, 42);
+        h.store
+            .update(cx, |store, cx| store.enable_persistence(path.clone(), cx));
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(70)), Some(3));
+            assert_eq!(store.pro(UserId(70)), Some(true));
+            assert_eq!(store.frame(UserId(71)), None);
+            assert_eq!(store.frame(UserId(42)), None);
+        });
+        assert_eq!(
+            h.take_events(),
+            vec![DecorationEvent::Changed {
+                user_ids: vec![UserId(70)],
+            }]
+        );
+
+        h.store
+            .update(cx, |store, cx| store.ensure([UserId(70), UserId(71)], cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(vec![71], None)]);
+        h.server.borrow_mut().answer_list(&[(71, 5)]);
+        cx.run_until_parked();
+        h.store.update(cx, |store, cx| {
+            store.upsert_single(
+                UserId(42),
+                Decoration {
+                    frame: 9,
+                    pro: true,
+                },
+                cx,
+            );
+        });
+        cx.executor().advance_clock(PERSIST_DEBOUNCE);
+        cx.run_until_parked();
+        let mut saved = read_persisted(&path).expect("cache written");
+        saved.entries.sort_unstable();
+        assert_eq!(saved.owner, 42);
+        assert_eq!(saved.entries.len(), 2);
+        assert_eq!(saved.entries[0], (70, 3, true, now - 6 * day));
+        assert_eq!(saved.entries[1].0, 71);
+        assert_eq!(saved.entries[1].1, 5);
+
+        h.store.update(cx, |store, cx| {
+            if let Some(cached) = store.cache.get_mut(&UserId(70)) {
+                cached.fetched_unix = now - 8 * day;
+            }
+            store.ensure([UserId(70)], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls[1], (vec![70], None));
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[gpui::test]
+    fn persisted_entries_of_another_owner_are_dropped_and_reset_deletes_the_file(
+        cx: &mut TestAppContext,
+    ) {
+        let path = temp_cache_path("owner");
+        write_persisted(
+            &path,
+            &PersistedDecorations {
+                owner: 7,
+                entries: vec![(70, 3, true, unix_now())],
+            },
+        );
+        let h = harness_with_account(cx, 42);
+        h.store
+            .update(cx, |store, cx| store.enable_persistence(path.clone(), cx));
+        cx.run_until_parked();
+        h.store
+            .read_with(cx, |store, _| assert_eq!(store.frame(UserId(70)), None));
+        cx.executor().advance_clock(PERSIST_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(
+            read_persisted(&path),
+            Some(PersistedDecorations {
+                owner: 42,
+                entries: Vec::new(),
+            })
+        );
+
+        h.store.update(cx, |store, cx| {
+            store.upsert_single(
+                UserId(70),
+                Decoration {
+                    frame: 4,
+                    pro: true,
+                },
+                cx,
+            );
+            store.reset(cx);
+        });
+        cx.executor().advance_clock(PERSIST_DEBOUNCE);
+        cx.run_until_parked();
+        assert!(!path.exists());
+
+        h.store.update(cx, |store, cx| {
+            store.upsert_single(
+                UserId(71),
+                Decoration {
+                    frame: 1,
+                    pro: false,
+                },
+                cx,
+            );
+        });
+        cx.executor().advance_clock(PERSIST_DEBOUNCE);
+        cx.run_until_parked();
+        assert!(!path.exists());
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[gpui::test]
+    fn a_launch_without_new_fetches_leaves_the_file_alone_and_cached_entries_win_the_merge(
+        cx: &mut TestAppContext,
+    ) {
+        let path = temp_cache_path("idle");
+        let now = unix_now();
+        let file = PersistedDecorations {
+            owner: 42,
+            entries: vec![(70, 3, true, now), (71, 2, false, now - 8 * 24 * 60 * 60)],
+        };
+        write_persisted(&path, &file);
+        let h = harness_with_account(cx, 42);
+        h.store
+            .update(cx, |store, cx| store.enable_persistence(path.clone(), cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(PERSIST_DEBOUNCE * 2);
+        cx.run_until_parked();
+        assert_eq!(read_persisted(&path), Some(file));
+
+        h.store.update(cx, |store, cx| {
+            store.cache.insert(
+                UserId(72),
+                CachedDecoration::fetched_now(Decoration {
+                    frame: 1,
+                    pro: false,
+                }),
+                None,
+            );
+            store.merge_persisted(UserId(42), vec![(72, 6, true, now)], cx);
+        });
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(72)), Some(1));
+            assert_eq!(store.pro(UserId(72)), Some(false));
+        });
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[gpui::test]
+    fn entries_fetched_while_the_file_loads_are_written_with_the_loaded_ones(
+        cx: &mut TestAppContext,
+    ) {
+        let path = temp_cache_path("during");
+        let now = unix_now();
+        write_persisted(
+            &path,
+            &PersistedDecorations {
+                owner: 42,
+                entries: vec![(70, 3, true, now)],
+            },
+        );
+        let h = harness_with_account(cx, 42);
+        h.store.update(cx, |store, cx| {
+            store.enable_persistence(path.clone(), cx);
+            store.upsert_single(
+                UserId(73),
+                Decoration {
+                    frame: 2,
+                    pro: true,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(PERSIST_DEBOUNCE);
+        cx.run_until_parked();
+        let mut saved = read_persisted(&path).expect("cache written");
+        saved.entries.sort_unstable();
+        assert_eq!(
+            saved
+                .entries
+                .iter()
+                .map(|entry| entry.0)
+                .collect::<Vec<_>>(),
+            vec![70, 73]
+        );
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[gpui::test]
+    fn another_account_loading_without_reset_drops_the_previous_accounts_entries(
+        cx: &mut TestAppContext,
+    ) {
+        let path = temp_cache_path("switch");
+        let owned_by_42 = PersistedDecorations {
+            owner: 42,
+            entries: vec![(70, 3, true, unix_now())],
+        };
+        write_persisted(&path, &owned_by_42);
+        let h = harness_with_account(cx, 42);
+        h.store
+            .update(cx, |store, cx| store.enable_persistence(path.clone(), cx));
+        cx.run_until_parked();
+        h.store
+            .read_with(cx, |store, _| assert_eq!(store.frame(UserId(70)), Some(3)));
+        h.take_events();
+
+        h.store.update(cx, |store, cx| {
+            store.clan_cache.insert(ClanId(10), (), None);
+            store.failed_at.insert(UserId(71), h.clock.get());
+            store.load_persisted(UserId(43), cx);
+        });
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(70)), None);
+            assert!(!store.clan_cache.is_fresh(&ClanId(10), crate::CACHE_TTL));
+            assert!(store.failed_at.is_empty());
+        });
+        assert_eq!(h.take_events(), vec![DecorationEvent::Invalidated]);
+        cx.run_until_parked();
+        cx.executor().advance_clock(PERSIST_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(
+            read_persisted(&path),
+            Some(PersistedDecorations {
+                owner: 43,
+                entries: Vec::new(),
+            })
+        );
+
+        write_persisted(&path, &owned_by_42);
+        h.store.update(cx, |store, cx| {
+            store.load_persisted(UserId(42), cx);
+            store.load_persisted(UserId(43), cx);
+        });
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.persist_owner, Some(UserId(43)));
+            assert_eq!(store.frame(UserId(70)), None);
+        });
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[gpui::test]
+    fn dm_list_changes_request_only_an_unresolved_open_dm_peer_once(cx: &mut TestAppContext) {
+        type Stores = (Entity<DirectMessageStore>, Entity<MessagesStore>);
+        let holders: Rc<RefCell<Option<Stores>>> = Rc::new(RefCell::new(None));
+        let holder = holders.clone();
+        let h = Harness::build(cx, move |cx| {
+            let cfg = crate::config::AppConfig::dev_defaults();
+            crate::config::AppConfig::init_global(Arc::new(cfg), cx);
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::clan::ClanList::init(api.clone(), cx);
+            crate::channel::ChannelList::init(api.clone(), cx);
+            let dms = DirectMessageStore::init(api.clone(), cx);
+            *holder.borrow_mut() = Some((dms, MessagesStore::init(api, cx)));
+        });
+        let (dms, messages) = holders.borrow().clone().unwrap();
+
+        dms.update(cx, |store, cx| {
+            for (channel_id, mode, sender_id, ts) in [(901, 4, 70, 200), (902, 3, 72, 100)] {
+                store.insert_from_message(
+                    &api::ChannelMessage {
+                        channel_id,
+                        mode,
+                        sender_id,
+                        display_name: format!("u{sender_id}"),
+                        create_time_seconds: ts,
+                        ..Default::default()
+                    },
+                    false,
+                    true,
+                    cx,
+                );
+            }
+            cx.emit(DirectEvent::Changed { channel_id: None });
+            cx.emit(DirectEvent::Changed {
+                channel_id: Some(ChannelId(901)),
+            });
+        });
+        cx.run_until_parked();
+        assert!(h.server.borrow().list_calls.is_empty());
+
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(901), 3, cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(vec![70], None)]);
+        h.server.borrow_mut().answer_list_with_pro(&[(70, 3, true)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(70)), Some(3));
+            assert_eq!(store.pro(UserId(70)), Some(true));
+        });
+
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(902), 2, cx));
+        cx.run_until_parked();
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(901), 3, cx));
+        cx.run_until_parked();
+        dms.update(cx, |_, cx| {
+            cx.emit(DirectEvent::Changed { channel_id: None });
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 1);
+
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(903), 3, cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 1);
+        dms.update(cx, |store, cx| {
+            for (channel_id, sender_id) in [(903, 74), (904, 75)] {
+                store.insert_from_message(
+                    &api::ChannelMessage {
+                        channel_id,
+                        mode: 4,
+                        sender_id,
+                        display_name: format!("u{sender_id}"),
+                        create_time_seconds: 300,
+                        ..Default::default()
+                    },
+                    false,
+                    true,
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            h.server.borrow().list_calls,
+            vec![(vec![70], None), (vec![74], None)]
+        );
+        h.server.borrow_mut().answer_list(&[(74, 2)]);
+        cx.run_until_parked();
+        dms.update(cx, |_, cx| {
+            cx.emit(DirectEvent::Changed { channel_id: None });
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 2);
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(74)), Some(2));
+            assert_eq!(store.frame(UserId(75)), None);
+        });
+
+        let insert_dm = |dms: &Entity<DirectMessageStore>,
+                         channel_id: i64,
+                         mode: i32,
+                         sender_id: i64,
+                         cx: &mut TestAppContext| {
+            dms.update(cx, |store, cx| {
+                store.insert_from_message(
+                    &api::ChannelMessage {
+                        channel_id,
+                        mode,
+                        sender_id,
+                        display_name: format!("u{sender_id}"),
+                        create_time_seconds: 400,
+                        ..Default::default()
+                    },
+                    false,
+                    true,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        };
+
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(906), 3, cx));
+        cx.run_until_parked();
+        insert_dm(&dms, 906, 4, 76, cx);
+        assert_eq!(h.server.borrow().list_calls.len(), 3);
+        assert_eq!(h.server.borrow().list_calls[2], (vec![76], None));
+        h.server
+            .borrow_mut()
+            .fail_list(mezon_client::ApiStatusError::NOT_FOUND);
+        cx.run_until_parked();
+        h.advance_clock(ERROR_RETRY_COOLDOWN + Duration::from_secs(1));
+        dms.update(cx, |_, cx| {
+            cx.emit(DirectEvent::Changed {
+                channel_id: Some(ChannelId(901)),
+            });
+            cx.emit(DirectEvent::Changed { channel_id: None });
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 3);
+
+        h.store
+            .update(cx, |store, _| store.cache.mark_stale(&UserId(70)));
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(907), 3, cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 3);
+        insert_dm(&dms, 907, 4, 70, cx);
+        assert_eq!(h.server.borrow().list_calls[3], (vec![70], None));
+        h.server.borrow_mut().answer_list_with_pro(&[(70, 3, true)]);
+        cx.run_until_parked();
+
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(908), 3, cx));
+        cx.run_until_parked();
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(901), 3, cx));
+        cx.run_until_parked();
+        insert_dm(&dms, 908, 4, 78, cx);
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(909), 2, cx));
+        cx.run_until_parked();
+        insert_dm(&dms, 909, 3, 79, cx);
+        assert_eq!(h.server.borrow().list_calls.len(), 4);
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(78)), None);
+            assert_eq!(store.frame(UserId(79)), None);
+            assert_eq!(store.unresolved_open_dm, None);
+        });
+    }
+
+    #[gpui::test]
+    fn pro_parsed_from_user_ids_clan_update_and_event_payloads(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+
+        h.store.update(cx, |store, cx| {
+            store.ensure([UserId(1), UserId(2)], cx);
+        });
+        cx.run_until_parked();
+        h.server.borrow_mut().answer_list_with_pro(&[(1, 4, true)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(1)), Some(4));
+            assert_eq!(store.pro(UserId(1)), Some(true));
+            assert_eq!(store.frame(UserId(2)), Some(0));
+            assert_eq!(store.pro(UserId(2)), Some(false));
+            assert_eq!(store.pro(UserId(0)), None);
+            assert_eq!(store.pro(UserId(-1)), None);
+            assert_eq!(store.pro(UserId(99)), None);
+        });
+
+        h.store.update(cx, |store, cx| {
+            store.ensure_clan(ClanId(10), cx);
+        });
+        cx.run_until_parked();
+        h.server
+            .borrow_mut()
+            .answer_list_with_pro(&[(10, 0, true), (11, 2, false)]);
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(10)), Some(0));
+            assert_eq!(store.pro(UserId(10)), Some(true));
+            assert_eq!(store.frame(UserId(11)), Some(2));
+            assert_eq!(store.pro(UserId(11)), Some(false));
+        });
+
+        let save_task = h.store.update(cx, |store, cx| store.save(7, cx));
+        cx.run_until_parked();
+        h.server.borrow_mut().answer_update_with_pro(50, 7, true);
+        cx.run_until_parked();
+        drop(save_task);
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(50)), Some(7));
+            assert_eq!(store.pro(UserId(50)), Some(true));
+        });
+
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 60,
+                frame: 3,
+                pro_plan: true,
+            },
+        ));
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(60)), Some(3));
+            assert_eq!(store.pro(UserId(60)), Some(true));
+        });
+    }
+
+    #[gpui::test]
+    fn pro_flip_with_same_frame_emits_changed_and_notifies(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
+                pro_plan: false,
+            },
+        ));
+        cx.run_until_parked();
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            h.take_events(),
+            vec![DecorationEvent::Changed {
+                user_ids: vec![UserId(7)],
+            }]
+        );
+
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
+                pro_plan: true,
+            },
+        ));
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(7)), Some(5));
+            assert_eq!(store.pro(UserId(7)), Some(true));
+        });
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            h.take_events(),
+            vec![DecorationEvent::Changed {
+                user_ids: vec![UserId(7)],
+            }]
+        );
+
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
+                pro_plan: true,
+            },
+        ));
+        cx.run_until_parked();
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 2);
+        assert!(h.take_events().is_empty());
+
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
+                pro_plan: false,
+            },
+        ));
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(7)), Some(5));
+            assert_eq!(store.pro(UserId(7)), Some(false));
+        });
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            h.take_events(),
+            vec![DecorationEvent::Changed {
+                user_ids: vec![UserId(7)],
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn absent_clan_candidate_sets_frame_zero_and_pro_false(cx: &mut TestAppContext) {
+        let clan_holder: Rc<RefCell<Option<Entity<ClanMembersStore>>>> =
+            Rc::new(RefCell::new(None));
+        let holder = clan_holder.clone();
+        let h = Harness::build(cx, move |cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            *holder.borrow_mut() = Some(ClanMembersStore::init(api, cx));
+        });
+        let clan_members = clan_holder.borrow().clone().unwrap();
+
+        h.store.update(cx, |store, _| {
+            store.cache.insert(
+                UserId(13),
+                CachedDecoration::fetched_now(Decoration {
+                    frame: 4,
+                    pro: true,
+                }),
+                None,
+            );
+            store.cache.mark_all_stale();
+        });
+        h.notifies.store(0, Ordering::SeqCst);
+        h.take_events();
+
+        clan_members.update(cx, |store, cx| {
+            store.seed_members_for_test(
+                ClanId(10),
+                vec![
+                    test_clan_member(10, true),
+                    test_clan_member(11, false),
+                    test_clan_member(12, true),
+                    test_clan_member(13, false),
+                ],
+            );
+            cx.emit(ClanMembersEvent::Changed {
+                clan_id: ClanId(10),
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(Vec::new(), Some(10))]);
+
+        h.server.borrow_mut().answer_list_with_pro(&[(10, 0, true)]);
+        cx.run_until_parked();
+
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(10)), Some(0));
+            assert_eq!(store.pro(UserId(10)), Some(true));
+            assert_eq!(store.frame(UserId(11)), None);
+            assert_eq!(store.pro(UserId(11)), None);
+            assert_eq!(store.frame(UserId(12)), Some(0));
+            assert_eq!(store.pro(UserId(12)), Some(false));
+            assert_eq!(store.frame(UserId(13)), Some(0));
+            assert_eq!(store.pro(UserId(13)), Some(false));
+        });
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            h.take_events(),
+            vec![DecorationEvent::Changed {
+                user_ids: vec![UserId(10), UserId(12), UserId(13)],
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn message_pages_and_new_messages_never_ask_for_their_senders(cx: &mut TestAppContext) {
+        let messages_holder: Rc<RefCell<Option<Entity<MessagesStore>>>> =
+            Rc::new(RefCell::new(None));
+        let holder = messages_holder.clone();
+        let h = Harness::build(cx, move |cx| {
+            let cfg = crate::config::AppConfig::dev_defaults();
+            crate::config::AppConfig::init_global(Arc::new(cfg), cx);
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::clan::ClanList::init(api.clone(), cx);
+            crate::channel::ChannelList::init(api.clone(), cx);
+            *holder.borrow_mut() = Some(MessagesStore::init(api, cx));
+        });
+        let messages = messages_holder.borrow().clone().unwrap();
+
+        let make_api_msg = |message_id: i64, sender_id: i64| mezon_client::transport::ApiMessage {
+            message_id,
+            content: "hi".to_string(),
+            content_tokens: mezon_client::transport::ApiMessageContent::default(),
+            content_raw: String::new(),
+            code: 0,
+            sender_id,
+            sender_name: format!("u{sender_id}"),
+            avatar: "a.png".to_string(),
+            create_time: 1_700_000_000,
+            update_time: 0,
+            hide_editted: false,
+            attachments: Vec::new(),
+            references: Vec::new(),
+            reactions: Vec::new(),
+            entity_mentions: Vec::new(),
+            topic_id: 0,
+        };
+        messages.update(cx, |store, cx| {
+            store.append_topic_message(500, make_api_msg(1001, 20), false, Vec::new(), false, cx);
+            store.append_topic_message(500, make_api_msg(1002, 30), false, Vec::new(), false, cx);
+            store.open_direct(ChannelId(500), 3, cx);
+        });
+        cx.run_until_parked();
+        h.api
+            .publish_event(RealtimeEvent::ChannelMessage(api::ChannelMessage {
+                channel_id: 500,
+                mode: 4,
+                message_id: 1003,
+                sender_id: 40,
+                display_name: "u40".to_string(),
+                avatar: "a.png".to_string(),
+                create_time_seconds: 1_700_000_010,
+                ..Default::default()
+            }));
+        cx.run_until_parked();
+        assert!(h.server.borrow().list_calls.is_empty());
+    }
+
+    #[gpui::test]
+    fn by_user_id_skips_people_a_loaded_roster_knows_are_not_pro_and_the_own_account_unless_pro(
+        cx: &mut TestAppContext,
+    ) {
+        type Stores = (
+            Entity<AccountStore>,
+            Entity<ClanMembersStore>,
+            Entity<GroupMembersStore>,
+            Entity<DirectMessageStore>,
+            Entity<MessagesStore>,
+        );
+        let holders: Rc<RefCell<Option<Stores>>> = Rc::new(RefCell::new(None));
+        let holder = holders.clone();
+        let h = Harness::build(cx, move |cx| {
+            let cfg = crate::config::AppConfig::dev_defaults();
+            crate::config::AppConfig::init_global(Arc::new(cfg), cx);
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::clan::ClanList::init(api.clone(), cx);
+            crate::channel::ChannelList::init(api.clone(), cx);
+            *holder.borrow_mut() = Some((
+                AccountStore::init(api.clone(), cx),
+                ClanMembersStore::init(api.clone(), cx),
+                GroupMembersStore::init(api.clone(), cx),
+                DirectMessageStore::init(api.clone(), cx),
+                MessagesStore::init(api, cx),
+            ));
+        });
+        let (account, clan_members, groups, dms, messages) = holders.borrow().clone().unwrap();
+
+        account.update(cx, |store, _| {
+            store.account = Some(UserAccount {
+                user_id: 50,
+                pro_plan: false,
+                ..Default::default()
+            });
+        });
+        clan_members.update(cx, |store, _| {
+            store.seed_members_for_test(
+                ClanId(10),
+                vec![
+                    test_clan_member(50, false),
+                    test_clan_member(70, false),
+                    test_clan_member(71, true),
+                ],
+            );
+        });
+
+        groups.update(cx, |store, cx| {
+            let member = |id| GroupMember {
+                user: User {
+                    id: UserId(id),
+                    username: format!("g{id}"),
+                    ..Default::default()
+                },
+                online: false,
+            };
+            store.seed_members_for_test(
+                ChannelId(77),
+                vec![member(50), member(70), member(71), member(72)],
+            );
+            cx.emit(GroupMembersEvent::Changed {
+                channel_id: ChannelId(77),
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls, vec![(vec![71, 72], None)]);
+        h.server.borrow_mut().answer_list(&[]);
+        cx.run_until_parked();
+
+        dms.update(cx, |store, cx| {
+            for (channel_id, sender_id) in [(901, 70), (903, 73)] {
+                store.insert_from_message(
+                    &api::ChannelMessage {
+                        channel_id,
+                        mode: 4,
+                        sender_id,
+                        display_name: format!("u{sender_id}"),
+                        create_time_seconds: 200,
+                        ..Default::default()
+                    },
+                    false,
+                    true,
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(901), 3, cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 1);
+        messages.update(cx, |store, cx| store.open_direct(ChannelId(903), 3, cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls[1], (vec![73], None));
+        h.server.borrow_mut().answer_list(&[]);
+        cx.run_until_parked();
+
+        h.store.update(cx, |store, cx| {
+            store.ensure([UserId(71), UserId(74), UserId(50)], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls[2], (vec![74], None));
+        h.server.borrow_mut().answer_list(&[]);
+        cx.run_until_parked();
+
+        account.update(cx, |store, _| {
+            store.account.as_mut().unwrap().pro_plan = true;
+        });
+        h.store
+            .update(cx, |store, cx| store.ensure([UserId(50)], cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls[3], (vec![50], None));
+        h.server.borrow_mut().answer_list(&[(50, 6)]);
+        cx.run_until_parked();
+
+        account.update(cx, |store, _| {
+            store.account.as_mut().unwrap().pro_plan = false;
+        });
+        h.store.update(cx, |store, cx| {
+            store.cache.mark_stale(&UserId(50));
+            store.ensure([UserId(50)], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 4);
+        h.store.update(cx, |store, cx| store.ensure_own(cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls[4], (vec![50], None));
+        h.server.borrow_mut().answer_list(&[(50, 6)]);
+        cx.run_until_parked();
+
+        h.store.update(cx, |store, cx| {
+            store.cache.mark_stale(&UserId(50));
+            store.restart_fetches(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls.len(), 5);
+        account.update(cx, |store, _| {
+            store.account.as_mut().unwrap().pro_plan = true;
+        });
+        h.store.update(cx, |store, cx| store.restart_fetches(cx));
+        cx.run_until_parked();
+        assert_eq!(h.server.borrow().list_calls[5], (vec![50], None));
     }
 }

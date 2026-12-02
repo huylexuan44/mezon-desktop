@@ -5,8 +5,10 @@ use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FontWeight, ScrollStrategy, SharedString,
     Subscription, UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
 };
-use mezon_store::{StickerEvent, StickerStore, VoiceStore};
+use mezon_store::{ClanList, StickerEvent, StickerStore, VoiceStore};
 
+use crate::chat::avatar_frames::{clan_frame_for_str, sync_category_frames};
+use crate::chat::profile_badges::decorate_avatar;
 use crate::components::primitives::{Icon, IconName};
 use crate::image_cache::{
     AVATAR_ENTRY_MAX_BYTES, AVATAR_IMAGE_CACHE_BYTES, AVATAR_IMAGE_CACHE_CAPACITY, LruImageCache,
@@ -39,6 +41,7 @@ struct SoundCategory {
     rail_id: SharedString,
     header_id: SharedString,
     logo: SharedString,
+    frame: Option<&'static str>,
     sounds: Vec<Rc<PickerSound>>,
 }
 
@@ -64,6 +67,7 @@ pub struct SoundPanel {
     image_cache: Entity<LruImageCache>,
     _sticker_sub: Option<Subscription>,
     _voice_observe: Subscription,
+    _clan_sub: Option<Subscription>,
 }
 
 impl EventEmitter<SoundPanelEvent> for SoundPanel {}
@@ -103,6 +107,18 @@ impl SoundPanel {
                 cx,
             )
         });
+        let clan_sub = ClanList::try_global(cx).map(|store| {
+            cx.observe(&store, |this, _, cx| {
+                if sync_category_frames(
+                    &mut this.categories,
+                    |cat| cat.clan_id.as_ref(),
+                    |cat| &mut cat.frame,
+                    |id| clan_frame_for_str(id, cx),
+                ) {
+                    cx.notify();
+                }
+            })
+        });
         cx.on_release(|_, cx| stop_preview(cx)).detach();
         let mut panel = Self {
             query: String::new(),
@@ -120,6 +136,7 @@ impl SoundPanel {
             image_cache,
             _sticker_sub: sticker_sub,
             _voice_observe: voice_observe,
+            _clan_sub: clan_sub,
         };
         panel.rebuild_snapshot(cx);
         panel
@@ -173,6 +190,7 @@ impl SoundPanel {
                                 sound.clan_id
                             )),
                             logo,
+                            frame: clan_frame_for_str(&sound.clan_id, cx),
                             sounds: vec![item],
                         })
                     }
@@ -287,27 +305,36 @@ impl Render for SoundPanel {
                 } else {
                     btn = btn.hover(|s| s.bg(theme.tokens.bg_item_hover));
                 }
-                if !cat.logo.is_empty() {
-                    btn = btn.child(
-                        img(cat.logo.clone())
-                            .size(px(RAIL_LOGO_PX))
-                            .aspect_square()
-                            .rounded_full()
-                            .object_fit(gpui::ObjectFit::Cover),
-                    );
+                let logo_el: AnyElement = if !cat.logo.is_empty() {
+                    img(cat.logo.clone())
+                        .size(px(RAIL_LOGO_PX))
+                        .aspect_square()
+                        .rounded_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .into_any_element()
                 } else {
-                    btn = btn.child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if active {
-                                gpui::white()
-                            } else {
-                                theme.tokens.text_theme_primary.into()
-                            })
-                            .child(cat.initial.clone()),
-                    );
-                }
+                    div()
+                        .size(px(RAIL_LOGO_PX))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if active {
+                            gpui::white()
+                        } else {
+                            theme.tokens.text_theme_primary.into()
+                        })
+                        .child(cat.initial.clone())
+                        .into_any_element()
+                };
+                btn = btn.child(decorate_avatar(
+                    logo_el,
+                    px(RAIL_LOGO_PX),
+                    cat.frame,
+                    self.image_cache.clone(),
+                ));
                 let btn = btn.on_click(move |_, _, cx| {
                     let clan_id = clan_id.to_string();
                     ent.update(cx, |this, cx| {
@@ -336,7 +363,13 @@ impl Render for SoundPanel {
                 .map(|ix| match this.rows.get(ix) {
                     Some(PickerRow::Header { cat_ix, collapsed }) => {
                         match this.categories.get(*cat_ix) {
-                            Some(cat) => render_header(&theme, cat, *collapsed, &list_entity),
+                            Some(cat) => render_header(
+                                &theme,
+                                cat,
+                                *collapsed,
+                                &this.image_cache,
+                                &list_entity,
+                            ),
                             None => div().h(px(ROW_PX)).into_any_element(),
                         }
                     }
@@ -421,6 +454,7 @@ fn render_header(
     theme: &Theme,
     cat: &SoundCategory,
     collapsed: bool,
+    image_cache: &Entity<LruImageCache>,
     entity: &Entity<SoundPanel>,
 ) -> AnyElement {
     let ent = entity.clone();
@@ -451,6 +485,7 @@ fn render_header(
             .child(cat.initial.clone())
             .into_any_element()
     };
+    let logo = decorate_avatar(logo, px(16.), cat.frame, image_cache.clone());
     div()
         .id(cat.header_id.clone())
         .h(px(ROW_PX))

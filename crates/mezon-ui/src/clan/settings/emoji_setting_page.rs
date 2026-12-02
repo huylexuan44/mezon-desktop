@@ -4,18 +4,21 @@ use gpui::{
     uniform_list,
 };
 use mezon_store::{
-    BadgeService, ClanId, ClanMembersStore, Emoji, EmojiEvent, EmojiStore, PermissionStore,
-    Settings, UserId,
+    BadgeService, ClanId, ClanMembersStore, DecorationEvent, DecorationStore, Emoji, EmojiEvent,
+    EmojiStore, PermissionStore, Settings, UserId,
 };
 
 use super::emoji_sticker_picker::{
     EmojiStickerPicker, EmojiStickerPickerEvent, EmoticonEditTarget, EmoticonKind,
 };
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    UserDecor, decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
+};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, h_flex, v_flex,
 };
-use crate::image_cache::{AVATAR_ENTRY_MAX_BYTES, LruImageCache};
+use crate::image_cache::{AVATAR_ENTRY_MAX_BYTES, LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const EMOJI_ROW_H: f32 = 48.0;
@@ -29,8 +32,10 @@ struct EmojiRowData {
     id: SharedString,
     shortname: SharedString,
     src: SharedString,
+    creator_id: Option<UserId>,
     creator_name: SharedString,
     creator_avatar: Option<SharedString>,
+    creator_decor: UserDecor,
     can_modify: bool,
     is_for_sale: bool,
     edit_target: EmoticonEditTarget,
@@ -73,12 +78,14 @@ pub struct EmojiSettingPage {
     clan_id_str: String,
     settings: Entity<Settings>,
     emoji_image_cache: Entity<LruImageCache>,
+    avatar_cache: Entity<LruImageCache>,
     scroll: ScrollHandle,
     list_scroll: UniformListScrollHandle,
     rows: Vec<EmojiRowData>,
     _emoji_sub: Subscription,
     _emoji_observe: Subscription,
     _members_sub: Subscription,
+    _decor_sub: Option<Subscription>,
     _modal_sub: Option<Subscription>,
 }
 
@@ -109,6 +116,15 @@ impl EmojiSettingPage {
                 cx.notify();
             }
         });
+        let decor_sub = DecorationStore::try_global(cx).map(|store| {
+            cx.subscribe(&store, |this, _, event: &DecorationEvent, cx| {
+                if let DecorationEvent::Changed { user_ids } = event
+                    && this.refresh_row_decor(user_ids, cx)
+                {
+                    cx.notify();
+                }
+            })
+        });
         let emoji_image_cache = cx.new(|cx| {
             LruImageCache::avatar_thumbnail(
                 "clan-emoji-settings-thumbs",
@@ -118,6 +134,7 @@ impl EmojiSettingPage {
                 cx,
             )
         });
+        let avatar_cache = shared_small_avatar_cache(cx);
 
         let clan_id_str = clan_id.get().to_string();
         let mut this = Self {
@@ -125,12 +142,14 @@ impl EmojiSettingPage {
             clan_id_str,
             settings,
             emoji_image_cache,
+            avatar_cache,
             scroll: ScrollHandle::new(),
             list_scroll: UniformListScrollHandle::new(),
             rows: Vec::new(),
             _emoji_sub: emoji_sub,
             _emoji_observe: emoji_observe,
             _members_sub: members_sub,
+            _decor_sub: decor_sub,
             _modal_sub: None,
         };
         this.rebuild_rows(cx);
@@ -147,6 +166,27 @@ impl EmojiSettingPage {
             .iter()
             .map(|emoji| self.row_data(emoji, cx))
             .collect();
+    }
+
+    fn refresh_row_decor(&mut self, changed_ids: &[UserId], cx: &App) -> bool {
+        if changed_ids.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        for row in &mut self.rows {
+            let Some(user_id) = row.creator_id else {
+                continue;
+            };
+            if !changed_ids.contains(&user_id) {
+                continue;
+            }
+            let next = resolve_user_decor(user_id, cx);
+            if row.creator_decor != next {
+                row.creator_decor = next;
+                any_changed = true;
+            }
+        }
+        any_changed
     }
 
     fn can_manage(&self, cx: &App) -> bool {
@@ -246,12 +286,18 @@ impl EmojiSettingPage {
     fn row_data(&self, emoji: &Emoji, cx: &App) -> EmojiRowData {
         let can_modify = self.can_modify_emoji(&emoji.creator_id, cx);
         let (creator_name, creator_avatar) = self.creator_display(emoji, cx);
+        let creator_id = parse_positive_user_id(&emoji.creator_id);
+        let creator_decor = creator_id
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
         EmojiRowData {
             id: SharedString::from(emoji.id.clone()),
             shortname: SharedString::from(emoji.shortname.clone()),
             src: Self::emoji_image_src(emoji, cx),
+            creator_id,
             creator_name,
             creator_avatar,
+            creator_decor,
             can_modify,
             is_for_sale: emoji.is_for_sale,
             edit_target: EmoticonEditTarget {
@@ -345,7 +391,10 @@ impl EmojiSettingPage {
 fn render_emoji_row(
     row: &EmojiRowData,
     theme: &Theme,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
     entity: Entity<EmojiSettingPage>,
+    cx: &App,
 ) -> AnyElement {
     let group_name = SharedString::from(format!("emoji-row-{}", row.id));
     let shortname = row.shortname.clone();
@@ -353,6 +402,12 @@ fn render_emoji_row(
     let edit_target = row.edit_target.clone();
     let can_modify = row.can_modify;
     let fallback_color = theme.text_muted;
+    let pro_badge = name_pro_badge(
+        SharedString::from(format!("emoji-creator-pro-{emoji_id}")),
+        row.creator_decor.pro,
+        locale,
+        cx,
+    );
 
     div()
         .id(SharedString::from(format!("emoji-row-{emoji_id}")))
@@ -409,20 +464,37 @@ fn render_emoji_row(
                 .gap(px(6.0))
                 .items_center()
                 .child({
-                    let mut avatar = Avatar::new().size_px(px(24.0));
+                    let mut avatar = Avatar::new()
+                        .size_px(px(24.0))
+                        .image_cache(avatar_cache.clone());
                     if let Some(src) = row.creator_avatar.clone() {
                         avatar = avatar.src(src);
                     }
-                    avatar
+                    decorate_avatar(
+                        avatar,
+                        px(24.0),
+                        row.creator_decor.frame,
+                        avatar_cache.clone(),
+                    )
                 })
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.text_secondary)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(row.creator_name.clone()),
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .text_sm()
+                                .text_color(theme.text_secondary)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(row.creator_name.clone()),
+                        )
+                        .when_some(pro_badge, |el, badge| {
+                            el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
                 ),
         )
         .when(row.is_for_sale || can_modify, |row_el| {
@@ -501,6 +573,8 @@ impl Render for EmojiSettingPage {
         let emoji_image_cache = self.emoji_image_cache.clone();
         let row_count = self.rows.len();
         let list_entity = entity.clone();
+        let list_locale = SharedString::from(locale.clone());
+        let avatar_cache = self.avatar_cache.clone();
         let list_height = px(row_count as f32 * EMOJI_ROW_H);
 
         let emoji_list = uniform_list(
@@ -511,7 +585,14 @@ impl Render for EmojiSettingPage {
                 let rows = &list_entity.read(cx).rows;
                 range
                     .map(|ix| match rows.get(ix) {
-                        Some(row) => render_emoji_row(row, &theme, list_entity.clone()),
+                        Some(row) => render_emoji_row(
+                            row,
+                            &theme,
+                            &list_locale,
+                            &avatar_cache,
+                            list_entity.clone(),
+                            cx,
+                        ),
                         None => div().h(px(EMOJI_ROW_H)).w_full().into_any_element(),
                     })
                     .collect::<Vec<_>>()

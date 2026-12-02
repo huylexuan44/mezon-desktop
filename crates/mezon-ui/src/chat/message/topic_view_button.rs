@@ -1,5 +1,6 @@
 use super::context::RowCtx;
 use super::time::format_relative_time_from_seconds;
+use crate::chat::profile_badges::decorate_avatar;
 use crate::components::primitives::{Icon, IconName, default_user_avatar, unread_dot};
 use gpui::{AnyElement, ObjectFit, SharedString, div, img, prelude::*, px};
 use mezon_store::{ClanMembersStore, Message, TopicBadgeStore, TopicsStore};
@@ -60,6 +61,10 @@ pub fn render_topic_view_button(msg: &Message, ctx: &RowCtx) -> AnyElement {
         })
         .when(topic_unread, |d| d.child(unread_dot()));
 
+    let decor_frame = msg
+        .topic_creator_id
+        .and_then(|user_id| ctx.user_decor(user_id).frame);
+
     let left = div()
         .flex()
         .items_center()
@@ -67,7 +72,12 @@ pub fn render_topic_view_button(msg: &Message, ctx: &RowCtx) -> AnyElement {
         .flex_1()
         .min_w_0()
         .text_size(px(14.))
-        .child(creator_avatar_element(&creator_avatar, creator_proxy, ctx))
+        .child(creator_avatar_element(
+            &creator_avatar,
+            creator_proxy,
+            decor_frame,
+            ctx,
+        ))
         .child(meta);
 
     let message_id = msg.id;
@@ -138,6 +148,7 @@ fn creator_avatar_sources(
 fn creator_avatar_element(
     avatar_url: &str,
     cached_proxy: Option<SharedString>,
+    decor_frame: Option<&'static str>,
     ctx: &RowCtx,
 ) -> AnyElement {
     let size = px(AVATAR_SIZE);
@@ -153,7 +164,7 @@ fn creator_avatar_element(
     });
     let fallback = move || default_user_avatar(size, px(AVATAR_ROUNDING));
 
-    if let Some(proxied) = proxied {
+    let avatar = if let Some(proxied) = proxied {
         let raw = SharedString::from(avatar_url.to_string());
         base.image_cache(ctx.avatar_cache.clone())
             .child(
@@ -180,7 +191,8 @@ fn creator_avatar_element(
             .into_any_element()
     } else {
         base.child(fallback()).into_any_element()
-    }
+    };
+    decorate_avatar(avatar, size, decor_frame, ctx.avatar_cache.clone())
 }
 
 #[cfg(test)]

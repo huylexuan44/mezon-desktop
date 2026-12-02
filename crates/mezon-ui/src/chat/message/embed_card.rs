@@ -42,7 +42,14 @@ pub fn render_embeds(
             .and_then(|range| range.as_ref())
             .map_or(0, |range| range.start);
         let card = if is_share_contact_embed(embed, msg.code) {
-            render_share_contact_card(embed, base, selection_context, ctx)
+            render_share_contact_card(
+                embed,
+                msg.row_anchor_id,
+                index,
+                base,
+                selection_context,
+                ctx,
+            )
         } else {
             render_embed_card(embed, msg, index, base, selection_context, ctx)
         };

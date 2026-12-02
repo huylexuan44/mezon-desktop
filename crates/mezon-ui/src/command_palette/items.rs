@@ -12,8 +12,10 @@ use mezon_store::{
 };
 
 use crate::SHOW_UNREAD_BADGE_COUNT;
+use crate::chat::profile_badges::{decorate_avatar, name_pro_badge, resolve_user_decor};
 use crate::components::compositions::channel_row::voice_busy_tag;
 use crate::components::primitives::Avatar;
+use crate::image_cache::LruImageCache;
 use crate::theme::Theme;
 use crate::util::assets::AVATAR_GROUP;
 
@@ -869,6 +871,9 @@ pub fn render_palette_row(
     search_query: &str,
     selected: bool,
     actions: Option<PaletteRowActions>,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
+    cx: &App,
 ) -> AnyElement {
     let unread = item.unread_count;
     let show_badge = SHOW_UNREAD_BADGE_COUNT && unread > 0;
@@ -901,6 +906,11 @@ pub fn render_palette_row(
     let highlight_label =
         !search_query.starts_with('@') || !matches!(item.kind, PaletteItemKind::Member);
 
+    let user_id = palette_item_user_id(item);
+    let decor = user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+
     let leading: AnyElement = match item.kind {
         PaletteItemKind::Channel => div()
             .size(px(20.))
@@ -918,16 +928,22 @@ pub fn render_palette_row(
                 .text_color(icon_color),
             )
             .into_any_element(),
-        PaletteItemKind::Direct | PaletteItemKind::Member => render_palette_avatar(item),
+        PaletteItemKind::Direct | PaletteItemKind::Member => {
+            render_palette_avatar(item, decor.frame, avatar_cache)
+        }
     };
 
     let label = render_palette_label(
         theme,
         item,
+        user_id,
+        decor.pro,
         highlight,
         label_weight,
         label_color,
         highlight_label,
+        locale,
+        cx,
     );
 
     let subtext = (!item.subtext.is_empty()).then(|| {
@@ -965,9 +981,8 @@ pub fn render_palette_row(
                 .items_center()
                 .gap_2()
                 .min_w_0()
-                .overflow_hidden()
                 .child(leading)
-                .child(label),
+                .child(div().min_w_0().overflow_hidden().child(label)),
         )
         .children(subtext)
         .into_any_element();
@@ -1026,13 +1041,26 @@ pub fn render_palette_row(
     row.into_any_element()
 }
 
+pub(super) fn palette_item_user_id(item: &PaletteItem) -> Option<UserId> {
+    match item.kind {
+        PaletteItemKind::Channel => None,
+        PaletteItemKind::Direct if item.dm_kind == Some(DirectKind::Group) => None,
+        PaletteItemKind::Direct | PaletteItemKind::Member => item.user_id.filter(|id| id.get() > 0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_palette_label(
     theme: &Theme,
     item: &PaletteItem,
+    user_id: Option<UserId>,
+    pro: bool,
     highlight: &str,
     label_weight: FontWeight,
     label_color: gpui::Rgba,
     highlight_label: bool,
+    locale: &str,
+    cx: &App,
 ) -> AnyElement {
     let label = render_highlighted_text(
         &item.label,
@@ -1042,22 +1070,48 @@ fn render_palette_label(
         label_color,
         highlight_label,
     );
-    if !item.voice_busy {
+    let pro_badge = user_id.and_then(|user_id| {
+        name_pro_badge(
+            SharedString::from(format!(
+                "palette-pro-{}-{}-{}",
+                palette_item_kind_id(item.kind),
+                item.channel_id.map(|id| id.get()).unwrap_or(0),
+                user_id.get()
+            )),
+            pro,
+            locale,
+            cx,
+        )
+    });
+    if !item.voice_busy && pro_badge.is_none() {
         return label;
     }
     div()
         .flex()
         .flex_row()
         .items_center()
-        .gap_1()
         .min_w_0()
         .overflow_hidden()
         .child(label)
-        .child(voice_busy_tag(theme))
+        .when_some(pro_badge, |row, badge| {
+            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+        })
+        .when(item.voice_busy, |row| {
+            row.child(
+                div()
+                    .ml(px(4.))
+                    .flex_shrink_0()
+                    .child(voice_busy_tag(theme)),
+            )
+        })
         .into_any_element()
 }
 
-fn render_palette_avatar(item: &PaletteItem) -> AnyElement {
+fn render_palette_avatar(
+    item: &PaletteItem,
+    frame: Option<&'static str>,
+    avatar_cache: &Entity<LruImageCache>,
+) -> AnyElement {
     if item.dm_kind == Some(DirectKind::Group) && item.avatar.is_empty() {
         return img(AVATAR_GROUP)
             .size(px(20.))
@@ -1067,7 +1121,9 @@ fn render_palette_avatar(item: &PaletteItem) -> AnyElement {
             .into_any_element();
     }
 
-    let mut avatar = Avatar::new().size_px(px(20.));
+    let mut avatar = Avatar::new()
+        .size_px(px(20.))
+        .image_cache(avatar_cache.clone());
     if !item.avatar.is_empty() {
         avatar = avatar.src(item.avatar.clone());
         if !item.avatar_raw.is_empty() && item.avatar_raw != item.avatar {
@@ -1076,7 +1132,7 @@ fn render_palette_avatar(item: &PaletteItem) -> AnyElement {
     } else if !item.avatar_raw.is_empty() {
         avatar = avatar.src(item.avatar_raw.clone());
     }
-    avatar.into_any_element()
+    decorate_avatar(avatar, px(20.), frame, avatar_cache.clone())
 }
 
 fn highlight_query(raw_query: &str, kind: PaletteItemKind) -> &str {
@@ -1125,6 +1181,7 @@ fn render_highlighted_text(
 ) -> AnyElement {
     let plain = |value: &str| {
         div()
+            .min_w_0()
             .truncate()
             .text_size(text_size)
             .font_weight(base_weight)
@@ -1377,5 +1434,44 @@ mod tests {
         assert_eq!(items[1].kind, PaletteItemKind::Member);
         assert_eq!(items[1].user_id, Some(UserId(9)));
         assert_eq!(items[2].kind, PaletteItemKind::Channel);
+    }
+
+    #[test]
+    fn palette_item_user_id_filters_channels_groups_and_invalid_ids() {
+        assert_eq!(
+            palette_item_user_id(&search_row(
+                PaletteItemKind::Channel,
+                Some(UserId(5)),
+                "chan"
+            )),
+            None
+        );
+        let mut group = search_row(PaletteItemKind::Direct, Some(UserId(5)), "grp");
+        group.dm_kind = Some(DirectKind::Group);
+        assert_eq!(palette_item_user_id(&group), None);
+        assert_eq!(
+            palette_item_user_id(&search_row(PaletteItemKind::Direct, Some(UserId(5)), "dm")),
+            Some(UserId(5))
+        );
+        assert_eq!(
+            palette_item_user_id(&search_row(PaletteItemKind::Member, Some(UserId(6)), "mem")),
+            Some(UserId(6))
+        );
+        assert_eq!(
+            palette_item_user_id(&search_row(
+                PaletteItemKind::Member,
+                Some(UserId(0)),
+                "zero"
+            )),
+            None
+        );
+        assert_eq!(
+            palette_item_user_id(&search_row(
+                PaletteItemKind::Member,
+                Some(UserId(-1)),
+                "neg"
+            )),
+            None
+        );
     }
 }

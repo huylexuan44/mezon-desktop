@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Hsla, ListAlignment, ListState, MouseDownEvent, Subscription, Window, div, img,
-    list, prelude::*, px,
+    App, ClickEvent, Context, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, Hsla, ListAlignment, ListState, MouseDownEvent, SharedString,
+    Subscription, Window, div, img, list, prelude::*, px,
 };
 use mezon_store::{
     ChannelId, ChannelMembersStore, ChannelPermissionsStore, ClanId, ClanList, ClanMembersStore,
@@ -15,6 +16,10 @@ use ui::{PopoverMenuHandle, ScrollAxes, Scrollbars, WithScrollbar};
 
 use crate::chat::layout::ChatLayout;
 use crate::chat::message::DEFAULT_DISPLAY_NAME_COLOR;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
+    subscribe_user_decor,
+};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, Input, InputState, Sizable, Size, Spinner,
     h_flex, v_flex,
@@ -58,7 +63,9 @@ struct ThreadsScrollBody {
     list_dirty: bool,
     cached_rows: Option<Rc<Vec<ThreadRowIndex>>>,
     cached_locale: String,
+    shown_user_ids: HashSet<UserId>,
     _store_subs: [Subscription; 3],
+    _decor_subs: Vec<Subscription>,
 }
 
 impl ThreadsScrollBody {
@@ -118,6 +125,9 @@ impl ThreadsScrollBody {
                 store.maybe_load_more(visible_end, cx);
             });
         });
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            this.shown_user_ids.iter().any(|&id| matches(id))
+        });
         Self {
             list_state,
             layout,
@@ -125,7 +135,9 @@ impl ThreadsScrollBody {
             list_dirty: true,
             cached_rows: None,
             cached_locale: String::new(),
+            shown_user_ids: HashSet::new(),
             _store_subs: [store_sub, profile_sub, messages_sub],
+            _decor_subs: decor_subs,
         }
     }
 
@@ -166,6 +178,7 @@ impl Render for ThreadsScrollBody {
                     .map(Rc::new);
                 self.cached_locale = locale.clone();
                 self.cached_rows = fresh.clone();
+                self.shown_user_ids = collect_thread_user_ids(threads, search_results, cx);
                 fresh
             } else {
                 self.cached_rows.clone()
@@ -706,6 +719,35 @@ fn section_header(title: &str, theme: &Theme) -> gpui::AnyElement {
         .into_any_element()
 }
 
+fn thread_sender_user_id(raw: &str, cx: &App) -> Option<UserId> {
+    parse_positive_user_id(raw).filter(|id| !mezon_store::is_anonymous_user_id(*id, cx))
+}
+
+fn collect_thread_user_ids(
+    threads: &[ThreadSummary],
+    search_results: Option<&[ThreadSummary]>,
+    cx: &App,
+) -> HashSet<UserId> {
+    let mut ids = HashSet::new();
+    let members_store = ChannelMembersStore::try_global(cx).map(|s| s.read(cx));
+    for thread in threads.iter().chain(search_results.into_iter().flatten()) {
+        if let Some(id) = thread_sender_user_id(&thread.last_message_sender_id, cx) {
+            ids.insert(id);
+        }
+        if let Some(id) = thread_sender_user_id(&thread.creator_id, cx) {
+            ids.insert(id);
+        }
+        if thread.active == THREAD_STATUS_JOINED
+            && let Some(members) = members_store
+            && let Ok(channel_id) = thread.channel_id.parse::<ChannelId>()
+        {
+            let (member_ids, _) = members.member_ids_preview(channel_id, MEMBER_AVATAR_MAX);
+            ids.extend(member_ids);
+        }
+    }
+    ids
+}
+
 fn thread_card(
     thread: &ThreadSummary,
     theme: &Theme,
@@ -733,6 +775,22 @@ fn thread_card(
         preview.display_text.clone()
     };
 
+    let sender_user_id = thread_sender_user_id(&preview.sender_id_raw, cx);
+    let decor = sender_user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let pro_badge = sender_user_id.and_then(|_| {
+        name_pro_badge(
+            (
+                ElementId::Name(SharedString::new_static("thread-sender-pro")),
+                SharedString::from(thread.channel_id.clone()),
+            ),
+            decor.pro,
+            locale,
+            cx,
+        )
+    });
+
     let mut avatar = Avatar::new()
         .size_px(px(THREAD_AVATAR_SIZE))
         .image_cache(avatar_cache.clone());
@@ -740,6 +798,21 @@ fn thread_card(
         let proxied = crate::util::imgproxy::avatar_url(cx, &avatar_url);
         avatar = avatar.src(proxied).fallback_src(avatar_url);
     }
+    let avatar = decorate_avatar(
+        avatar,
+        px(THREAD_AVATAR_SIZE),
+        decor.frame,
+        avatar_cache.clone(),
+    );
+    let avatar = if decor.frame.is_some() {
+        div()
+            .pl(px(2.))
+            .flex_shrink_0()
+            .child(avatar)
+            .into_any_element()
+    } else {
+        avatar
+    };
 
     h_flex()
         .id(format!("thread-item-{}", thread.channel_id))
@@ -781,14 +854,23 @@ fn thread_card(
                         .child(avatar)
                         .when(!sender_label.is_empty(), |this| {
                             this.child(
-                                div()
-                                    .max_w(px(150.))
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(sender_color)
+                                h_flex()
+                                    .items_center()
                                     .flex_shrink_0()
-                                    .truncate()
-                                    .child(format!("{sender_label}:")),
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .max_w(px(150.))
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(sender_color)
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(format!("{sender_label}:")),
+                                    )
+                                    .when_some(pro_badge, |row, badge| {
+                                        row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    }),
                             )
                         })
                         .child(
@@ -863,6 +945,7 @@ fn thread_member_avatars(
             .map(|profile| profile.avatar_url)
             .unwrap_or_default();
 
+        let member_decor = resolve_user_decor(*user_id, cx);
         let mut avatar = Avatar::new()
             .size_px(px(MEMBER_AVATAR_SIZE))
             .border_color(tokens.bg_active_member_channel)
@@ -871,6 +954,12 @@ fn thread_member_avatars(
             let proxied = crate::util::imgproxy::avatar_url(cx, &avatar_url);
             avatar = avatar.src(proxied).fallback_src(avatar_url);
         }
+        let avatar = decorate_avatar(
+            avatar,
+            px(MEMBER_AVATAR_SIZE),
+            member_decor.frame,
+            avatar_cache.clone(),
+        );
 
         let mut wrap = div().flex_shrink_0();
         if ix > 0 {
@@ -1016,4 +1105,30 @@ pub fn thread_popover_on_open(layout: Entity<ChatLayout>) -> ThreadPopoverOnOpen
             });
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mezon_store::UserId;
+
+    use super::thread_sender_user_id;
+
+    #[gpui::test]
+    fn thread_sender_user_id_skips_empty_zero_and_anonymous(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            mezon_store::AppConfig::init_global(
+                Arc::new(mezon_store::AppConfig {
+                    anonymous_user_id: "9876".into(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert_eq!(thread_sender_user_id("42", cx), Some(UserId(42)));
+            assert_eq!(thread_sender_user_id("", cx), None);
+            assert_eq!(thread_sender_user_id("0", cx), None);
+            assert_eq!(thread_sender_user_id("9876", cx), None);
+        });
+    }
 }

@@ -1,9 +1,13 @@
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, SharedString, Window, div, prelude::*, px, rgb,
+    App, Context, Entity, FocusHandle, FontWeight, SharedString, Subscription, Window, div,
+    prelude::*, px, rgb,
 };
-use mezon_store::{ClanId, ClanList, UserId};
+use mezon_store::{ClanId, ClanList, Settings, UserId};
 
 use super::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations_with_cx,
+};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Checkbox, Icon, IconName, h_flex, v_flex,
 };
@@ -34,9 +38,28 @@ pub(super) struct TransferOwnerModal {
     pub(super) avatar_cache: Entity<LruImageCache>,
     pub(super) acknowledged: bool,
     pub(super) pending: bool,
+    pub(super) _decor_sub: Option<Subscription>,
+}
+
+fn current_owner_id(clan_id: ClanId, cx: &App) -> UserId {
+    ClanList::try_global(cx)
+        .and_then(|clans| {
+            clans
+                .read(cx)
+                .clan_by_id(clan_id)
+                .map(|clan| clan.creator_id)
+        })
+        .unwrap_or(UserId(0))
 }
 
 impl TransferOwnerModal {
+    pub(super) fn subscribe_decor(cx: &mut Context<Self>) -> Option<Subscription> {
+        subscribe_decorations_with_cx(cx, |this, matches, cx| {
+            let current = current_owner_id(this.clan_id, cx);
+            (!current.is_zero() && matches(current)) || matches(this.new_owner_id)
+        })
+    }
+
     fn transfer(&mut self, cx: &mut Context<Self>) {
         if !self.acknowledged || self.pending {
             return;
@@ -79,9 +102,28 @@ impl TransferOwnerModal {
     fn party(
         &self,
         party: &TransferOwnerParty,
+        user_id: UserId,
         is_new_owner: bool,
         theme: &Theme,
+        locale: &str,
+        cx: &App,
     ) -> impl IntoElement {
+        let decor = resolve_user_decor(user_id, cx);
+        let avatar = decorate_avatar(
+            Avatar::new()
+                .src(party.avatar.clone())
+                .size_px(px(AVATAR_PX))
+                .image_cache(self.avatar_cache.clone()),
+            px(AVATAR_PX),
+            decor.frame,
+            self.avatar_cache.clone(),
+        );
+        let badge_id = if is_new_owner {
+            "transfer-new-owner-pro"
+        } else {
+            "transfer-current-owner-pro"
+        };
+        let pro_badge = name_pro_badge(badge_id, decor.pro, locale, cx);
         v_flex()
             .relative()
             .w(px(160.))
@@ -98,20 +140,26 @@ impl TransferOwnerModal {
                     ),
                 )
             })
-            .child(
-                Avatar::new()
-                    .src(party.avatar.clone())
-                    .size_px(px(AVATAR_PX))
-                    .image_cache(self.avatar_cache.clone()),
-            )
+            .child(avatar)
             .child(
                 div()
                     .max_w_full()
-                    .truncate()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(party.name.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(party.name.clone()),
+                    )
+                    .when_some(pro_badge, |el, badge| {
+                        el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                    }),
             )
     }
 }
@@ -120,6 +168,10 @@ impl Render for TransferOwnerModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let acknowledged = self.acknowledged;
+        let current_owner = current_owner_id(self.clan_id, cx);
+        let locale = Settings::try_global(cx)
+            .map(|s| s.read(cx).language.clone())
+            .unwrap_or_else(|| "en".to_string());
 
         v_flex()
             .track_focus(&self.focus_handle)
@@ -161,7 +213,14 @@ impl Render for TransferOwnerModal {
                         h_flex()
                             .items_center()
                             .gap_3()
-                            .child(self.party(&self.current_owner, false, theme))
+                            .child(self.party(
+                                &self.current_owner,
+                                current_owner,
+                                false,
+                                theme,
+                                &locale,
+                                cx,
+                            ))
                             .child(
                                 div().mt(px(24.)).child(
                                     Icon::new(IconName::OwnerTransfer)
@@ -170,7 +229,14 @@ impl Render for TransferOwnerModal {
                                         .text_color(theme.text_primary),
                                 ),
                             )
-                            .child(self.party(&self.new_owner, true, theme)),
+                            .child(self.party(
+                                &self.new_owner,
+                                self.new_owner_id,
+                                true,
+                                theme,
+                                &locale,
+                                cx,
+                            )),
                     )
                     .child(
                         h_flex()
@@ -214,5 +280,23 @@ impl Render for TransferOwnerModal {
                             }),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mezon_store::{ClanId, UserId};
+
+    use super::{current_owner_id, resolve_user_decor};
+
+    #[gpui::test]
+    fn current_owner_id_falls_back_to_zero_without_clan_list(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let owner = current_owner_id(ClanId(42), cx);
+            assert_eq!(owner, UserId(0));
+            let decor = resolve_user_decor(owner, cx);
+            assert!(!decor.pro);
+            assert_eq!(decor.frame, None);
+        });
     }
 }

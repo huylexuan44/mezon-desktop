@@ -22,10 +22,12 @@ use super::permissions_tab::{
 };
 use super::remote_members;
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{name_pro_badge, resolve_user_decor, subscribe_decorations};
 use crate::components::primitives::{
     Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, PaginationButton,
     Tooltip, h_flex, pagination_button, v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const ADD_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -140,6 +142,17 @@ struct AddRoleRow {
     title: SharedString,
 }
 
+fn overrides_contain_user(
+    entities: &[EntityRow],
+    add_members: &[UserId],
+    matches: impl Fn(UserId) -> bool,
+) -> bool {
+    entities
+        .iter()
+        .any(|row| matches!(row.entity, PermissionEntity::User(uid) if matches(uid)))
+        || add_members.iter().any(|&uid| matches(uid))
+}
+
 pub struct PermissionOverrides {
     clan_id: ClanId,
     channel_id: ChannelId,
@@ -169,6 +182,7 @@ pub struct PermissionOverrides {
     add_member_scroll: UniformListScrollHandle,
     add_input_sub: Option<Subscription>,
     add_search_debounce: Task<()>,
+    avatar_cache: Entity<LruImageCache>,
     _subs: Vec<Subscription>,
 }
 
@@ -258,6 +272,12 @@ impl PermissionOverrides {
                 },
             ));
         }
+        if let Some(sub) = subscribe_decorations(cx, |this, matches| {
+            overrides_contain_user(&this.entities, &this.add_members, matches)
+        }) {
+            subs.push(sub);
+        }
+        let avatar_cache = shared_small_avatar_cache(cx);
 
         let mut this = Self {
             clan_id,
@@ -287,6 +307,7 @@ impl PermissionOverrides {
             add_member_scroll: UniformListScrollHandle::new(),
             add_input_sub: None,
             add_search_debounce: Task::ready(()),
+            avatar_cache,
             _subs: subs,
         };
         this.rebuild(cx);
@@ -934,6 +955,8 @@ impl PermissionOverrides {
                 )
             })
             .when(count > 0, |el| {
+                let add_locale = SharedString::from(locale.to_string());
+                let avatar_cache = self.avatar_cache.clone();
                 el.child(
                     uniform_list(
                         "permission-overrides-add-list",
@@ -953,8 +976,15 @@ impl PermissionOverrides {
                                             &known_members,
                                             cx,
                                         );
-                                        render_add_member_row(&member, &theme, view.clone())
-                                            .into_any_element()
+                                        render_add_member_row(
+                                            &member,
+                                            &theme,
+                                            &add_locale,
+                                            avatar_cache.clone(),
+                                            view.clone(),
+                                            cx,
+                                        )
+                                        .into_any_element()
                                     }
                                 })
                                 .collect::<Vec<_>>()
@@ -1001,6 +1031,8 @@ impl PermissionOverrides {
                             row,
                             self.selected == Some(row.entity),
                             theme,
+                            locale,
+                            self.avatar_cache.clone(),
                             view.clone(),
                             cx,
                         )
@@ -1331,14 +1363,28 @@ fn render_entity_row(
     row: &EntityRow,
     selected: bool,
     theme: &Theme,
+    locale: &str,
+    avatar_cache: Entity<LruImageCache>,
     view: Entity<PermissionOverrides>,
     cx: &mut App,
 ) -> impl IntoElement + use<> {
     let entity = row.entity;
-    // Same shape as the member list above, so a name means the same thing in both places.
+    let decor = match entity {
+        PermissionEntity::User(user_id) => resolve_user_decor(user_id, cx),
+        PermissionEntity::Role(_) => Default::default(),
+    };
     let glyph = match &row.visual {
         EntityVisual::Role(role) => role_glyph(role, cx),
-        EntityVisual::Member(member) => member_avatar(member, px(24.0)).into_any_element(),
+        EntityVisual::Member(member) => member_avatar(member, px(24.0), decor.frame, avatar_cache),
+    };
+    let pro_badge = match entity {
+        PermissionEntity::User(user_id) => name_pro_badge(
+            ("permission-overrides-user-pro", user_id.get() as usize),
+            decor.pro,
+            locale,
+            cx,
+        ),
+        PermissionEntity::Role(_) => None,
     };
     let prefetch_view = view.clone();
     h_flex()
@@ -1365,7 +1411,21 @@ fn render_entity_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().truncate().text_sm().child(row.title.clone()))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(row.title.clone()),
+                        )
+                        .when_some(pro_badge, |el, badge| {
+                            el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
+                )
                 .when(
                     !row.subtitle.is_empty() && row.subtitle != row.title,
                     |el| {
@@ -1414,9 +1474,22 @@ fn render_add_role_row(
 fn render_add_member_row(
     row: &super::permissions_tab::MemberRow,
     theme: &Theme,
+    locale: &str,
+    avatar_cache: Entity<LruImageCache>,
     view: Entity<PermissionOverrides>,
+    cx: &App,
 ) -> impl IntoElement {
     let user_id = row.user_id;
+    let decor = resolve_user_decor(user_id, cx);
+    let pro_badge = name_pro_badge(
+        (
+            "permission-overrides-add-member-pro",
+            user_id.get() as usize,
+        ),
+        decor.pro,
+        locale,
+        cx,
+    );
     h_flex()
         .id(("permission-overrides-add-member", user_id.get() as u64))
         .h(px(ADD_MEMBER_ROW_HEIGHT))
@@ -1433,14 +1506,22 @@ fn render_add_member_row(
                 .bg(theme.tokens.bg_item_hover)
                 .text_color(theme.tokens.text_secondary)
         })
-        .child(member_avatar(row, px(32.0)))
+        .child(member_avatar(row, px(32.0), decor.frame, avatar_cache))
         .child(
-            div()
+            h_flex()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .child(row.name.clone()),
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(row.name.clone()),
+                )
+                .when_some(pro_badge, |el, badge| {
+                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .on_click(move |_, _, cx| {
             view.update(cx, |this, cx| this.add_member(user_id, cx));
@@ -1555,5 +1636,38 @@ mod tests {
             scope: 2,
         };
         assert_eq!(localized_permission_title("en", &unknown), "Brand New");
+    }
+
+    #[test]
+    fn overrides_contain_user_matches_users_in_entities_and_add_list() {
+        let entities = vec![
+            EntityRow {
+                entity: PermissionEntity::Role(RoleId(1)),
+                title: "Mods".into(),
+                subtitle: SharedString::default(),
+                visual: EntityVisual::Role(RoleRow {
+                    role_id: RoleId(1),
+                    title: "Mods".into(),
+                    icon: SharedString::default(),
+                    color: Hsla::default(),
+                }),
+            },
+            EntityRow {
+                entity: PermissionEntity::User(UserId(5)),
+                title: "Alice".into(),
+                subtitle: SharedString::default(),
+                visual: EntityVisual::Member(MemberRow {
+                    user_id: UserId(5),
+                    name: "Alice".into(),
+                    username: "alice".into(),
+                    avatar: SharedString::default(),
+                }),
+            },
+        ];
+        let add_members = vec![UserId(9)];
+        assert!(overrides_contain_user(&entities, &add_members, |id| id == UserId(5)));
+        assert!(overrides_contain_user(&entities, &add_members, |id| id == UserId(9)));
+        assert!(!overrides_contain_user(&entities, &add_members, |id| id == UserId(1)));
+        assert!(!overrides_contain_user(&entities, &add_members, |_| false));
     }
 }

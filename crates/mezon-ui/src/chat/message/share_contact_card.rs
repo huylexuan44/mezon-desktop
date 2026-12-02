@@ -2,13 +2,16 @@ use gpui::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, SharedString, Window, div, prelude::*, px,
     rgba,
 };
-use mezon_store::{DirectMessageStore, Embed, FriendState, FriendStore, PresenceStore, UserId};
+use mezon_store::{
+    DirectMessageStore, Embed, FriendState, FriendStore, MessageId, PresenceStore, UserId,
+};
 
 use super::content::{SelectableSectionCursor, SelectableTextContext};
 use super::context::RowCtx;
 use crate::app::shell::Shell;
 use crate::chat::call_actions::{CallTarget, call_user};
 use crate::chat::friends_page::dm_open_failure_message;
+use crate::chat::profile_badges::{decorate_avatar, name_pro_badge};
 use crate::components::primitives::{Avatar, Icon, IconName};
 use crate::router::{Route, navigate};
 
@@ -21,6 +24,8 @@ const INNER_RADIUS: f32 = CARD_RADIUS - 1.0;
 
 pub fn render_share_contact_card(
     embed: &Embed,
+    row_anchor_id: MessageId,
+    embed_index: usize,
     base: usize,
     selection_context: &SelectableTextContext,
     ctx: &RowCtx,
@@ -51,10 +56,23 @@ pub fn render_share_contact_card(
         .map(|range| selection_context.end_truncated_text_node(&username_label, range))
         .unwrap_or_else(|| gpui::StyledText::new(username_label));
 
-    let online = user_id
-        .parse::<i64>()
-        .ok()
-        .map(UserId)
+    let target_user = user_id.parse::<i64>().ok().map(UserId);
+    let decor = target_user
+        .map(|uid| ctx.user_decor(uid))
+        .unwrap_or_default();
+    let pro_badge = name_pro_badge(
+        (
+            "share-contact-pro",
+            (row_anchor_id.0 as usize)
+                .wrapping_mul(31)
+                .wrapping_add(embed_index),
+        ),
+        decor.pro,
+        ctx.locale,
+        ctx.app,
+    );
+
+    let online = target_user
         .and_then(|uid| {
             PresenceStore::try_global(ctx.app)
                 .map(|store| store.read(ctx.app).member_online(uid, ctx.app))
@@ -75,17 +93,26 @@ pub fn render_share_contact_card(
         avatar_view = avatar_view.src(proxied).fallback_src(avatar.to_string());
     }
 
-    let avatar_block = div().relative().flex_shrink_0().child(avatar_view).child(
-        div()
-            .absolute()
-            .bottom_0()
-            .right(px(-4.))
-            .size(px(STATUS_DOT_SIZE))
-            .rounded_full()
-            .border_2()
-            .border_color(theme.tokens.bg_primary)
-            .bg(dot_color),
-    );
+    let avatar_block = div()
+        .relative()
+        .flex_shrink_0()
+        .child(decorate_avatar(
+            avatar_view,
+            px(AVATAR_SIZE),
+            decor.frame,
+            ctx.avatar_cache.clone(),
+        ))
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .right(px(-4.))
+                .size(px(STATUS_DOT_SIZE))
+                .rounded_full()
+                .border_2()
+                .border_color(theme.tokens.bg_primary)
+                .bg(dot_color),
+        );
 
     let header = div()
         .rounded_t(px(INNER_RADIUS))
@@ -106,11 +133,22 @@ pub fn render_share_contact_card(
                         .cursor(gpui::CursorStyle::IBeam)
                         .child(
                             div()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(16.))
-                                .text_color(theme.tokens.text_secondary)
-                                .child(name_text),
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(16.))
+                                        .text_color(theme.tokens.text_secondary)
+                                        .child(name_text),
+                                )
+                                .when_some(pro_badge, |row, badge| {
+                                    row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                }),
                         )
                         .child(
                             div()
@@ -122,7 +160,6 @@ pub fn render_share_contact_card(
                 ),
         );
 
-    let target_user = user_id.parse::<i64>().ok().map(UserId);
     let message_error: SharedString =
         mezon_i18n::t(ctx.locale, "shareContact.card.messageError").into();
     let call_error: SharedString = mezon_i18n::t(ctx.locale, "shareContact.card.callError").into();

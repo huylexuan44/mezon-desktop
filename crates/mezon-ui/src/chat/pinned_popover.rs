@@ -34,6 +34,10 @@ use crate::chat::message::{
     heading_size, inline_code_chip, open_message_link, pin_link_element, render_ogp_preview,
     render_pin_rich_layout_element, render_poll_card_readonly, resolve_message_link_url,
 };
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
+    subscribe_user_decor,
+};
 use crate::components::primitives::text_actions::Copy;
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, Sizable, Size, Spinner, h_flex, v_flex,
@@ -61,6 +65,7 @@ struct PinCardVm {
     pin_id: SharedString,
     message_id: SharedString,
     create_time: i64,
+    sender_user_id: Option<UserId>,
     sender_label: SharedString,
     is_anonymous: bool,
     avatar_src: Option<SharedString>,
@@ -70,6 +75,19 @@ struct PinCardVm {
     selectable_text: SharedString,
     poll: Option<Arc<PollData>>,
     poll_my_vote: Arc<[i32]>,
+}
+
+fn pin_sender_user_id(sender_id: &str, is_anonymous: bool, cx: &App) -> Option<UserId> {
+    if is_anonymous {
+        return None;
+    }
+    parse_positive_user_id(sender_id).filter(|id| !mezon_store::is_anonymous_user_id(*id, cx))
+}
+
+fn pin_cards_contain_user(cards: &[PinCardVm], matches: impl Fn(UserId) -> bool) -> bool {
+    cards
+        .iter()
+        .any(|vm| vm.sender_user_id.is_some_and(&matches))
 }
 
 impl PinCardVm {
@@ -92,12 +110,14 @@ impl PinCardVm {
         let (poll, poll_my_vote) = resolve_pin_poll(&pin, cx);
         let text_spans = prepare_pin_text_spans(&pin);
         let selectable_text = pin_canonical_text(&pin, &text_spans);
+        let is_anonymous = mezon_store::is_anonymous_sender_id(&pin.sender_id, cx);
         Self {
             pin_id: pin.id.clone().into(),
             message_id: pin.message_id.clone().into(),
             create_time: pin.create_time,
+            sender_user_id: pin_sender_user_id(&pin.sender_id, is_anonymous, cx),
             sender_label,
-            is_anonymous: mezon_store::is_anonymous_sender_id(&pin.sender_id, cx),
+            is_anonymous,
             avatar_src,
             avatar_fallback,
             pin: Arc::new(pin),
@@ -271,6 +291,9 @@ impl PinnedPopoverPanel {
             _subs: subs
                 .into_iter()
                 .chain(crate::chat::message::parts::observe_cdn_access(cx))
+                .chain(subscribe_user_decor(cx, |this, matches| {
+                    pin_cards_contain_user(&this.pin_cards, matches)
+                }))
                 .collect(),
         };
         panel.pin_cards = panel.compute_pin_cards(cx);
@@ -332,6 +355,7 @@ impl PinnedPopoverPanel {
                 cx,
             );
             vm.is_anonymous = mezon_store::is_anonymous_sender_id(&pin.sender_id, cx);
+            vm.sender_user_id = pin_sender_user_id(&pin.sender_id, vm.is_anonymous, cx);
             (vm.avatar_src, vm.avatar_fallback) =
                 resolve_pin_avatar_urls(pin, clan_id, channel_id, cx);
         }
@@ -1091,6 +1115,12 @@ fn pin_card(
     let sender_label = vm.sender_label.clone();
     let avatar_src = vm.avatar_src.clone();
     let avatar_fallback = vm.avatar_fallback.clone();
+    let decor_user_id = (!vm.is_anonymous).then_some(vm.sender_user_id).flatten();
+    let decor = decor_user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let pro_badge =
+        decor_user_id.and_then(|_| name_pro_badge(("pin-card-pro", index), decor.pro, locale, cx));
 
     let mut avatar = Avatar::new()
         .with_size(Size::Small)
@@ -1102,21 +1132,30 @@ fn pin_card(
     if let Some(fallback) = &avatar_fallback {
         avatar = avatar.fallback_src(fallback.clone());
     }
+    let avatar = decorate_avatar(avatar, px(40.), decor.frame, avatar_cache);
 
     let name_row = h_flex()
         .items_center()
         .gap_4()
         .min_w_0()
         .child(
-            div()
-                .flex_shrink_0()
-                .max_w(px(200.))
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(sender_color)
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(sender_label.clone()),
+            h_flex()
+                .items_center()
+                .min_w_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(200.))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(sender_color)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(sender_label.clone()),
+                )
+                .when_some(pro_badge, |row, badge| {
+                    row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .child(
             div()
@@ -2480,6 +2519,23 @@ mod avatar_tests {
                     assert_eq!(fallback.as_deref(), Some(source));
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn pin_sender_user_id_skips_anonymous_and_zero(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            mezon_store::AppConfig::init_global(
+                Arc::new(mezon_store::AppConfig {
+                    anonymous_user_id: "9876".into(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert_eq!(pin_sender_user_id("42", false, cx), Some(UserId(42)));
+            assert_eq!(pin_sender_user_id("42", true, cx), None);
+            assert_eq!(pin_sender_user_id("9876", false, cx), None);
+            assert_eq!(pin_sender_user_id("0", false, cx), None);
         });
     }
 }
