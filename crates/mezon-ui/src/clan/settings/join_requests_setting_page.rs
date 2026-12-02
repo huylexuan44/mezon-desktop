@@ -30,7 +30,6 @@ pub struct JoinRequestsSettingPage {
     fetch_failed: bool,
     reviewing_user: Option<UserId>,
     _clan_sub: Subscription,
-    _join_mode_task: Option<Task<()>>,
     _fetch_task: Option<Task<()>>,
     _review_task: Option<Task<()>>,
 }
@@ -75,7 +74,6 @@ impl JoinRequestsSettingPage {
             fetch_failed: false,
             reviewing_user: None,
             _clan_sub: clan_sub,
-            _join_mode_task: None,
             _fetch_task: None,
             _review_task: None,
         };
@@ -84,7 +82,6 @@ impl JoinRequestsSettingPage {
     }
 
     pub fn release(&mut self) {
-        self._join_mode_task.take();
         self._fetch_task.take();
         self._review_task.take();
     }
@@ -123,28 +120,19 @@ impl JoinRequestsSettingPage {
 
         let clan_id = self.clan_id;
         let locale = self.settings.read(cx).language.clone();
-        self._join_mode_task = Some(cx.spawn(async move |this, cx| {
-            let task = this
-                .update(cx, |this, cx| {
-                    this.clan_list.update(cx, |store, cx| {
-                        store.update_join_mode(clan_id, target_mode, cx)
-                    })
-                })
-                .ok();
-            let Some(task) = task else {
-                return;
-            };
-            let result = task.await;
+        let save_task = self.clan_list.update(cx, |store, cx| {
+            store.update_join_mode(clan_id, target_mode, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = save_task.await;
             let succeeded = result.is_ok();
+            if let Err(err) = &result {
+                tracing::error!("update join_mode failed: {err}");
+            }
             let _ = this.update(cx, |this, cx| {
                 this.saving_join_mode = false;
-                match &result {
-                    Ok(()) => {
-                        this.saved_join_mode = target_mode;
-                    }
-                    Err(err) => {
-                        tracing::error!("update join_mode failed: {err}");
-                    }
+                if succeeded {
+                    this.saved_join_mode = target_mode;
                 }
                 cx.notify();
             });
@@ -163,7 +151,8 @@ impl JoinRequestsSettingPage {
                     }
                 });
             });
-        }));
+        })
+        .detach();
     }
 
     fn fetch_requests(&mut self, next_cursor: String, append: bool, cx: &mut Context<Self>) {
