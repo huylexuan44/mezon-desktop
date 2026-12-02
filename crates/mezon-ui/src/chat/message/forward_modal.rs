@@ -469,7 +469,7 @@ fn recent_clan_option(
     channels: &ChannelList,
     clans: &ClanList,
 ) -> Option<ForwardOption> {
-    if channels.is_locally_removed(entry.channel_id) {
+    if channels.recent_entry_is_stale(entry) {
         return None;
     }
     let clan_name = clans.clan(entry.clan_id)?.name.clone();
@@ -491,11 +491,6 @@ fn recent_clan_option(
             age_restricted: live.age_restricted,
             last_sent_timestamp: live.last_sent_timestamp,
         });
-    }
-    if entry.channel_type == i32::try_from(ChannelType::Text.as_raw()).unwrap_or(0)
-        && channels.clan_channels_loaded(entry.clan_id)
-    {
-        return None;
     }
     let label = entry.label.trim();
     if label.is_empty() {
@@ -814,7 +809,10 @@ impl ForwardMessageModal {
             return;
         }
         DirectMessageStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
-        ChannelList::global(cx).update(cx, |store, cx| store.ensure_user_channels_loaded(cx));
+        ChannelList::global(cx).update(cx, |store, cx| {
+            store.ensure_user_channels_loaded(cx);
+            store.prune_stale_recents(cx);
+        });
         FriendStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
 
         let search_ph =
@@ -1004,6 +1002,7 @@ impl ForwardMessageModal {
     }
 
     fn reload_options(&mut self, cx: &mut Context<Self>) {
+        ChannelList::global(cx).update(cx, |store, cx| store.prune_stale_recents(cx));
         let built = build_forward_lists(cx, excluded_forward_channel(&self.sources, cx));
         self.options = built.options;
         self.suggestions = built.suggestions;
@@ -1061,10 +1060,18 @@ impl ForwardMessageModal {
         let channels = channels.read(cx);
         let clans = ClanList::global(cx);
         let clans = clans.read(cx);
+        let listed: HashSet<ChannelId> = self
+            .options
+            .iter()
+            .filter_map(|option| match option.key {
+                TargetKey::Channel(id) => Some(id),
+                TargetKey::User(_) => None,
+            })
+            .collect();
         self.searched_options = searched_options(
             &self.searched_channels,
             |channel| {
-                channels.user_channel(channel.channel_id).is_some()
+                listed.contains(&channel.channel_id)
                     || is_removed(channels, channel.channel_id, channel.parent_id)
             },
             |clan_id| clans.clan(clan_id).map(|clan| clan.name.as_str()),

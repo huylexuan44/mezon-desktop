@@ -956,6 +956,8 @@ impl ChannelList {
         self.remembered_channels.clear();
         self.previous_channels.clear();
         self.persist_previous_channels(cx);
+        self.recent_channels_by_user.clear();
+        self.persist_recent_channels(cx);
         self.invalidate_channel_index_all();
         self.reactivating.clear();
         self.archiving.clear();
@@ -1171,6 +1173,7 @@ impl ChannelList {
         if self.previous_channels.remove(&clan_id).is_some() {
             self.persist_previous_channels(cx);
         }
+        self.drop_recent_where(|entry| entry.clan_id == clan_id, cx);
 
         for channel_id in &channel_ids {
             self.user_channels.remove(channel_id);
@@ -4975,6 +4978,13 @@ impl ChannelList {
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .channel(clan_id, channel_id)
+            .is_some_and(|channel| channel.channel_type == ChannelType::Thread)
+        {
+            self.record_recent_channel(clan_id, channel_id, cx);
+            return;
+        }
         let already_head = self
             .previous_channels
             .get(&clan_id)
@@ -5001,7 +5011,44 @@ impl ChannelList {
         self.cache.contains(&clan_id)
     }
 
-    fn record_recent_channel(
+    pub fn recent_entry_is_stale(&self, entry: &RecentChannel) -> bool {
+        if !entry.clan_id.is_real_clan() {
+            return false;
+        }
+        if self.forgotten_clans.contains(&entry.clan_id)
+            || self.is_locally_removed(entry.channel_id)
+            || (entry.parent_id != 0 && self.is_locally_removed(ChannelId(entry.parent_id)))
+        {
+            return true;
+        }
+        self.clan_channels_loaded(entry.clan_id)
+            && self.channel(entry.clan_id, entry.channel_id).is_none()
+            && self.user_channel(entry.channel_id).is_none()
+    }
+
+    pub fn prune_stale_recents(&mut self, cx: &mut Context<Self>) {
+        let snapshot: Vec<(i64, RecentChannel)> = self
+            .recent_channels_by_user
+            .iter()
+            .flat_map(|(user_id, entries)| entries.iter().map(|entry| (*user_id, entry.clone())))
+            .collect();
+        let stale: Vec<(i64, ChannelId)> = snapshot
+            .iter()
+            .filter(|(_, entry)| self.recent_entry_is_stale(entry))
+            .map(|(user_id, entry)| (*user_id, entry.channel_id))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for (user_id, channel_id) in stale {
+            if let Some(entries) = self.recent_channels_by_user.get_mut(&user_id) {
+                entries.retain(|entry| entry.channel_id != channel_id);
+            }
+        }
+        self.persist_recent_channels(cx);
+    }
+
+    pub fn record_recent_channel(
         &mut self,
         clan_id: ClanId,
         channel_id: ChannelId,
@@ -5024,6 +5071,22 @@ impl ChannelList {
         }
         remember_recent(list, entry);
         self.schedule_persist_recent_channels(cx);
+    }
+
+    fn drop_recent_where(
+        &mut self,
+        drop_entry: impl Fn(&RecentChannel) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for entries in self.recent_channels_by_user.values_mut() {
+            let before = entries.len();
+            entries.retain(|entry| !drop_entry(entry));
+            changed |= entries.len() != before;
+        }
+        if changed {
+            self.persist_recent_channels(cx);
+        }
     }
 
     fn recent_channel_entry(
@@ -5068,6 +5131,14 @@ impl ChannelList {
             private: channel.private,
             parent_id: channel.parent_id.map(|id| id.get()).unwrap_or(0),
         })
+    }
+
+    fn persist_recent_channels(&mut self, cx: &mut Context<Self>) {
+        self._recent_channels_persist = Task::ready(());
+        let snapshot = self.recent_channels_by_user.clone();
+        cx.background_executor()
+            .spawn(async move { save_recent_channels(snapshot) })
+            .detach();
     }
 
     fn schedule_persist_recent_channels(&mut self, cx: &mut Context<Self>) {
@@ -5926,6 +5997,10 @@ impl ChannelList {
             }
         }
         notify_in_voice_change(removed, in_voice_changed, cx);
+        self.drop_recent_where(
+            |entry| entry.channel_id == channel_id || entry.parent_id == channel_id.get(),
+            cx,
+        );
         removed
     }
 
@@ -8079,6 +8154,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn previous_channels_roundtrip() {
         let mut channels: HashMap<ClanId, Vec<ChannelId>> = HashMap::new();
         channels.insert(ClanId(1), vec![ChannelId(10), ChannelId(20), ChannelId(30)]);

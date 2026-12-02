@@ -1346,7 +1346,7 @@ impl ChatLayout {
             return;
         }
         self.channel_list.update(cx, |channel_list, cx| {
-            channel_list.record_previous_channel(clan_id, thread_id, cx);
+            channel_list.record_recent_channel(clan_id, thread_id, cx);
         });
     }
 
