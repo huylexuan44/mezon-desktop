@@ -509,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_profile_qr_has_png_and_two_pixel_modules() {
+    fn generated_profile_qr_has_two_pixel_modules() {
         let data = "https://mezon.ai/chat/alice?data=test";
         let qr = build_qr_image(
             data,
@@ -517,7 +517,6 @@ mod tests {
                 target_size: 328,
                 min_module_scale: 2,
                 error_correction: qrcode::EcLevel::L,
-                clipboard_border: 40,
             },
         )
         .expect("qr image");
@@ -526,7 +525,5 @@ mod tests {
                 .unwrap()
                 .width();
         assert!(qr.render.size(0).width.0 as usize >= module_width * 2);
-        assert_eq!(qr.clipboard.format, gpui::ImageFormat::Png);
-        assert!(!qr.clipboard.bytes.is_empty());
     }
 }

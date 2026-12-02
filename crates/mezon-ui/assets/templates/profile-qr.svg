@@ -10,7 +10,7 @@
     <rect x="0.5" y="0.5" width="339" height="383" rx="23.5" fill="none" stroke="{border}"/>
     <circle cx="{avatar_x}" cy="40" r="17" fill="{accent}"/>
     <image x="{name_left}" y="24" width="32" height="32" href="{avatar_image}" preserveAspectRatio="xMidYMid slice" clip-path="url(#avatar)"/>
-    <text x="{name_x}" y="46" font-size="18" textLength="{name_width}" lengthAdjust="spacingAndGlyphs" fill="white" stroke="white" stroke-width="0.6" paint-order="stroke">{name}</text>
+    <text x="{name_x}" y="46" font-size="18" textLength="{name_width}" lengthAdjust="spacingAndGlyphs" fill="{name_fill}" stroke="{name_fill}" stroke-width="0.6" paint-order="stroke">{name}</text>
     <g visibility="{username_visibility}">
       <rect x="{username_left}" y="62" width="{username_box}" height="18" rx="9" fill="{username_fill}"/>
       <text x="170" y="75" text-anchor="middle" font-size="11" textLength="{username_width}" lengthAdjust="spacingAndGlyphs" fill="{accent}" stroke="{accent}" stroke-width="0.2" paint-order="stroke">{username}</text>
