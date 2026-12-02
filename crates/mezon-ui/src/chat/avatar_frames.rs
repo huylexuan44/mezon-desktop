@@ -21,6 +21,33 @@ pub(crate) const FRAMES: [&str; 18] = [
     "food_2",
 ];
 
+pub(crate) const CLAN_FRAMES: [&str; 24] = [
+    "edu_1",
+    "edu_2",
+    "fest_1",
+    "fest_2",
+    "tech_1",
+    "tech_2",
+    "mascot_1",
+    "mascot_2",
+    "nature_1",
+    "nature_2",
+    "love_1",
+    "love_2",
+    "fantasy_1",
+    "fantasy_2",
+    "aesthetic_1",
+    "aesthetic_2",
+    "food_1",
+    "food_2",
+    "clan_1",
+    "clan_2",
+    "clan_3",
+    "clan_4",
+    "clan_5",
+    "clan_6",
+];
+
 fn fnv1a32(input: &str) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for &byte in input.as_bytes() {
@@ -39,7 +66,7 @@ pub(crate) fn clan_frame_id(pro_plan: bool, frame: i32) -> Option<&'static str> 
         return None;
     }
     let index = usize::try_from(frame).ok()?.checked_sub(1)?;
-    FRAMES.get(index).copied()
+    CLAN_FRAMES.get(index).copied()
 }
 
 pub(crate) fn user_frame_id(pro_plan: bool, frame: i32, user_id: &str) -> Option<&'static str> {
@@ -76,6 +103,12 @@ pub(crate) fn frame_png(id: &str) -> SharedString {
         "aesthetic_2" => SharedString::new_static("images/avatar_frames/aesthetic_2.png"),
         "food_1" => SharedString::new_static("images/avatar_frames/food_1.png"),
         "food_2" => SharedString::new_static("images/avatar_frames/food_2.png"),
+        "clan_1" => SharedString::new_static("images/avatar_frames/clan_1.png"),
+        "clan_2" => SharedString::new_static("images/avatar_frames/clan_2.png"),
+        "clan_3" => SharedString::new_static("images/avatar_frames/clan_3.png"),
+        "clan_4" => SharedString::new_static("images/avatar_frames/clan_4.png"),
+        "clan_5" => SharedString::new_static("images/avatar_frames/clan_5.png"),
+        "clan_6" => SharedString::new_static("images/avatar_frames/clan_6.png"),
         _ => SharedString::from(format!("images/avatar_frames/{id}.png")),
     }
 }
@@ -131,8 +164,16 @@ mod tests {
         assert_eq!(clan_frame_id(true, 0), None);
         assert_eq!(clan_frame_id(true, 1), Some("edu_1"));
         assert_eq!(clan_frame_id(true, 18), Some("food_2"));
-        assert_eq!(clan_frame_id(true, 19), None);
+        assert_eq!(clan_frame_id(true, 19), Some("clan_1"));
+        assert_eq!(clan_frame_id(true, 24), Some("clan_6"));
+        assert_eq!(clan_frame_id(true, 25), None);
         assert_eq!(clan_frame_id(true, -1), None);
+    }
+
+    #[test]
+    fn clan_catalog_starts_with_the_user_catalog() {
+        assert_eq!(CLAN_FRAMES.len(), 24);
+        assert_eq!(&CLAN_FRAMES[..FRAMES.len()], &FRAMES);
     }
 
     #[test]
@@ -145,6 +186,24 @@ mod tests {
         assert_eq!(user_frame_id(true, 1, "1"), Some("edu_1"));
         assert_eq!(user_frame_id(true, 18, "1"), Some("food_2"));
         assert_eq!(user_frame_id(true, 99, "1"), Some(default));
+    }
+
+    #[test]
+    fn clan_only_frames_have_png_embedded() {
+        for id in &CLAN_FRAMES[FRAMES.len()..] {
+            let png_path = frame_png(id);
+            let png_bytes = crate::util::assets::Assets
+                .load(png_path.as_ref())
+                .unwrap_or_else(|err| panic!("{png_path}: {err}"))
+                .unwrap_or_else(|| panic!("{png_path} missing"));
+            let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+                .unwrap_or_else(|err| panic!("{png_path}: {err}"));
+            assert_eq!(
+                (decoded.width(), decoded.height()),
+                (192, 192),
+                "{png_path}"
+            );
+        }
     }
 
     #[test]
