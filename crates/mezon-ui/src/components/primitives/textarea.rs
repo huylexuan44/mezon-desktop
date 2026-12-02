@@ -1162,7 +1162,7 @@ impl EntityInputHandler for TextArea {
 
 impl Render for TextArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.focus_handle.is_focused(window) {
+        if self.focus_handle.is_focused(window) && !self.read_only {
             self.caret_blink.sync_focused(cx);
         } else {
             self.caret_blink.sync_blurred(cx);
@@ -1274,11 +1274,12 @@ fn reveal_on_focus(
 ) {
     let state = input.read(cx);
     let focused = state.focus_handle.is_focused(window);
+    let read_only = state.read_only;
     if focused == state.focused_at_prepaint {
         return;
     }
     input.update(cx, |input, _| input.focused_at_prepaint = focused);
-    if focused {
+    if focused && !read_only {
         window.request_autoscroll(bounds);
     }
 }
@@ -1565,7 +1566,9 @@ impl Element for TextAreaElement {
             });
         }
 
-        if focus_handle.is_focused(window)
+        let read_only = self.input.read(cx).read_only;
+        if !read_only
+            && focus_handle.is_focused(window)
             && self.input.read(cx).caret_blink.visible()
             && let Some(cursor) = prepaint.cursor.take()
         {

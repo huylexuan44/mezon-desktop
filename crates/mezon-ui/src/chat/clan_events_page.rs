@@ -141,6 +141,24 @@ impl ClanEventsModal {
         });
     }
 
+    fn focus_modal(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn detail_field_focused(&self, window: &Window, cx: &App) -> bool {
+        let title_focused = self
+            .detail_title_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let description_focused = self
+            .detail_description_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        title_focused || description_focused
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
     }
@@ -971,7 +989,10 @@ impl ClanEventsModal {
                 .when(selected, |tab| {
                     tab.border_b_1().border_color(theme.text_primary)
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if target != EventDetailTab::Info {
+                        this.focus_modal(window, cx);
+                    }
                     this.detail_tab = target;
                     cx.notify();
                 }))
@@ -1189,7 +1210,7 @@ impl ClanEventsModal {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.selected_event_id = None;
-                                window.focus(&this.focus_handle, cx);
+                                this.focus_modal(window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -1211,7 +1232,7 @@ impl ClanEventsModal {
 }
 
 impl Render for ClanEventsModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let locale = self.settings.read(cx).language.clone();
         let tr = |key| mezon_i18n::t(&locale, key);
@@ -1220,14 +1241,15 @@ impl Render for ClanEventsModal {
             EventsStore::global(cx)
                 .read(cx)
                 .visible_events(self.clan_id, current_user, cx);
-        if let Some(event) = self
-            .selected_event_id
-            .and_then(|event_id| events.iter().find(|event| event.id == event_id).cloned())
-        {
-            self.sync_detail_title(&event.title, cx);
-            self.sync_detail_description(&event.description, cx);
-            return self.event_detail(&event, cx);
+        if let Some(event_id) = self.selected_event_id {
+            if let Some(event) = events.iter().find(|event| event.id == event_id).cloned() {
+                self.sync_detail_title(&event.title, cx);
+                self.sync_detail_description(&event.description, cx);
+                return self.event_detail(&event, cx);
+            }
         }
+        let release_detail_focus =
+            self.selected_event_id.is_some() && self.detail_field_focused(window, cx);
         let mut list = div().w_full().flex().flex_col().gap_4();
         for event in &events {
             list = list.child(self.event_card(event, cx));
@@ -1342,7 +1364,7 @@ impl Render for ClanEventsModal {
             tr("eventCreator.actions.event_other").replace("{{count}}", &events.len().to_string())
         };
 
-        div()
+        let list_view = div()
             .relative()
             .image_cache(self.image_cache.clone())
             .track_focus(&self.focus_handle)
@@ -1421,7 +1443,11 @@ impl Render for ClanEventsModal {
                     .child(list),
             )
             .children(open_context_menu)
-            .into_any_element()
+            .into_any_element();
+        if release_detail_focus {
+            self.focus_modal(window, cx);
+        }
+        list_view
     }
 }
 
