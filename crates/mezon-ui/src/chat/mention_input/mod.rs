@@ -868,6 +868,32 @@ fn single_edit_region(old: &str, new: &str) -> (usize, usize, usize) {
     )
 }
 
+fn edit_region_ending_at(old: &str, new: &str, cursor: usize) -> Option<(usize, usize, usize)> {
+    let (old, new) = (old.as_bytes(), new.as_bytes());
+    let before_suffix = old.strip_suffix(new.get(cursor..)?)?;
+    let prefix = before_suffix
+        .iter()
+        .zip(&new[..cursor])
+        .take_while(|(a, b)| a == b)
+        .count();
+    Some((prefix, before_suffix.len() - prefix, cursor - prefix))
+}
+
+fn reanchor_mention_trigger(old: &str, new: &str, cursor: usize, at: usize) -> Option<usize> {
+    if old.as_bytes().get(at) != Some(&b'@') {
+        return (new.as_bytes().get(at) == Some(&b'@')).then_some(at);
+    }
+    let (start, removed, inserted) =
+        edit_region_ending_at(old, new, cursor).unwrap_or_else(|| single_edit_region(old, new));
+    if at < start {
+        Some(at)
+    } else if at >= start + removed {
+        Some(at - removed + inserted)
+    } else {
+        None
+    }
+}
+
 enum PendingLongMessage {
     Send {
         text: String,
@@ -2437,6 +2463,11 @@ impl MentionInput {
 
     fn after_content_change(&mut self, content: SharedString, cx: &mut Context<Self>) {
         self.enter_pending = false;
+        if let Some(at) = self.ephemeral_trigger_at {
+            let cursor = self.input.read(cx).cursor();
+            self.ephemeral_trigger_at =
+                reanchor_mention_trigger(&self.last_content, &content, cursor, at);
+        }
         self.check_trigger(&content, cx);
         if self
             .flash_command
@@ -2649,20 +2680,13 @@ impl MentionInput {
             .update(cx, |input, cx| input.set_mention_spans(spans, cx));
     }
 
-    fn check_trigger(&mut self, content: &str, cx: &mut Context<Self>) {
-        self.resolve_trigger(content, cx);
-        if !self.picking_ephemeral_receiver() {
-            self.ephemeral_trigger_at = None;
-        }
-    }
-
     fn picking_ephemeral_receiver(&self) -> bool {
         self.active_sigil == Sigil::At
             && self.active_at.is_some()
             && self.ephemeral_trigger_at == self.active_at
     }
 
-    fn resolve_trigger(&mut self, content: &str, cx: &mut Context<Self>) {
+    fn check_trigger(&mut self, content: &str, cx: &mut Context<Self>) {
         let mut cursor = self.input.read(cx).cursor().min(content.len());
         while cursor > 0 && !content.is_char_boundary(cursor) {
             cursor -= 1;
@@ -5893,18 +5917,29 @@ mod autocomplete_enter_tests {
         cx.run_until_parked();
     }
 
+    fn edit_text(
+        composer: &Entity<MentionInput>,
+        range: std::ops::Range<usize>,
+        text: &str,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        let input = composer.read_with(cx, |composer, _| composer.input.clone());
+        input.update_in(cx, |input, window, cx| {
+            gpui::EntityInputHandler::replace_text_in_range(input, Some(range), text, window, cx);
+        });
+        cx.run_until_parked();
+    }
+
     fn accept_from_popup(
         composer: &Entity<MentionInput>,
+        at: usize,
         sigil: Sigil,
         suggestion: Suggestion,
         cx: &mut gpui::VisualTestContext,
     ) {
         composer.update_in(cx, |composer, window, cx| {
-            let content_len = composer.input.read(cx).value().len();
-            composer.active_at = Some(0);
-            composer.active_sigil = sigil;
-            composer.query_len = content_len;
-            composer.active_query = composer.input.read(cx).value()[1..].to_string().into();
+            assert_eq!(composer.active_at, Some(at));
+            assert!(composer.active_sigil == sigil);
             composer.suggestions = vec![suggestion];
             composer.selected = 0;
             composer.accept(0, window, cx);
@@ -5914,7 +5949,7 @@ mod autocomplete_enter_tests {
 
     fn start_ephemeral(composer: &Entity<MentionInput>, cx: &mut gpui::VisualTestContext) {
         type_text(composer, "/eph", cx);
-        accept_from_popup(composer, Sigil::Slash, ephemeral_command(), cx);
+        accept_from_popup(composer, 0, Sigil::Slash, ephemeral_command(), cx);
         composer.update(cx, |composer, cx| {
             assert_eq!(composer.input.read(cx).value(), "@");
             assert!(composer.picking_ephemeral_receiver());
@@ -5927,18 +5962,14 @@ mod autocomplete_enter_tests {
         let composer = new_composer(cx);
         start_ephemeral(&composer, cx);
 
-        let input = composer.read_with(cx, |composer, _| composer.input.clone());
-        input.update_in(cx, |input, window, cx| {
-            gpui::EntityInputHandler::replace_text_in_range(input, Some(0..1), "", window, cx);
-        });
-        cx.run_until_parked();
+        edit_text(&composer, 0..1, "", cx);
         composer.update(cx, |composer, cx| {
             assert_eq!(composer.input.read(cx).value(), "");
             assert_eq!(composer.ephemeral_trigger_at, None);
         });
 
         type_text(&composer, "@al", cx);
-        accept_from_popup(&composer, Sigil::At, member("42", "Alice"), cx);
+        accept_from_popup(&composer, 0, Sigil::At, member("42", "Alice"), cx);
         composer.update(cx, |composer, cx| {
             assert_eq!(composer.input.read(cx).value(), "@Alice ");
             assert_eq!(composer.committed.len(), 1);
@@ -5947,22 +5978,67 @@ mod autocomplete_enter_tests {
     }
 
     #[gpui::test]
-    fn leaving_the_ephemeral_trigger_keeps_a_later_mention_public(cx: &mut gpui::TestAppContext) {
+    fn correcting_a_mistyped_name_keeps_the_message_ephemeral(cx: &mut gpui::TestAppContext) {
+        for typo in ["jonn x", "jonn ", " hello"] {
+            let cx = cx.add_empty_window();
+            let composer = new_composer(cx);
+            start_ephemeral(&composer, cx);
+
+            edit_text(&composer, 1..1, typo, cx);
+            composer.read_with(cx, |composer, _| assert_eq!(composer.active_at, None));
+
+            edit_text(&composer, 1..1 + typo.len(), "al", cx);
+            accept_from_popup(&composer, 0, Sigil::At, member("42", "Alice"), cx);
+            composer.update(cx, |composer, cx| {
+                assert_eq!(composer.input.read(cx).value(), "");
+                assert!(composer.committed.is_empty());
+                assert_eq!(composer.take_ephemeral_receiver(cx), Some(42));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn text_inserted_before_the_ephemeral_trigger_keeps_it_ephemeral(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let cx = cx.add_empty_window();
         let composer = new_composer(cx);
         start_ephemeral(&composer, cx);
 
-        type_text(&composer, "@ hello", cx);
-        composer.update(cx, |composer, _| {
-            assert_eq!(composer.ephemeral_trigger_at, None);
-        });
-
-        type_text(&composer, "@al", cx);
-        accept_from_popup(&composer, Sigil::At, member("42", "Alice"), cx);
+        edit_text(&composer, 0..0, "hi ", cx);
+        edit_text(&composer, 4..4, "al", cx);
+        accept_from_popup(&composer, 3, Sigil::At, member("42", "Alice"), cx);
         composer.update(cx, |composer, cx| {
+            assert_eq!(composer.input.read(cx).value(), "hi ");
+            assert_eq!(composer.take_ephemeral_receiver(cx), Some(42));
+        });
+    }
+
+    #[gpui::test]
+    fn a_mention_at_another_trigger_stays_public(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let composer = new_composer(cx);
+        start_ephemeral(&composer, cx);
+
+        edit_text(&composer, 1..1, " hi @al", cx);
+        accept_from_popup(&composer, 5, Sigil::At, member("42", "Alice"), cx);
+        composer.update(cx, |composer, cx| {
+            assert_eq!(composer.input.read(cx).value(), "@ hi @Alice ");
             assert_eq!(composer.committed.len(), 1);
             assert_eq!(composer.take_ephemeral_receiver(cx), None);
         });
+    }
+
+    #[test]
+    fn mention_trigger_follows_edits_around_it() {
+        assert_eq!(reanchor_mention_trigger("/eph", "@", 1, 0), Some(0));
+        assert_eq!(reanchor_mention_trigger("@", "@a", 2, 0), Some(0));
+        assert_eq!(reanchor_mention_trigger("@", "é @", 3, 0), Some(3));
+        assert_eq!(reanchor_mention_trigger("@", "@@", 1, 0), Some(1));
+        assert_eq!(reanchor_mention_trigger("@", "", 0, 0), None);
+        assert_eq!(reanchor_mention_trigger("@al", "hello", 5, 0), None);
+        assert_eq!(reanchor_mention_trigger("@ @al", "@al", 0, 0), None);
+        assert_eq!(reanchor_mention_trigger("hi @al", "@al", 0, 3), Some(0));
     }
 
     #[gpui::test]
@@ -5975,7 +6051,7 @@ mod autocomplete_enter_tests {
         composer.update(cx, |composer, _| {
             assert!(composer.picking_ephemeral_receiver());
         });
-        accept_from_popup(&composer, Sigil::At, member("42", "Alice"), cx);
+        accept_from_popup(&composer, 0, Sigil::At, member("42", "Alice"), cx);
         composer.update(cx, |composer, cx| {
             assert_eq!(composer.input.read(cx).value(), "");
             assert!(composer.committed.is_empty());
