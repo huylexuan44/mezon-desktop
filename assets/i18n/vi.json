@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "Đoạn văn",
   "canvas.editor.placeholder": "Bắt đầu nhập...",
   "canvas.editor.uploadingImage": "Đang tải ảnh...",
+  "canvas.error.saveFailed": "Không thể lưu canvas",
   "canvas.error.title": "Lỗi",
   "canvas.title.placeholder": "Tiêu đề canvas của bạn",
   "canvas.toolbar.addLink": "Thêm liên kết",

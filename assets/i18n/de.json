@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "Absatz",
   "canvas.editor.placeholder": "Beginne zu schreiben...",
   "canvas.editor.uploadingImage": "Bild wird hochgeladen...",
+  "canvas.error.saveFailed": "Canvas konnte nicht gespeichert werden",
   "canvas.error.title": "Fehler",
   "canvas.title.placeholder": "Dein Canvas-Titel",
   "canvas.toolbar.addLink": "Link hinzufügen",

@@ -418,6 +418,7 @@
   "canvas.blocks.paragraph": "Párrafo",
   "canvas.editor.placeholder": "Empieza a escribir...",
   "canvas.editor.uploadingImage": "Subiendo imagen...",
+  "canvas.error.saveFailed": "Error al guardar el canvas",
   "canvas.error.title": "Error",
   "canvas.title.placeholder": "Título de tu canvas",
   "canvas.toolbar.addLink": "Añadir enlace",

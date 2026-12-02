@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "단락",
   "canvas.editor.placeholder": "입력 시작...",
   "canvas.editor.uploadingImage": "이미지 로딩 중...",
+  "canvas.error.saveFailed": "캔버스 저장 실패",
   "canvas.error.title": "오류",
   "canvas.title.placeholder": "캔버스 제목",
   "canvas.toolbar.addLink": "링크 추가",

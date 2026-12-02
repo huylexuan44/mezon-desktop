@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "段落",
   "canvas.editor.placeholder": "入力開始...",
   "canvas.editor.uploadingImage": "画像をアップロード中...",
+  "canvas.error.saveFailed": "キャンバスを保存できません",
   "canvas.error.title": "エラー",
   "canvas.title.placeholder": "キャンバスのタイトル",
   "canvas.toolbar.addLink": "リンクを追加",

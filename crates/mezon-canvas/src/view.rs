@@ -37,6 +37,7 @@ pub struct CanvasView {
     is_default: bool,
     loading: bool,
     saving: bool,
+    save_failed: bool,
     error: Option<SharedString>,
     editing: bool,
     creator_id: UserId,
@@ -81,6 +82,7 @@ impl CanvasView {
             is_default: false,
             loading: true,
             saving: false,
+            save_failed: false,
             error: None,
             editing: false,
             creator_id: UserId(0),
@@ -111,6 +113,7 @@ impl CanvasView {
 
     fn start_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        self.save_failed = false;
         self.pending_detail = None;
         self._load_task = None;
 
@@ -215,6 +218,7 @@ impl CanvasView {
         let title = self.title_input.read(cx).value().to_string();
         let content = self.content_editor.read(cx).doc_json();
         self.saving = true;
+        self.save_failed = false;
         cx.notify();
 
         if self.canvas_id.is_zero() {
@@ -250,7 +254,7 @@ impl CanvasView {
                         }
                         Err(e) => {
                             tracing::error!("create canvas failed: {e}");
-                            this.error = Some("Failed to save canvas".into());
+                            this.save_failed = true;
                         }
                     }
                     cx.notify();
@@ -280,7 +284,7 @@ impl CanvasView {
                     }
                     Err(e) => {
                         tracing::error!("save canvas failed: {e}");
-                        this.error = Some("Failed to save canvas".into());
+                        this.save_failed = true;
                     }
                 }
                 cx.notify();
@@ -400,6 +404,7 @@ impl gpui::Render for CanvasView {
                 )
             });
 
+        let save_failed = self.save_failed;
         let save_bar = show_save_bar.then(|| {
             h_flex()
                 .gap(px(10.))
@@ -416,6 +421,15 @@ impl gpui::Render for CanvasView {
                 })
                 .shadow_lg()
                 .occlude()
+                .when(save_failed, |el| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .whitespace_nowrap()
+                            .text_color(theme.danger_text)
+                            .child(mezon_i18n::t(&locale, "canvas.error.saveFailed")),
+                    )
+                })
                 .child(
                     Button::new("canvas-discard")
                         .label(mezon_i18n::t(&locale, "canvas.actions.discardChanges"))
@@ -428,6 +442,7 @@ impl gpui::Render for CanvasView {
                             this.content_editor.update(cx, |editor, cx| {
                                 editor.set_doc(this.original_content.as_ref(), cx);
                             });
+                            this.save_failed = false;
                             cx.notify();
                         })),
                 )

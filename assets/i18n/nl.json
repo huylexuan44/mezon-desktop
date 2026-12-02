@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "Alinea",
   "canvas.editor.placeholder": "Begin met typen...",
   "canvas.editor.uploadingImage": "Afbeelding laden...",
+  "canvas.error.saveFailed": "Canvas opslaan mislukt",
   "canvas.error.title": "Fout",
   "canvas.title.placeholder": "Je canvas-titel",
   "canvas.toolbar.addLink": "Link toevoegen",

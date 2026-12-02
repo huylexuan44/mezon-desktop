@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "Paragraphe",
   "canvas.editor.placeholder": "Commencez à taper...",
   "canvas.editor.uploadingImage": "Téléchargement de l'image...",
+  "canvas.error.saveFailed": "Échec de l'enregistrement du canvas",
   "canvas.error.title": "Erreur",
   "canvas.title.placeholder": "Titre de votre canvas",
   "canvas.toolbar.addLink": "Ajouter un lien",

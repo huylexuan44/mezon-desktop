@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "Akapit",
   "canvas.editor.placeholder": "Zacznij pisać...",
   "canvas.editor.uploadingImage": "Przekazywanie obrazu...",
+  "canvas.error.saveFailed": "Nie można zapisać płótna",
   "canvas.error.title": "Błąd",
   "canvas.title.placeholder": "Tytuł twojego płótna",
   "canvas.toolbar.addLink": "Dodaj link",
