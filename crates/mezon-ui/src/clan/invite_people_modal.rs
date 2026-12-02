@@ -338,9 +338,8 @@ impl InvitePeopleModal {
             }
         }
 
-        for friend in friends.friends() {
-            if friend.state == FriendState::Blocked
-                || clan_members.contains(&friend.id)
+        for friend in friends.accepted_friends() {
+            if clan_members.contains(&friend.id)
                 || listed_users.contains(&friend.id)
                 || !friend_matches_query(friend, &query)
             {

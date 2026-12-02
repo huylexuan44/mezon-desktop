@@ -10,9 +10,7 @@ use gpui::{
     FontWeight, MouseDownEvent, SharedString, Subscription, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
-use mezon_store::{
-    DirectMessageStore, FriendEvent, FriendState, FriendStore, MAX_GROUP_MEMBERS, UserId,
-};
+use mezon_store::{DirectMessageStore, FriendEvent, FriendStore, MAX_GROUP_MEMBERS, UserId};
 use ui::PopoverMenuHandle;
 
 pub struct CreateMessageGroupModal {
@@ -138,9 +136,7 @@ impl CreateMessageGroupModal {
         let friends = FriendStore::global(cx);
         let friends = friends.read(cx);
         self.all_rows = friends
-            .friends()
-            .iter()
-            .filter(|friend| friend.state != FriendState::Blocked)
+            .accepted_friends()
             .filter(|friend| Some(friend.id) != self.required_user)
             .map(|friend| FriendPickRow::from_friend(friend, cx))
             .collect();
@@ -235,7 +231,6 @@ impl CreateMessageGroupModal {
         self.creating = true;
         cx.notify();
 
-        let single_dm = members.len() == 1;
         let locale = self.locale.clone();
         let task = if members.len() == 1 {
             let (id, label, avatar, username) = members.remove(0);
@@ -274,15 +269,12 @@ impl CreateMessageGroupModal {
             }
             Err(err) => {
                 tracing::warn!("create dm/group failed: {err}");
-                if single_dm {
-                    cx.update(|cx| {
-                        let fallback =
-                            mezon_i18n::t(&locale, "common.somethingWentWrong").to_string();
-                        let message =
-                            crate::chat::friends_page::dm_open_failure_message(&err, fallback, cx);
-                        Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
-                    });
-                }
+                cx.update(|cx| {
+                    let fallback = mezon_i18n::t(&locale, "common.somethingWentWrong").to_string();
+                    let message =
+                        crate::chat::friends_page::dm_open_failure_message(&err, fallback, cx);
+                    Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
+                });
                 let _ = this.update(cx, |this, cx| {
                     this.creating = false;
                     cx.notify();
