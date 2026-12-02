@@ -651,12 +651,28 @@ impl CanvasEditorState {
             merged.push_str(&self.lines[start_line].text[..start_col]);
             merged.push_str(new_text);
             merged.push_str(&self.lines[end_line].text[end_col..]);
-            let kept_marks = self.lines[start_line]
+            let tail_offset = start_col + inserted_len;
+            let mut kept_marks = self.lines[start_line]
                 .marks
                 .iter()
-                .filter(|m| m.range.end <= start_col)
-                .cloned()
+                .filter(|m| m.range.start < start_col)
+                .map(|m| EditorMark {
+                    range: m.range.start..m.range.end.min(start_col),
+                    ..m.clone()
+                })
                 .collect::<Vec<_>>();
+            shift_marks(&mut kept_marks, start_col, start_col, inserted_len);
+            kept_marks.extend(
+                self.lines[end_line]
+                    .marks
+                    .iter()
+                    .filter(|m| m.range.end > end_col)
+                    .map(|m| EditorMark {
+                        range: m.range.start.max(end_col) - end_col + tail_offset
+                            ..m.range.end - end_col + tail_offset,
+                        ..m.clone()
+                    }),
+            );
             self.lines[start_line].text = merged;
             self.lines[start_line].marks = kept_marks;
             if end_line > start_line {
@@ -764,7 +780,10 @@ impl CanvasEditorState {
             })
             .collect();
         self.lines[line_ix].text.truncate(col);
-        self.lines[line_ix].marks.retain(|m| m.range.end <= col);
+        self.lines[line_ix].marks.retain_mut(|m| {
+            m.range.end = m.range.end.min(col);
+            m.range.start < col
+        });
         let new_block = match current.block {
             BlockKind::BulletItem => BlockKind::BulletItem,
             BlockKind::OrderedItem => BlockKind::OrderedItem,
@@ -3699,21 +3718,23 @@ fn block_menu_items(
 }
 
 fn shift_marks(marks: &mut Vec<EditorMark>, start: usize, end: usize, inserted: usize) {
-    let delta = inserted as i64 - (end - start) as i64;
-    let mut next = Vec::new();
-    for mark in marks.drain(..) {
-        if mark.range.end <= start {
-            next.push(mark);
-        } else if mark.range.start >= end {
-            let mut m = mark;
-            m.range.start = ((m.range.start as i64) + delta) as usize;
-            m.range.end = ((m.range.end as i64) + delta) as usize;
-            next.push(m);
+    let shifted_end = start + inserted;
+    marks.retain_mut(|mark| {
+        let continues_into_insert =
+            mark.range.start < start && mark.range.end == end && mark.kind != MarkKind::Link;
+        let new_start = if mark.range.start < start {
+            mark.range.start
         } else {
-            continue;
-        }
-    }
-    *marks = next;
+            mark.range.start.max(end) - end + shifted_end
+        };
+        let new_end = if mark.range.end > end || continues_into_insert {
+            mark.range.end - end + shifted_end
+        } else {
+            mark.range.end.min(start)
+        };
+        mark.range = new_start..new_end;
+        new_start < new_end
+    });
 }
 
 fn toggle_mark_on_line(line: &mut EditorLine, range: Range<usize>, kind: MarkKind) {
@@ -5026,5 +5047,274 @@ mod tests {
         assert!(!block_menu_open);
         assert!(!editor_focused);
         assert!(link_input_focused);
+    }
+
+    fn mark(range: Range<usize>, kind: MarkKind) -> EditorMark {
+        EditorMark {
+            range,
+            kind,
+            href: (kind == MarkKind::Link).then(|| "https://mezon.ai".to_string()),
+        }
+    }
+
+    fn paragraph(text: &str, marks: Vec<EditorMark>) -> EditorLine {
+        EditorLine {
+            block: BlockKind::Paragraph,
+            text: text.into(),
+            marks,
+            image_src: None,
+            ordered_start: None,
+        }
+    }
+
+    fn edit_lines(
+        cx: &mut TestAppContext,
+        lines: Vec<EditorLine>,
+        selection: ((usize, usize), (usize, usize)),
+        edit: impl FnOnce(&mut CanvasEditorState, &mut Window, &mut Context<CanvasEditorState>),
+    ) -> Vec<(String, Vec<EditorMark>)> {
+        let cx = cx.add_empty_window();
+        let entity = cx.update(|window, cx| {
+            cx.new(|cx| CanvasEditorState::new(window, cx, "placeholder", "en"))
+        });
+        cx.update(|window, cx| {
+            entity.update(cx, |state, cx| {
+                state.lines = lines;
+                state.rebuild_buffer();
+                let ((start_line, start_col), (end_line, end_col)) = selection;
+                state.selected_range = state.line_col_to_offset(start_line, start_col)
+                    ..state.line_col_to_offset(end_line, end_col);
+                edit(state, window, cx);
+            });
+        });
+        cx.update(|_, cx| {
+            entity
+                .read(cx)
+                .lines
+                .iter()
+                .map(|line| (line.text.clone(), line.marks.clone()))
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn enter_inside_marks_keeps_them_on_both_lines(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![paragraph(
+                "bold link",
+                vec![mark(0..4, MarkKind::Bold), mark(5..9, MarkKind::Link)],
+            )],
+            ((0, 7), (0, 7)),
+            |state, window, cx| state.enter(&Enter, window, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    "bold li".to_string(),
+                    vec![mark(0..4, MarkKind::Bold), mark(5..7, MarkKind::Link)],
+                ),
+                ("nk".to_string(), vec![mark(0..2, MarkKind::Link)]),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn enter_at_mark_edges_does_not_create_empty_marks(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![paragraph("bold", vec![mark(0..4, MarkKind::Bold)])],
+            ((0, 4), (0, 4)),
+            |state, window, cx| state.enter(&Enter, window, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![
+                ("bold".to_string(), vec![mark(0..4, MarkKind::Bold)]),
+                (String::new(), Vec::new()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn multi_line_delete_keeps_straddling_and_trailing_marks(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![
+                paragraph("aaa bold", vec![mark(4..8, MarkKind::Bold)]),
+                paragraph(
+                    "xx italic code",
+                    vec![
+                        mark(0..2, MarkKind::Strike),
+                        mark(1..9, MarkKind::Italic),
+                        mark(10..14, MarkKind::Code),
+                    ],
+                ),
+            ],
+            ((0, 6), (1, 3)),
+            |state, window, cx| state.backspace(&Backspace, window, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![(
+                "aaa boitalic code".to_string(),
+                vec![
+                    mark(4..6, MarkKind::Bold),
+                    mark(6..12, MarkKind::Italic),
+                    mark(13..17, MarkKind::Code),
+                ],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    fn multi_line_replace_shifts_end_line_marks_past_inserted_text(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![
+                paragraph("one", vec![mark(0..3, MarkKind::Bold)]),
+                paragraph("two", vec![mark(1..3, MarkKind::Link)]),
+            ],
+            ((0, 2), (1, 1)),
+            |state, window, cx| {
+                <CanvasEditorState as EntityInputHandler>::replace_text_in_range(
+                    state, None, "XY", window, cx,
+                );
+            },
+        );
+        assert_eq!(
+            lines,
+            vec![(
+                "onXYwo".to_string(),
+                vec![mark(0..4, MarkKind::Bold), mark(4..6, MarkKind::Link)],
+            )]
+        );
+    }
+
+    fn type_text(
+        state: &mut CanvasEditorState,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<CanvasEditorState>,
+    ) {
+        <CanvasEditorState as EntityInputHandler>::replace_text_in_range(
+            state, None, text, window, cx,
+        );
+    }
+
+    #[gpui::test]
+    fn typing_after_multi_line_delete_continues_previous_format(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![
+                paragraph("bbbb", vec![mark(0..4, MarkKind::Bold)]),
+                paragraph("iii", vec![mark(0..3, MarkKind::Italic)]),
+            ],
+            ((0, 2), (1, 3)),
+            |state, window, cx| {
+                state.backspace(&Backspace, window, cx);
+                type_text(state, "X", window, cx);
+                state.move_to(1, cx);
+                type_text(state, "Y", window, cx);
+            },
+        );
+        assert_eq!(
+            lines,
+            vec![("bYbX".to_string(), vec![mark(0..4, MarkKind::Bold)])]
+        );
+    }
+
+    #[gpui::test]
+    fn typing_inside_or_after_mark_extends_it(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![paragraph(
+                "bold ital",
+                vec![mark(0..4, MarkKind::Bold), mark(5..9, MarkKind::Italic)],
+            )],
+            ((0, 2), (0, 2)),
+            |state, window, cx| {
+                type_text(state, "X", window, cx);
+                state.move_to(10, cx);
+                type_text(state, "Y", window, cx);
+            },
+        );
+        assert_eq!(
+            lines,
+            vec![(
+                "boXld italY".to_string(),
+                vec![mark(0..5, MarkKind::Bold), mark(6..11, MarkKind::Italic)],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    fn deleting_inside_mark_shrinks_it(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![paragraph("bold", vec![mark(0..4, MarkKind::Bold)])],
+            ((0, 1), (0, 3)),
+            |state, window, cx| state.backspace(&Backspace, window, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![("bd".to_string(), vec![mark(0..2, MarkKind::Bold)])]
+        );
+    }
+
+    #[gpui::test]
+    fn replacing_selection_inside_mark_keeps_format(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![paragraph("bold", vec![mark(0..4, MarkKind::Bold)])],
+            ((0, 2), (0, 4)),
+            |state, window, cx| type_text(state, "XYZ", window, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![("boXYZ".to_string(), vec![mark(0..5, MarkKind::Bold)])]
+        );
+    }
+
+    #[gpui::test]
+    fn typing_after_link_or_before_mark_does_not_extend_it(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![paragraph(
+                "link bold",
+                vec![mark(0..4, MarkKind::Link), mark(5..9, MarkKind::Bold)],
+            )],
+            ((0, 4), (0, 4)),
+            |state, window, cx| {
+                type_text(state, "X", window, cx);
+                state.move_to(6, cx);
+                type_text(state, "Y", window, cx);
+            },
+        );
+        assert_eq!(
+            lines,
+            vec![(
+                "linkX Ybold".to_string(),
+                vec![mark(0..4, MarkKind::Link), mark(7..11, MarkKind::Bold)],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    fn deleting_whole_marked_text_removes_mark(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![paragraph(
+                "a bold z",
+                vec![mark(2..6, MarkKind::Bold), mark(7..8, MarkKind::Italic)],
+            )],
+            ((0, 2), (0, 6)),
+            |state, window, cx| state.backspace(&Backspace, window, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![("a  z".to_string(), vec![mark(3..4, MarkKind::Italic)])]
+        );
     }
 }
