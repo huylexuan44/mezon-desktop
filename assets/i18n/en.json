@@ -5094,5 +5094,10 @@
   "setting.profile.proFrame.saveSuccess": "Avatar frame saved.",
   "setting.profile.proFrame.saveFailed": "Failed to save avatar frame.",
   "setting.profile.proFrame.rateLimited": "Please wait a few seconds and try again.",
-  "setting.profile.proFrame.notAvailable": "Avatar frames are not available yet."
+  "setting.profile.proFrame.notAvailable": "Avatar frames are not available yet.",
+  "setting.profile.proFrame.group.basic": "Basic",
+  "setting.profile.proFrame.group.tet": "Lunar New Year",
+  "setting.profile.proFrame.group.xmas": "Christmas",
+  "setting.profile.proFrame.group.legend": "Legendary",
+  "setting.profile.proFrame.group.it": "Tech crew"
 }

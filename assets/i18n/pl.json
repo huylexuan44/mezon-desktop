@@ -5093,5 +5093,10 @@
   "setting.profile.proFrame.saveSuccess": "Zapisano ramkę awatara.",
   "setting.profile.proFrame.saveFailed": "Nie udało się zapisać ramki awatara.",
   "setting.profile.proFrame.rateLimited": "Poczekaj kilka sekund i spróbuj ponownie.",
-  "setting.profile.proFrame.notAvailable": "Ramki awatarów nie są jeszcze dostępne."
+  "setting.profile.proFrame.notAvailable": "Ramki awatarów nie są jeszcze dostępne.",
+  "setting.profile.proFrame.group.basic": "Podstawowe",
+  "setting.profile.proFrame.group.tet": "Księżycowy Nowy Rok",
+  "setting.profile.proFrame.group.xmas": "Boże Narodzenie",
+  "setting.profile.proFrame.group.legend": "Legendarne",
+  "setting.profile.proFrame.group.it": "Ekipa IT"
 }

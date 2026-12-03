@@ -5093,5 +5093,10 @@
   "setting.profile.proFrame.saveSuccess": "Avatarlijst opgeslagen.",
   "setting.profile.proFrame.saveFailed": "Opslaan van avatarlijst mislukt.",
   "setting.profile.proFrame.rateLimited": "Wacht een paar seconden en probeer het opnieuw.",
-  "setting.profile.proFrame.notAvailable": "Avatarlijsten zijn nog niet beschikbaar."
+  "setting.profile.proFrame.notAvailable": "Avatarlijsten zijn nog niet beschikbaar.",
+  "setting.profile.proFrame.group.basic": "Basis",
+  "setting.profile.proFrame.group.tet": "Maannieuwjaar",
+  "setting.profile.proFrame.group.xmas": "Kerstmis",
+  "setting.profile.proFrame.group.legend": "Legendarisch",
+  "setting.profile.proFrame.group.it": "Techteam"
 }

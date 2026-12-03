@@ -5096,5 +5096,10 @@
   "setting.profile.proFrame.saveSuccess": "アバターフレームを保存しました。",
   "setting.profile.proFrame.saveFailed": "アバターフレームの保存に失敗しました。",
   "setting.profile.proFrame.rateLimited": "数秒待ってからもう一度お試しください。",
-  "setting.profile.proFrame.notAvailable": "アバターフレームはまだ利用できません。"
+  "setting.profile.proFrame.notAvailable": "アバターフレームはまだ利用できません。",
+  "setting.profile.proFrame.group.basic": "ベーシック",
+  "setting.profile.proFrame.group.tet": "旧正月",
+  "setting.profile.proFrame.group.xmas": "クリスマス",
+  "setting.profile.proFrame.group.legend": "伝説",
+  "setting.profile.proFrame.group.it": "ITチーム"
 }

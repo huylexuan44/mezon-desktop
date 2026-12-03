@@ -5094,5 +5094,10 @@
   "setting.profile.proFrame.saveSuccess": "Cornice avatar salvata.",
   "setting.profile.proFrame.saveFailed": "Impossibile salvare la cornice avatar.",
   "setting.profile.proFrame.rateLimited": "Attendi qualche secondo e riprova.",
-  "setting.profile.proFrame.notAvailable": "Le cornici avatar non sono ancora disponibili."
+  "setting.profile.proFrame.notAvailable": "Le cornici avatar non sono ancora disponibili.",
+  "setting.profile.proFrame.group.basic": "Base",
+  "setting.profile.proFrame.group.tet": "Capodanno lunare",
+  "setting.profile.proFrame.group.xmas": "Natale",
+  "setting.profile.proFrame.group.legend": "Leggendario",
+  "setting.profile.proFrame.group.it": "Team tech"
 }

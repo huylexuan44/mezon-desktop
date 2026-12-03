@@ -5093,5 +5093,10 @@
   "setting.profile.proFrame.saveSuccess": "Рамка аватара захавана.",
   "setting.profile.proFrame.saveFailed": "Не ўдалося захаваць рамку аватара.",
   "setting.profile.proFrame.rateLimited": "Пачакайце некалькі секунд і паспрабуйце зноў.",
-  "setting.profile.proFrame.notAvailable": "Рамкі аватара пакуль недаступныя."
+  "setting.profile.proFrame.notAvailable": "Рамкі аватара пакуль недаступныя.",
+  "setting.profile.proFrame.group.basic": "Базавыя",
+  "setting.profile.proFrame.group.tet": "Месяцовы Новы год",
+  "setting.profile.proFrame.group.xmas": "Каляды",
+  "setting.profile.proFrame.group.legend": "Легенды",
+  "setting.profile.proFrame.group.it": "Айцішнікі"
 }

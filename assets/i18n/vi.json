@@ -5094,5 +5094,10 @@
   "setting.profile.proFrame.saveSuccess": "Đã lưu khung ảnh đại diện.",
   "setting.profile.proFrame.saveFailed": "Không thể lưu khung ảnh đại diện.",
   "setting.profile.proFrame.rateLimited": "Vui lòng đợi vài giây rồi thử lại.",
-  "setting.profile.proFrame.notAvailable": "Khung ảnh đại diện hiện chưa khả dụng."
+  "setting.profile.proFrame.notAvailable": "Khung ảnh đại diện hiện chưa khả dụng.",
+  "setting.profile.proFrame.group.basic": "Cơ bản",
+  "setting.profile.proFrame.group.tet": "Tết",
+  "setting.profile.proFrame.group.xmas": "Giáng sinh",
+  "setting.profile.proFrame.group.legend": "Huyền thoại",
+  "setting.profile.proFrame.group.it": "Dân IT"
 }

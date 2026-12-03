@@ -5094,5 +5094,10 @@
   "setting.profile.proFrame.saveSuccess": "Moldura de avatar salva.",
   "setting.profile.proFrame.saveFailed": "Falha ao salvar a moldura de avatar.",
   "setting.profile.proFrame.rateLimited": "Aguarde alguns segundos e tente novamente.",
-  "setting.profile.proFrame.notAvailable": "As molduras de avatar ainda não estão disponíveis."
+  "setting.profile.proFrame.notAvailable": "As molduras de avatar ainda não estão disponíveis.",
+  "setting.profile.proFrame.group.basic": "Básico",
+  "setting.profile.proFrame.group.tet": "Ano Novo Lunar",
+  "setting.profile.proFrame.group.xmas": "Natal",
+  "setting.profile.proFrame.group.legend": "Lendário",
+  "setting.profile.proFrame.group.it": "Equipe de TI"
 }
