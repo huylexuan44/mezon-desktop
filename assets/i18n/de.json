@@ -5094,5 +5094,10 @@
   "setting.profile.proFrame.saveSuccess": "Avatarrahmen gespeichert.",
   "setting.profile.proFrame.saveFailed": "Avatarrahmen konnte nicht gespeichert werden.",
   "setting.profile.proFrame.rateLimited": "Bitte warte ein paar Sekunden und versuche es erneut.",
-  "setting.profile.proFrame.notAvailable": "Avatarrahmen sind noch nicht verfügbar."
+  "setting.profile.proFrame.notAvailable": "Avatarrahmen sind noch nicht verfügbar.",
+  "setting.profile.proFrame.group.basic": "Basis",
+  "setting.profile.proFrame.group.tet": "Mond-Neujahr",
+  "setting.profile.proFrame.group.xmas": "Weihnachten",
+  "setting.profile.proFrame.group.legend": "Legendär",
+  "setting.profile.proFrame.group.it": "Tech-Crew"
 }

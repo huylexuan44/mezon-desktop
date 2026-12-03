@@ -5093,5 +5093,10 @@
   "setting.profile.proFrame.saveSuccess": "Cadre d'avatar enregistré.",
   "setting.profile.proFrame.saveFailed": "Échec de l'enregistrement du cadre d'avatar.",
   "setting.profile.proFrame.rateLimited": "Veuillez patienter quelques secondes et réessayer.",
-  "setting.profile.proFrame.notAvailable": "Les cadres d'avatar ne sont pas encore disponibles."
+  "setting.profile.proFrame.notAvailable": "Les cadres d'avatar ne sont pas encore disponibles.",
+  "setting.profile.proFrame.group.basic": "Basique",
+  "setting.profile.proFrame.group.tet": "Nouvel An lunaire",
+  "setting.profile.proFrame.group.xmas": "Noël",
+  "setting.profile.proFrame.group.legend": "Légendaire",
+  "setting.profile.proFrame.group.it": "Équipe tech"
 }

@@ -5094,5 +5094,10 @@
   "setting.profile.proFrame.saveSuccess": "Avatarram sparad.",
   "setting.profile.proFrame.saveFailed": "Kunde inte spara avatarramen.",
   "setting.profile.proFrame.rateLimited": "Vänta några sekunder och försök igen.",
-  "setting.profile.proFrame.notAvailable": "Avatarramar är inte tillgängliga ännu."
+  "setting.profile.proFrame.notAvailable": "Avatarramar är inte tillgängliga ännu.",
+  "setting.profile.proFrame.group.basic": "Grundläggande",
+  "setting.profile.proFrame.group.tet": "Månnyår",
+  "setting.profile.proFrame.group.xmas": "Jul",
+  "setting.profile.proFrame.group.legend": "Legendariskt",
+  "setting.profile.proFrame.group.it": "Techteamet"
 }

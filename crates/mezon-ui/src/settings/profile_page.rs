@@ -16,7 +16,9 @@ use mezon_store::{
 use super::clan_profile_section::ClanProfileSection;
 use super::edit_avatar::EditAvatar;
 use crate::app::shell::Shell;
-use crate::chat::avatar_frames::{FRAMES, default_frame_for_user, user_frame_id};
+use crate::chat::avatar_frames::{
+    USER_FRAME_GROUPS, default_frame_for_user, user_frame_by_value, user_frame_id,
+};
 use crate::chat::profile_badges::{
     UserDecor, avatar_decoration, decorate_avatar, name_pro_badge, resolve_user_decor,
 };
@@ -1096,7 +1098,7 @@ impl ProfilePage {
             no_frame_tile.opacity(0.45).into_any_element()
         };
 
-        let auto_selected = self.frame_draft == FRAME_AUTO;
+        let auto_selected = shows_automatic_frame(self.frame_draft);
         let auto_enabled = is_frame_tile_enabled(
             self.frame_pro_plan,
             self.frame_saved,
@@ -1152,54 +1154,78 @@ impl ProfilePage {
             auto_tile.opacity(0.45).into_any_element()
         };
 
-        let frame_tiles = FRAMES.iter().enumerate().map(|(index, &frame_id)| {
-            let frame_num = (index + 1) as i32;
-            let selected = self.frame_draft == frame_num;
-            let enabled = is_frame_tile_enabled(
-                self.frame_pro_plan,
-                self.frame_saved,
-                frame_num,
-                self.frame_saving,
-            );
-            let avatar = self.render_frame_avatar(
-                px(FRAME_TILE_AVATAR_PX),
-                avatar_display.as_ref(),
-                avatar_raw.as_ref(),
-                avatar_local_preview.as_ref(),
-            );
-            let decorated = avatar_decoration(
-                avatar,
-                px(FRAME_TILE_AVATAR_PX),
-                frame_id,
-                false,
-                self.avatar_image_cache.clone(),
-            );
-            let tile = div()
-                .w(px(FRAME_TILE_SIZE_PX))
-                .h(px(FRAME_TILE_SIZE_PX))
-                .rounded(px(8.0))
-                .bg(tokens.theme_setting_nav)
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(selected, |el| {
-                    el.border_2().border_color(tokens.text_theme_primary)
-                })
-                .when(!selected, |el| {
-                    el.border_1().border_color(tokens.border_primary)
-                })
-                .child(decorated);
-            if enabled {
-                tile.id(("user-pro-frame", index + 1))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.select_user_frame(frame_num, cx)),
-                    )
-                    .into_any_element()
-            } else {
-                tile.opacity(0.45).into_any_element()
-            }
+        let cx_ref = &*cx;
+        let avatar_display_ref = avatar_display.as_ref();
+        let avatar_raw_ref = avatar_raw.as_ref();
+        let avatar_local_preview_ref = avatar_local_preview.as_ref();
+        let group_sections = USER_FRAME_GROUPS.iter().map(|group| {
+            let tiles =
+                group.frames.iter().map(|&(frame_num, frame_id)| {
+                    let selected = self.frame_draft == frame_num;
+                    let enabled = is_frame_tile_enabled(
+                        self.frame_pro_plan,
+                        self.frame_saved,
+                        frame_num,
+                        self.frame_saving,
+                    );
+                    let avatar = self.render_frame_avatar(
+                        px(FRAME_TILE_AVATAR_PX),
+                        avatar_display_ref,
+                        avatar_raw_ref,
+                        avatar_local_preview_ref,
+                    );
+                    let decorated = avatar_decoration(
+                        avatar,
+                        px(FRAME_TILE_AVATAR_PX),
+                        frame_id,
+                        false,
+                        self.avatar_image_cache.clone(),
+                    );
+                    let tile = div()
+                        .w(px(FRAME_TILE_SIZE_PX))
+                        .h(px(FRAME_TILE_SIZE_PX))
+                        .rounded(px(8.0))
+                        .bg(tokens.theme_setting_nav)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |el| {
+                            el.border_2().border_color(tokens.text_theme_primary)
+                        })
+                        .when(!selected, |el| {
+                            el.border_1().border_color(tokens.border_primary)
+                        })
+                        .child(decorated);
+                    if enabled {
+                        tile.id(("user-pro-frame", frame_num as usize))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx_ref.listener(move |this, _, _, cx| {
+                                this.select_user_frame(frame_num, cx)
+                            }))
+                            .into_any_element()
+                    } else {
+                        tile.opacity(0.45).into_any_element()
+                    }
+                });
+            v_flex()
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.text_secondary)
+                        .child(mezon_i18n::t(locale, group.label_key)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .children(tiles),
+                )
         });
 
         let show_bar =
@@ -1268,9 +1294,9 @@ impl ProfilePage {
                     .flex_wrap()
                     .gap(px(12.0))
                     .child(no_frame_tile)
-                    .child(auto_tile)
-                    .children(frame_tiles),
+                    .child(auto_tile),
             )
+            .children(group_sections)
             .when_some(self.frame_error.as_ref(), |el, error| {
                 el.child(
                     div()
@@ -1301,9 +1327,13 @@ impl ProfilePage {
     }
 }
 
+fn shows_automatic_frame(frame: i32) -> bool {
+    frame == FRAME_AUTO || (frame > 0 && user_frame_by_value(frame).is_none())
+}
+
 fn can_select_user_frame(pro_plan: bool, saved_frame: i32, frame: i32) -> bool {
     if pro_plan {
-        frame == FRAME_HIDDEN || frame == FRAME_AUTO || (1..=FRAMES.len() as i32).contains(&frame)
+        frame == FRAME_HIDDEN || frame == FRAME_AUTO || user_frame_by_value(frame).is_some()
     } else {
         saved_frame > 0 && (frame == FRAME_HIDDEN || frame == FRAME_AUTO)
     }
@@ -2392,7 +2422,7 @@ mod cover_tests {
 mod pro_frame_tests {
     use super::{
         FRAME_AUTO, FRAME_HIDDEN, can_save_user_frame, can_select_user_frame, discard_user_frame,
-        is_frame_tile_enabled, should_show_frame_save_bar, sync_user_frame,
+        is_frame_tile_enabled, should_show_frame_save_bar, shows_automatic_frame, sync_user_frame,
         user_frame_save_error_key,
     };
 
@@ -2400,11 +2430,12 @@ mod pro_frame_tests {
     fn can_select_user_frame_enforces_pro_and_stale_clear_rules() {
         assert!(can_select_user_frame(true, 0, FRAME_HIDDEN));
         assert!(can_select_user_frame(true, 0, FRAME_AUTO));
-        assert!(can_select_user_frame(true, 0, 1));
-        assert!(can_select_user_frame(true, 0, 18));
-        assert!(can_select_user_frame(true, 0, 82));
-        assert!(!can_select_user_frame(true, 0, 83));
-        assert!(!can_select_user_frame(true, 0, -2));
+        for kept in [1, 18, 23, 43, 46, 47, 58, 65, 70, 71, 74, 75, 82] {
+            assert!(can_select_user_frame(true, 0, kept));
+        }
+        for retired_or_invalid in [19, 22, 26, 42, 59, 69, 76, 83, -2] {
+            assert!(!can_select_user_frame(true, 0, retired_or_invalid));
+        }
 
         assert!(!can_select_user_frame(false, 0, FRAME_HIDDEN));
         assert!(!can_select_user_frame(false, 0, FRAME_AUTO));
@@ -2416,6 +2447,25 @@ mod pro_frame_tests {
         assert!(can_select_user_frame(false, 5, FRAME_AUTO));
         assert!(!can_select_user_frame(false, 5, 1));
         assert!(!can_select_user_frame(false, 5, 6));
+    }
+
+    #[test]
+    fn retired_or_unknown_stored_frame_shows_as_automatic_and_can_be_cleared() {
+        assert!(!shows_automatic_frame(FRAME_HIDDEN));
+        assert!(shows_automatic_frame(FRAME_AUTO));
+        for kept in [1, 18, 23, 43, 46, 47, 58, 65, 70, 71, 74, 75, 82] {
+            assert!(!shows_automatic_frame(kept));
+        }
+        for retired_or_unknown in [19, 22, 26, 42, 59, 69, 76, 83, 99] {
+            assert!(shows_automatic_frame(retired_or_unknown));
+            assert!(can_select_user_frame(
+                false,
+                retired_or_unknown,
+                FRAME_HIDDEN
+            ));
+            assert!(can_select_user_frame(false, retired_or_unknown, FRAME_AUTO));
+            assert!(should_show_frame_save_bar(retired_or_unknown, FRAME_AUTO));
+        }
     }
 
     #[test]

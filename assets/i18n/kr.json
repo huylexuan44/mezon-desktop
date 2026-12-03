@@ -5094,5 +5094,10 @@
   "setting.profile.proFrame.saveSuccess": "아바타 프레임이 저장되었습니다.",
   "setting.profile.proFrame.saveFailed": "아바타 프레임을 저장하지 못했습니다.",
   "setting.profile.proFrame.rateLimited": "잠시 후 다시 시도해 주세요.",
-  "setting.profile.proFrame.notAvailable": "아바타 프레임은 아직 사용할 수 없습니다."
+  "setting.profile.proFrame.notAvailable": "아바타 프레임은 아직 사용할 수 없습니다.",
+  "setting.profile.proFrame.group.basic": "기본",
+  "setting.profile.proFrame.group.tet": "설날",
+  "setting.profile.proFrame.group.xmas": "크리스마스",
+  "setting.profile.proFrame.group.legend": "전설",
+  "setting.profile.proFrame.group.it": "IT 팀"
 }
