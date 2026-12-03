@@ -2739,6 +2739,7 @@
   "dmMessage.waveWelcomeDM": "Паклічце на прывітанне да {{username}}",
   "download.downloading": "Загрузка {{name}}…",
   "download.failed": "Не ўдалося спампаваць",
+  "download.fileInUse": "Не ўдалося захаваць {{name}}, бо файл адкрыты ў іншай праграме. Закрыйце яго і паспрабуйце зноў.",
   "download.saved": "{{name}} захаваны",
   "download.savedTo": "Захавана ў {{path}}",
   "errors.error_0": "Добра",

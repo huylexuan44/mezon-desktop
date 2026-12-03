@@ -2739,6 +2739,7 @@
   "dmMessage.waveWelcomeDM": "Vẫy tay tới {{username}}",
   "download.downloading": "Đang tải {{name}}…",
   "download.failed": "Tải xuống thất bại",
+  "download.fileInUse": "Không thể lưu {{name}} vì tệp đang được mở trong ứng dụng khác. Hãy đóng tệp đó và thử lại.",
   "download.saved": "Đã lưu {{name}}",
   "download.savedTo": "Đã lưu vào {{path}}",
   "errors.error_0": "Thành công",

@@ -2740,6 +2740,7 @@
   "dmMessage.waveWelcomeDM": "Saluta {{username}}",
   "download.downloading": "Download di {{name}}…",
   "download.failed": "Download non riuscito",
+  "download.fileInUse": "Impossibile salvare {{name}} perché il file è aperto in un'altra app. Chiudilo e riprova.",
   "download.saved": "{{name}} salvato",
   "download.savedTo": "Salvato in {{path}}",
   "errors.error_0": "OK",

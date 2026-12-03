@@ -2740,6 +2740,7 @@
   "dmMessage.waveWelcomeDM": "Vinka till {{username}}",
   "download.downloading": "Laddar ner {{name}}…",
   "download.failed": "Nedladdningen misslyckades",
+  "download.fileInUse": "Kunde inte spara {{name}} eftersom filen är öppen i en annan app. Stäng den och försök igen.",
   "download.saved": "{{name}} sparad",
   "download.savedTo": "Sparad i {{path}}",
   "errors.error_0": "OK",

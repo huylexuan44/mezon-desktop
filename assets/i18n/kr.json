@@ -2740,6 +2740,7 @@
   "dmMessage.waveWelcomeDM": "{{username}} 에게 손 흔들어 인사하기",
   "download.downloading": "{{name}} 다운로드 중…",
   "download.failed": "다운로드에 실패했습니다",
+  "download.fileInUse": "{{name}} 파일이 다른 앱에서 열려 있어 저장할 수 없습니다. 파일을 닫고 다시 시도해 주세요.",
   "download.saved": "{{name}} 저장됨",
   "download.savedTo": "{{path}}에 저장했습니다",
   "errors.error_0": "OK",

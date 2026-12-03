@@ -2739,6 +2739,7 @@
   "dmMessage.waveWelcomeDM": "Machnij do {{username}}",
   "download.downloading": "Pobieranie {{name}}…",
   "download.failed": "Pobieranie nie powiodło się",
+  "download.fileInUse": "Nie można zapisać {{name}}, ponieważ plik jest otwarty w innej aplikacji. Zamknij go i spróbuj ponownie.",
   "download.saved": "Zapisano {{name}}",
   "download.savedTo": "Zapisano w {{path}}",
   "errors.error_0": "OK",

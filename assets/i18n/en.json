@@ -2378,6 +2378,7 @@
   "contextMenu.leave": "Leave",
   "download.downloading": "Downloading {{name}}…",
   "download.failed": "Download failed",
+  "download.fileInUse": "Couldn't save {{name}} because the file is open in another app. Close it and try again.",
   "download.saved": "Saved {{name}}",
   "contextMenu.leaveClan": "Leave Clan",
   "contextMenu.loadingCommands": "Loading commands...",

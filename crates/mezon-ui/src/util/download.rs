@@ -49,6 +49,11 @@ pub fn save_with_progress_toast(url: SharedString, filename: SharedString, cx: &
                     let message = mezon_i18n::t(&locale, "download.failed").to_string();
                     shell.finish_toast(key, ToastKind::Error, message, cx);
                 }
+                DownloadEvent::FileInUse => {
+                    let message =
+                        mezon_i18n::t(&locale, "download.fileInUse").replace("{{name}}", &name);
+                    shell.finish_toast(key, ToastKind::Error, message, cx);
+                }
                 DownloadEvent::DialogFailed => {
                     // Reaching here means the dialog failed *and* there was nowhere to fall
                     // back to, which is not a portal problem to send the user after.
