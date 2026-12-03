@@ -25,6 +25,10 @@ const U8_TO_F32: [f32; 256] = {
 
 const PAR_MIN_ROWS: usize = 32;
 
+const PAD_R: f32 = 0.485;
+const PAD_G: f32 = 0.456;
+const PAD_B: f32 = 0.406;
+
 #[derive(Error, Debug)]
 pub enum MatteError {
     #[error("ONNX Runtime error: {0}")]
@@ -76,8 +80,8 @@ pub struct MatteConfig {
     pub fallback_width: usize,
     pub fallback_height: usize,
     /// Damping multiplier applied to `next_mask` before feeding it back as `prev_mask`
-    /// (`0.0` = stateless; V2.3 default `0.65` with confidence-aware fringe damping breaks
-    /// ergonomic chair headrest lock-in while keeping solid foreground temporal stability).
+    /// (`0.0` = stateless; V2.3+ default `0.75` matches training `[0.65, 1.0]` & validation `0.75`
+    /// to prevent unbounded chair/background false-positive self-amplification).
     pub prev_mask_decay: f32,
 }
 
@@ -91,8 +95,9 @@ impl Default for MatteConfig {
             backend: HardwareBackend::Cpu,
             fallback_width: 640,
             fallback_height: 360,
-            // V2.3: 0.65 feedback damping + confidence ramp breaks ergonomic chair headrest lock-in
-            prev_mask_decay: 0.65,
+            // Damped temporal feedback (matches V2.3+ training [0.65, 1.0] & val 0.75)
+            // prevents unbounded chair/background false-positive self-amplification.
+            prev_mask_decay: 0.75,
         }
     }
 }
@@ -120,10 +125,14 @@ pub struct MatteEngine {
     // Pre-allocated zero-copy neural I/O buffers (zero per-frame allocations)
     src_buf: Vec<f32>,
     prev_mask: Vec<f32>,
-    prev_src_lr: Vec<f32>,
-    prev_src_lr_luma: f32,
-    prev_src_lr_init: bool,
     motion_diff_buf: Vec<f32>,
+    cur_lr_r: Vec<f32>,
+    cur_lr_g: Vec<f32>,
+    cur_lr_b: Vec<f32>,
+    prev_lr_r: Vec<f32>,
+    prev_lr_g: Vec<f32>,
+    prev_lr_b: Vec<f32>,
+    has_prev_lr: bool,
     raw_alpha: Vec<f32>,
     smooth_alpha: Vec<f32>,
     fgr_buf: Vec<f32>,
@@ -253,10 +262,14 @@ impl MatteEngine {
             lr_height,
             src_buf: vec![0.0f32; 3 * hr_pixels],
             prev_mask: vec![0.0f32; lr_pixels],
-            prev_src_lr: vec![0.0f32; 3 * lr_pixels],
-            prev_src_lr_luma: 0.30,
-            prev_src_lr_init: false,
             motion_diff_buf: vec![0.0f32; lr_pixels],
+            cur_lr_r: vec![0.0f32; lr_pixels],
+            cur_lr_g: vec![0.0f32; lr_pixels],
+            cur_lr_b: vec![0.0f32; lr_pixels],
+            prev_lr_r: vec![0.0f32; lr_pixels],
+            prev_lr_g: vec![0.0f32; lr_pixels],
+            prev_lr_b: vec![0.0f32; lr_pixels],
+            has_prev_lr: false,
             raw_alpha: vec![0.0f32; hr_pixels],
             smooth_alpha: vec![0.0f32; hr_pixels],
             fgr_buf: vec![0.0f32; 3 * hr_pixels],
@@ -309,10 +322,11 @@ impl MatteEngine {
     /// (call on camera switch / scene cut).
     pub fn reset(&mut self) {
         self.prev_mask.fill(0.0);
-        self.prev_src_lr.fill(0.0);
-        self.prev_src_lr_luma = 0.30;
-        self.prev_src_lr_init = false;
         self.motion_diff_buf.fill(0.0);
+        self.prev_lr_r.fill(0.0);
+        self.prev_lr_g.fill(0.0);
+        self.prev_lr_b.fill(0.0);
+        self.has_prev_lr = false;
         self.raw_alpha.fill(0.0);
         self.smooth_alpha.fill(0.0);
         self.static_bg_r.fill(0.0);
@@ -323,86 +337,117 @@ impl MatteEngine {
         self.temporal_filter.reset();
     }
 
-    /// Returns whether the loaded ONNX model accepts the V2.2/V2.3 3rd `motion_diff` input tensor.
+    /// Returns whether the loaded ONNX model accepts the V2.3+ 3rd `motion_diff` input tensor.
     pub fn has_motion_diff(&self) -> bool {
         self.has_motion_diff
     }
 
-    /// Computes exposure-compensated 1-channel inter-frame motion map `[1, 1, lh, lw]` for V2.2/V2.3 models.
-    fn compute_motion_diff_lr(&mut self) {
+    /// Computes exposure-compensated inter-frame RGB motion map `[1, 1, lh, lw]` matching
+    /// `model_v2.architecture.compute_motion_diff` identically. Subtracts per-frame spatial
+    /// mean RGB so global webcam Auto-Exposure surges do not falsely fire on static chairs,
+    /// and zeroes padded letterbox margins outside `active_rect`.
+    fn update_motion_diff(&mut self, active_rect: RegionRect) {
         let mw = self.model_width;
         let mh = self.model_height;
         let lw = self.lr_width;
         let lh = self.lr_height;
         let hr_plane = mw * mh;
-        let lr_plane = lw * lh;
+        let lr_pixels = lw * lh;
 
         let r_hr = &self.src_buf[0..hr_plane];
         let g_hr = &self.src_buf[hr_plane..2 * hr_plane];
         let b_hr = &self.src_buf[2 * hr_plane..3 * hr_plane];
 
-        // Subsample frame mean luminance
-        let mut luma_sum = 0.0f32;
-        let mut luma_cnt = 0usize;
-        let step = (hr_plane / 1024).max(1);
-        let mut i = 0;
-        while i < hr_plane {
-            luma_sum += r_hr[i] + g_hr[i] + b_hr[i];
-            luma_cnt += 1;
-            i += step;
-        }
-        let cur_luma = (luma_sum / (3.0 * luma_cnt.max(1) as f32)).clamp(0.01, 1.0);
-        let ae_gain = if self.prev_src_lr_init {
-            ((cur_luma + 0.05) / (self.prev_src_lr_luma + 0.05)).clamp(0.45, 2.50)
-        } else {
-            1.0
-        };
-        let norm_scale = (0.30 / (cur_luma + 0.08)).clamp(0.65, 1.85);
-        let is_exact_half = mw == lw * 2 && mh == lh * 2;
-        let initialized = self.prev_src_lr_init;
-
-        let (pr_plane, rest) = self.prev_src_lr.split_at_mut(lr_plane);
-        let (pg_plane, pb_plane) = rest.split_at_mut(lr_plane);
-
-        for ly in 0..lh {
-            let lr_row = ly * lw;
-            for lx in 0..lw {
-                let (cr, cg, cb) = if is_exact_half {
-                    let y0 = ly * 2;
+        if mw == lw * 2 && mh == lh * 2 {
+            for ly in 0..lh {
+                let y0 = (ly * 2) * mw;
+                let y1 = y0 + mw;
+                let dst_row = ly * lw;
+                for lx in 0..lw {
                     let x0 = lx * 2;
-                    let i00 = y0 * mw + x0;
-                    let i01 = i00 + 1;
-                    let i10 = i00 + mw;
-                    let i11 = i10 + 1;
-                    (
-                        0.25 * (r_hr[i00] + r_hr[i01] + r_hr[i10] + r_hr[i11]),
-                        0.25 * (g_hr[i00] + g_hr[i01] + g_hr[i10] + g_hr[i11]),
-                        0.25 * (b_hr[i00] + b_hr[i01] + b_hr[i10] + b_hr[i11]),
-                    )
-                } else {
-                    let hy = ((ly * mh) / lh).min(mh - 1);
-                    let hx = ((lx * mw) / lw).min(mw - 1);
-                    let idx = hy * mw + hx;
-                    (r_hr[idx], g_hr[idx], b_hr[idx])
-                };
-
-                let o = lr_row + lx;
-                if initialized {
-                    let dr = (cr - pr_plane[o] * ae_gain).abs();
-                    let dg = (cg - pg_plane[o] * ae_gain).abs();
-                    let db = (cb - pb_plane[o] * ae_gain).abs();
-                    self.motion_diff_buf[o] =
-                        (dr.max(dg).max(db) * norm_scale * 2.5).clamp(0.0, 1.0);
-                } else {
-                    self.motion_diff_buf[o] = 0.0;
+                    let x1 = x0 + 1;
+                    let i = dst_row + lx;
+                    self.cur_lr_r[i] =
+                        0.25 * (r_hr[y0 + x0] + r_hr[y0 + x1] + r_hr[y1 + x0] + r_hr[y1 + x1]);
+                    self.cur_lr_g[i] =
+                        0.25 * (g_hr[y0 + x0] + g_hr[y0 + x1] + g_hr[y1 + x0] + g_hr[y1 + x1]);
+                    self.cur_lr_b[i] =
+                        0.25 * (b_hr[y0 + x0] + b_hr[y0 + x1] + b_hr[y1 + x0] + b_hr[y1 + x1]);
                 }
-                pr_plane[o] = cr;
-                pg_plane[o] = cg;
-                pb_plane[o] = cb;
+            }
+        } else {
+            for ly in 0..lh {
+                let sy = ((ly * mh) / lh).min(mh - 1);
+                let src_row = sy * mw;
+                let dst_row = ly * lw;
+                for lx in 0..lw {
+                    let sx = ((lx * mw) / lw).min(mw - 1);
+                    let s = src_row + sx;
+                    let i = dst_row + lx;
+                    self.cur_lr_r[i] = r_hr[s];
+                    self.cur_lr_g[i] = g_hr[s];
+                    self.cur_lr_b[i] = b_hr[s];
+                }
             }
         }
-        self.prev_src_lr_luma = cur_luma;
-        self.prev_src_lr_init = true;
+
+        let mut sr = 0.0f32;
+        let mut sg = 0.0f32;
+        let mut sb = 0.0f32;
+        for i in 0..lr_pixels {
+            sr += self.cur_lr_r[i];
+            sg += self.cur_lr_g[i];
+            sb += self.cur_lr_b[i];
+        }
+        let inv_n = 1.0 / lr_pixels.max(1) as f32;
+        let mr = sr * inv_n;
+        let mg = sg * inv_n;
+        let mb = sb * inv_n;
+
+        if !self.has_prev_lr {
+            self.motion_diff_buf.fill(0.0);
+            for i in 0..lr_pixels {
+                self.prev_lr_r[i] = self.cur_lr_r[i] - mr;
+                self.prev_lr_g[i] = self.cur_lr_g[i] - mg;
+                self.prev_lr_b[i] = self.cur_lr_b[i] - mb;
+            }
+            self.has_prev_lr = true;
+            return;
+        }
+
+        const NOISE_FLOOR: f32 = 0.025;
+        const SCALE: f32 = 4.0;
+        let lr_x0 = (active_rect.x * lw) / mw.max(1);
+        let lr_x1 = ((active_rect.x + active_rect.w) * lw)
+            .div_ceil(mw.max(1))
+            .min(lw);
+        let lr_y0 = (active_rect.y * lh) / mh.max(1);
+        let lr_y1 = ((active_rect.y + active_rect.h) * lh)
+            .div_ceil(mh.max(1))
+            .min(lh);
+
+        for ly in 0..lh {
+            let row = ly * lw;
+            let in_y = ly >= lr_y0 && ly < lr_y1;
+            for lx in 0..lw {
+                let i = row + lx;
+                let cr = self.cur_lr_r[i] - mr;
+                let cg = self.cur_lr_g[i] - mg;
+                let cb = self.cur_lr_b[i] - mb;
+                if in_y && lx >= lr_x0 && lx < lr_x1 {
+                    let diff = (cr - self.prev_lr_r[i])
+                        .abs()
+                        .max((cg - self.prev_lr_g[i]).abs())
+                        .max((cb - self.prev_lr_b[i]).abs());
+                    self.motion_diff_buf[i] = ((diff - NOISE_FLOOR) * SCALE).clamp(0.0, 1.0);
+                } else {
+                    self.motion_diff_buf[i] = 0.0;
+                }
+                self.prev_lr_r[i] = cr;
+                self.prev_lr_g[i] = cg;
+                self.prev_lr_b[i] = cb;
+            }
+        }
     }
 
     /// Conservative online static-room background prior at model resolution (mw x mh).
@@ -792,10 +837,15 @@ impl MatteEngine {
 
         self.cached_src_dims = (src_w, src_h);
         self.cached_active_rect = active_rect;
+        // Clear stale temporal buffers on camera resolution/aspect change
+        self.prev_mask.fill(0.0);
+        self.motion_diff_buf.fill(0.0);
+        self.has_prev_lr = false;
+        self.static_bg_conf.fill(0.0);
         active_rect
     }
 
-    /// Aspect-preserving letterbox (fit-inside with edge-clamp padding) into planar CHW f32 `[0, 1]`.
+    /// Aspect-preserving letterbox (fit-inside with neutral ImageNet-mean padding) into planar CHW f32 `[0, 1]`.
     /// - Exact 1:1 LUT fast path when `src_w == model_width && src_h == model_height` (zero bilinear math!).
     /// - Cached X-LUT + 2x2 area anti-aliasing for >1.8x downscales (e.g. 1080p -> 360p) to prevent shimmer.
     fn preprocess_letterbox(
@@ -850,6 +900,8 @@ impl MatteEngine {
         let row_bytes = src_w * 4;
         let max_sy = src_h - 1;
         let max_sx = src_w - 1;
+        let pad_x_end = pad_x + active_w;
+        let pad_y_end = pad_y + active_h;
 
         if scale_x > 1.8 || scale_y > 1.8 {
             // Area / box average downsampling prevents high-frequency shimmer on 720p/1080p webcams
@@ -860,19 +912,31 @@ impl MatteEngine {
                 .with_min_len(PAR_MIN_ROWS)
                 .enumerate()
                 .for_each(|(my, ((r_row, g_row), b_row))| {
-                    let ay = my.saturating_sub(pad_y).min(active_h - 1);
+                    if my < pad_y || my >= pad_y_end {
+                        r_row.fill(PAD_R);
+                        g_row.fill(PAD_G);
+                        b_row.fill(PAD_B);
+                        return;
+                    }
+                    let ay = my - pad_y;
                     let sy0 = ((ay as f32 * scale_y) as usize).min(max_sy);
                     let sy1 =
                         ((((ay + 1) as f32 * scale_y).ceil() as usize).max(sy0 + 1)).min(src_h);
                     let ny = sy1 - sy0;
 
-                    for mx in 0..mw {
-                        let ax = mx.saturating_sub(pad_x).min(active_w - 1);
+                    r_row[..pad_x].fill(PAD_R);
+                    g_row[..pad_x].fill(PAD_G);
+                    b_row[..pad_x].fill(PAD_B);
+                    r_row[pad_x_end..].fill(PAD_R);
+                    g_row[pad_x_end..].fill(PAD_G);
+                    b_row[pad_x_end..].fill(PAD_B);
+
+                    for mx in pad_x..pad_x_end {
+                        let ax = mx - pad_x;
                         let sx0 = ((ax as f32 * scale_x) as usize).min(max_sx);
                         let sx1 =
                             ((((ax + 1) as f32 * scale_x).ceil() as usize).max(sx0 + 1)).min(src_w);
-                        let count = (ny * (sx1 - sx0)) as f32;
-                        let inv_norm = inv_255 / count;
+                        let inv_norm = inv_255 / (ny * (sx1 - sx0)) as f32;
 
                         let mut sr = 0u32;
                         let mut sg = 0u32;
@@ -900,7 +964,13 @@ impl MatteEngine {
                 .with_min_len(PAR_MIN_ROWS)
                 .enumerate()
                 .for_each(|(my, ((r_row, g_row), b_row))| {
-                    let ay = my.saturating_sub(pad_y).min(active_h - 1);
+                    if my < pad_y || my >= pad_y_end {
+                        r_row.fill(PAD_R);
+                        g_row.fill(PAD_G);
+                        b_row.fill(PAD_B);
+                        return;
+                    }
+                    let ay = my - pad_y;
                     let fy = ((ay as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy as f32);
                     let y0 = fy.floor() as usize;
                     let y1 = (y0 + 1).min(max_sy);
@@ -910,7 +980,14 @@ impl MatteEngine {
                     let srow0 = &in_pixels[y0 * row_bytes..][..row_bytes];
                     let srow1 = &in_pixels[y1 * row_bytes..][..row_bytes];
 
-                    for (mx, tap) in x_lut.iter().enumerate() {
+                    r_row[..pad_x].fill(PAD_R);
+                    g_row[..pad_x].fill(PAD_G);
+                    b_row[..pad_x].fill(PAD_B);
+                    r_row[pad_x_end..].fill(PAD_R);
+                    g_row[pad_x_end..].fill(PAD_G);
+                    b_row[pad_x_end..].fill(PAD_B);
+
+                    for (mx, tap) in x_lut.iter().enumerate().take(pad_x_end).skip(pad_x) {
                         let wx = tap.wx;
                         let inv_wx = 1.0 - wx;
                         let w00 = inv_wx * inv_wy;
@@ -1018,6 +1095,9 @@ impl MatteEngine {
 
         // 1. Aspect-preserving anti-aliased letterbox downsample -> planar RGB [1, 3, mh, mw]
         let active_rect = self.preprocess_letterbox(in_pixels, width, height, format);
+        if self.has_motion_diff {
+            self.update_motion_diff(active_rect);
+        }
 
         // 2. Zero-copy ONNX Runtime inference: (src, prev_mask[, motion_diff]) -> (pha, fgr, next_mask)
         let t_inf = Instant::now();
@@ -1025,10 +1105,6 @@ impl MatteEngine {
         let mh = self.model_height;
         let lw = self.lr_width;
         let lh = self.lr_height;
-
-        if self.has_motion_diff {
-            self.compute_motion_diff_lr();
-        }
 
         let src_ref =
             TensorRef::<f32>::from_array_view(([1usize, 3, mh, mw], self.src_buf.as_slice()))?;
@@ -1090,15 +1166,40 @@ impl MatteEngine {
             if decay <= 1e-4 {
                 self.prev_mask.fill(0.0);
             } else {
-                // V2.3 Confidence-aware temporal damping: keep solid foreground (>=0.80) strong
-                // while damping uncertain fringes faster so chair-headrest leaks never lock in.
-                for (dst, &src) in self.prev_mask.iter_mut().zip(next_slice.iter()) {
-                    let conf_factor = if src < 0.80 {
-                        (src / 0.80).clamp(0.25, 1.0)
-                    } else {
-                        1.0
-                    };
-                    *dst = (src * decay * conf_factor).clamp(0.0, 1.0);
+                let has_padding = active_rect.x > 0
+                    || active_rect.y > 0
+                    || active_rect.w < mw
+                    || active_rect.h < mh;
+                if !has_padding && (decay - 1.0).abs() < 1e-4 {
+                    self.prev_mask.copy_from_slice(next_slice);
+                } else if !has_padding {
+                    for (dst, &src) in self.prev_mask.iter_mut().zip(next_slice.iter()) {
+                        *dst = (src * decay).clamp(0.0, 1.0);
+                    }
+                } else {
+                    // Zero out padded letterbox margins in prev_mask so non-camera borders
+                    // never accumulate ghost feedback on 4:3 / portrait webcams.
+                    let lr_x0 = (active_rect.x * lw) / mw.max(1);
+                    let lr_x1 = ((active_rect.x + active_rect.w) * lw)
+                        .div_ceil(mw.max(1))
+                        .min(lw);
+                    let lr_y0 = (active_rect.y * lh) / mh.max(1);
+                    let lr_y1 = ((active_rect.y + active_rect.h) * lh)
+                        .div_ceil(mh.max(1))
+                        .min(lh);
+                    for ly in 0..lh {
+                        let base = ly * lw;
+                        if ly < lr_y0 || ly >= lr_y1 {
+                            self.prev_mask[base..base + lw].fill(0.0);
+                        } else {
+                            self.prev_mask[base..base + lr_x0].fill(0.0);
+                            for lx in lr_x0..lr_x1 {
+                                self.prev_mask[base + lx] =
+                                    (next_slice[base + lx] * decay).clamp(0.0, 1.0);
+                            }
+                            self.prev_mask[base + lr_x1..base + lw].fill(0.0);
+                        }
+                    }
                 }
             }
         }
@@ -1134,8 +1235,12 @@ impl MatteEngine {
                 if self.blurred_bg.len() < expected_len {
                     self.blurred_bg.resize(expected_len, 0);
                 }
-                self.blur.process_rgba(
+                self.blur.process_rgba_masked(
                     in_pixels,
+                    &self.smooth_alpha,
+                    mw,
+                    mh,
+                    active_rect,
                     width,
                     height,
                     strength,
@@ -1563,5 +1668,112 @@ mod tests {
             "Second full-sized person must be preserved, got {}",
             alpha[60 * mw + 50]
         );
+    }
+
+    #[test]
+    fn temporal_filter_ae_compensation_and_fast_chair_release() {
+        let (w, h) = (32, 32);
+        let n = w * h;
+        let mut tf = TemporalAlphaFilter::new(w, h);
+        let base_rgb = vec![0.35f32; 3 * n];
+        let mut out = vec![0.0f32; n];
+
+        let alpha0 = vec![0.0f32; n];
+        tf.apply(&base_rgb, &alpha0, 0.70, 24.0, &mut out);
+
+        // Global webcam Auto-Exposure jump (+0.18 across whole frame) + chair flicker to 0.8
+        let ae_jump_rgb = vec![0.53f32; 3 * n];
+        let mut flicker = vec![0.0f32; n];
+        flicker[0] = 0.8;
+        tf.apply(&ae_jump_rgb, &flicker, 0.70, 24.0, &mut out);
+        assert!(
+            out[0] < 0.30,
+            "AE compensation must preserve static chair damping (<0.30), got {}",
+            out[0]
+        );
+
+        // Neural model corrects chair back to 0.0 on static RGB -> asymmetric release
+        // drops the ghost well below symmetric 0.70 * prev
+        let prev_ghost = out[0];
+        let clean = vec![0.0f32; n];
+        tf.apply(&ae_jump_rgb, &clean, 0.70, 24.0, &mut out);
+        assert!(
+            out[0] < prev_ghost * 0.40,
+            "Expected fast asymmetric chair ghost release (<{:.3}), got {:.3}",
+            prev_ghost * 0.40,
+            out[0]
+        );
+    }
+
+    #[test]
+    fn masked_blur_blocks_foreground_halo_bleed() {
+        let (w, h) = (64, 64);
+        let mut src = vec![0u8; w * h * 4];
+        let mut alpha = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let is_fg = (20..44).contains(&x) && (20..44).contains(&y);
+                if is_fg {
+                    src[i] = 255;
+                    src[i + 1] = 255;
+                    src[i + 2] = 255;
+                    src[i + 3] = 255;
+                    alpha[y * w + x] = 1.0;
+                } else {
+                    src[i] = 20;
+                    src[i + 1] = 30;
+                    src[i + 2] = 80;
+                    src[i + 3] = 255;
+                }
+            }
+        }
+        let mut blur = DualKawaseBlur::new();
+        let mut unmasked = vec![0u8; w * h * 4];
+        let mut masked = vec![0u8; w * h * 4];
+        let rect = RegionRect { x: 0, y: 0, w, h };
+        blur.process_rgba(&src, w, h, 0.75, &mut unmasked);
+        blur.process_rgba_masked(&src, &alpha, w, h, rect, w, h, 0.75, &mut masked);
+
+        let probe = (32 * w + 18) * 4;
+        assert!(
+            masked[probe] < 45 && masked[probe] < unmasked[probe],
+            "Masked blur should suppress FG halo bleed: masked_r={}, unmasked_r={}",
+            masked[probe],
+            unmasked[probe]
+        );
+    }
+
+    #[test]
+    fn letterbox_43_uses_neutral_imagenet_padding() {
+        let Some(model_path) = find_test_model_path() else {
+            return;
+        };
+        let mut engine =
+            MatteEngine::new(&model_path, MatteConfig::default()).expect("load v2_pro model");
+        let (w, h) = (640, 480);
+        let mut input = vec![0u8; w * h * 4];
+        for px in input.chunks_exact_mut(4) {
+            px[0] = 255;
+            px[3] = 255;
+        }
+        let rect = engine.preprocess_letterbox(&input, w, h, PixelFormat::Rgba);
+        assert_eq!(
+            rect,
+            RegionRect {
+                x: 80,
+                y: 0,
+                w: 480,
+                h: 360
+            }
+        );
+        let plane = 640 * 360;
+        let left_idx = 180 * 640 + 10;
+        assert!((engine.src_buf[left_idx] - PAD_R).abs() < 1e-4);
+        assert!((engine.src_buf[plane + left_idx] - PAD_G).abs() < 1e-4);
+        assert!((engine.src_buf[2 * plane + left_idx] - PAD_B).abs() < 1e-4);
+        let center_idx = 180 * 640 + 320;
+        assert!((engine.src_buf[center_idx] - 1.0).abs() < 1e-3);
+        assert!(engine.src_buf[plane + center_idx] < 1e-3);
     }
 }

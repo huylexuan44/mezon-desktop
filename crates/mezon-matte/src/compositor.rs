@@ -83,15 +83,10 @@ impl Default for EffectOptions {
     }
 }
 
-/// Motion-adaptive temporal EMA filter running at model output resolution (<0.25 ms via rayon).
-/// Uses planar SoA RGB history, global exposure-gain compensation (prevents webcam auto-exposure
-/// spikes from falsely disabling smoothing across static walls), and a 7x7 separable max-dilated
-/// RGB pixel motion map (NOT neural alpha jumps), so:
-///   - Static background objects (e.g., ergonomic chair headrests/bolsters) stay rock-solid
-///     even if raw neural alpha flickers.
-///   - Fast-moving limbs never leave 1-pixel zero-crossing ghost ribbons where foreground and
-///     background RGB momentarily match.
-///   - Static pixels below the sensor noise floor skip transcendent `exp()` completely.
+/// Motion-adaptive temporal EMA filter running at model output resolution (<0.30 ms via rayon).
+/// Uses planar SoA RGB history, background-only global Auto-Exposure (AE) drift compensation,
+/// 7x7 separable max-dilated RGB pixel motion gating, and asymmetric fast release when the
+/// neural network suppresses false-positive chair/background ghosts.
 pub struct TemporalAlphaFilter {
     width: usize,
     height: usize,
@@ -101,7 +96,6 @@ pub struct TemporalAlphaFilter {
     prev_alpha: Vec<f32>,
     motion_raw: Vec<f32>,
     motion_tmp: Vec<f32>,
-    prev_luma: f32,
     initialized: bool,
 }
 
@@ -117,7 +111,6 @@ impl TemporalAlphaFilter {
             prev_alpha: vec![0.0; n],
             motion_raw: vec![0.0; n],
             motion_tmp: vec![0.0; n],
-            prev_luma: 0.30,
             initialized: false,
         }
     }
@@ -129,11 +122,10 @@ impl TemporalAlphaFilter {
         self.prev_alpha.fill(0.0);
         self.motion_raw.fill(0.0);
         self.motion_tmp.fill(0.0);
-        self.prev_luma = 0.30;
         self.initialized = false;
     }
 
-    /// Filters `raw_alpha` using exposure-compensated 7x7 max-dilated planar CHW RGB `[3 * W * H]` motion.
+    /// Filters `raw_alpha` using background-AE-compensated 7x7 max-dilated planar CHW RGB `[3 * W * H]` motion.
     pub fn apply(
         &mut self,
         src_chw: &[f32],
@@ -153,25 +145,12 @@ impl TemporalAlphaFilter {
         let g_plane = &src_chw[n..2 * n];
         let b_plane = &src_chw[2 * n..3 * n];
 
-        // Subsampled frame mean luminance for exposure-compensated motion detection (<0.02 ms)
-        let step = (n / 2048).max(1);
-        let mut luma_sum = 0.0f32;
-        let mut luma_cnt = 0usize;
-        let mut idx = 0;
-        while idx < n {
-            luma_sum += r_plane[idx] + g_plane[idx] + b_plane[idx];
-            luma_cnt += 1;
-            idx += step;
-        }
-        let cur_luma = (luma_sum / (3.0 * luma_cnt.max(1) as f32)).clamp(0.01, 1.0);
-
         if !self.initialized || stability <= 0.001 {
             out_alpha.copy_from_slice(raw_alpha);
             self.prev_alpha.copy_from_slice(raw_alpha);
             self.prev_r.copy_from_slice(r_plane);
             self.prev_g.copy_from_slice(g_plane);
             self.prev_b.copy_from_slice(b_plane);
-            self.prev_luma = cur_luma;
             self.initialized = true;
             return;
         }
@@ -183,12 +162,36 @@ impl TemporalAlphaFilter {
         const NOISE_FLOOR: f32 = 0.025;
         const DILATE_R: usize = 3;
 
-        // Global auto-exposure gain compensation + dark-scene sensitivity boost
-        let ae_gain = ((cur_luma + 0.05) / (self.prev_luma + 0.05)).clamp(0.45, 2.50);
-        let norm_scale = (0.30 / (cur_luma + 0.08)).clamp(0.65, 1.85);
-        self.prev_luma = 0.5 * (self.prev_luma + cur_luma);
+        // Pass 0: Estimate global webcam Auto-Exposure (AE) drift strictly over known
+        // background pixels (prev_alpha < 0.15), strided by 4 for <0.03 ms overhead.
+        // Prevents near-camera AE surges from wiping out temporal stability on static chairs/walls
+        // without being biased by large foreground person motion.
+        let mut sum_dr = 0.0f32;
+        let mut sum_dg = 0.0f32;
+        let mut sum_db = 0.0f32;
+        let mut bg_cnt = 0usize;
+        let mut idx = 0usize;
+        while idx < n {
+            if self.prev_alpha[idx] < 0.15 {
+                sum_dr += r_plane[idx] - self.prev_r[idx];
+                sum_dg += g_plane[idx] - self.prev_g[idx];
+                sum_db += b_plane[idx] - self.prev_b[idx];
+                bg_cnt += 1;
+            }
+            idx += 4;
+        }
+        let (ae_dr, ae_dg, ae_db) = if bg_cnt >= (n / 64).max(16) {
+            let inv_cnt = 1.0 / bg_cnt as f32;
+            (
+                (sum_dr * inv_cnt).clamp(-0.35, 0.35),
+                (sum_dg * inv_cnt).clamp(-0.35, 0.35),
+                (sum_db * inv_cnt).clamp(-0.35, 0.35),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
 
-        // Pass 1: planar SoA exposure-compensated per-pixel max-channel RGB motion + 2-frame RGB EMA
+        // Pass 1: planar SoA per-pixel AE-compensated max-channel RGB motion + 2-frame RGB EMA
         // (SIMD-vectorizable contiguous slices!)
         let chunk = (PAR_MIN_ROWS * w).max(4096);
         self.motion_raw
@@ -207,10 +210,10 @@ impl TemporalAlphaFilter {
                     let or = pr[i];
                     let og = pg[i];
                     let ob = pb[i];
-                    let dr = (r - or * ae_gain).abs();
-                    let dg = (g - og * ae_gain).abs();
-                    let db = (b - ob * ae_gain).abs();
-                    m_out[i] = dr.max(dg).max(db) * norm_scale;
+                    let dr = ((r - or) - ae_dr).abs();
+                    let dg = ((g - og) - ae_dg).abs();
+                    let db = ((b - ob) - ae_db).abs();
+                    m_out[i] = dr.max(dg).max(db);
                     pr[i] = 0.5 * (or + r);
                     pg[i] = 0.5 * (og + g);
                     pb[i] = 0.5 * (ob + b);
@@ -310,13 +313,21 @@ impl TemporalAlphaFilter {
                         .max(r5[x])
                         .max(r6[x]);
                     let eff_motion = m - NOISE_FLOOR;
-                    let keep_w = if eff_motion <= 0.0 {
+                    let mut keep_w = if eff_motion <= 0.0 {
                         stab
                     } else {
                         stab * (neg_sens * eff_motion).exp()
                     };
+                    let raw_val = raw_row[x];
                     let prev_val = prev_row[x];
-                    let smoothed = raw_row[x] + (prev_val - raw_row[x]) * keep_w;
+                    // Asymmetric ghost/chair release: when the neural model actively pushes
+                    // a pixel back to background (raw < prev and raw < 0.30), release ~2.2x
+                    // faster so chair/background ghosts clear immediately, while upward static
+                    // flicker (raw > prev) remains strongly damped.
+                    if raw_val < prev_val && raw_val < 0.30 {
+                        keep_w *= 0.45;
+                    }
+                    let smoothed = raw_val + (prev_val - raw_val) * keep_w;
                     dst_row[x] = smoothed;
                     prev_row[x] = smoothed;
                 }
@@ -731,6 +742,8 @@ pub struct DualKawaseBlur {
     buf1: Vec<u8>,
     buf2: Vec<u8>,
     buf3: Vec<u8>,
+    w1_buf: Vec<u8>,
+    w2_buf: Vec<u8>,
     buf_up2: Vec<u8>,
     buf_up1: Vec<u8>,
 }
@@ -826,6 +839,356 @@ impl DualKawaseBlur {
             height,
             offset,
         );
+    }
+
+    /// Foreground-masked Dual-Kawase blur: weights downsample taps strictly by background
+    /// confidence `(1 - alpha)` across all 3 pyramid levels so bright skin/shirt colors from a
+    /// near-camera subject never bleed outward as a glowing halo around the silhouette.
+    pub fn process_rgba_masked(
+        &mut self,
+        src: &[u8],
+        alpha_matte: &[f32],
+        mw: usize,
+        mh: usize,
+        active_rect: RegionRect,
+        width: usize,
+        height: usize,
+        strength: f32,
+        dst: &mut [u8],
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if strength <= 0.01 {
+            dst.copy_from_slice(src);
+            return;
+        }
+
+        let w1 = (width / 2).max(1);
+        let h1 = (height / 2).max(1);
+        let w2 = (w1 / 2).max(1);
+        let h2 = (h1 / 2).max(1);
+        let w3 = (w2 / 2).max(1);
+        let h3 = (h2 / 2).max(1);
+
+        Self::ensure_buf(&mut self.buf1, w1 * h1 * 4);
+        Self::ensure_buf(&mut self.buf2, w2 * h2 * 4);
+        Self::ensure_buf(&mut self.buf3, w3 * h3 * 4);
+        Self::ensure_buf(&mut self.w1_buf, w1 * h1);
+        Self::ensure_buf(&mut self.w2_buf, w2 * h2);
+        Self::ensure_buf(&mut self.buf_up2, w2 * h2 * 4);
+        Self::ensure_buf(&mut self.buf_up1, w1 * h1 * 4);
+
+        let offset = 1.0 + strength * 3.0;
+        let d_off = (offset.round() as usize).max(1);
+
+        let row_bytes = width * 4;
+        let max_y = height - 1;
+        let max_x = width - 1;
+        let rx0 = active_rect.x as f32;
+        let ry0 = active_rect.y as f32;
+        let rw = active_rect.w as f32;
+        let rh = active_rect.h as f32;
+        let inv_w = 1.0 / width.max(1) as f32;
+        let inv_h = 1.0 / height.max(1) as f32;
+        let max_my = mh.saturating_sub(1);
+        let max_mx = mw.saturating_sub(1);
+
+        let mx_lut: Vec<usize> = (0..width)
+            .map(|sx| ((rx0 + ((sx as f32 + 0.5) * inv_w) * rw) as usize).min(max_mx))
+            .collect();
+
+        self.buf1[..w1 * h1 * 4]
+            .par_chunks_exact_mut(w1 * 4)
+            .zip(self.w1_buf[..w1 * h1].par_chunks_exact_mut(w1))
+            .with_min_len(PAR_MIN_ROWS)
+            .enumerate()
+            .for_each(|(dy, (row, w_row))| {
+                let sy = (dy * height) / h1;
+                let sym = sy.saturating_sub(d_off);
+                let syp = (sy + d_off).min(max_y);
+                let row_c = &src[sy * row_bytes..][..row_bytes];
+                let row_m = &src[sym * row_bytes..][..row_bytes];
+                let row_p = &src[syp * row_bytes..][..row_bytes];
+
+                let my_c = ((ry0 + ((sy as f32 + 0.5) * inv_h) * rh) as usize).min(max_my);
+                let my_m = ((ry0 + ((sym as f32 + 0.5) * inv_h) * rh) as usize).min(max_my);
+                let my_p = ((ry0 + ((syp as f32 + 0.5) * inv_h) * rh) as usize).min(max_my);
+                let a_row_c = &alpha_matte[my_c * mw..][..mw];
+                let a_row_m = &alpha_matte[my_m * mw..][..mw];
+                let a_row_p = &alpha_matte[my_p * mw..][..mw];
+
+                #[inline(always)]
+                fn a_to_bg_w(a: f32) -> u32 {
+                    if a <= 0.02 {
+                        255
+                    } else if a >= 0.75 {
+                        0
+                    } else {
+                        ((0.75 - a) * (255.0 / 0.75) + 0.5) as u32
+                    }
+                }
+
+                for (dx, dst_w) in w_row.iter_mut().enumerate().take(w1) {
+                    let sx = (dx * width) / w1;
+                    let sxm = sx.saturating_sub(d_off);
+                    let sxp = (sx + d_off).min(max_x);
+                    let mxc = mx_lut[sx];
+                    let mxm = mx_lut[sxm];
+                    let mxp = mx_lut[sxp];
+
+                    let wc_base = a_to_bg_w(a_row_c[mxc]);
+                    let wmm = a_to_bg_w(a_row_m[mxm]);
+                    let wmp = a_to_bg_w(a_row_m[mxp]);
+                    let wpm = a_to_bg_w(a_row_p[mxm]);
+                    let wpp = a_to_bg_w(a_row_p[mxp]);
+                    let wc = wc_base * 4;
+                    let wsum = wc + wmm + wmp + wpm + wpp;
+
+                    let ic = sx * 4;
+                    let im = sxm * 4;
+                    let ip = sxp * 4;
+                    let o = dx * 4;
+
+                    if wsum == 2040 {
+                        row[o] = ((row_c[ic] as u32 * 4
+                            + row_m[im] as u32
+                            + row_m[ip] as u32
+                            + row_p[im] as u32
+                            + row_p[ip] as u32)
+                            >> 3) as u8;
+                        row[o + 1] = ((row_c[ic + 1] as u32 * 4
+                            + row_m[im + 1] as u32
+                            + row_m[ip + 1] as u32
+                            + row_p[im + 1] as u32
+                            + row_p[ip + 1] as u32)
+                            >> 3) as u8;
+                        row[o + 2] = ((row_c[ic + 2] as u32 * 4
+                            + row_m[im + 2] as u32
+                            + row_m[ip + 2] as u32
+                            + row_p[im + 2] as u32
+                            + row_p[ip + 2] as u32)
+                            >> 3) as u8;
+                        row[o + 3] = 255;
+                        *dst_w = 255;
+                    } else if wsum > 0 {
+                        let inv_wsum = 1.0f32 / wsum as f32;
+                        let sr = (row_c[ic] as u32 * wc
+                            + row_m[im] as u32 * wmm
+                            + row_m[ip] as u32 * wmp
+                            + row_p[im] as u32 * wpm
+                            + row_p[ip] as u32 * wpp) as f32;
+                        let sg = (row_c[ic + 1] as u32 * wc
+                            + row_m[im + 1] as u32 * wmm
+                            + row_m[ip + 1] as u32 * wmp
+                            + row_p[im + 1] as u32 * wpm
+                            + row_p[ip + 1] as u32 * wpp) as f32;
+                        let sb = (row_c[ic + 2] as u32 * wc
+                            + row_m[im + 2] as u32 * wmm
+                            + row_m[ip + 2] as u32 * wmp
+                            + row_p[im + 2] as u32 * wpm
+                            + row_p[ip + 2] as u32 * wpp) as f32;
+                        row[o] = (sr * inv_wsum + 0.5) as u8;
+                        row[o + 1] = (sg * inv_wsum + 0.5) as u8;
+                        row[o + 2] = (sb * inv_wsum + 0.5) as u8;
+                        row[o + 3] = 255;
+                        *dst_w = ((wsum + 4) >> 3).min(255) as u8;
+                    } else {
+                        row[o] = ((row_c[ic] as u32 * 4
+                            + row_m[im] as u32
+                            + row_m[ip] as u32
+                            + row_p[im] as u32
+                            + row_p[ip] as u32)
+                            >> 3) as u8;
+                        row[o + 1] = ((row_c[ic + 1] as u32 * 4
+                            + row_m[im + 1] as u32
+                            + row_m[ip + 1] as u32
+                            + row_p[im + 1] as u32
+                            + row_p[ip + 1] as u32)
+                            >> 3) as u8;
+                        row[o + 2] = ((row_c[ic + 2] as u32 * 4
+                            + row_m[im + 2] as u32
+                            + row_m[ip + 2] as u32
+                            + row_p[im + 2] as u32
+                            + row_p[ip + 2] as u32)
+                            >> 3) as u8;
+                        row[o + 3] = 255;
+                        *dst_w = 0;
+                    }
+                }
+            });
+
+        Self::downsample_weighted(
+            &self.buf1[..w1 * h1 * 4],
+            &self.w1_buf[..w1 * h1],
+            w1,
+            h1,
+            &mut self.buf2[..w2 * h2 * 4],
+            Some(&mut self.w2_buf[..w2 * h2]),
+            w2,
+            h2,
+            d_off,
+        );
+        Self::downsample_weighted(
+            &self.buf2[..w2 * h2 * 4],
+            &self.w2_buf[..w2 * h2],
+            w2,
+            h2,
+            &mut self.buf3[..w3 * h3 * 4],
+            None,
+            w3,
+            h3,
+            d_off,
+        );
+
+        Self::upsample(
+            &self.buf3[..w3 * h3 * 4],
+            w3,
+            h3,
+            &mut self.buf_up2[..w2 * h2 * 4],
+            w2,
+            h2,
+            offset,
+        );
+        Self::upsample(
+            &self.buf_up2[..w2 * h2 * 4],
+            w2,
+            h2,
+            &mut self.buf_up1[..w1 * h1 * 4],
+            w1,
+            h1,
+            offset,
+        );
+        Self::upsample(
+            &self.buf_up1[..w1 * h1 * 4],
+            w1,
+            h1,
+            dst,
+            width,
+            height,
+            offset,
+        );
+    }
+
+    fn downsample_weighted(
+        src: &[u8],
+        src_w_map: &[u8],
+        sw: usize,
+        sh: usize,
+        dst: &mut [u8],
+        mut dst_w_map: Option<&mut [u8]>,
+        dw: usize,
+        dh: usize,
+        d_off: usize,
+    ) {
+        let row_bytes = sw * 4;
+        let max_y = sh - 1;
+        let max_x = sw - 1;
+        for dy in 0..dh {
+            let sy = (dy * sh) / dh;
+            let sym = sy.saturating_sub(d_off);
+            let syp = (sy + d_off).min(max_y);
+            let row_c = &src[sy * row_bytes..][..row_bytes];
+            let row_m = &src[sym * row_bytes..][..row_bytes];
+            let row_p = &src[syp * row_bytes..][..row_bytes];
+            let wc_row = &src_w_map[sy * sw..][..sw];
+            let wm_row = &src_w_map[sym * sw..][..sw];
+            let wp_row = &src_w_map[syp * sw..][..sw];
+            let out_row = &mut dst[dy * dw * 4..][..dw * 4];
+            let out_w_row = dst_w_map.as_mut().map(|m| &mut m[dy * dw..][..dw]);
+
+            for dx in 0..dw {
+                let sx = (dx * sw) / dw;
+                let sxm = sx.saturating_sub(d_off);
+                let sxp = (sx + d_off).min(max_x);
+                let wc = wc_row[sx] as u32 * 4;
+                let wmm = wm_row[sxm] as u32;
+                let wmp = wm_row[sxp] as u32;
+                let wpm = wp_row[sxm] as u32;
+                let wpp = wp_row[sxp] as u32;
+                let wsum = wc + wmm + wmp + wpm + wpp;
+                let ic = sx * 4;
+                let im = sxm * 4;
+                let ip = sxp * 4;
+                let o = dx * 4;
+
+                if wsum == 2040 {
+                    out_row[o] = ((row_c[ic] as u32 * 4
+                        + row_m[im] as u32
+                        + row_m[ip] as u32
+                        + row_p[im] as u32
+                        + row_p[ip] as u32)
+                        >> 3) as u8;
+                    out_row[o + 1] = ((row_c[ic + 1] as u32 * 4
+                        + row_m[im + 1] as u32
+                        + row_m[ip + 1] as u32
+                        + row_p[im + 1] as u32
+                        + row_p[ip + 1] as u32)
+                        >> 3) as u8;
+                    out_row[o + 2] = ((row_c[ic + 2] as u32 * 4
+                        + row_m[im + 2] as u32
+                        + row_m[ip + 2] as u32
+                        + row_p[im + 2] as u32
+                        + row_p[ip + 2] as u32)
+                        >> 3) as u8;
+                    out_row[o + 3] = 255;
+                } else if wsum > 0 {
+                    let inv_wsum = 1.0f32 / wsum as f32;
+                    let sr = (row_c[ic] as u32 * wc
+                        + row_m[im] as u32 * wmm
+                        + row_m[ip] as u32 * wmp
+                        + row_p[im] as u32 * wpm
+                        + row_p[ip] as u32 * wpp) as f32;
+                    let sg = (row_c[ic + 1] as u32 * wc
+                        + row_m[im + 1] as u32 * wmm
+                        + row_m[ip + 1] as u32 * wmp
+                        + row_p[im + 1] as u32 * wpm
+                        + row_p[ip + 1] as u32 * wpp) as f32;
+                    let sb = (row_c[ic + 2] as u32 * wc
+                        + row_m[im + 2] as u32 * wmm
+                        + row_m[ip + 2] as u32 * wmp
+                        + row_p[im + 2] as u32 * wpm
+                        + row_p[ip + 2] as u32 * wpp) as f32;
+                    out_row[o] = (sr * inv_wsum + 0.5) as u8;
+                    out_row[o + 1] = (sg * inv_wsum + 0.5) as u8;
+                    out_row[o + 2] = (sb * inv_wsum + 0.5) as u8;
+                    out_row[o + 3] = 255;
+                } else {
+                    out_row[o] = ((row_c[ic] as u32 * 4
+                        + row_m[im] as u32
+                        + row_m[ip] as u32
+                        + row_p[im] as u32
+                        + row_p[ip] as u32)
+                        >> 3) as u8;
+                    out_row[o + 1] = ((row_c[ic + 1] as u32 * 4
+                        + row_m[im + 1] as u32
+                        + row_m[ip + 1] as u32
+                        + row_p[im + 1] as u32
+                        + row_p[ip + 1] as u32)
+                        >> 3) as u8;
+                    out_row[o + 2] = ((row_c[ic + 2] as u32 * 4
+                        + row_m[im + 2] as u32
+                        + row_m[ip + 2] as u32
+                        + row_p[im + 2] as u32
+                        + row_p[ip + 2] as u32)
+                        >> 3) as u8;
+                    out_row[o + 3] = 255;
+                }
+            }
+            if let Some(w_r) = out_w_row {
+                for (dx, dst_w) in w_r.iter_mut().enumerate().take(dw) {
+                    let sx = (dx * sw) / dw;
+                    let sxm = sx.saturating_sub(d_off);
+                    let sxp = (sx + d_off).min(max_x);
+                    let wsum = wc_row[sx] as u32 * 4
+                        + wm_row[sxm] as u32
+                        + wm_row[sxp] as u32
+                        + wp_row[sxm] as u32
+                        + wp_row[sxp] as u32;
+                    *dst_w = ((wsum + 4) >> 3).min(255) as u8;
+                }
+            }
+        }
     }
 
     fn ensure_buf(buf: &mut Vec<u8>, size: usize) {
