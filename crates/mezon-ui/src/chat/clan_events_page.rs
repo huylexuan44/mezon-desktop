@@ -17,7 +17,7 @@ use crate::chat::profile_badges::{
     decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
 };
 use crate::clan::invite_people_modal::open_external_event_invite_modal;
-use crate::components::primitives::{Avatar, Button, ButtonVariants, Icon, IconName};
+use crate::components::primitives::{Avatar, Button, ButtonVariants, Icon, IconName, TextArea};
 use crate::components::primitives::{ContextMenu, context_menu_at};
 use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::ActiveTheme;
@@ -46,6 +46,8 @@ pub struct ClanEventsModal {
     shown_user_ids: HashSet<UserId>,
     _decor_sub: Option<Subscription>,
     _clan_sub: Option<Subscription>,
+    detail_title_input: Entity<TextArea>,
+    detail_description_input: Entity<TextArea>,
 }
 
 fn events_modal_contains_user(shown: &HashSet<UserId>, matches: impl Fn(UserId) -> bool) -> bool {
@@ -89,6 +91,33 @@ impl ClanEventsModal {
                 cx,
             )
         });
+        let title_color = cx.theme().text_primary;
+        let description_color = cx.theme().text_secondary;
+        let detail_title_input = cx.new(|cx| {
+            TextArea::new(window, cx)
+                .read_only(true)
+                .bg(gpui::transparent_black())
+                .text_color(title_color)
+                .text_size(px(18.))
+                .font_weight(FontWeight::BOLD)
+                .padding_x(px(0.))
+                .padding_y(px(0.))
+                .radius(px(0.))
+                .min_height(px(24.))
+                .max_visible_lines(8)
+        });
+        let detail_description_input = cx.new(|cx| {
+            TextArea::new(window, cx)
+                .read_only(true)
+                .bg(gpui::transparent_black())
+                .text_color(description_color)
+                .text_size(px(14.))
+                .padding_x(px(0.))
+                .padding_y(px(0.))
+                .radius(px(0.))
+                .min_height(px(20.))
+                .max_visible_lines(40)
+        });
         let avatar_cache = shared_small_avatar_cache(cx);
         let decor_sub = subscribe_decorations(cx, |this, matches| {
             events_modal_contains_user(&this.shown_user_ids, matches)
@@ -125,7 +154,43 @@ impl ClanEventsModal {
             shown_user_ids: HashSet::new(),
             _decor_sub: decor_sub,
             _clan_sub: clan_sub,
+            detail_title_input,
+            detail_description_input,
         }
+    }
+
+    fn sync_detail_title(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.detail_title_input.update(cx, |input, cx| {
+            if input.value() != title {
+                input.set_display_value(title.to_string(), cx);
+            }
+        });
+    }
+
+    fn sync_detail_description(&mut self, description: &str, cx: &mut Context<Self>) {
+        self.detail_description_input.update(cx, |input, cx| {
+            if input.value() != description {
+                input.set_display_value(description.to_string(), cx);
+            }
+        });
+    }
+
+    fn focus_modal(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn detail_field_focused(&self, window: &Window, cx: &App) -> bool {
+        let title_focused = self
+            .detail_title_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let description_focused = self
+            .detail_description_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        title_focused || description_focused
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -969,7 +1034,10 @@ impl ClanEventsModal {
                 .when(selected, |tab| {
                     tab.border_b_1().border_color(theme.text_primary)
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if target != EventDetailTab::Info {
+                        this.focus_modal(window, cx);
+                    }
                     this.detail_tab = target;
                     cx.notify();
                 }))
@@ -993,10 +1061,9 @@ impl ClanEventsModal {
                 )
                 .child(
                     div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.text_primary)
-                        .child(event.title.clone()),
+                        .w_full()
+                        .min_w_0()
+                        .child(self.detail_title_input.clone()),
                 )
                 .child(
                     div()
@@ -1103,7 +1170,12 @@ impl ClanEventsModal {
                     )
                 })
                 .when(!event.description.is_empty(), |body| {
-                    body.child(div().whitespace_normal().child(event.description.clone()))
+                    body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .child(self.detail_description_input.clone()),
+                    )
                 })
                 .into_any_element()
         } else {
@@ -1230,8 +1302,9 @@ impl ClanEventsModal {
                             .id("close-event-detail")
                             .pb_4()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.selected_event_id = None;
+                                this.focus_modal(window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -1253,7 +1326,7 @@ impl ClanEventsModal {
 }
 
 impl Render for ClanEventsModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let locale = self.settings.read(cx).language.clone();
         let tr = |key| mezon_i18n::t(&locale, key);
@@ -1263,9 +1336,8 @@ impl Render for ClanEventsModal {
                 .read(cx)
                 .visible_events(self.clan_id, current_user, cx);
         self.shown_user_ids.clear();
-        if let Some(event) = self
-            .selected_event_id
-            .and_then(|event_id| events.iter().find(|event| event.id == event_id).cloned())
+        if let Some(event_id) = self.selected_event_id
+            && let Some(event) = events.iter().find(|event| event.id == event_id).cloned()
         {
             self.shown_user_ids.insert(event.creator_id);
             if let Some(co_host) = event.co_host {
@@ -1275,8 +1347,12 @@ impl Render for ClanEventsModal {
                 self.shown_user_ids
                     .extend(event.user_ids.iter().copied().filter(|id| id.0 != 0));
             }
+            self.sync_detail_title(&event.title, cx);
+            self.sync_detail_description(&event.description, cx);
             return self.event_detail(&event, cx);
         }
+        let release_detail_focus =
+            self.selected_event_id.is_some() && self.detail_field_focused(window, cx);
         for event in &events {
             self.shown_user_ids.insert(event.creator_id);
         }
@@ -1394,7 +1470,7 @@ impl Render for ClanEventsModal {
             tr("eventCreator.actions.event_other").replace("{{count}}", &events.len().to_string())
         };
 
-        div()
+        let list_view = div()
             .relative()
             .image_cache(self.image_cache.clone())
             .track_focus(&self.focus_handle)
@@ -1473,7 +1549,11 @@ impl Render for ClanEventsModal {
                     .child(list),
             )
             .children(open_context_menu)
-            .into_any_element()
+            .into_any_element();
+        if release_detail_focus {
+            self.focus_modal(window, cx);
+        }
+        list_view
     }
 }
 
