@@ -21,8 +21,9 @@ enum ModalStep {
     ClanDetails,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Validation {
+    Empty,
     InvalidName,
     DuplicateName,
     Validated,
@@ -150,7 +151,7 @@ impl CreateClanModal {
             selected_template: None,
             logo_url: None,
             logo_uploading: false,
-            validation: Validation::InvalidName,
+            validation: Validation::Empty,
             creating: false,
             image_cache: cx.new(|cx| {
                 LruImageCache::avatar_thumbnail(
@@ -169,8 +170,9 @@ impl CreateClanModal {
 
     fn revalidate(&mut self, cx: &mut Context<Self>) {
         let value = self.name_input.read(cx).value();
-        let value = value.trim();
-        self.validation = if is_valid_clan_name(value) {
+        self.validation = if value.is_empty() {
+            Validation::Empty
+        } else if is_valid_clan_name(value.trim()) {
             Validation::Validated
         } else {
             Validation::InvalidName
@@ -190,7 +192,7 @@ impl CreateClanModal {
         self.logo_url = None;
         self.logo_uploading = false;
         self._logo_task = None;
-        self.validation = Validation::InvalidName;
+        self.validation = Validation::Empty;
         self.name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
@@ -902,5 +904,40 @@ mod tests {
             assert!(modal._logo_task.is_none());
             assert_eq!(modal.logo_url, None);
         });
+    }
+
+    #[gpui::test]
+    fn the_invalid_name_error_waits_for_a_typed_name(cx: &mut TestAppContext) {
+        let (modal, cx) = open_details(cx);
+        modal.update_in(cx, |modal, window, cx| {
+            modal.go_back(window, cx);
+            modal.go_to_details(None, cx);
+        });
+        cx.run_until_parked();
+        let validation = |cx: &mut VisualTestContext| {
+            modal.read_with(cx, |modal, _| {
+                assert_eq!(
+                    modal.can_create(),
+                    modal.validation == Validation::Validated
+                );
+                modal.validation
+            })
+        };
+        assert_eq!(validation(cx), Validation::Empty);
+
+        for (typed, expected) in [
+            ("-clan", Validation::InvalidName),
+            ("   ", Validation::InvalidName),
+            ("My clan", Validation::Validated),
+            ("", Validation::Empty),
+        ] {
+            modal.update_in(cx, |modal, window, cx| {
+                modal
+                    .name_input
+                    .update(cx, |input, cx| input.set_value(typed, window, cx));
+            });
+            cx.run_until_parked();
+            assert_eq!(validation(cx), expected, "{typed:?}");
+        }
     }
 }
