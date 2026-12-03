@@ -2740,6 +2740,7 @@
   "dmMessage.waveWelcomeDM": "Acene para {{username}}",
   "download.downloading": "A transferir {{name}}…",
   "download.failed": "Falha na transferência",
+  "download.fileInUse": "Não foi possível salvar {{name}} porque o arquivo está aberto em outro aplicativo. Feche-o e tente novamente.",
   "download.saved": "{{name}} guardado",
   "download.savedTo": "Salvo em {{path}}",
   "errors.error_0": "OK",

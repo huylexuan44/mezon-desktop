@@ -2748,6 +2748,7 @@
   "dmMessage.waveWelcomeDM": "{{username}} болгату",
   "download.downloading": "{{name}} йөкләнә…",
   "download.failed": "Йөкләү уңышсыз",
+  "download.fileInUse": "{{name}} файлы башка кушымтада ачык булганга саклап булмады. Аны ябып кабат тырышып карагыз.",
   "download.saved": "{{name}} сакланды",
   "download.savedTo": "{{path}} эченә сакланды",
   "errors.error_0": "Ярар",

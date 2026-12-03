@@ -2739,6 +2739,7 @@
   "dmMessage.waveWelcomeDM": "Покличіть на привітання до {{username}}",
   "download.downloading": "Завантаження {{name}}…",
   "download.failed": "Не вдалося завантажити",
+  "download.fileInUse": "Не вдалося зберегти {{name}}, оскільки файл відкритий в іншій програмі. Закрийте його та спробуйте ще раз.",
   "download.saved": "{{name}} збережено",
   "download.savedTo": "Збережено в {{path}}",
   "errors.error_0": "Гаразд",

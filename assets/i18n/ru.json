@@ -2978,6 +2978,7 @@
   "dmMessage.waveWelcomeDM": "Помахать {{username}}",
   "download.downloading": "Загрузка {{name}}…",
   "download.failed": "Не удалось скачать",
+  "download.fileInUse": "Не удалось сохранить {{name}}, так как файл открыт в другом приложении. Закройте его и попробуйте снова.",
   "download.saved": "{{name}} сохранён",
   "download.savedTo": "Сохранено в {{path}}",
   "errors.error_0": "ОК",

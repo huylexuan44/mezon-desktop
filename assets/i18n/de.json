@@ -2740,6 +2740,7 @@
   "dmMessage.waveWelcomeDM": "Winke {{username}} zu",
   "download.downloading": "{{name}} wird heruntergeladen…",
   "download.failed": "Download fehlgeschlagen",
+  "download.fileInUse": "{{name}} konnte nicht gespeichert werden, da die Datei in einer anderen App geöffnet ist. Schließe sie und versuche es erneut.",
   "download.saved": "{{name}} gespeichert",
   "download.savedTo": "Gespeichert unter {{path}}",
   "errors.error_0": "OK",

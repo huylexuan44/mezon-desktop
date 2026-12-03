@@ -2739,6 +2739,7 @@
   "dmMessage.waveWelcomeDM": "Wenk naar {{username}}",
   "download.downloading": "{{name}} downloaden…",
   "download.failed": "Download mislukt",
+  "download.fileInUse": "Kan {{name}} niet opslaan omdat het bestand in een andere app is geopend. Sluit het en probeer het opnieuw.",
   "download.saved": "{{name}} opgeslagen",
   "download.savedTo": "Opgeslagen in {{path}}",
   "errors.error_0": "OK",

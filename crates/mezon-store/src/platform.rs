@@ -14,6 +14,7 @@ pub enum DownloadEvent {
         asked: bool,
     },
     Failed,
+    FileInUse,
     DialogFailed,
 }
 
@@ -156,7 +157,11 @@ pub fn download_url_with_dialog(
             },
             Err(error) => {
                 tracing::error!("attachment download failed: {error}");
-                DownloadEvent::Failed
+                if mezon_client::transport_runtime::is_file_in_use(&error) {
+                    DownloadEvent::FileInUse
+                } else {
+                    DownloadEvent::Failed
+                }
             }
         };
         cx.update(|cx| on_event(event, cx));
@@ -644,6 +649,7 @@ mod tests {
                 DownloadEvent::Finished { asked: true, .. } => "finished-asked",
                 DownloadEvent::Finished { asked: false, .. } => "finished-unasked",
                 DownloadEvent::Failed => "failed",
+                DownloadEvent::FileInUse => "file-in-use",
                 DownloadEvent::DialogFailed => "dialog-failed",
             })
         }

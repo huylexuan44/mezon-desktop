@@ -2739,6 +2739,7 @@
   "dmMessage.waveWelcomeDM": "Faites un signe de main à {{username}}",
   "download.downloading": "Téléchargement de {{name}}…",
   "download.failed": "Échec du téléchargement",
+  "download.fileInUse": "Impossible d'enregistrer {{name}} car le fichier est ouvert dans une autre application. Fermez-le et réessayez.",
   "download.saved": "{{name}} enregistré",
   "download.savedTo": "Enregistré dans {{path}}",
   "errors.error_0": "OK",
