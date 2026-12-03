@@ -2218,7 +2218,7 @@ fn social_poster(kind: LinkKind, url: &str) -> Option<SocialPoster> {
                 height,
             })
         }
-        LinkKind::TikTok => Some(SocialPoster {
+        LinkKind::TikTok => mezon_client::social::is_tiktok_link(url).then(|| SocialPoster {
             source: SharedString::from(url.to_string()),
             width: 253.,
             height: 450.,
@@ -4535,5 +4535,15 @@ mod emoji_layout_tests {
             assert_eq!(mentions[1].1.user_id, "");
             assert_eq!(mentions[1].1.role_id, "200");
         });
+    }
+
+    #[test]
+    fn social_poster_rejects_non_tiktok_hosts_for_tiktok_links() {
+        use super::social_poster;
+        use mezon_store::LinkKind;
+
+        assert!(social_poster(LinkKind::TikTok, "https://evil.tld/tiktok.com/").is_none());
+        assert!(social_poster(LinkKind::TikTok, "https://www.tiktok.com/@a/video/123").is_some());
+        assert!(social_poster(LinkKind::TikTok, "https://vm.tiktok.com/ZSjnnkQeP/").is_some());
     }
 }
