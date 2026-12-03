@@ -5081,7 +5081,7 @@ impl ChannelList {
             changed |= entries.len() != before;
         }
         if changed {
-            self.persist_recent_channels(cx);
+            self.schedule_persist_recent_channels(cx);
         }
     }
 
