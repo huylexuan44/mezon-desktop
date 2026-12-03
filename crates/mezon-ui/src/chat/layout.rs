@@ -1328,8 +1328,11 @@ impl ChatLayout {
             Route::Thread {
                 clan_id,
                 channel_id,
-                ..
-            } => self.sync_channel_route(clan_id, channel_id, cx),
+                thread_id,
+            } => {
+                self.sync_channel_route(clan_id, channel_id, cx);
+                self.record_visited_thread(clan_id, thread_id, cx);
+            }
             Route::Canvas {
                 clan_id,
                 channel_id,
@@ -1340,13 +1343,9 @@ impl ChatLayout {
                 message_type,
             } => {
                 self.pending_channel_id = None;
-                let already_current =
-                    self.direct_store.read(cx).current().map(|(id, _)| id) == Some(direct_id);
-                if !already_current {
-                    self.channel_list.update(cx, |channel_list, cx| {
-                        channel_list.record_previous_channel(ClanId(0), direct_id, cx);
-                    });
-                }
+                self.channel_list.update(cx, |channel_list, cx| {
+                    channel_list.record_previous_channel(ClanId(0), direct_id, cx);
+                });
                 self.direct_store
                     .update(cx, |store, cx| store.ensure_loaded(cx));
                 let channel_type = message_type.parse::<i32>().unwrap_or_else(|_| {
@@ -1390,6 +1389,30 @@ impl ChatLayout {
         self.sync_member_list_visibility(cx);
     }
 
+    fn record_visited_thread(
+        &mut self,
+        clan_id: ClanId,
+        thread_id: ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let recordable = self
+            .channel_list
+            .read(cx)
+            .channel(clan_id, thread_id)
+            .is_some_and(|channel| {
+                matches!(
+                    channel.channel_type,
+                    ChannelType::Text | ChannelType::Thread
+                )
+            });
+        if !recordable {
+            return;
+        }
+        self.channel_list.update(cx, |channel_list, cx| {
+            channel_list.record_recent_channel(clan_id, thread_id, cx);
+        });
+    }
+
     fn sync_channel_route(
         &mut self,
         clan_id: ClanId,
@@ -1410,12 +1433,12 @@ impl ChatLayout {
         };
         if present {
             self.pending_channel_id = None;
-            if !already_active {
-                self.channel_list.update(cx, |channel_list, cx| {
-                    channel_list.record_previous_channel(clan_id, channel_id, cx);
+            self.channel_list.update(cx, |channel_list, cx| {
+                channel_list.record_previous_channel(clan_id, channel_id, cx);
+                if !already_active {
                     channel_list.select_channel(channel_id, cx);
-                });
-            }
+                }
+            });
             MessagesStore::global(cx).update(cx, |store, cx| {
                 store.open_channel_in_clan(clan_id, channel_id, cx);
             });
@@ -1443,9 +1466,7 @@ impl ChatLayout {
         {
             self.pending_channel_id = None;
             self.channel_list.update(cx, |channel_list, cx| {
-                if channel_list.active_channel_id != Some(channel_id) {
-                    channel_list.record_previous_channel(clan_id, channel_id, cx);
-                }
+                channel_list.record_previous_channel(clan_id, channel_id, cx);
                 channel_list.select_channel(channel_id, cx);
             });
             MessagesStore::global(cx).update(cx, |store, cx| {

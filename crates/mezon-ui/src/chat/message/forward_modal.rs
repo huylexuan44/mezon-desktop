@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{
@@ -9,11 +9,11 @@ use gpui::{
 };
 use mezon_store::{
     BadgeService, ChannelEvent, ChannelId, ChannelList, ChannelType, ClanId, ClanList,
-    CtrlKChannel, CtrlKSearchStore, DirectKind, DirectMessageStore, ForwardFailure, ForwardTarget,
-    FriendState, FriendStore, MAX_FORWARD_MESSAGE_LENGTH, Message, MessageRef, MessagesEvent,
-    MessagesStore, ProfileContext, SEARCH_CTRL_K_MAX_TEXT_BYTES, ShareContactSubject, UserId,
-    UsersByUserStore, channel_join_params, is_age_restricted, resolve_avatar_url,
-    resolve_user_profile,
+    CtrlKChannel, CtrlKSearchStore, DirectChannel, DirectKind, DirectMessageStore, ForwardFailure,
+    ForwardTarget, FriendState, FriendStore, MAX_FORWARD_MESSAGE_LENGTH, Message, MessageRef,
+    MessagesEvent, MessagesStore, ProfileContext, RECENT_CHANNEL_LIMIT, RecentChannel,
+    SEARCH_CTRL_K_MAX_TEXT_BYTES, ShareContactSubject, UserId, UsersByUserStore,
+    channel_join_params, is_age_restricted, resolve_avatar_url, resolve_user_profile,
 };
 
 use crate::app::shell::Shell;
@@ -32,6 +32,7 @@ use crate::theme::{ActiveTheme, Theme};
 const ROW_PX: f32 = 32.;
 const LIST_PX: f32 = 300.;
 const MAX_RESULTS: usize = 15;
+const SUGGESTION_LIMIT: usize = RECENT_CHANNEL_LIMIT;
 const COUNTER_VISIBLE_AT: usize = MAX_FORWARD_MESSAGE_LENGTH - 200;
 const COUNTER_WARN_AT: usize = MAX_FORWARD_MESSAGE_LENGTH - 100;
 
@@ -253,10 +254,10 @@ fn build_options(cx: &App) -> Vec<ForwardOption> {
         .collect();
 
     for dm in DirectMessageStore::global(cx).read(cx).channels() {
+        if !visible_direct(dm, &blocked, me) {
+            continue;
+        }
         if let Some(peer) = dm.peer_user_id {
-            if blocked.contains(&peer) || Some(peer) == me {
-                continue;
-            }
             dm_peers.insert(peer);
         }
         let avatar = if dm.avatar.is_empty() {
@@ -354,7 +355,181 @@ fn build_options(cx: &App) -> Vec<ForwardOption> {
         }));
     }
 
+    append_unlisted_recent_channels(&mut options, cx);
     options
+}
+
+fn sharing_recency(last_seen: i64, last_sent: i64) -> i64 {
+    if last_seen > 0 { last_seen } else { last_sent }
+}
+
+fn visible_direct(dm: &DirectChannel, blocked: &HashSet<UserId>, me: Option<UserId>) -> bool {
+    if let Some(peer) = dm.peer_user_id
+        && (blocked.contains(&peer) || Some(peer) == me)
+    {
+        return false;
+    }
+    !dm.label.trim().is_empty() || !dm.peer_username.trim().is_empty()
+}
+
+fn excluded_forward_channel(sources: &[MessageRef], cx: &App) -> Option<ChannelId> {
+    if MessagesStore::global(cx)
+        .read(cx)
+        .active_topic_id()
+        .is_some()
+    {
+        return None;
+    }
+    sources
+        .first()
+        .map(|source| source.bucket)
+        .filter(|id| !id.is_zero())
+}
+
+fn ordered_suggestions(
+    recent_ids: &[ChannelId],
+    direct_ids_by_recency: &[ChannelId],
+    resolvable: &HashSet<ChannelId>,
+    exclude: Option<ChannelId>,
+    limit: usize,
+) -> Vec<ChannelId> {
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |id: ChannelId| {
+        if ordered.len() >= limit || id.is_zero() || Some(id) == exclude || !seen.insert(id) {
+            return;
+        }
+        ordered.push(id);
+    };
+    for id in recent_ids {
+        if resolvable.contains(id) {
+            push(*id);
+        }
+    }
+    for id in direct_ids_by_recency {
+        if resolvable.contains(id) {
+            push(*id);
+        }
+    }
+    ordered
+}
+
+fn suggestion_hits(options: &[ForwardOption], cx: &App, exclude: Option<ChannelId>) -> Vec<Hit> {
+    let mut index: HashMap<ChannelId, usize> = HashMap::new();
+    for (ix, option) in options.iter().enumerate() {
+        if let TargetKey::Channel(id) = option.key {
+            index.entry(id).or_insert(ix);
+        }
+    }
+    let directs = DirectMessageStore::global(cx).read(cx);
+    let mut direct_ids: Vec<(ChannelId, i64)> = directs
+        .channels()
+        .iter()
+        .filter(|dm| index.contains_key(&dm.id))
+        .map(|dm| {
+            (
+                dm.id,
+                sharing_recency(dm.last_seen_timestamp, dm.last_sent_timestamp),
+            )
+        })
+        .collect();
+    direct_ids.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    let direct_ids: Vec<ChannelId> = direct_ids.into_iter().map(|(id, _)| id).collect();
+
+    let recent_ids = BadgeService::global(cx)
+        .read(cx)
+        .current_user_id(cx)
+        .map(|user_id| {
+            ChannelList::global(cx)
+                .read(cx)
+                .recent_channels(user_id)
+                .iter()
+                .map(|entry| entry.channel_id)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let resolvable = index.keys().copied().collect();
+    ordered_suggestions(
+        &recent_ids,
+        &direct_ids,
+        &resolvable,
+        exclude,
+        SUGGESTION_LIMIT,
+    )
+    .into_iter()
+    .filter_map(|id| index.get(&id).copied().map(Hit::Local))
+    .collect()
+}
+
+fn append_unlisted_recent_channels(options: &mut Vec<ForwardOption>, cx: &App) {
+    let Some(user_id) = BadgeService::global(cx).read(cx).current_user_id(cx) else {
+        return;
+    };
+    let mut seen: HashSet<ChannelId> = options
+        .iter()
+        .filter_map(|option| match option.key {
+            TargetKey::Channel(id) => Some(id),
+            TargetKey::User(_) => None,
+        })
+        .collect();
+    let channels = ChannelList::global(cx);
+    let channels = channels.read(cx);
+    let clans = ClanList::global(cx);
+    let clans = clans.read(cx);
+    let recent = channels.recent_channels(user_id).to_vec();
+    for entry in &recent {
+        if !entry.clan_id.is_real_clan() || !seen.insert(entry.channel_id) {
+            continue;
+        }
+        if let Some(option) = recent_clan_option(entry, channels, clans) {
+            options.push(option);
+        }
+    }
+}
+
+fn recent_clan_option(
+    entry: &RecentChannel,
+    channels: &ChannelList,
+    clans: &ClanList,
+) -> Option<ForwardOption> {
+    if channels.recent_entry_is_stale(entry) {
+        return None;
+    }
+    let clan_name = clans.clan(entry.clan_id)?.name.clone();
+    if let Some(live) = channels
+        .channel(entry.clan_id, entry.channel_id)
+        .or_else(|| channels.user_channel(entry.channel_id))
+    {
+        if !matches!(live.channel_type, ChannelType::Text | ChannelType::Thread) {
+            return None;
+        }
+        return channel_option(ChannelRow {
+            clan_id: live.clan_id,
+            channel_id: live.id,
+            parent_id: live.parent_id,
+            name: &live.name,
+            clan_name: &clan_name,
+            channel_type: live.channel_type,
+            private: live.private,
+            age_restricted: live.age_restricted,
+            last_sent_timestamp: live.last_sent_timestamp,
+        });
+    }
+    let label = entry.label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    channel_option(ChannelRow {
+        clan_id: entry.clan_id,
+        channel_id: entry.channel_id,
+        parent_id: (entry.parent_id != 0).then_some(ChannelId(entry.parent_id)),
+        name: label,
+        clan_name: &clan_name,
+        channel_type: ChannelType::from_raw(u32::try_from(entry.channel_type).unwrap_or(0)),
+        private: entry.private,
+        age_restricted: 0,
+        last_sent_timestamp: 0,
+    })
 }
 
 struct ChannelRow<'a> {
@@ -560,6 +735,7 @@ fn fold_i64(hash: &mut u64, value: i64) {
 /// allocating. `build_options` itself costs a `format!` plus several `String`
 /// clones per row, so it must not run on every store notify just to be discarded.
 fn source_fingerprint(cx: &App) -> u64 {
+    let me = BadgeService::global(cx).read(cx).current_user_id(cx);
     let mut hash = FNV_OFFSET;
     for dm in DirectMessageStore::global(cx).read(cx).channels() {
         fold_i64(&mut hash, dm.id.get());
@@ -567,6 +743,7 @@ fn source_fingerprint(cx: &App) -> u64 {
         fold_str(&mut hash, &dm.avatar);
         fold_str(&mut hash, &dm.peer_username);
         fold_i64(&mut hash, dm.last_sent_timestamp);
+        fold_i64(&mut hash, dm.last_seen_timestamp);
         fold_i64(&mut hash, dm.peer_user_id.map_or(0, |id| id.get()));
     }
     for friend in FriendStore::global(cx).read(cx).friends() {
@@ -576,7 +753,9 @@ fn source_fingerprint(cx: &App) -> u64 {
         fold_str(&mut hash, &friend.username);
         fold_str(&mut hash, &friend.avatar_url);
     }
-    for channel in ChannelList::global(cx).read(cx).user_channels() {
+    let channels = ChannelList::global(cx);
+    let channels = channels.read(cx);
+    for channel in channels.user_channels() {
         fold_i64(&mut hash, channel.id.get());
         fold_str(&mut hash, &channel.name);
         fold_str(&mut hash, &channel.clan_name);
@@ -585,6 +764,16 @@ fn source_fingerprint(cx: &App) -> u64 {
         fold_u64(&mut hash, u64::from(channel.private));
         fold_i64(&mut hash, channel.parent_id.map_or(0, |id| id.get()));
         fold_i64(&mut hash, i64::from(channel.age_restricted));
+    }
+    if let Some(user_id) = me {
+        for entry in channels.recent_channels(user_id) {
+            fold_i64(&mut hash, entry.channel_id.get());
+            fold_i64(&mut hash, entry.clan_id.get());
+            fold_i64(&mut hash, i64::from(entry.channel_type));
+            fold_str(&mut hash, &entry.label);
+            fold_u64(&mut hash, u64::from(entry.private));
+            fold_i64(&mut hash, entry.parent_id);
+        }
     }
     for clan in &ClanList::global(cx).read(cx).clans {
         fold_i64(&mut hash, clan.id.get());
@@ -601,6 +790,7 @@ pub struct ForwardMessageModal {
     shared: SharedContent,
     shared_summary: Option<SharedString>,
     options: Vec<ForwardOption>,
+    suggestions: Vec<Hit>,
     searched_options: Vec<ForwardOption>,
     searched_channels: Vec<CtrlKChannel>,
     lost_channels: HashSet<ChannelId>,
@@ -644,7 +834,10 @@ impl ForwardMessageModal {
             return;
         }
         DirectMessageStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
-        ChannelList::global(cx).update(cx, |store, cx| store.ensure_user_channels_loaded(cx));
+        ChannelList::global(cx).update(cx, |store, cx| {
+            store.ensure_user_channels_loaded(cx);
+            store.prune_stale_recents(cx);
+        });
         FriendStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
 
         let search_ph =
@@ -726,10 +919,7 @@ impl ForwardMessageModal {
                 options_contain_user(&this.options, matches)
             });
             let image_cache = crate::image_cache::shared_avatar_cache(cx);
-            let options = build_options(cx);
-            let filtered = (0..options.len().min(MAX_RESULTS))
-                .map(Hit::Local)
-                .collect();
+            let built = build_forward_lists(cx, excluded_forward_channel(&sources, cx));
             let shared = build_shared_content(&sources, cx);
             let shared_summary = shared.summary(&locale_for_labels);
             Self {
@@ -739,13 +929,14 @@ impl ForwardMessageModal {
                 shared_summary,
                 locale,
                 sources,
-                options,
+                options: built.options,
+                suggestions: built.suggestions.clone(),
                 searched_options: Vec::new(),
                 searched_channels: Vec::new(),
                 lost_channels: HashSet::new(),
                 last_server_query: None,
                 server_search_pending: false,
-                filtered,
+                filtered: built.suggestions,
                 scope: SearchScope::All,
                 selected: HashSet::new(),
                 search_input,
@@ -840,7 +1031,10 @@ impl ForwardMessageModal {
     }
 
     fn reload_options(&mut self, cx: &mut Context<Self>) {
-        self.options = build_options(cx);
+        ChannelList::global(cx).update(cx, |store, cx| store.prune_stale_recents(cx));
+        let built = build_forward_lists(cx, excluded_forward_channel(&self.sources, cx));
+        self.options = built.options;
+        self.suggestions = built.suggestions;
         self.rebuild_searched_options(cx);
         self.prune_selection();
         self.recompute_filtered(cx);
@@ -895,10 +1089,18 @@ impl ForwardMessageModal {
         let channels = channels.read(cx);
         let clans = ClanList::global(cx);
         let clans = clans.read(cx);
+        let listed: HashSet<ChannelId> = self
+            .options
+            .iter()
+            .filter_map(|option| match option.key {
+                TargetKey::Channel(id) => Some(id),
+                TargetKey::User(_) => None,
+            })
+            .collect();
         self.searched_options = searched_options(
             &self.searched_channels,
             |channel| {
-                channels.user_channel(channel.channel_id).is_some()
+                listed.contains(&channel.channel_id)
                     || is_removed(channels, channel.channel_id, channel.parent_id)
             },
             |clan_id| clans.clan(clan_id).map(|clan| clan.name.as_str()),
@@ -968,6 +1170,10 @@ impl ForwardMessageModal {
     fn recompute_filtered(&mut self, cx: &App) {
         let (scope, needle) = self.current_query(cx);
         self.scope = scope;
+        if needle.is_empty() && scope == SearchScope::All {
+            self.filtered = self.suggestions.clone();
+            return;
+        }
         self.filtered = search_hits(&self.options, &self.searched_options, scope, &needle);
     }
 
@@ -1579,6 +1785,20 @@ fn share_option_excluded(option: &ForwardOption, exclude: UserId, cx: &App) -> b
             .is_some_and(|dm| {
                 matches!(dm.kind, DirectKind::Dm) && dm.peer_user_id == Some(exclude)
             }),
+    }
+}
+
+struct ForwardLists {
+    options: Vec<ForwardOption>,
+    suggestions: Vec<Hit>,
+}
+
+fn build_forward_lists(cx: &App, exclude: Option<ChannelId>) -> ForwardLists {
+    let options = build_options(cx);
+    let suggestions = suggestion_hits(&options, cx, exclude);
+    ForwardLists {
+        options,
+        suggestions,
     }
 }
 
@@ -2505,6 +2725,96 @@ mod tests {
             vec![Hit::Local(0)],
             "with no query only local rows are listed"
         );
+    }
+
+    #[test]
+    fn sharing_recency_prefers_the_last_time_the_conversation_was_seen() {
+        assert_eq!(sharing_recency(40, 90), 40);
+        assert_eq!(sharing_recency(0, 90), 90);
+    }
+
+    #[test]
+    fn suggestions_lead_with_recent_channels_then_fill_directs() {
+        let recent = [ChannelId(8), ChannelId(3), ChannelId(99)];
+        let directs = [ChannelId(3), ChannelId(5), ChannelId(1)];
+        let resolvable = HashSet::from([ChannelId(8), ChannelId(3), ChannelId(5), ChannelId(1)]);
+
+        assert_eq!(
+            ordered_suggestions(&recent, &directs, &resolvable, None, SUGGESTION_LIMIT),
+            vec![ChannelId(8), ChannelId(3), ChannelId(5), ChannelId(1)],
+            "a channel opened recently stays ahead of a direct message with a newer last-sent \
+             time; a recent id that is no longer a destination is dropped; directs already in \
+             the recent prefix are not repeated"
+        );
+    }
+
+    #[test]
+    fn suggestions_skip_the_source_channel_and_stop_at_the_limit() {
+        let recent = [ChannelId(4), ChannelId(2)];
+        let directs: Vec<ChannelId> = (1..=30).map(ChannelId).collect();
+        let resolvable = directs.iter().copied().collect();
+
+        let suggested = ordered_suggestions(
+            &recent,
+            &directs,
+            &resolvable,
+            Some(ChannelId(2)),
+            SUGGESTION_LIMIT,
+        );
+
+        assert_eq!(suggested.len(), SUGGESTION_LIMIT);
+        assert_eq!(suggested[0], ChannelId(4));
+        assert!(!suggested.contains(&ChannelId(2)));
+        assert_eq!(suggested[1], ChannelId(1));
+    }
+
+    #[test]
+    fn a_direct_without_a_name_is_not_a_forward_destination() {
+        let me = Some(UserId(1));
+        let blocked = HashSet::from([UserId(9)]);
+        assert!(!visible_direct(
+            &direct_channel(2, Some(UserId(9)), "Ada", ""),
+            &blocked,
+            me
+        ));
+        assert!(!visible_direct(
+            &direct_channel(3, Some(UserId(1)), "Me", ""),
+            &blocked,
+            me
+        ));
+        assert!(!visible_direct(
+            &direct_channel(4, None, "  ", ""),
+            &blocked,
+            me
+        ));
+        assert!(visible_direct(
+            &direct_channel(5, Some(UserId(6)), "Ada", "ada"),
+            &blocked,
+            me
+        ));
+    }
+
+    fn direct_channel(
+        id: i64,
+        peer_user_id: Option<UserId>,
+        label: &str,
+        peer_username: &str,
+    ) -> DirectChannel {
+        DirectChannel {
+            id: ChannelId(id),
+            label: label.into(),
+            kind: DirectKind::Dm,
+            avatar: String::new(),
+            peer_user_id,
+            peer_username: peer_username.into(),
+            creator_id: None,
+            online: false,
+            member_count: 2,
+            unread_count: 0,
+            last_sent_timestamp: 0,
+            last_seen_timestamp: 0,
+            create_time_seconds: 0,
+        }
     }
 
     #[test]
