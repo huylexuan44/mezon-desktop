@@ -24,7 +24,7 @@ const MCP_HTTP_CONFIG: &str = r#"{
   "mcpServers": {
     "mezon-http": {
       "type": "http",
-      "url": "http://127.0.0.1:{port}/mcp"
+      "url": {url}
     }
   }
 }"#;
@@ -416,12 +416,10 @@ fn mcp_stdio_server(read_only: bool) -> String {
 }
 
 fn mcp_http_server(status: &McpServerStatus) -> String {
-    let port = status
-        .port
-        .filter(|_| status.running)
-        .map(|port| port.to_string())
-        .unwrap_or_else(|| "{port}".to_string());
-    MCP_HTTP_CONFIG.replace("{port}", &port)
+    let url = mcp_server_url(status).unwrap_or_else(|| "http://127.0.0.1:{port}/mcp".to_string());
+    let quoted_url = serde_json::to_string(&url)
+        .unwrap_or_else(|_| "\"http://127.0.0.1:{port}/mcp\"".to_string());
+    MCP_HTTP_CONFIG.replace("{url}", &quoted_url)
 }
 
 fn render_mcp_copy_button(
@@ -848,11 +846,14 @@ mod tests {
                 running: true,
                 port: Some(3179),
                 read_only: false,
-                url: Some("http://127.0.0.1:3179/mcp".to_string()),
+                url: Some("http://127.0.0.1:3179/mcp?token=secret-token".to_string()),
             }),
         ] {
-            serde_json::from_str::<serde_json::Value>(&config)
+            let parsed = serde_json::from_str::<serde_json::Value>(&config)
                 .unwrap_or_else(|e| panic!("{config}\n\nis not valid JSON: {e}"));
+            if let Some(url) = parsed["mcpServers"]["mezon-http"]["url"].as_str() {
+                assert_eq!(url, "http://127.0.0.1:3179/mcp?token=secret-token");
+            }
         }
     }
 
