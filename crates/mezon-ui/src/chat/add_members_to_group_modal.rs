@@ -12,7 +12,7 @@ use gpui::{
     Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use mezon_store::{
-    AddGroupMembersError, ChannelId, FriendEvent, FriendState, FriendStore, GroupMembersEvent,
+    AddGroupMembersError, ChannelId, FriendEvent, FriendStore, GroupMembersEvent,
     GroupMembersStore, MAX_GROUP_MEMBERS, UserId,
 };
 
@@ -142,9 +142,7 @@ impl AddMembersToGroupModal {
         let friends = FriendStore::global(cx);
         let friends = friends.read(cx);
         self.all_rows = friends
-            .friends()
-            .iter()
-            .filter(|friend| friend.state != FriendState::Blocked)
+            .accepted_friends()
             .filter(|friend| !current.contains(&friend.id))
             .map(|friend| FriendPickRow::from_friend(friend, cx))
             .collect();
