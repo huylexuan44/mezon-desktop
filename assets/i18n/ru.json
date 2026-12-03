@@ -1337,6 +1337,7 @@
   "clan.clanTemplateModal.description": "Создайте своё собственное пространство для общения с друзьями. Стройте свой клан и начните общаться сегодня.",
   "clan.clanTemplateModal.friendsTemplate": "Друзья",
   "clan.clanTemplateModal.gamingTemplate": "Гейминг",
+  "clan.clanTemplateModal.incomplete": "Клан создан, но некоторые каналы шаблона не удалось добавить.",
   "clan.clanTemplateModal.localCommunityTemplate": "Локальное комьюнити",
   "clan.clanTemplateModal.schoolClubTemplate": "Школьный клуб",
   "clan.clanTemplateModal.startFromTemplate": "Начать с шаблона",

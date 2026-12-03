@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "Din clan är platsen där du umgås med dina vänner. Skapa din egen clan och börja chatta.",
   "clan.clanTemplateModal.friendsTemplate": "Vänner",
   "clan.clanTemplateModal.gamingTemplate": "Spel",
+  "clan.clanTemplateModal.incomplete": "Din clan har skapats, men vissa kanaler från mallen kunde inte läggas till.",
   "clan.clanTemplateModal.localCommunityTemplate": "Lokal gemenskap",
   "clan.clanTemplateModal.schoolClubTemplate": "Skolkultur",
   "clan.clanTemplateModal.startFromTemplate": "Börja med en mall",

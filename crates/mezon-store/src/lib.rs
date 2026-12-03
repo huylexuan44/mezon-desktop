@@ -21,6 +21,7 @@ pub mod channel_users;
 pub mod clan;
 pub mod clan_load;
 pub mod clan_members;
+pub mod clan_template;
 pub mod compose;
 pub mod config;
 pub mod connection;
@@ -146,6 +147,7 @@ pub use clan_load::ClanLoadScheduler;
 pub use clan_members::{
     ClanMember, ClanMembersEvent, ClanMembersStore, User, split_members_by_status,
 };
+pub use clan_template::{ClanTemplateChannel, ClanTemplateError, ClanTemplateSection};
 pub use compose::{ComposeDraft, ComposeStore, ComposeToken, ComposeTokenKind, PendingAttachment};
 pub use config::{
     AppConfig, ProPlanConfig, sticker_display_dimensions, sticker_search_display_dimensions,
@@ -319,10 +321,10 @@ pub use voice::{
     ScreenShareListError, ScreenShareMode, ScreenShareOption, ScreenSharePreview, SfuRole,
     VideoFrameData, VideoFrameStore, VoiceCallStatus, VoiceConnection, VoiceModerationError,
     VoiceParticipant, VoiceRenderFrame, VoiceStore, VoiceStoreEvent, VoiceWaitingUser,
-    camera_tile_id,
-    capture_screen_share_preview, list_screen_share_options, peek_screen_share_options,
-    request_screen_capture_access, screen_capture_permitted, screen_tile_id,
-    system_screen_share_pick, upload_sound_bytes, upload_sound_file, validate_sound_file,
+    camera_tile_id, capture_screen_share_preview, list_screen_share_options,
+    peek_screen_share_options, request_screen_capture_access, screen_capture_permitted,
+    screen_tile_id, system_screen_share_pick, upload_sound_bytes, upload_sound_file,
+    validate_sound_file,
 };
 pub use wallet::{
     SendTokenRequest, TransactionCursor, WalletDetail, WalletEvent, WalletStore, WalletTransaction,

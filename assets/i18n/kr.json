@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "클랜은 친구와 교류하는 곳입니다. 당신만의 클랜을 만들고 대화를 시작하세요.",
   "clan.clanTemplateModal.friendsTemplate": "친구",
   "clan.clanTemplateModal.gamingTemplate": "게임",
+  "clan.clanTemplateModal.incomplete": "클랜이 생성되었지만 템플릿의 일부 채널을 추가하지 못했습니다.",
   "clan.clanTemplateModal.localCommunityTemplate": "지역 커뮤니티",
   "clan.clanTemplateModal.schoolClubTemplate": "학교 동아리",
   "clan.clanTemplateModal.startFromTemplate": "템플릿에서 시작",

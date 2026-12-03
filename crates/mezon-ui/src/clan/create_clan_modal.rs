@@ -1,13 +1,14 @@
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, SharedString,
-    Subscription, Task, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, PathPromptOptions,
+    SharedString, Subscription, Task, Window, div, img, prelude::*, px, rgb,
 };
 use mezon_store::{
-    ClanImageMimeType, ClanList, ClanSaveError, MAX_CLAN_LOGO_BYTES, Settings, is_valid_clan_name,
+    ChannelList, ClanId, ClanImageMimeType, ClanList, ClanSaveError, ClanTemplateError,
+    MAX_CLAN_LOGO_BYTES, Settings, is_valid_clan_name,
 };
 
 use crate::app::shell::Shell;
-use crate::clan::templates::{TEMPLATES, TemplateId};
+use crate::clan::templates::{TEMPLATES, TemplateEntry};
 use crate::components::primitives::{
     Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, h_flex, v_flex,
 };
@@ -35,7 +36,7 @@ pub struct CreateClanModal {
     settings: Entity<Settings>,
     name_input: Entity<InputState>,
     step: ModalStep,
-    selected_template: Option<TemplateId>,
+    selected_template: Option<&'static TemplateEntry>,
     logo_url: Option<SharedString>,
     validation: Validation,
     creating: bool,
@@ -116,7 +117,7 @@ impl CreateClanModal {
         cx.notify();
     }
 
-    fn go_to_details(&mut self, template: Option<TemplateId>, cx: &mut Context<Self>) {
+    fn go_to_details(&mut self, template: Option<&'static TemplateEntry>, cx: &mut Context<Self>) {
         self.selected_template = template;
         self.step = ModalStep::ClanDetails;
         cx.notify();
@@ -227,6 +228,8 @@ impl CreateClanModal {
         }
         let name = self.name_input.read(cx).value().trim().to_string();
         let logo = self.logo_url.as_deref().unwrap_or_default().to_string();
+        let template = self.selected_template;
+        let modal_id = cx.entity_id();
         self.creating = true;
         cx.notify();
 
@@ -234,10 +237,15 @@ impl CreateClanModal {
             .clan_list
             .update(cx, |store, cx| store.create_clan(name, logo, cx));
         self._create_task = Some(cx.spawn(async move |this, cx| match task.await {
-            Ok(_clan_id) => {
+            Ok(clan_id) => {
                 cx.update(|cx| {
                     crate::router::navigate(cx, crate::router::Route::Chat);
-                    Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
+                    match template {
+                        Some(template) => apply_template(clan_id, template, modal_id, cx),
+                        None => {
+                            Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
+                        }
+                    }
                 });
             }
             Err(ClanSaveError::DuplicateName) => {
@@ -318,7 +326,7 @@ impl CreateClanModal {
             .iter()
             .map(|entry| {
                 let label: SharedString = mezon_i18n::t(locale, entry.key).to_string().into();
-                let template_id = entry.id;
+                let template = Some(entry);
                 let icon = entry.icon;
                 let template_icon = Icon::new(icon)
                     .size(px(20.))
@@ -339,7 +347,7 @@ impl CreateClanModal {
                     .mb_2()
                     .hover(|s| s.border_color(theme.brand))
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.go_to_details(Some(template_id), cx)
+                        this.go_to_details(template, cx);
                     }))
                     .child(template_icon)
                     .child(
@@ -530,6 +538,35 @@ impl CreateClanModal {
     }
 }
 
+fn apply_template(
+    clan_id: ClanId,
+    template: &'static TemplateEntry,
+    modal_id: EntityId,
+    cx: &mut App,
+) {
+    let task = ChannelList::global(cx).update(cx, |channels, cx| {
+        channels.apply_clan_template(clan_id, template.sections, cx)
+    });
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            let locale = Settings::try_global(cx)
+                .map(|settings| settings.read(cx).language.clone())
+                .unwrap_or_default();
+            Shell::global(cx).update(cx, |shell, cx| {
+                shell.close_modal_view(modal_id, cx);
+                if outcome == Err(ClanTemplateError::Incomplete) {
+                    shell.error(
+                        mezon_i18n::t(&locale, "clan.clanTemplateModal.incomplete"),
+                        cx,
+                    );
+                }
+            });
+        });
+    })
+    .detach();
+}
+
 impl Render for CreateClanModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = self.settings.read(cx).language.clone();
@@ -583,6 +620,7 @@ impl Render for CreateClanModal {
                         .label(back_label)
                         .ghost()
                         .text_color(gpui::Hsla::from(brand))
+                        .disabled(creating)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.go_back(window, cx);
                         })),

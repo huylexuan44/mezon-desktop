@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "Je clan is waar je met je vrienden communiceert. Maak je eigen clan en begin met chatten.",
   "clan.clanTemplateModal.friendsTemplate": "Vrienden",
   "clan.clanTemplateModal.gamingTemplate": "Gaming",
+  "clan.clanTemplateModal.incomplete": "Je clan is aangemaakt, maar sommige kanalen uit de sjabloon konden niet worden toegevoegd.",
   "clan.clanTemplateModal.localCommunityTemplate": "Lokale gemeenschap",
   "clan.clanTemplateModal.schoolClubTemplate": "Schoolclub",
   "clan.clanTemplateModal.startFromTemplate": "Start vanuit een sjabloon",

@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "Votre clan est l'endroit où vous interagissez avec vos amis. Créez votre propre clan et commencez à discuter.",
   "clan.clanTemplateModal.friendsTemplate": "Amis",
   "clan.clanTemplateModal.gamingTemplate": "Jeux",
+  "clan.clanTemplateModal.incomplete": "Votre clan a été créé, mais certains canaux du modèle n'ont pas pu être ajoutés.",
   "clan.clanTemplateModal.localCommunityTemplate": "Communauté locale",
   "clan.clanTemplateModal.schoolClubTemplate": "Club scolaire",
   "clan.clanTemplateModal.startFromTemplate": "Commencer à partir d'un modèle",

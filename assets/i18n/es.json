@@ -1331,6 +1331,7 @@
   "clan.clanTemplateModal.description": "Crea tu propio espacio para conectar con amigos. Construye tu clan y comienza a chatear hoy.",
   "clan.clanTemplateModal.friendsTemplate": "Amigos",
   "clan.clanTemplateModal.gamingTemplate": "Gaming",
+  "clan.clanTemplateModal.incomplete": "Tu clan se ha creado, pero no se pudieron añadir algunos canales de la plantilla.",
   "clan.clanTemplateModal.localCommunityTemplate": "Comunidad Local",
   "clan.clanTemplateModal.schoolClubTemplate": "Club Escolar",
   "clan.clanTemplateModal.startFromTemplate": "Comenzar desde una plantilla",

@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "Dein Clan ist der Ort, an dem du dich mit deinen Freunden austauschst. Erstelle deinen eigenen Clan und fang an zu chatten.",
   "clan.clanTemplateModal.friendsTemplate": "Freunde",
   "clan.clanTemplateModal.gamingTemplate": "Gaming",
+  "clan.clanTemplateModal.incomplete": "Dein Clan wurde erstellt, aber einige Kanäle der Vorlage konnten nicht hinzugefügt werden.",
   "clan.clanTemplateModal.localCommunityTemplate": "Lokale Community",
   "clan.clanTemplateModal.schoolClubTemplate": "Schulclub",
   "clan.clanTemplateModal.startFromTemplate": "Mit einem Template starten",

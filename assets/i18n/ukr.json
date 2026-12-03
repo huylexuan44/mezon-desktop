@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "Ваш клан - це місце, де ви спілкуєтесь з друзями. Створіть власний клан та почніть спілкування.",
   "clan.clanTemplateModal.friendsTemplate": "Друзі",
   "clan.clanTemplateModal.gamingTemplate": "Ігри",
+  "clan.clanTemplateModal.incomplete": "Клан створено, але деякі канали шаблону не вдалося додати.",
   "clan.clanTemplateModal.localCommunityTemplate": "Місцева спільнота",
   "clan.clanTemplateModal.schoolClubTemplate": "Шкільний клуб",
   "clan.clanTemplateModal.startFromTemplate": "Почати з шаблону",

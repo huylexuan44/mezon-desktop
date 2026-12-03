@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "Clan to miejsce, gdzie spotykasz się ze swoimi przyjaciółmi. Utwórz swój własny clan i zacznij rozmawiać.",
   "clan.clanTemplateModal.friendsTemplate": "Przyjaciele",
   "clan.clanTemplateModal.gamingTemplate": "Gry",
+  "clan.clanTemplateModal.incomplete": "Klan został utworzony, ale nie udało się dodać niektórych kanałów z szablonu.",
   "clan.clanTemplateModal.localCommunityTemplate": "Społeczność lokalna",
   "clan.clanTemplateModal.schoolClubTemplate": "Klub szkolny",
   "clan.clanTemplateModal.startFromTemplate": "Rozpocznij od szablonu",

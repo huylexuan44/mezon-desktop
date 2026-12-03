@@ -1337,6 +1337,7 @@
   "clan.clanTemplateModal.description": "Дусларыгыз белән аралашу өчен үз арагызны булдырыгыз. Кланыгызны төзегез һәм бүген сөйләшә башлагыз.",
   "clan.clanTemplateModal.friendsTemplate": "Дуслар",
   "clan.clanTemplateModal.gamingTemplate": "Уеннар",
+  "clan.clanTemplateModal.incomplete": "Клан булдырылды, ләкин үрнәктәге кайбер каналларны өстәп булмады.",
   "clan.clanTemplateModal.localCommunityTemplate": "Җирле җәмгыять",
   "clan.clanTemplateModal.schoolClubTemplate": "Мәктәп клубы",
   "clan.clanTemplateModal.startFromTemplate": "Үрнәктән башлау",

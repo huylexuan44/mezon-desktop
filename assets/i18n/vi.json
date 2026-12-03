@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "Clan của bạn là nơi bạn giao lưu với bạn bè của mình. Hãy tạo Clan của riêng bạn và bắt đầu trò chuyện.",
   "clan.clanTemplateModal.friendsTemplate": "Bạn bè",
   "clan.clanTemplateModal.gamingTemplate": "Trò chơi",
+  "clan.clanTemplateModal.incomplete": "Đã tạo clan, nhưng một số kênh trong mẫu chưa được thêm.",
   "clan.clanTemplateModal.localCommunityTemplate": "Cộng đồng địa phương",
   "clan.clanTemplateModal.schoolClubTemplate": "Câu lạc bộ trường học",
   "clan.clanTemplateModal.startFromTemplate": "Bắt đầu từ một mẫu",

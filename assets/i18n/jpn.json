@@ -1328,6 +1328,7 @@
   "clan.clanTemplateModal.description": "クランはあなたとお気に入りの人々と交流する場所です。あなたのクランを作成してチャットを始めましょう。",
   "clan.clanTemplateModal.friendsTemplate": "友達",
   "clan.clanTemplateModal.gamingTemplate": "ゲーム",
+  "clan.clanTemplateModal.incomplete": "クランは作成されましたが、テンプレートの一部のチャンネルを追加できませんでした。",
   "clan.clanTemplateModal.localCommunityTemplate": "ローカルコミュニティ",
   "clan.clanTemplateModal.schoolClubTemplate": "学校クラブ",
   "clan.clanTemplateModal.startFromTemplate": "テンプレートから始める",
