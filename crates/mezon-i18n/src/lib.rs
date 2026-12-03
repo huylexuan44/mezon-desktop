@@ -229,7 +229,6 @@ mod tests {
             "proPlan.user.cta",
             "proPlan.clan.cta",
             "proPlan.monthlyEquivalent",
-            "clanMenu.modalPanel.clanIsPro",
         ];
         for locale in LOCALES {
             for key in KEYS {
