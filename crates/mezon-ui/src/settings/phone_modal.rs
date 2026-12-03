@@ -109,7 +109,12 @@ impl PhoneModal {
                         }
                         PhoneLinkError::Failed => "accountSetting.setPhoneModal.updatePhoneFail",
                     };
-                    this.phone_error = Some(mezon_i18n::t(&this.locale, key).into());
+                    let message: SharedString = mezon_i18n::t(&this.locale, key).into();
+                    if this.awaiting_otp {
+                        this.otp_error = Some(message);
+                    } else {
+                        this.phone_error = Some(message);
+                    }
                     cx.notify();
                 }
                 AccountEvent::PhoneVerified => {
@@ -220,6 +225,14 @@ impl PhoneModal {
             .update(cx, |store, cx| store.verify_phone(req_id, code, phone, cx));
     }
 
+    fn submit_disabled(&self, cx: &App) -> bool {
+        self.countdown > 0
+            || self.phone_error.is_some()
+            || self.sending
+            || self.verifying
+            || self.phone_input.read(cx).value().is_empty()
+    }
+
     fn back_to_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.awaiting_otp = false;
         self.otp_input
@@ -241,14 +254,9 @@ impl Render for PhoneModal {
                 .clone()
                 .update(cx, |otp, cx| otp.clear(window, cx));
         }
+        let disabled = self.submit_disabled(cx);
         let theme = cx.theme();
         let locale = self.locale.clone();
-        let phone_empty = self.phone_input.read(cx).value().is_empty();
-        let disabled = self.countdown > 0
-            || self.phone_error.is_some()
-            || self.sending
-            || self.verifying
-            || phone_empty;
         let submit_label: SharedString = if self.awaiting_otp {
             let resend = mezon_i18n::t(&locale, "accountSetting.setPhoneModal.resendOtp");
             if self.countdown > 0 {
@@ -472,7 +480,13 @@ impl Render for PhoneModal {
 
 #[cfg(test)]
 mod tests {
-    use crate::phone_util::{is_valid_phone_vn, mask_phone, parse_phone_vn};
+    use std::sync::Arc;
+
+    use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+    use mezon_store::{AccountEvent, AccountStore, PhoneLinkError, RealtimeDispatch};
+
+    use super::PhoneModal;
+    use crate::phone_util::{COUNTRIES, is_valid_phone_vn, mask_phone, parse_phone_vn};
 
     #[test]
     fn parses_local_and_international_forms() {
@@ -501,5 +515,80 @@ mod tests {
     fn masks_all_but_the_last_two_digits() {
         assert_eq!(mask_phone("+84912345678"), "xxx-xxx78");
         assert_eq!(mask_phone("12"), "12");
+    }
+
+    #[test]
+    fn every_selectable_country_matches_the_submitted_dial_code() {
+        let submitted = parse_phone_vn("0912345678");
+        for (name, dial) in COUNTRIES {
+            assert!(
+                submitted.starts_with(dial),
+                "{name} ({dial}) is selectable but submit sends {submitted}"
+            );
+        }
+    }
+
+    fn open_modal(cx: &mut TestAppContext) -> (Entity<PhoneModal>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            AccountStore::init(api, cx);
+        });
+        let cx = cx.add_empty_window();
+        let modal = cx.update(|window, cx| cx.new(|cx| PhoneModal::new("en".into(), window, cx)));
+        modal.update_in(cx, |modal, window, cx| {
+            modal
+                .phone_input
+                .update(cx, |input, cx| input.set_value("0912345678", window, cx));
+        });
+        cx.run_until_parked();
+        (modal, cx)
+    }
+
+    fn emit_send_failure(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            AccountStore::global(cx).update(cx, |_, cx| {
+                cx.emit(AccountEvent::PhoneOtpFailed(PhoneLinkError::Failed));
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn failed_resend_shows_error_on_otp_step_and_keeps_resend_enabled(cx: &mut TestAppContext) {
+        let (modal, cx) = open_modal(cx);
+        modal.update(cx, |modal, _| {
+            modal.awaiting_otp = true;
+            modal.req_id = Some("req".into());
+            modal.parsed_phone = "+84912345678".into();
+            modal.countdown = 0;
+        });
+
+        emit_send_failure(cx);
+
+        let expected = mezon_i18n::t("en", "accountSetting.setPhoneModal.updatePhoneFail");
+        modal.read_with(cx, |modal, cx| {
+            assert_eq!(modal.otp_error.as_deref(), Some(expected));
+            assert!(modal.phone_error.is_none());
+            assert!(!modal.sending);
+            assert!(!modal.submit_disabled(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn failed_first_send_still_shows_error_on_phone_step(cx: &mut TestAppContext) {
+        let (modal, cx) = open_modal(cx);
+
+        emit_send_failure(cx);
+
+        let expected = mezon_i18n::t("en", "accountSetting.setPhoneModal.updatePhoneFail");
+        modal.read_with(cx, |modal, cx| {
+            assert_eq!(modal.phone_error.as_deref(), Some(expected));
+            assert!(modal.otp_error.is_none());
+            assert!(modal.submit_disabled(cx));
+        });
     }
 }

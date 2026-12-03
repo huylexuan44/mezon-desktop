@@ -7,8 +7,10 @@ use mezon_store::{
 };
 
 use crate::app::shell::Shell;
+use crate::chat::avatar_frames::clan_frame_for_id;
+use crate::chat::profile_badges::decorate_avatar;
 use crate::components::primitives::{Button, ButtonVariants, Icon, IconName, h_flex, v_flex};
-use crate::image_cache::LruImageCache;
+use crate::image_cache::{LruImageCache, shared_avatar_cache};
 use crate::router::{Route, navigate};
 use crate::theme::ActiveTheme;
 use crate::util::imgproxy;
@@ -52,6 +54,7 @@ pub struct JoinClanModal {
     joining: bool,
     error: Option<SharedString>,
     image_cache: Entity<LruImageCache>,
+    frame_cache: Entity<LruImageCache>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -112,11 +115,14 @@ impl JoinClanModal {
             .into();
         let store = InviteStore::global(cx);
         let view = cx.new(|cx| {
-            let subscriptions = vec![
+            let mut subscriptions = vec![
                 cx.subscribe(&store, |_this: &mut Self, _, _event: &InviteEvent, cx| {
                     cx.notify()
                 }),
             ];
+            if let Some(clan_list) = ClanList::try_global(cx) {
+                subscriptions.push(cx.observe(&clan_list, |_, _, cx| cx.notify()));
+            }
             Self {
                 focus_handle: cx.focus_handle(),
                 invite_id,
@@ -132,6 +138,7 @@ impl JoinClanModal {
                         cx,
                     )
                 }),
+                frame_cache: shared_avatar_cache(cx),
                 _subscriptions: subscriptions,
             }
         });
@@ -257,19 +264,27 @@ impl Render for JoinClanModal {
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| "M".to_string())
             .into();
+        let clan_frame = details
+            .as_ref()
+            .and_then(|details| clan_frame_for_id(details.clan_id, cx));
+        let radius = if clan_frame.is_some() {
+            px(LOGO_PX / 2.)
+        } else {
+            px(6.)
+        };
         let badge = match logo {
             Some(logo) => div()
                 .image_cache(self.image_cache.clone())
                 .child(
                     img(logo)
                         .size(px(LOGO_PX))
-                        .rounded(px(6.))
+                        .rounded(radius)
                         .object_fit(ObjectFit::Cover),
                 )
                 .into_any_element(),
             None => div()
                 .size(px(LOGO_PX))
-                .rounded(px(6.))
+                .rounded(radius)
                 .bg(theme.bg_secondary)
                 .flex()
                 .items_center()
@@ -280,6 +295,7 @@ impl Render for JoinClanModal {
                 .child(initial)
                 .into_any_element(),
         };
+        let badge = decorate_avatar(badge, px(LOGO_PX), clan_frame, self.frame_cache.clone());
 
         let loading = matches!(state, InviteState::Loading);
         let accepting = self.joining;

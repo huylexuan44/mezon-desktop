@@ -1486,6 +1486,7 @@
   "clanMenu.menu.watchMenu.browseChannels": "채널 탐색",
   "clanMenu.menu.watchMenu.markAsRead": "읽음으로 표시",
   "clanMenu.menu.watchMenu.title": "",
+  "clanMenu.modalPanel.clanIsPro": "클랜이 Pro가 되었습니다!",
   "clanMenu.modalPanel.clanSettings": "클랜 설정",
   "clanMenu.modalPanel.createCategory": "카테고리 만들기",
   "clanMenu.modalPanel.invitePeople": "참가자 초대",

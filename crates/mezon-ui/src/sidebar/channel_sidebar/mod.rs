@@ -11,14 +11,17 @@ use mezon_store::{
     BadgeService, BuzzStore, ChannelId, ChannelList, ChannelType, ClanId, ClanList,
     ClanMembersStore, EventsStore, FAVOR_CATE_ID, OnboardingStore, PERMISSION_ADMINISTRATOR,
     PERMISSION_MANAGE_CLAN, PermissionStore, Settings, SidebarOrderKey, StreamMember, StreamStore,
-    TopicBadgeStore, VoiceMember,
+    TopicBadgeStore, UserId, VoiceMember,
 };
 
 use crate::channel_app::launch_channel_app_from_store;
 use ui::{ScrollAxes, Scrollbars, Tooltip, WithScrollbar};
 
 use crate::app::shell::Shell;
-use crate::chat::profile_badges::render_clan_pro_badge;
+use crate::chat::profile_badges::{
+    UserDecor, decorate_avatar, name_pro_badge, render_clan_pro_badge, resolve_user_decor,
+    subscribe_user_decor,
+};
 use crate::clan::clan_menu::{build_clan_menu, clan_menu_overlay};
 use crate::clan::create_channel_modal::CreateChannelModal;
 use crate::components::compositions::channel_row::{channel_type_icon, shows_left_unread_nub};
@@ -139,6 +142,7 @@ pub struct ChannelSidebar {
     settings: Entity<Settings>,
     items: Rc<Vec<SidebarItem>>,
     icon_image_cache: Entity<crate::image_cache::LruImageCache>,
+    avatar_image_cache: Entity<crate::image_cache::LruImageCache>,
     list_state: ListState,
     first_badged_index: Option<usize>,
     active_clan_name: String,
@@ -191,6 +195,7 @@ pub struct ChannelSidebar {
     _notification_setting_observe: Subscription,
     pending_ctrlk_scroll: bool,
     _onboarding_observe: Subscription,
+    _decor_subs: Vec<Subscription>,
 }
 
 struct ActiveChannelSidebar(gpui::WeakEntity<ChannelSidebar>);
@@ -434,6 +439,9 @@ impl ChannelSidebar {
         let initial_locale = settings.read(cx).language.clone();
         let initial_route_channel = route_active_channel(cx);
         let initial_clan_inputs = clan_inputs_fingerprint(clan_list.read(cx));
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            sidebar_items_contain_user(&this.items, matches)
+        });
         let mut this = Self {
             clan_list,
             channel_list,
@@ -448,6 +456,7 @@ impl ChannelSidebar {
                     cx,
                 )
             }),
+            avatar_image_cache: crate::image_cache::shared_small_avatar_cache(cx),
             list_state,
             first_badged_index: None,
             active_clan_name: String::new(),
@@ -492,6 +501,7 @@ impl ChannelSidebar {
             _notification_setting_observe: notification_setting_observe,
             pending_ctrlk_scroll: false,
             _onboarding_observe: onboarding_observe,
+            _decor_subs: decor_subs,
         };
         cx.set_global(ActiveChannelSidebar(cx.entity().downgrade()));
         this.rebuild_items(cx);
@@ -1426,6 +1436,7 @@ impl Render for ChannelSidebar {
             let sidebar = sidebar.clone();
             let locale = locale.clone();
             let icon_cache = self.icon_image_cache.clone();
+            let avatar_cache = self.avatar_image_cache.clone();
             let category_sort = self
                 .category_sort
                 .as_ref()
@@ -1443,6 +1454,7 @@ impl Render for ChannelSidebar {
                     suppress_hover,
                     &locale,
                     icon_cache.clone(),
+                    avatar_cache.clone(),
                     category_sort.as_ref(),
                 )
             }
@@ -2594,6 +2606,7 @@ fn render_banner_and_events(
     col.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_sidebar_item(
     items: &[SidebarItem],
     ix: usize,
@@ -2605,6 +2618,7 @@ fn render_sidebar_item(
     suppress_hover: bool,
     locale: &str,
     icon_cache: Entity<crate::image_cache::LruImageCache>,
+    avatar_cache: Entity<crate::image_cache::LruImageCache>,
     category_sort: Option<&drag::CategorySortView>,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -3094,11 +3108,15 @@ fn render_sidebar_item(
                     .pl(px(32.))
                     .py(px(2.));
                 for (index, m) in voice_members.iter().take(5).enumerate() {
-                    cluster = cluster.child(
-                        div()
-                            .when(index > 0, |el| el.ml(px(-6.)))
-                            .child(voice_member_avatar(m).with_size(Size::XSmall)),
-                    );
+                    let decor = m
+                        .user_id
+                        .parse::<UserId>()
+                        .ok()
+                        .map(|id| resolve_user_decor(id, cx))
+                        .unwrap_or_default();
+                    cluster = cluster.child(div().when(index > 0, |el| el.ml(px(-6.))).child(
+                        decorated_voice_member_avatar(m, decor, avatar_cache.clone()),
+                    ));
                 }
                 if voice_members.len() > 5 {
                     let extra = (voice_members.len() - 5).min(99);
@@ -3183,55 +3201,98 @@ fn render_sidebar_item(
             elem_id,
             channel_id,
             member,
-        } => div()
-            .id(elem_id.clone())
-            .w_full()
-            .min_w_0()
-            .pl(px(32.))
-            .on_click(on_channel_click(channel_id.clone(), active_clan_id_for_nav))
-            .child(
-                div()
-                    .w(relative(0.9))
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p(px(4.))
-                    .pr(px(8.))
-                    .gap(px(12.))
-                    .rounded(px(8.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(voice_member_avatar(member).with_size(Size::XSmall))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(theme.text_muted)
-                                    .child(member.display_name.clone()),
-                            ),
-                    )
-                    .when(member.sharing_screen, |el| {
-                        el.child(
-                            Icon::new(IconName::ScreenShare)
-                                .size(px(16.))
-                                .text_color(crate::util::user_status::in_voice_icon_color(theme)),
+        } => {
+            let decor = member
+                .user_id
+                .parse::<UserId>()
+                .ok()
+                .map(|id| resolve_user_decor(id, cx))
+                .unwrap_or_default();
+            let pro_badge = name_pro_badge((elem_id.clone(), 1usize), decor.pro, locale, cx);
+            div()
+                .id(elem_id.clone())
+                .w_full()
+                .min_w_0()
+                .pl(px(32.))
+                .on_click(on_channel_click(channel_id.clone(), active_clan_id_for_nav))
+                .child(
+                    div()
+                        .w(relative(0.9))
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .p(px(4.))
+                        .pr(px(8.))
+                        .gap(px(12.))
+                        .rounded(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(decorated_voice_member_avatar(member, decor, avatar_cache))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .text_color(theme.text_muted)
+                                                .child(member.display_name.clone()),
+                                        )
+                                        .when_some(pro_badge, |row, badge| {
+                                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                        }),
+                                ),
                         )
-                    })
-                    .when(member.viewer_count > 0, |el| {
-                        el.child(viewer_count_badge(member.viewer_count, theme))
-                    }),
-            )
-            .into_any_element(),
+                        .when(member.sharing_screen, |el| {
+                            el.child(
+                                Icon::new(IconName::ScreenShare).size(px(16.)).text_color(
+                                    crate::util::user_status::in_voice_icon_color(theme),
+                                ),
+                            )
+                        })
+                        .when(member.viewer_count > 0, |el| {
+                            el.child(viewer_count_badge(member.viewer_count, theme))
+                        }),
+                )
+                .into_any_element()
+        }
     }
+}
+
+fn sidebar_items_contain_user(items: &[SidebarItem], matches: impl Fn(UserId) -> bool) -> bool {
+    items.iter().any(|item| match item {
+        SidebarItem::VoiceMember { member, .. } => {
+            member.user_id.parse::<UserId>().ok().is_some_and(&matches)
+        }
+        SidebarItem::Channel { voice_members, .. } => voice_members
+            .iter()
+            .any(|member| member.user_id.parse::<UserId>().ok().is_some_and(&matches)),
+        _ => false,
+    })
+}
+
+fn decorated_voice_member_avatar(
+    member: &VoiceMemberSlot,
+    decor: UserDecor,
+    avatar_cache: Entity<crate::image_cache::LruImageCache>,
+) -> AnyElement {
+    let avatar = voice_member_avatar(member)
+        .with_size(Size::XSmall)
+        .image_cache(avatar_cache.clone());
+    decorate_avatar(avatar, px(20.), decor.frame, avatar_cache)
 }
 
 fn voice_member_avatar(member: &VoiceMemberSlot) -> Avatar {
@@ -3264,7 +3325,7 @@ fn viewer_count_badge(viewer_count: u32, theme: &Theme) -> gpui::Div {
 mod tests {
     use super::{
         ScrollAnchor, SidebarItem, anchor_target, changed_range, clan_header_inputs_hash,
-        voice_member_items,
+        sidebar_items_contain_user, voice_member_items,
     };
     use crate::sidebar::channel_sidebar::items::VoiceMemberSlot;
     use gpui::{SharedString, px};
@@ -3404,5 +3465,16 @@ mod tests {
             clan_header_inputs_hash("KOMU", true, true, None),
             clan_header_inputs_hash("KOMU", true, true, None),
         );
+    }
+
+    #[test]
+    fn sidebar_items_contain_user_matches_voice_members_only() {
+        let items: Vec<_> =
+            voice_member_items("7", ChannelId(42), vec![member("101", 0)]).collect();
+        assert!(sidebar_items_contain_user(&items, |id| id == mezon_store::UserId(101)));
+        assert!(!sidebar_items_contain_user(&items, |id| id == mezon_store::UserId(202)));
+        assert!(!sidebar_items_contain_user(&[cat("general")], |id| {
+            id == mezon_store::UserId(101)
+        }));
     }
 }

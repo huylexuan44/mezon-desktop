@@ -126,9 +126,7 @@ fn is_dm_tab_conversation(item: &PaletteItem) -> bool {
             item.dm_kind,
             Some(DirectKind::Dm | DirectKind::Group) | None
         ),
-        PaletteItemKind::Channel => item
-            .channel_type
-            .is_some_and(ChannelType::is_dm_or_group),
+        PaletteItemKind::Channel => item.channel_type.is_some_and(ChannelType::is_dm_or_group),
         PaletteItemKind::Member => false,
     }
 }
@@ -304,8 +302,14 @@ mod tests {
     fn grouped_view_includes_user_channel_group_on_dm_tab() {
         let mut group = channel_item(20, "group-unread", ChannelType::Unknown(2), 1, 60, 10);
         group.clan_id = Some(ClanId(0));
-        let mut sharded_group =
-            channel_item(21, "sharded-group-unread", ChannelType::Unknown(2), 1, 65, 10);
+        let mut sharded_group = channel_item(
+            21,
+            "sharded-group-unread",
+            ChannelType::Unknown(2),
+            1,
+            65,
+            10,
+        );
         sharded_group.clan_id = Some(ClanId(-21));
         let mut sharded_dm =
             channel_item(22, "sharded-dm-unread", ChannelType::Unknown(3), 1, 70, 10);

@@ -24,7 +24,7 @@ use crate::chat::avatar_frames::user_frame_id;
 use crate::chat::friends_page::open_dm_with_user;
 use crate::chat::member_row_element::{MemberRowElement, RowDot};
 use crate::chat::message::{ShareContactModal, share_contact_subject};
-use crate::chat::profile_badges::avatar_decoration;
+use crate::chat::profile_badges::{avatar_decoration, name_pro_badge};
 use crate::chat::role_style::{role_color_in, role_fallback_color};
 use crate::chat::user_profile_modal::UserProfileModal;
 use crate::chat::user_profile_popover::UserProfilePopover;
@@ -618,11 +618,7 @@ fn patch_rows_avatar_frames(
             continue;
         }
         let next = if member.pro {
-            user_frame_id(
-                true,
-                frame_for(member.user_id).unwrap_or(0),
-                &member.user_id.0.to_string(),
-            )
+            user_frame_id(true, frame_for(member.user_id).unwrap_or(0), member.user_id)
         } else {
             None
         };
@@ -1443,7 +1439,7 @@ fn make_member_row(cx: &App, raw: RawMember, owner_id: Option<UserId>) -> Row {
         avatar_src,
         avatar_raw: raw.avatar_raw.into(),
         pro: raw.pro,
-        avatar_frame: user_frame_id(raw.pro, raw.frame, &id.to_string()),
+        avatar_frame: user_frame_id(raw.pro, raw.frame, UserId(id)),
         online: raw.online,
         presence: raw.presence,
         user_status: single_line(raw.user_status).into(),
@@ -1502,6 +1498,7 @@ fn render_member_skeleton(theme: &Theme, ix: usize) -> AnyElement {
 
 fn render_member(
     theme: &Theme,
+    locale: &str,
     member: &MemberRow,
     in_voice_label: &SharedString,
     share_screen_label: &SharedString,
@@ -1510,6 +1507,7 @@ fn render_member(
     context: Option<ProfileContext>,
     settings: &Entity<Settings>,
     panel: WeakEntity<MemberListPanel>,
+    cx: &App,
 ) -> AnyElement {
     let mut avatar = Avatar::new()
         .size_px(px(32.))
@@ -1578,8 +1576,22 @@ fn render_member(
 
     let user_id = member.user_id;
     let display_name = member.name.clone();
+    let pro_badge = name_pro_badge(
+        ("member-pro", member.user_id.0 as usize),
+        member.pro,
+        locale,
+        cx,
+    )
+    .map(|badge| {
+        if member.online {
+            badge
+        } else {
+            div().opacity(0.5).child(badge).into_any_element()
+        }
+    });
 
     let mut row = MemberRowElement::new(member.rcm_id.clone(), member.name.clone(), avatar)
+        .pro_badge(pro_badge)
         .name_color(name_color)
         .dot(dot)
         .owner_icon(owner_icon)
@@ -1688,6 +1700,7 @@ impl Render for MemberListPanel {
                     }
                     Some(Row::Member(member)) => render_member(
                         &theme,
+                        &locale,
                         member,
                         &in_voice_label,
                         &share_screen_label,
@@ -1696,6 +1709,7 @@ impl Render for MemberListPanel {
                         context,
                         &settings,
                         panel_weak.clone(),
+                        cx,
                     ),
                     Some(Row::Skeleton) => render_member_skeleton(&theme, ix),
                     None => div().into_any_element(),
@@ -2660,7 +2674,9 @@ mod pro_row_tests {
             assert!(pro_row.pro);
             assert_eq!(
                 pro_row.avatar_frame,
-                Some(crate::chat::avatar_frames::default_frame_for_user("101"))
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(101)
+                ))
             );
             assert!(!free_row.pro);
             assert!(free_row.avatar_frame.is_none());
@@ -2804,11 +2820,15 @@ mod pro_row_tests {
             };
             assert_eq!(
                 r101.avatar_frame,
-                Some(crate::chat::avatar_frames::default_frame_for_user("101"))
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(101)
+                ))
             );
             assert_eq!(
                 r102.avatar_frame,
-                Some(crate::chat::avatar_frames::default_frame_for_user("102"))
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(102)
+                ))
             );
             assert_eq!(r103.avatar_frame, None);
             assert_eq!(
@@ -2858,7 +2878,9 @@ mod pro_row_tests {
             assert_eq!(r101.avatar_frame, Some("edu_1"));
             assert_eq!(
                 r102.avatar_frame,
-                Some(crate::chat::avatar_frames::default_frame_for_user("102"))
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(102)
+                ))
             );
             assert_eq!(r103.avatar_frame, None);
         });
@@ -2879,7 +2901,9 @@ mod pro_row_tests {
             };
             assert_eq!(
                 r101.avatar_frame,
-                Some(crate::chat::avatar_frames::default_frame_for_user("101"))
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(101)
+                ))
             );
         });
 

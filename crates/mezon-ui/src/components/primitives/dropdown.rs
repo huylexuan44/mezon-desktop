@@ -7,6 +7,7 @@ use gpui::{
 
 use super::icon::{Icon, IconName};
 use super::stack::{h_flex, v_flex};
+use super::trigger_bounds::TriggerBounds;
 use crate::theme::ActiveTheme;
 
 type ToggleHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -259,7 +260,8 @@ impl RenderOnce for Dropdown {
             let toggle = toggle.clone();
             let close = self.on_close.clone().or_else(|| toggle.clone());
             let on_select = on_select.clone();
-            this.child(deferred(
+            let trigger_bounds = TriggerBounds::new();
+            this.child(trigger_bounds.tracker()).child(deferred(
                 v_flex()
                     .id((popup_id.clone(), "popup"))
                     .absolute()
@@ -281,7 +283,9 @@ impl RenderOnce for Dropdown {
                     .max_h(px(208. + header_height))
                     .overflow_y_scroll()
                     .when_some(close, |el, handler| {
-                        el.on_mouse_down_out(move |_, window, cx| handler(window, cx))
+                        el.on_mouse_down_out(
+                            trigger_bounds.dismiss_outside(move |_, window, cx| handler(window, cx)),
+                        )
                     })
                     .children(header_top)
                     .when(self.items.is_empty(), |el| {

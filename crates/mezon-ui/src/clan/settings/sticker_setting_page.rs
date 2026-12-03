@@ -4,18 +4,22 @@ use gpui::{
     uniform_list,
 };
 use mezon_store::{
-    BadgeService, ClanId, ClanMembersStore, ClanSettingsPermissions, PermissionEvent,
-    PermissionStore, Settings, Sticker, StickerEvent, StickerStore, UserId,
+    BadgeService, ClanId, ClanMembersStore, ClanSettingsPermissions, DecorationEvent,
+    DecorationStore, PermissionEvent, PermissionStore, Settings, Sticker, StickerEvent,
+    StickerStore, UserId,
 };
 
 use super::emoji_sticker_picker::{
     EmojiStickerPicker, EmojiStickerPickerEvent, EmoticonEditTarget, EmoticonKind,
 };
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    UserDecor, decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
+};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, Sizable, Size, h_flex, v_flex,
 };
-use crate::image_cache::{LruImageCache, STICKER_ENTRY_MAX_BYTES};
+use crate::image_cache::{LruImageCache, STICKER_ENTRY_MAX_BYTES, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const MAX_STICKER_SLOTS: usize = 250;
@@ -38,8 +42,10 @@ struct StickerCardData {
     id: SharedString,
     shortname: SharedString,
     src: SharedString,
+    creator_id: Option<UserId>,
     creator_name: SharedString,
     creator_avatar: Option<SharedString>,
+    creator_decor: UserDecor,
     can_manage: bool,
     is_for_sale: bool,
 }
@@ -49,8 +55,10 @@ impl StickerCardData {
         self.id == other.id
             && self.shortname == other.shortname
             && self.src == other.src
+            && self.creator_id == other.creator_id
             && self.creator_name == other.creator_name
             && self.creator_avatar == other.creator_avatar
+            && self.creator_decor == other.creator_decor
             && self.can_manage == other.can_manage
             && self.is_for_sale == other.is_for_sale
     }
@@ -104,6 +112,7 @@ pub struct StickerSettingPage {
     clan_id_str: String,
     settings: Entity<Settings>,
     image_cache: Entity<LruImageCache>,
+    avatar_cache: Entity<LruImageCache>,
     scroll: ScrollHandle,
     grid_scroll: UniformListScrollHandle,
     grid_cells: Vec<StickerGridCell>,
@@ -112,6 +121,7 @@ pub struct StickerSettingPage {
     _sticker_sub: Subscription,
     _members_sub: Subscription,
     _perm_sub: Subscription,
+    _decor_sub: Option<Subscription>,
     _modal_sub: Option<Subscription>,
 }
 
@@ -161,6 +171,16 @@ impl StickerSettingPage {
                 cx,
             )
         });
+        let avatar_cache = shared_small_avatar_cache(cx);
+        let decor_sub = DecorationStore::try_global(cx).map(|store| {
+            cx.subscribe(&store, |this, _, event: &DecorationEvent, cx| {
+                if let DecorationEvent::Changed { user_ids } = event
+                    && this.refresh_cell_decor(user_ids, cx)
+                {
+                    cx.notify();
+                }
+            })
+        });
 
         let clan_id_str = clan_id.get().to_string();
         let grid_columns = sticker_grid_columns();
@@ -169,6 +189,7 @@ impl StickerSettingPage {
             clan_id_str,
             settings,
             image_cache,
+            avatar_cache,
             scroll: ScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
             grid_cells: Vec::new(),
@@ -177,6 +198,7 @@ impl StickerSettingPage {
             _sticker_sub: sticker_sub,
             _members_sub: members_sub,
             _perm_sub: perm_sub,
+            _decor_sub: decor_sub,
             _modal_sub: None,
         };
         this.rebuild_grid(cx);
@@ -228,6 +250,30 @@ impl StickerSettingPage {
         self.grid_columns = grid_columns;
         self.grid_cells = next;
         true
+    }
+
+    fn refresh_cell_decor(&mut self, changed_ids: &[UserId], cx: &App) -> bool {
+        if changed_ids.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        for cell in &mut self.grid_cells {
+            let StickerGridCell::Sticker(card) = cell else {
+                continue;
+            };
+            let Some(user_id) = card.creator_id else {
+                continue;
+            };
+            if !changed_ids.contains(&user_id) {
+                continue;
+            }
+            let next = resolve_user_decor(user_id, cx);
+            if card.creator_decor != next {
+                card.creator_decor = next;
+                any_changed = true;
+            }
+        }
+        any_changed
     }
 
     fn grid_row_count(&self) -> usize {
@@ -290,12 +336,18 @@ impl StickerSettingPage {
 
     fn card_data(&self, sticker: &Sticker, cx: &App) -> StickerCardData {
         let (creator_name, creator_avatar) = self.creator_display(sticker, cx);
+        let creator_id = parse_positive_user_id(&sticker.creator_id);
+        let creator_decor = creator_id
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
         StickerCardData {
             id: SharedString::from(sticker.id.clone()),
             shortname: SharedString::from(sticker.shortname.clone()),
             src: Self::sticker_image_src(sticker, cx),
+            creator_id,
             creator_name,
             creator_avatar,
+            creator_decor,
             can_manage: self.can_manage_sticker(sticker, cx),
             is_for_sale: sticker.is_for_sale,
         }
@@ -398,10 +450,19 @@ impl StickerSettingPage {
 fn render_sticker_card(
     sticker: &StickerCardData,
     theme: &Theme,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
     entity: Entity<StickerSettingPage>,
+    cx: &App,
 ) -> impl IntoElement {
     let shortname = sticker.shortname.clone();
     let group_name = SharedString::from(format!("sticker-card-{}", sticker.id));
+    let pro_badge = name_pro_badge(
+        SharedString::from(format!("sticker-creator-pro-{}", sticker.id)),
+        sticker.creator_decor.pro,
+        locale,
+        cx,
+    );
 
     let mut card = v_flex()
         .id(group_name.clone())
@@ -446,25 +507,41 @@ fn render_sticker_card(
         .child(
             h_flex()
                 .w_full()
-                .items_end()
+                .items_center()
                 .justify_center()
                 .gap_1()
                 .child({
-                    let mut avatar = Avatar::new().size_px(px(16.0));
+                    let mut avatar = Avatar::new()
+                        .size_px(px(16.0))
+                        .image_cache(avatar_cache.clone());
                     if let Some(src) = sticker.creator_avatar.clone() {
                         avatar = avatar.src(src);
                     }
-                    div().flex_shrink_0().child(avatar)
+                    div().flex_shrink_0().child(decorate_avatar(
+                        avatar,
+                        px(16.0),
+                        sticker.creator_decor.frame,
+                        avatar_cache.clone(),
+                    ))
                 })
                 .child(
-                    div()
-                        .max_w(px(80.0))
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(sticker.creator_name.clone()),
+                    h_flex()
+                        .min_w(px(0.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .max_w(px(80.0))
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(sticker.creator_name.clone()),
+                        )
+                        .when_some(pro_badge, |el, badge| {
+                            el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
                 ),
         );
 
@@ -587,7 +664,10 @@ fn render_sticker_grid_row(
     grid_cells: &[StickerGridCell],
     grid_columns: usize,
     theme: &Theme,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
     entity: Entity<StickerSettingPage>,
+    cx: &App,
 ) -> AnyElement {
     let gap_x = sticker_grid_gap_x();
     let start = row_ix * grid_columns;
@@ -601,7 +681,8 @@ fn render_sticker_grid_row(
     for cell in &grid_cells[start..end] {
         row = row.child(match cell {
             StickerGridCell::Sticker(sticker) => {
-                render_sticker_card(sticker, theme, entity.clone()).into_any_element()
+                render_sticker_card(sticker, theme, locale, avatar_cache, entity.clone(), cx)
+                    .into_any_element()
             }
             StickerGridCell::Add => render_add_card(theme, entity.clone()).into_any_element(),
         });
@@ -624,6 +705,7 @@ impl StickerSettingPage {
             .replace("{{left}}", &slots_left.to_string());
         let row_count = self.grid_row_count();
         let list_entity = entity.clone();
+        let list_locale = SharedString::from(locale.to_string());
         let grid_height = px(row_count as f32 * STICKER_ROW_HEIGHT + STICKER_GRID_OVERFLOW_INSET);
 
         let grid_list = uniform_list(
@@ -632,6 +714,7 @@ impl StickerSettingPage {
             move |range, _window, cx| {
                 let theme = cx.theme().clone();
                 let page = list_entity.read(cx);
+                let avatar_cache = page.avatar_cache.clone();
                 range
                     .map(|row_ix| {
                         render_sticker_grid_row(
@@ -639,7 +722,10 @@ impl StickerSettingPage {
                             &page.grid_cells,
                             page.grid_columns,
                             &theme,
+                            &list_locale,
+                            &avatar_cache,
                             list_entity.clone(),
+                            cx,
                         )
                     })
                     .collect::<Vec<_>>()
@@ -744,5 +830,43 @@ impl Render for StickerSettingPage {
                         .child(self.render_grid(&locale, &theme, entity, image_cache)),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_card(
+        id: &str,
+        creator_id: Option<UserId>,
+        creator_decor: UserDecor,
+    ) -> StickerCardData {
+        StickerCardData {
+            id: id.to_string().into(),
+            shortname: "hi".into(),
+            src: SharedString::default(),
+            creator_id,
+            creator_name: "Alice".into(),
+            creator_avatar: None,
+            creator_decor,
+            can_manage: false,
+            is_for_sale: false,
+        }
+    }
+
+    #[test]
+    fn sticker_card_same_as_detects_creator_decor_change() {
+        let a = sample_card("1", Some(UserId(9)), UserDecor::default());
+        let b = sample_card(
+            "1",
+            Some(UserId(9)),
+            UserDecor {
+                pro: true,
+                frame: Some("edu_1"),
+            },
+        );
+        assert!(!a.same_as(&b));
+        assert!(b.same_as(&b));
     }
 }

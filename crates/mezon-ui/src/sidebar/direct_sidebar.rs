@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, Context, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, SharedString,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, size, uniform_list,
+    Subscription, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, size,
+    uniform_list,
 };
 use mezon_store::{
     AccountEvent, AccountStore, BadgeService, BuzzStore, ChannelEvent, ChannelId, ChannelList,
@@ -19,6 +20,7 @@ use ui::{ScrollAxes, Scrollbars, WithScrollbar};
 use crate::app::shell::{FriendRemovalKind, Shell};
 use crate::chat::add_members_to_group_modal::AddMembersToGroupModal;
 use crate::chat::edit_group_modal::EditGroupModal;
+use crate::chat::profile_badges::subscribe_user_decor;
 use crate::chat::user_profile_modal::UserProfileModal;
 use crate::command_palette::CommandPaletteModal;
 use crate::components::compositions::{DM_ROW_HEIGHT, DmRow};
@@ -44,6 +46,7 @@ struct DmMenu {
 #[derive(PartialEq)]
 struct DmItem {
     channel_id: ChannelId,
+    peer_user_id: Option<UserId>,
     id: SharedString,
     row_id: SharedString,
     group_name: SharedString,
@@ -125,6 +128,7 @@ pub struct DirectSidebar {
     pinned_scroll: gpui::ScrollHandle,
     open_menu: Option<DmMenu>,
     image_cache: Entity<crate::image_cache::LruImageCache>,
+    _decor_subs: Vec<Subscription>,
 }
 
 fn route_dm_id(cx: &App) -> Option<ChannelId> {
@@ -181,6 +185,7 @@ fn dm_items_fingerprint(store: &DirectMessageStore, cx: &App) -> u64 {
     let buzz = buzz.read(cx);
     store.channels().iter().fold(FNV_OFFSET, |h, ch| {
         let h = fold(h, &ch.id.0.to_le_bytes());
+        let h = fold(h, &ch.peer_user_id.map_or(0, |id| id.0).to_le_bytes());
         let h = fold(
             h,
             &[
@@ -225,15 +230,18 @@ fn request_dm_close(channel_id: ChannelId, window: &mut Window, cx: &mut App) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_dm_row(
     item: &DmItem,
     theme: &Theme,
+    locale: &str,
     selected: bool,
     suppress_hover: bool,
     image_cache: &Entity<crate::image_cache::LruImageCache>,
     in_voice_label: &SharedString,
     share_screen_label: &SharedString,
     sidebar: WeakEntity<DirectSidebar>,
+    cx: &App,
 ) -> gpui::AnyElement {
     let mut row = DmRow::with_ids(
         item.id.clone(),
@@ -243,6 +251,7 @@ fn render_dm_row(
         item.group_name.clone(),
         item.close_id.clone(),
     )
+    .peer_user_id(item.peer_user_id)
     .selected(selected)
     .unread(item.unread)
     .buzz(item.buzz)
@@ -284,8 +293,14 @@ fn render_dm_row(
                 }
             },
         )
-        .child(row.render(theme))
+        .child(row.render(theme, locale, cx))
         .into_any_element()
+}
+
+fn dm_items_contain_user(items: &[DmItem], matches: impl Fn(UserId) -> bool) -> bool {
+    items
+        .iter()
+        .any(|item| item.peer_user_id.is_some_and(&matches))
 }
 
 fn build_dm_items(
@@ -319,6 +334,9 @@ fn build_dm_items(
             let cached = caches.entry(ch, cx);
             DmItem {
                 channel_id: ch.id,
+                peer_user_id: (ch.kind == DirectKind::Dm)
+                    .then_some(ch.peer_user_id)
+                    .flatten(),
                 id: cached.id.clone(),
                 row_id: cached.row_id.clone(),
                 group_name: cached.group_name.clone(),
@@ -687,6 +705,9 @@ impl DirectSidebar {
         let dm_items_fingerprint = dm_items_fingerprint(direct_store.read(cx), cx);
         let mut row_caches = DmRowCaches::default();
         let dm_items = build_dm_items(&mut row_caches, direct_store.read(cx), cx);
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            dm_items_contain_user(&this.dm_items, matches)
+        });
 
         Self {
             settings,
@@ -708,6 +729,7 @@ impl DirectSidebar {
                     cx,
                 )
             }),
+            _decor_subs: decor_subs,
         }
     }
 
@@ -913,7 +935,9 @@ impl Render for DirectSidebar {
         let menu_sidebar = cx.entity().downgrade();
 
         let pinned_rows = (pinned_count > 0).then(|| {
+            let app: &App = &*cx;
             let theme = theme.clone();
+            let locale = locale.clone();
             let items = self.dm_items.clone();
             let image_cache = self.image_cache.clone();
             let in_voice_label = in_voice_label.clone();
@@ -934,36 +958,43 @@ impl Render for DirectSidebar {
                         render_dm_row(
                             item,
                             &theme,
+                            &locale,
                             active_id == Some(item.channel_id),
                             suppress_hover,
                             &image_cache,
                             &in_voice_label,
                             &share_screen_label,
                             sidebar.clone(),
+                            app,
                         )
                     })
                 }))
         });
 
-        let list = uniform_list("dm-list", count, move |range, _window, cx| {
-            let theme = cx.theme().clone();
-            let active_id = active_id;
-            let share_screen_label = share_screen_label.clone();
-            range
-                .map(|ix| match items.get(pinned_count + ix) {
-                    Some(item) => render_dm_row(
-                        item,
-                        &theme,
-                        active_id == Some(item.channel_id),
-                        suppress_hover,
-                        &image_cache,
-                        &in_voice_label,
-                        &share_screen_label,
-                        menu_sidebar.clone(),
-                    ),
-                    None => div().into_any_element(),
-                })
-                .collect::<Vec<_>>()
+        let list = uniform_list("dm-list", count, {
+            let locale = locale.clone();
+            move |range, _window, cx| {
+                let theme = cx.theme().clone();
+                let active_id = active_id;
+                let share_screen_label = share_screen_label.clone();
+                range
+                    .map(|ix| match items.get(pinned_count + ix) {
+                        Some(item) => render_dm_row(
+                            item,
+                            &theme,
+                            &locale,
+                            active_id == Some(item.channel_id),
+                            suppress_hover,
+                            &image_cache,
+                            &in_voice_label,
+                            &share_screen_label,
+                            menu_sidebar.clone(),
+                            cx,
+                        ),
+                        None => div().into_any_element(),
+                    })
+                    .collect::<Vec<_>>()
+            }
         })
         .with_item_size(size(px(240.), px(DM_ROW_HEIGHT)))
         .smooth_line_scroll()
@@ -1075,5 +1106,45 @@ impl Render for DirectSidebar {
                     ))
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::SharedString;
+    use mezon_store::{ChannelId, DirectKind, DmAvatarPresence, UserId};
+
+    use super::{DmItem, dm_items_contain_user};
+
+    fn dm_item(channel_id: i64, kind: DirectKind, peer_user_id: Option<UserId>) -> DmItem {
+        DmItem {
+            channel_id: ChannelId(channel_id),
+            peer_user_id,
+            id: SharedString::default(),
+            row_id: SharedString::default(),
+            group_name: SharedString::default(),
+            close_id: SharedString::default(),
+            label: SharedString::default(),
+            kind,
+            unread: false,
+            buzz: false,
+            presence_badge: DmAvatarPresence::None,
+            voice_badge: None,
+            muted: false,
+            avatar_src: SharedString::default(),
+            avatar_raw: SharedString::default(),
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn dm_items_contain_user_matches_dm_peers_only() {
+        let items = vec![
+            dm_item(1, DirectKind::Dm, Some(UserId(10))),
+            dm_item(2, DirectKind::Group, None),
+        ];
+        assert!(dm_items_contain_user(&items, |id| id == UserId(10)));
+        assert!(!dm_items_contain_user(&items, |id| id == UserId(20)));
+        assert!(!dm_items_contain_user(&items, |_| false));
     }
 }

@@ -242,9 +242,10 @@ fn media_proxy_urls(
 }
 
 fn viewer_day_fields(create_time_seconds: u32) -> (SharedString, i64, SharedString) {
+    let (day_label, day_index) = day_group_fields(create_time_seconds as i64, &chrono::Local);
     (
-        format_day(create_time_seconds as i64).into(),
-        day_index(create_time_seconds as i64),
+        day_label.into(),
+        day_index,
         format_viewer_timestamp(create_time_seconds).into(),
     )
 }
@@ -480,9 +481,14 @@ fn extension(url: &str) -> Option<String> {
     crate::message::url_extension(url)
 }
 
-fn format_day(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|dt| dt.format("%B %d, %Y").to_string())
+fn day_group_fields<Tz: chrono::TimeZone>(ts: i64, tz: &Tz) -> (String, i64) {
+    tz.timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| {
+            let date = dt.date_naive();
+            let day_index = (date - chrono::DateTime::UNIX_EPOCH.date_naive()).num_days();
+            (date.format("%B %d, %Y").to_string(), day_index)
+        })
         .unwrap_or_default()
 }
 
@@ -502,10 +508,6 @@ fn format_viewer_timestamp(ts: u32) -> String {
             )
         })
         .unwrap_or_default()
-}
-
-fn day_index(ts: i64) -> i64 {
-    ts.div_euclid(86_400)
 }
 
 /// Pagination/scroll direction for [`GalleryStore::fetch_page`].
@@ -951,6 +953,48 @@ fn merge_attachments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{FixedOffset, NaiveDate, TimeZone, Utc};
+
+    fn utc_plus_7() -> FixedOffset {
+        FixedOffset::east_opt(7 * 3600).unwrap()
+    }
+
+    fn local_ts(tz: &FixedOffset, y: i32, m: u32, d: u32, hour: u32) -> i64 {
+        tz.from_local_datetime(
+            &NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(hour, 0, 0)
+                .unwrap(),
+        )
+        .unwrap()
+        .timestamp()
+    }
+
+    #[test]
+    fn day_group_uses_the_local_calendar_day_in_utc_plus_7() {
+        let tz = utc_plus_7();
+        let early_morning = local_ts(&tz, 2026, 11, 27, 3);
+        let late_evening = local_ts(&tz, 2026, 11, 27, 23);
+        let previous_evening = local_ts(&tz, 2026, 11, 26, 23);
+
+        let (label, index) = day_group_fields(early_morning, &tz);
+        assert_eq!(label, "November 27, 2026");
+        assert_eq!(day_group_fields(late_evening, &tz), (label, index));
+        assert_eq!(day_group_fields(previous_evening, &tz).1, index - 1);
+    }
+
+    #[test]
+    fn day_group_in_utc_is_unchanged() {
+        let ts = 1_795_651_200;
+        assert_eq!(
+            day_group_fields(ts, &Utc),
+            ("November 26, 2026".to_string(), ts / 86_400)
+        );
+        assert_eq!(
+            day_group_fields(ts - 1, &Utc),
+            ("November 25, 2026".to_string(), ts / 86_400 - 1)
+        );
+    }
 
     fn att(id: i64, ts: u32, filetype: &str) -> ChannelAttachment {
         ChannelAttachment {

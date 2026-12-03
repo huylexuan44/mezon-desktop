@@ -17,7 +17,9 @@ use super::clan_profile_section::ClanProfileSection;
 use super::edit_avatar::EditAvatar;
 use crate::app::shell::Shell;
 use crate::chat::avatar_frames::{FRAMES, default_frame_for_user, user_frame_id};
-use crate::chat::profile_badges::avatar_decoration;
+use crate::chat::profile_badges::{
+    UserDecor, avatar_decoration, decorate_avatar, name_pro_badge, resolve_user_decor,
+};
 use crate::theme::{ActiveTheme, Theme};
 use crate::{
     image_cache::LruImageCache,
@@ -344,12 +346,11 @@ impl ProfilePage {
         let frame_saved = DecorationStore::try_global(cx)
             .and_then(|store| store.read(cx).frame(UserId(frame_user_id)))
             .unwrap_or(0);
-        let frame_user_id_str = frame_user_id.to_string();
-        let frame_default_id = default_frame_for_user(&frame_user_id_str);
-        let frame_preview_id = user_frame_id(frame_pro_plan, frame_saved, &frame_user_id_str);
+        let frame_default_id = default_frame_for_user(UserId(frame_user_id));
+        let frame_preview_id = user_frame_id(frame_pro_plan, frame_saved, UserId(frame_user_id));
         let decoration_sub = DecorationStore::try_global(cx).map(|store| {
             if frame_user_id > 0 {
-                store.update(cx, |store, cx| store.ensure([UserId(frame_user_id)], cx));
+                store.update(cx, |store, cx| store.ensure_own(cx));
             }
             cx.subscribe(&store, |this, store, event, cx| match event {
                 DecorationEvent::Changed { user_ids } => {
@@ -374,12 +375,7 @@ impl ProfilePage {
                         cx.notify();
                     }
                 }
-                DecorationEvent::Invalidated => {
-                    if this.frame_user_id > 0 {
-                        let own_id = UserId(this.frame_user_id);
-                        store.update(cx, |store, cx| store.ensure([own_id], cx));
-                    }
-                }
+                DecorationEvent::Invalidated => {}
             })
         });
 
@@ -816,6 +812,14 @@ impl ProfilePage {
                 cx,
             );
         });
+        let preview_user_id = self
+            .profile
+            .as_ref()
+            .map(|p| UserId(p.user_id))
+            .unwrap_or(UserId(self.frame_user_id));
+        let preview_decor = resolve_user_decor(preview_user_id, cx);
+        let preview_pro_badge =
+            name_pro_badge("profile-preview-pro", preview_decor.pro, &locale, cx);
         let form = self.render_form(theme, cx, avatar_display.clone());
         let preview = self.render_preview(
             theme,
@@ -823,6 +827,8 @@ impl ProfilePage {
             avatar_display.clone(),
             avatar_raw.clone(),
             self.avatar_local_preview.clone(),
+            preview_decor,
+            preview_pro_badge,
         );
         let top_row = h_flex()
             .gap_8()
@@ -845,7 +851,7 @@ impl ProfilePage {
         self.frame_saved = 0;
         self.frame_draft = 0;
         self.frame_pro_plan = false;
-        self.frame_default_id = default_frame_for_user("0");
+        self.frame_default_id = default_frame_for_user(UserId(0));
         self.frame_preview_id = None;
         self.frame_saving = false;
         self.frame_error = None;
@@ -856,7 +862,7 @@ impl ProfilePage {
         self.frame_preview_id = user_frame_id(
             self.frame_pro_plan,
             self.frame_draft,
-            &self.frame_user_id.to_string(),
+            UserId(self.frame_user_id),
         );
     }
 
@@ -864,9 +870,8 @@ impl ProfilePage {
         if self.frame_user_id <= 0 {
             return;
         }
-        let own_id = UserId(self.frame_user_id);
         if let Some(deco) = DecorationStore::try_global(cx) {
-            deco.update(cx, |deco, cx| deco.ensure([own_id], cx));
+            deco.update(cx, |deco, cx| deco.ensure_own(cx));
         }
     }
 
@@ -879,7 +884,7 @@ impl ProfilePage {
             self.frame_saved = frame;
             self.frame_draft = frame;
             self.frame_pro_plan = account.pro_plan;
-            self.frame_default_id = default_frame_for_user(&account.user_id.to_string());
+            self.frame_default_id = default_frame_for_user(UserId(account.user_id));
             self.frame_saving = false;
             self.frame_error = None;
             self.frame_save_task = None;
@@ -2115,6 +2120,7 @@ impl ProfilePage {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_preview(
         &self,
         theme: &Theme,
@@ -2122,6 +2128,8 @@ impl ProfilePage {
         avatar_display: Option<SharedString>,
         avatar_raw: Option<SharedString>,
         avatar_local_preview: Option<std::path::PathBuf>,
+        decor: UserDecor,
+        pro_badge: Option<AnyElement>,
     ) -> impl IntoElement {
         let display_name: SharedString = self
             .profile
@@ -2203,12 +2211,23 @@ impl ProfilePage {
                                     .max_w_full()
                                     .min_w_0()
                                     .child(
-                                        Label::new(display_name.clone())
+                                        h_flex()
                                             .w_full()
-                                            .truncate()
-                                            .text_xl()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.text_secondary),
+                                            .min_w_0()
+                                            .items_center()
+                                            .child(
+                                                Label::new(display_name.clone())
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xl()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme.text_secondary),
+                                            )
+                                            .when_some(pro_badge, |el, badge| {
+                                                el.child(
+                                                    div().ml(px(4.)).flex_shrink_0().child(badge),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         Label::new(username)
@@ -2228,31 +2247,39 @@ impl ProfilePage {
                             .rounded_full()
                             .bg(theme.bg_secondary)
                             .p(px(6.))
-                            .child(if let Some(path) = avatar_local_preview {
-                                div()
-                                    .size(px(80.))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .child(
-                                        img(path)
-                                            .size_full()
-                                            .rounded_full()
-                                            .object_fit(gpui::ObjectFit::Cover),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                let mut avatar = Avatar::new()
-                                    .size_px(px(80.))
-                                    .image_cache(self.avatar_image_cache.clone());
-                                if let Some(url) = avatar_display {
-                                    avatar = avatar.src(url.clone());
-                                    if let Some(raw) = avatar_raw
-                                        && raw != url
-                                    {
-                                        avatar = avatar.fallback_src(raw);
+                            .child({
+                                let preview_avatar = if let Some(path) = avatar_local_preview {
+                                    div()
+                                        .size(px(80.))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .child(
+                                            img(path)
+                                                .size_full()
+                                                .rounded_full()
+                                                .object_fit(gpui::ObjectFit::Cover),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    let mut avatar = Avatar::new()
+                                        .size_px(px(80.))
+                                        .image_cache(self.avatar_image_cache.clone());
+                                    if let Some(url) = avatar_display {
+                                        avatar = avatar.src(url.clone());
+                                        if let Some(raw) = avatar_raw
+                                            && raw != url
+                                        {
+                                            avatar = avatar.fallback_src(raw);
+                                        }
                                     }
-                                }
-                                avatar.into_any_element()
+                                    avatar.into_any_element()
+                                };
+                                decorate_avatar(
+                                    preview_avatar,
+                                    px(80.),
+                                    decor.frame,
+                                    self.avatar_image_cache.clone(),
+                                )
                             })
                             .when(show_avatar_status, |avatar| {
                                 avatar.child(
@@ -2375,7 +2402,8 @@ mod pro_frame_tests {
         assert!(can_select_user_frame(true, 0, FRAME_AUTO));
         assert!(can_select_user_frame(true, 0, 1));
         assert!(can_select_user_frame(true, 0, 18));
-        assert!(!can_select_user_frame(true, 0, 19));
+        assert!(can_select_user_frame(true, 0, 82));
+        assert!(!can_select_user_frame(true, 0, 83));
         assert!(!can_select_user_frame(true, 0, -2));
 
         assert!(!can_select_user_frame(false, 0, FRAME_HIDDEN));

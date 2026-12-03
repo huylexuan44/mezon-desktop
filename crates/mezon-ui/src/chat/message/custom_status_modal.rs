@@ -6,7 +6,7 @@ use mezon_store::AccountStore;
 
 use crate::app::shell::Shell;
 use crate::components::primitives::{
-    Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState,
+    Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, TriggerBounds,
 };
 use crate::theme::ActiveTheme;
 
@@ -208,6 +208,8 @@ impl Render for CustomStatusModal {
                     ),
             );
         if self.menu_open {
+            let trigger_bounds = TriggerBounds::new();
+            dropdown = dropdown.child(trigger_bounds.tracker());
             let mut menu = div()
                 .absolute()
                 .top_full()
@@ -222,12 +224,14 @@ impl Render for CustomStatusModal {
                 .bg(surface)
                 .shadow_lg()
                 .occlude()
-                .on_mouse_down_out(cx.listener(|this, _, _window, cx| {
-                    if this.menu_open {
-                        this.menu_open = false;
-                        cx.notify();
-                    }
-                }));
+                .on_mouse_down_out(trigger_bounds.dismiss_outside(cx.listener(
+                    |this, _, _window, cx| {
+                        if this.menu_open {
+                            this.menu_open = false;
+                            cx.notify();
+                        }
+                    },
+                )));
             for (index, option) in CLEAR_OPTIONS.iter().enumerate() {
                 let label = tk(option.key);
                 let is_selected = index == self.selected;

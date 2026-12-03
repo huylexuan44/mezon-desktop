@@ -1,8 +1,9 @@
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Pixels, SharedString, Window, div, prelude::*, px,
 };
-use mezon_store::{ChannelId, DirectKind, DmAvatarPresence};
+use mezon_store::{ChannelId, DirectKind, DmAvatarPresence, UserId};
 
+use crate::chat::profile_badges::{UserDecor, decorate_avatar, name_pro_badge, resolve_user_decor};
 use crate::components::compositions::channel_row_element::{BUZZ_COLOR, BUZZ_LABEL};
 use crate::components::primitives::{Avatar, Icon};
 use crate::router::{Route, navigate};
@@ -13,6 +14,10 @@ use crate::util::user_status::{
 
 pub type CloseHandler = fn(ChannelId, &mut Window, &mut App);
 
+fn dm_row_decor_user_id(kind: DirectKind, peer_user_id: Option<UserId>) -> Option<UserId> {
+    (kind == DirectKind::Dm).then_some(peer_user_id).flatten()
+}
+
 pub const DM_ROW_HEIGHT: f32 = 42.;
 
 const DM_AVATAR_SIZE: Pixels = px(32.);
@@ -21,6 +26,7 @@ pub struct DmRow {
     id: SharedString,
     label: SharedString,
     kind: DirectKind,
+    peer_user_id: Option<UserId>,
     selected: bool,
     unread: bool,
     buzz: bool,
@@ -62,6 +68,7 @@ impl DmRow {
             id,
             label,
             kind,
+            peer_user_id: None,
             selected: false,
             unread: false,
             buzz: false,
@@ -80,6 +87,11 @@ impl DmRow {
 
     pub fn image_cache(mut self, cache: gpui::Entity<crate::image_cache::LruImageCache>) -> Self {
         self.image_cache = Some(cache);
+        self
+    }
+
+    pub fn peer_user_id(mut self, peer_user_id: Option<UserId>) -> Self {
+        self.peer_user_id = peer_user_id;
         self
     }
 
@@ -128,7 +140,7 @@ impl DmRow {
         self
     }
 
-    pub fn render(self, theme: &Theme) -> impl IntoElement {
+    pub fn render(self, theme: &Theme, locale: &str, cx: &App) -> impl IntoElement {
         let nav_id = self.id.to_string();
         let channel_type = self.kind.channel_type();
         let bg_hover = theme.bg_hover;
@@ -141,7 +153,17 @@ impl DmRow {
             theme.tokens.text_theme_primary
         };
 
-        let avatar_slot = self.render_avatar(theme);
+        let decor_user_id = dm_row_decor_user_id(self.kind, self.peer_user_id);
+        let decor = decor_user_id
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
+        let pro_badge = decor_user_id.and_then(|peer_id| {
+            let badge_id = self
+                .on_close
+                .map_or(peer_id.0 as usize, |(channel_id, _)| channel_id.0 as usize);
+            name_pro_badge(("dm-row-pro", badge_id), decor.pro, locale, cx)
+        });
+        let avatar_slot = self.render_avatar(theme, decor);
         let suppress_hover = self.suppress_hover;
         let on_close = self.on_close;
 
@@ -202,6 +224,7 @@ impl DmRow {
             .child(avatar_slot)
             .child({
                 let name_el = div()
+                    .min_w_0()
                     .text_base()
                     .text_color(name_color)
                     .truncate()
@@ -221,7 +244,17 @@ impl DmRow {
                             .flex_col()
                             .justify_center()
                             .gap(px(2.))
-                            .child(name_el.line_height(px(16.)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(name_el.line_height(px(16.)))
+                                    .when_some(pro_badge, |row, badge| {
+                                        row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    }),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -244,7 +277,17 @@ impl DmRow {
                             )
                             .into_any_element()
                     }
-                    None => name_el.flex_1().min_w_0().into_any_element(),
+                    None => div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(name_el)
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        })
+                        .into_any_element(),
                 }
             })
             .when(self.buzz, |row| {
@@ -266,7 +309,7 @@ impl DmRow {
             .child(close_btn)
     }
 
-    fn render_avatar(&self, theme: &Theme) -> AnyElement {
+    fn render_avatar(&self, theme: &Theme, decor: UserDecor) -> AnyElement {
         let size = DM_AVATAR_SIZE;
 
         let inner: AnyElement = if self.kind == DirectKind::Group && self.avatar_src.is_empty() {
@@ -298,7 +341,10 @@ impl DmRow {
             } else if !raw.is_empty() {
                 avatar = avatar.src(raw.to_string());
             }
-            avatar.into_any_element()
+            match self.image_cache.clone() {
+                Some(cache) => decorate_avatar(avatar, size, decor.frame, cache),
+                None => avatar.into_any_element(),
+            }
         };
 
         div()
@@ -318,5 +364,25 @@ impl DmRow {
             theme.bg_secondary,
             theme,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mezon_store::{DirectKind, UserId};
+
+    use super::dm_row_decor_user_id;
+
+    #[test]
+    fn dm_row_decor_user_id_skips_groups_and_missing_peers() {
+        assert_eq!(
+            dm_row_decor_user_id(DirectKind::Dm, Some(UserId(42))),
+            Some(UserId(42))
+        );
+        assert_eq!(dm_row_decor_user_id(DirectKind::Dm, None), None);
+        assert_eq!(
+            dm_row_decor_user_id(DirectKind::Group, Some(UserId(42))),
+            None
+        );
     }
 }

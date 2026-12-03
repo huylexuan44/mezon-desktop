@@ -1,13 +1,17 @@
 use crate::app::shell::Shell;
+use crate::chat::avatar_frames::clan_frame_for_id;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::components::primitives::{Avatar, Icon, IconName, h_flex, v_flex};
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
 use crate::util::qr_image::{QrImage, QrImageOptions, build_qr_image};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, ObjectFit, Rgba, SharedString,
-    Task, Window, div, img, prelude::*, px,
+    Subscription, Task, Window, div, img, prelude::*, px,
 };
-use mezon_store::UserAccount;
+use mezon_store::{ClanId, UserAccount, UserId};
 use std::{sync::Arc, time::Duration};
 
 const QR_RENDER_SIZE: usize = 700;
@@ -40,7 +44,8 @@ impl gpui::AssetSource for ProfileFonts {
 
 struct ProfileCardImage {
     name: String,
-    username: String,
+    subtitle: String,
+    initial: String,
     link: String,
     labels: [&'static str; 3],
     theme: Arc<crate::theme::Theme>,
@@ -178,8 +183,7 @@ impl ProfileCardImage {
         use std::fmt::Write;
         let paper = crate::theme::Theme::light();
         let (name, name_width) = Self::fitted(&self.name.to_uppercase(), 18., 222., system);
-        let (username, username_width) =
-            Self::fitted(&format!("@{}", self.username), 11., 270., system);
+        let (username, username_width) = Self::fitted(&self.subtitle, 11., 270., system);
         let (brand, brand_width) = Self::fitted(self.labels[0], 12., 108., system);
         let (badge, badge_width) = Self::fitted(&self.labels[1].to_uppercase(), 8., 78., system);
         let (verified, verified_width) = Self::fitted(self.labels[2], 9., 180., system);
@@ -247,7 +251,7 @@ impl ProfileCardImage {
             name_width = name_width,
             username = username,
             username_width = username_width,
-            username_visibility = if self.username.is_empty() {
+            username_visibility = if self.subtitle.is_empty() {
                 "hidden"
             } else {
                 "visible"
@@ -269,6 +273,7 @@ impl ProfileCardImage {
             seal_x = verified_left + 10.,
             tick_x = verified_left + 6.,
             accent = Self::color(self.theme.brand),
+            name_fill = Self::color(self.theme.tokens.text_theme_primary),
             ink = Self::color(paper.text_primary),
             divider = Self::color(paper.border),
             badge_fill = Self::color(paper.tokens.bg_item_hover),
@@ -294,18 +299,7 @@ impl ProfileCardImage {
             } else {
                 "hidden"
             },
-            initial = Self::xml(
-                &(if self.username.is_empty() {
-                    &self.name
-                } else {
-                    &self.username
-                })
-                .chars()
-                .next()
-                .unwrap_or('U')
-                .to_uppercase()
-                .to_string()
-            ),
+            initial = Self::xml(&self.initial),
             brand_image = Self::image_url(&self.brand, false)?,
             tick_image = Self::image_url(&self.tick, true)?,
         ))
@@ -334,14 +328,168 @@ impl ProfileCardImage {
     }
 }
 
-enum QrCenterLogo {
+#[derive(Clone)]
+pub(crate) enum QrCenterLogo {
     Avatar,
     Mezon,
     Custom(Arc<gpui::RenderImage>),
 }
 
-pub(super) struct QrProfileModal {
-    account: UserAccount,
+pub(crate) struct QrCard {
+    pub name: String,
+    pub subtitle: String,
+    pub initial: String,
+    pub link: String,
+    pub badge: &'static str,
+    pub avatar_url: Option<(SharedString, SharedString)>,
+    pub logo: QrCenterLogo,
+}
+
+pub(crate) fn card_initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .unwrap_or('U')
+        .to_uppercase()
+        .to_string()
+}
+
+pub(crate) fn render_qr_card(
+    card: QrCard,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
+    cx: &mut App,
+) -> Task<anyhow::Result<gpui::Image>> {
+    use gpui::Asset;
+    if !cx.has_global::<ProfileFonts>() {
+        if let Err(error) =
+            cx.text_system()
+                .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                    "../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+                ))])
+        {
+            return Task::ready(Err(error));
+        }
+        cx.set_global(ProfileFonts);
+    }
+    let renderer = cx.svg_renderer();
+    let avatar = card.avatar_url.map(|(preferred, fallback)| {
+        let resource = gpui::Resource::Uri(preferred.to_string().into());
+        let cached = avatar_cache.read(cx).ready_render_image(&resource);
+        let load: futures::future::BoxFuture<'static, _> =
+            Box::pin(crate::image_cache::AvatarImageLoader::load(resource, cx));
+        let fallback: futures::future::BoxFuture<'static, _> =
+            Box::pin(crate::image_cache::AvatarImageLoader::load(
+                gpui::Resource::Uri(fallback.to_string().into()),
+                cx,
+            ));
+        async move {
+            if let Some(image) = cached {
+                return Some(image);
+            }
+            match load.await {
+                Ok(image) => Some(image),
+                Err(_) => fallback.await.ok(),
+            }
+        }
+    });
+    let custom = match &card.logo {
+        QrCenterLogo::Custom(image) => Some(image.clone()),
+        _ => None,
+    };
+    let use_avatar = matches!(card.logo, QrCenterLogo::Avatar);
+    let labels = [
+        mezon_i18n::t(locale, "setting.account.qrProfile.brandName"),
+        card.badge,
+        mezon_i18n::t(locale, "setting.account.qrProfile.verifiedByMezon"),
+    ];
+    let theme = cx.theme().clone();
+    let system = cx.text_system().clone();
+    let QrCard {
+        name,
+        subtitle,
+        initial,
+        link,
+        ..
+    } = card;
+    cx.background_executor().spawn(async move {
+        let brand = ProfileCardImage::asset(MEZON_LOGO, &renderer)?;
+        let tick = ProfileCardImage::asset(IconName::Check.path(), &renderer)?;
+        let default_avatar = ProfileCardImage::asset(IconName::UserCircle.path(), &renderer)?;
+        let avatar = match avatar {
+            Some(load) => load.await,
+            None => None,
+        };
+        let logo = if let Some(custom) = custom {
+            Some(custom)
+        } else if use_avatar {
+            avatar.clone()
+        } else {
+            Some(brand.clone())
+        };
+        ProfileCardImage {
+            name,
+            subtitle,
+            initial,
+            link,
+            labels,
+            theme,
+            avatar: avatar.unwrap_or(default_avatar),
+            logo,
+            brand,
+            tick,
+        }
+        .render(system)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum QrOwnerId {
+    User(UserId),
+    Clan(ClanId),
+}
+
+#[derive(Clone)]
+pub(crate) struct QrOwner {
+    pub id: QrOwnerId,
+    pub name: String,
+    pub subtitle: String,
+    pub initial: String,
+    pub avatar_url: Option<String>,
+    pub badge: &'static str,
+    pub file_name: &'static str,
+}
+
+impl QrOwner {
+    fn profile(account: &UserAccount, locale: &str) -> Self {
+        let name = if account.display_name.is_empty() {
+            account.username.clone()
+        } else {
+            account.display_name.clone()
+        };
+        let initial = card_initial(if account.username.is_empty() {
+            &account.display_name
+        } else {
+            &account.username
+        });
+        Self {
+            id: QrOwnerId::User(UserId(account.user_id)),
+            name,
+            subtitle: if account.username.is_empty() {
+                String::new()
+            } else {
+                format!("@{}", account.username)
+            },
+            initial,
+            avatar_url: account.avatar_url.clone().filter(|url| !url.is_empty()),
+            badge: mezon_i18n::t(locale, "profile.qr_profile"),
+            file_name: "mezon-profile-qr.png",
+        }
+    }
+}
+
+pub(crate) struct QrProfileModal {
+    owner: QrOwner,
+    stacked: bool,
     link: String,
     center_logo: QrCenterLogo,
     downloading: bool,
@@ -357,6 +505,7 @@ pub(super) struct QrProfileModal {
     logo_task: Option<Task<()>>,
     exporting: bool,
     export_task: Option<Task<()>>,
+    _decor_sub: Option<Subscription>,
 }
 
 impl QrProfileModal {
@@ -368,8 +517,29 @@ impl QrProfileModal {
         cx: &mut App,
     ) {
         let modal = cx.new(|cx| Self::new(account, data.clone(), locale, cx));
+        Self::show(modal, data, false, window, cx);
+    }
+
+    pub(crate) fn open_stacked(
+        data: String,
+        owner: QrOwner,
+        locale: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let modal = cx.new(|cx| Self::with_owner(owner, data.clone(), locale, true, cx));
+        Self::show(modal, data, true, window, cx);
+    }
+
+    fn show(modal: Entity<Self>, data: String, stacked: bool, window: &mut Window, cx: &mut App) {
         let focus_handle = modal.read(cx).focus_handle.clone();
-        Shell::global(cx).update(cx, |shell, cx| shell.show_modal(modal.clone().into(), cx));
+        Shell::global(cx).update(cx, |shell, cx| {
+            if stacked {
+                shell.show_stacked_modal(modal.clone().into(), window, cx);
+            } else {
+                shell.show_modal(modal.clone().into(), cx);
+            }
+        });
         window.focus(&focus_handle, cx);
 
         let executor = cx.background_executor().clone();
@@ -387,6 +557,17 @@ impl QrProfileModal {
     }
 
     fn new(account: UserAccount, link: String, locale: String, cx: &mut Context<Self>) -> Self {
+        let owner = QrOwner::profile(&account, &locale);
+        Self::with_owner(owner, link, locale, false, cx)
+    }
+
+    fn with_owner(
+        owner: QrOwner,
+        link: String,
+        locale: String,
+        stacked: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.on_release(|this, cx| {
             if let Some(qr) = this.qr_image.take() {
                 crate::image_cache::queue_atlas_drop(cx, qr.render);
@@ -396,8 +577,15 @@ impl QrProfileModal {
             }
         })
         .detach();
+        let decor_sub = match owner.id {
+            QrOwnerId::User(user_id) => {
+                subscribe_decorations(cx, move |_, matches| matches(user_id))
+            }
+            QrOwnerId::Clan(_) => None,
+        };
         Self {
-            account,
+            owner,
+            stacked,
             link,
             center_logo: QrCenterLogo::Avatar,
             downloading: false,
@@ -413,6 +601,7 @@ impl QrProfileModal {
             logo_task: None,
             exporting: false,
             export_task: None,
+            _decor_sub: decor_sub,
         }
     }
 
@@ -430,8 +619,15 @@ impl QrProfileModal {
         }));
     }
 
-    fn close(cx: &mut App) {
-        Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
+    fn close(&self, window: &mut Window, cx: &mut App) {
+        let stacked = self.stacked;
+        Shell::global(cx).update(cx, |shell, cx| {
+            if stacked {
+                shell.dismiss_modal(window, cx);
+            } else {
+                shell.close_modal(cx);
+            }
+        });
     }
     fn tr(&self, key: &'static str) -> &'static str {
         mezon_i18n::t(&self.locale, key)
@@ -441,12 +637,7 @@ impl QrProfileModal {
         let mut avatar = Avatar::new()
             .size_px(px(size))
             .image_cache(self.avatar_cache.clone());
-        if let Some(url) = self
-            .account
-            .avatar_url
-            .as_ref()
-            .filter(|url| !url.is_empty())
-        {
+        if let Some(url) = &self.owner.avatar_url {
             avatar = avatar
                 .src(crate::util::imgproxy::profile_url(cx, url))
                 .fallback_src(SharedString::from(url.clone()));
@@ -569,17 +760,7 @@ impl QrProfileModal {
     fn center_avatar(&self, cx: &App) -> gpui::AnyElement {
         let theme = cx.theme().clone();
         let avatar_background = theme.brand;
-        let name = if self.account.username.is_empty() {
-            &self.account.display_name
-        } else {
-            &self.account.username
-        };
-        let initial = name
-            .chars()
-            .next()
-            .unwrap_or('U')
-            .to_uppercase()
-            .to_string();
+        let initial = self.owner.initial.clone();
         let fallback = move || {
             div()
                 .size_full()
@@ -597,23 +778,16 @@ impl QrProfileModal {
             .rounded(px(8.))
             .overflow_hidden()
             .image_cache(self.avatar_cache.clone())
-            .child(
-                if let Some(url) = self
-                    .account
-                    .avatar_url
-                    .as_ref()
-                    .filter(|url| !url.is_empty())
-                {
-                    img(crate::util::imgproxy::profile_url(cx, url))
-                        .size_full()
-                        .rounded(px(8.))
-                        .object_fit(ObjectFit::Cover)
-                        .with_fallback(fallback)
-                        .into_any_element()
-                } else {
-                    fallback()
-                },
-            )
+            .child(if let Some(url) = &self.owner.avatar_url {
+                img(crate::util::imgproxy::profile_url(cx, url))
+                    .size_full()
+                    .rounded(px(8.))
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(fallback)
+                    .into_any_element()
+            } else {
+                fallback()
+            })
             .into_any_element()
     }
 
@@ -624,110 +798,35 @@ impl QrProfileModal {
                 target_size: QR_RENDER_SIZE,
                 min_module_scale: 2,
                 error_correction: qrcode::EcLevel::H,
-                clipboard_border: 0,
             },
         )
     }
 
     fn export(&mut self, download: bool, cx: &mut Context<Self>) {
-        use gpui::Asset;
         if self.loading || self.exporting || self.downloading || (!download && self.copied) {
             return;
         }
         self.menu_open = false;
         self.exporting = true;
         self.downloading = download;
-        if !cx.has_global::<ProfileFonts>() {
-            if let Err(error) =
-                cx.text_system()
-                    .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-                        "../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
-                    ))])
-            {
-                self.finish_export(Err(error), download, cx);
-                return;
-            }
-            cx.set_global(ProfileFonts);
-        }
-        let renderer = cx.svg_renderer();
-        let avatar = self
-            .account
-            .avatar_url
-            .as_ref()
-            .filter(|url| !url.is_empty())
-            .map(|url| {
-                let resource =
-                    gpui::Resource::Uri(crate::util::imgproxy::profile_url(cx, url).into());
-                let cached = self.avatar_cache.read(cx).ready_render_image(&resource);
-                let load: futures::future::BoxFuture<'static, _> =
-                    Box::pin(crate::image_cache::AvatarImageLoader::load(resource, cx));
-                let fallback: futures::future::BoxFuture<'static, _> =
-                    Box::pin(crate::image_cache::AvatarImageLoader::load(
-                        gpui::Resource::Uri(url.clone().into()),
-                        cx,
-                    ));
-                async move {
-                    if let Some(image) = cached {
-                        return Some(image);
-                    }
-                    match load.await {
-                        Ok(image) => Some(image),
-                        Err(_) => fallback.await.ok(),
-                    }
-                }
-            });
-        let custom = match &self.center_logo {
-            QrCenterLogo::Custom(image) => Some(image.clone()),
-            _ => None,
+        let owner = &self.owner;
+        let card = QrCard {
+            name: owner.name.clone(),
+            subtitle: owner.subtitle.clone(),
+            initial: owner.initial.clone(),
+            link: self.link.clone(),
+            badge: owner.badge,
+            avatar_url: owner.avatar_url.as_ref().map(|url| {
+                (
+                    crate::util::imgproxy::profile_url(cx, url).into(),
+                    SharedString::from(url.clone()),
+                )
+            }),
+            logo: self.center_logo.clone(),
         };
-        let use_avatar = matches!(self.center_logo, QrCenterLogo::Avatar);
-        let name = if self.account.display_name.is_empty() {
-            self.account.username.clone()
-        } else {
-            self.account.display_name.clone()
-        };
-        let username = self.account.username.clone();
-        let link = self.link.clone();
-        let labels = [
-            self.tr("setting.account.qrProfile.brandName"),
-            self.tr("profile.qr_profile"),
-            self.tr("setting.account.qrProfile.verifiedByMezon"),
-        ];
-        let theme = cx.theme().clone();
-        let system = cx.text_system().clone();
+        let task = render_qr_card(card, &self.locale, &self.avatar_cache.clone(), cx);
         self.export_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let brand = ProfileCardImage::asset(MEZON_LOGO, &renderer)?;
-                    let tick = ProfileCardImage::asset(IconName::Check.path(), &renderer)?;
-                    let default_avatar =
-                        ProfileCardImage::asset(IconName::UserCircle.path(), &renderer)?;
-                    let avatar = match avatar {
-                        Some(load) => load.await,
-                        None => None,
-                    };
-                    let logo = if let Some(custom) = custom {
-                        Some(custom)
-                    } else if use_avatar {
-                        avatar.clone()
-                    } else {
-                        Some(brand.clone())
-                    };
-                    ProfileCardImage {
-                        name,
-                        username,
-                        link,
-                        labels,
-                        theme,
-                        avatar: avatar.unwrap_or(default_avatar),
-                        logo,
-                        brand,
-                        tick,
-                    }
-                    .render(system)
-                })
-                .await;
+            let result = task.await;
             let _ = this.update(cx, |this, cx| this.finish_export(result, download, cx));
         }));
         cx.notify();
@@ -762,7 +861,7 @@ impl QrProfileModal {
             return;
         }
         self.downloading = true;
-        let picker = cx.prompt_for_new_path(std::path::Path::new(""), Some("mezon-profile-qr.png"));
+        let picker = cx.prompt_for_new_path(std::path::Path::new(""), Some(self.owner.file_name));
         cx.spawn(async move |this, cx| {
             let Some(path) = crate::util::file_dialog::resolve(picker, cx).await else {
                 let _ = this.update(cx, |this, cx| {
@@ -856,20 +955,16 @@ impl Render for QrProfileModal {
         let secondary = theme.tokens.theme_setting_nav;
         let border = theme.tokens.border_primary;
         let paper = crate::theme::Theme::light();
-        let name = if self.account.display_name.is_empty() {
-            &self.account.username
-        } else {
-            &self.account.display_name
-        };
+        let name = &self.owner.name;
         v_flex()
             .track_focus(&self.focus_handle)
             .key_context("menu")
-            .on_action(cx.listener(|this, _: &::menu::Cancel, _, cx| {
+            .on_action(cx.listener(|this, _: &::menu::Cancel, window, cx| {
                 if this.menu_open {
                     this.menu_open = false;
                     cx.notify();
                 } else {
-                    Self::close(cx);
+                    this.close(window, cx);
                 }
             }))
             .on_mouse_down(
@@ -916,7 +1011,7 @@ impl Render for QrProfileModal {
                                     .size(px(16.))
                                     .text_color(foreground),
                             )
-                            .on_click(|_, _, cx| Self::close(cx)),
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     )
                     .child(
                         div()
@@ -969,21 +1064,44 @@ impl Render for QrProfileModal {
                     .items_center()
                     .pt(px(4.))
                     .pb(px(14.))
-                    .child(
+                    .child({
+                        let (frame, pro_badge) = match self.owner.id {
+                            QrOwnerId::User(user_id) => {
+                                let decor = resolve_user_decor(user_id, cx);
+                                let badge =
+                                    name_pro_badge("qr-profile-pro", decor.pro, &self.locale, cx);
+                                (decor.frame, badge)
+                            }
+                            QrOwnerId::Clan(clan_id) => (clan_frame_for_id(clan_id, cx), None),
+                        };
                         h_flex()
                             .max_w(px(332.))
                             .gap(px(10.))
                             .items_center()
-                            .child(self.avatar(32., cx).border_color(theme.brand))
+                            .child(decorate_avatar(
+                                self.avatar(32., cx).border_color(theme.brand),
+                                px(32.),
+                                frame,
+                                self.avatar_cache.clone(),
+                            ))
                             .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .truncate()
-                                    .child(name.to_uppercase()),
-                            ),
-                    )
-                    .when(!self.account.username.is_empty(), |el| {
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(18.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .truncate()
+                                            .child(name.to_uppercase()),
+                                    )
+                                    .when_some(pro_badge, |el, badge| {
+                                        el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    }),
+                            )
+                    })
+                    .when(!self.owner.subtitle.is_empty(), |el| {
                         el.child(
                             div()
                                 .mt(px(6.))
@@ -996,7 +1114,7 @@ impl Render for QrProfileModal {
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.brand)
-                                .child(format!("@{}", self.account.username)),
+                                .child(self.owner.subtitle.clone()),
                         )
                     })
                     .child(
@@ -1043,7 +1161,7 @@ impl Render for QrProfileModal {
                                             .text_color(theme.brand)
                                             .text_size(px(9.))
                                             .font_weight(FontWeight::BOLD)
-                                            .child(self.tr("profile.qr_profile").to_uppercase()),
+                                            .child(self.owner.badge.to_uppercase()),
                                     ),
                             )
                             .child(
@@ -1451,7 +1569,8 @@ mod tests {
         )]));
         ProfileCardImage {
             name: "duoc.phungvan".into(),
-            username: "ozu".into(),
+            subtitle: "@ozu".into(),
+            initial: "O".into(),
             link: "https://mezon.ai/chat/ozu".into(),
             labels: [
                 mezon_i18n::t("en", "setting.account.qrProfile.brandName"),
@@ -1487,6 +1606,27 @@ mod tests {
         assert_eq!(pixels.get_pixel(170, 700).0, [255; 4]);
         assert_eq!(pixels.get_pixel(510, 682).0, [20, 80, 200, 255]);
         if let Some(path) = std::env::var_os("MEZON_PROFILE_QR_PREVIEW") {
+            std::fs::write(path, &png.bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn clan_invite_card_shows_member_count_and_clan_invite_badge() {
+        let mut card = sample_card();
+        card.name = "zulan clan".into();
+        card.subtitle = crate::chat::message::invite_card::member_count_label("en", 2).to_string();
+        card.initial = card_initial("zulan clan");
+        card.labels[1] = mezon_i18n::t("en", "invitation.modal.clanInvite");
+        card.link = "https://mezon.ai/invite/42".into();
+        let source = card
+            .svg(&gpui::WindowTextSystem::new(sample_text_system()))
+            .unwrap();
+        assert!(source.contains("ZULAN CLAN"));
+        assert!(source.contains("2 Members"));
+        assert!(source.contains("CLAN INVITE"));
+        assert!(!source.contains("@"));
+        let png = card.render(sample_text_system()).unwrap();
+        if let Some(path) = std::env::var_os("MEZON_CLAN_QR_PREVIEW") {
             std::fs::write(path, &png.bytes).unwrap();
         }
     }

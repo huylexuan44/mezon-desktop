@@ -303,7 +303,7 @@ impl UserProfilePopover {
         let frame = DecorationStore::try_global(cx)
             .and_then(|store| store.read(cx).frame(self.user_id))
             .unwrap_or(0);
-        let avatar_frame = user_frame_id(is_pro, frame, &self.user_id.0.to_string());
+        let avatar_frame = user_frame_id(is_pro, frame, self.user_id);
         if self.avatar_frame == avatar_frame {
             return false;
         }
@@ -917,7 +917,13 @@ impl Render for UserProfilePopover {
             && !self.sending_message
             && (!is_self || self.embedded);
 
-        let voice_info = (!is_dm && !is_self)
+        let left_clan = match self.context {
+            ProfileContext::Clan(clan_id) => ClanMembersStore::global(cx)
+                .read(cx)
+                .is_known_non_member(clan_id, self.user_id),
+            ProfileContext::Direct(_) => false,
+        };
+        let voice_info = (!is_dm && !is_self && !left_clan)
             .then(|| {
                 ChannelList::global(cx)
                     .read(cx)
@@ -925,7 +931,7 @@ impl Render for UserProfilePopover {
             })
             .flatten();
 
-        let banner_actions = if !is_self && !is_blocked {
+        let banner_actions = if !is_self && !is_blocked && !left_clan {
             render_banner_actions(self, friend_state, show_share_contact, locale.clone(), cx)
         } else {
             Vec::new()

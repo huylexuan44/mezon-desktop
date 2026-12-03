@@ -3,6 +3,9 @@ use std::sync::Arc;
 use crate::app::shell::Shell;
 use crate::chat::clan_management_page::{management_page, section_toolbar};
 use crate::chat::friends_page::open_dm_with_user;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::chat::role_style::role_fallback_color;
 use crate::chat::user_profile_modal::UserProfileModal;
 use crate::chat::user_profile_popover::role_is_assignable;
@@ -10,7 +13,7 @@ use crate::components::primitives::{
     Avatar, ContextMenu, Icon, IconName, Input, InputEvent, InputState, PaginationButton,
     context_menu_at, pagination_button, pagination_items,
 };
-use crate::image_cache::shared_avatar_cache;
+use crate::image_cache::{LruImageCache, shared_avatar_cache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::text_utils::normalize_diacritics;
 use gpui::{
@@ -53,8 +56,14 @@ pub struct ClanMembersPage {
     can_manage_clan: bool,
     role_options: Vec<RoleOption>,
     role_options_dirty: bool,
+    avatar_cache: Entity<LruImageCache>,
     _permission_sub: Option<Subscription>,
     _clan_sub: Subscription,
+    _decor_sub: Option<Subscription>,
+}
+
+fn member_rows_contain_user(rows: &[MemberRow], matches: impl Fn(UserId) -> bool) -> bool {
+    rows.iter().any(|row| matches(row.id))
 }
 
 #[derive(Clone)]
@@ -129,6 +138,10 @@ impl ClanMembersPage {
                 cx.notify();
             })
         });
+        let decor_sub = subscribe_decorations(cx, |this, matches| {
+            member_rows_contain_user(&this.cached_rows, matches)
+        });
+        let avatar_cache = shared_small_avatar_cache(cx);
         Self {
             clan_id: ClanId(0),
             settings,
@@ -150,8 +163,10 @@ impl ClanMembersPage {
             can_manage_clan: false,
             role_options: Vec::new(),
             role_options_dirty: true,
+            avatar_cache,
             _permission_sub: permission_sub,
             _clan_sub: clan_sub,
+            _decor_sub: decor_sub,
         }
     }
 
@@ -555,6 +570,7 @@ impl ClanMembersPage {
         &self,
         row: &MemberRow,
         fill_available_height: bool,
+        locale: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -568,6 +584,23 @@ impl ClanMembersPage {
         let user_id = row.id;
         let clan_id = self.clan_id;
         let settings = self.settings.clone();
+        let decor = resolve_user_decor(user_id, cx);
+        let avatar = decorate_avatar(
+            Avatar::new()
+                .src(row.avatar_src.clone())
+                .fallback_src(row.avatar.clone())
+                .size_px(px(36.))
+                .image_cache(self.avatar_cache.clone()),
+            px(36.),
+            decor.frame,
+            self.avatar_cache.clone(),
+        );
+        let pro_badge = name_pro_badge(
+            ("clan-member-pro", user_id.get() as usize),
+            decor.pro,
+            locale,
+            cx,
+        );
         table_row(theme, false, fill_available_height)
             .id(format!("member-row-{}", row.id.get()))
             .cursor_pointer()
@@ -602,12 +635,7 @@ impl ClanMembersPage {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(
-                        Avatar::new()
-                            .src(row.avatar_src.clone())
-                            .fallback_src(row.avatar.clone())
-                            .size_px(px(36.)),
-                    )
+                    .child(avatar)
                     .child(
                         div()
                             .flex()
@@ -615,9 +643,21 @@ impl ClanMembersPage {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(16.))
-                                    .text_color(name_color)
-                                    .child(row.name.clone()),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(16.))
+                                            .text_color(name_color)
+                                            .child(row.name.clone()),
+                                    )
+                                    .when_some(pro_badge, |el, badge| {
+                                        el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    }),
                             )
                             .child(
                                 div()
@@ -1117,15 +1157,16 @@ impl Render for ClanMembersPage {
                 .min_h_0()
                 .overflow_y_scroll();
             for row in visible.iter() {
-                rows = rows.child(self.render_member_row(row, true, cx));
+                rows = rows.child(self.render_member_row(row, true, &locale, cx));
             }
             rows.into_any_element()
         } else {
+            let locale_for_list = SharedString::from(locale.clone());
             list(self.list_state.clone(), move |index, _window, cx| {
                 entity.update(cx, |this, cx| {
                     visible_for_list
                         .get(index)
-                        .map(|row| this.render_member_row(row, false, cx))
+                        .map(|row| this.render_member_row(row, false, &locale_for_list, cx))
                         .unwrap_or_else(|| div().into_any_element())
                 })
             })
@@ -1385,5 +1426,23 @@ mod tests {
         assert!(timestamp_sort_key(0, true) > timestamp_sort_key(10, true));
         assert!(timestamp_sort_key(20, false) > timestamp_sort_key(10, false));
         assert!(timestamp_sort_key(20, true) < timestamp_sort_key(10, true));
+    }
+
+    #[test]
+    fn member_rows_contain_user_matches_cached_rows_only() {
+        let rows = vec![MemberRow {
+            id: UserId(7),
+            name: "Alice".to_string(),
+            username: "alice".to_string(),
+            avatar: String::new(),
+            avatar_src: SharedString::default(),
+            member_since: 0,
+            joined_mezon: 0,
+            role_ids: Vec::new(),
+            role_count: 0,
+        }];
+        assert!(member_rows_contain_user(&rows, |id| id == UserId(7)));
+        assert!(!member_rows_contain_user(&rows, |id| id == UserId(8)));
+        assert!(!member_rows_contain_user(&rows, |_| false));
     }
 }

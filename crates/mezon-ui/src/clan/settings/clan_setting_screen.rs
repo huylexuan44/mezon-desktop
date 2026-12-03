@@ -14,7 +14,7 @@ use super::clan_pro_setting_page::{ClanProSettingPage, render_clan_pro_save_bar}
 use super::community_setting_page::{CommunitySettingPage, render_community_save_bar};
 use super::emoji_setting_page::EmojiSettingPage;
 use super::integration_setting_page::IntegrationSettingPage;
-use super::join_requests_setting_page::JoinRequestsSettingPage;
+use super::join_requests_setting_page::{JoinRequestsSettingPage, render_join_requests_save_bar};
 use super::onboarding_setting_page::{
     OnboardingSettingPage, render_onboarding_editor_modal, render_onboarding_save_bar,
 };
@@ -688,6 +688,15 @@ impl Render for ClanSettingScreen {
                 .as_ref()
                 .is_some_and(|clan_pro| clan_pro.read(cx).should_show_save_bar());
         let clan_pro_save_bar = self.clan_pro_page.clone().filter(|_| show_clan_pro_save);
+        let show_join_requests_save = page == ClanSettingsPage::JoinRequests
+            && self
+                .join_requests_page
+                .as_ref()
+                .is_some_and(|join_requests| join_requests.read(cx).should_show_save_bar());
+        let join_requests_save_bar = self
+            .join_requests_page
+            .clone()
+            .filter(|_| show_join_requests_save);
         let roles_edit_mode = page == ClanSettingsPage::Roles
             && self
                 .roles_page
@@ -1094,6 +1103,14 @@ impl Render for ClanSettingScreen {
             .when_some(clan_pro_save_bar, |panel, clan_pro| {
                 panel.child(deferred(render_clan_pro_save_bar(
                     clan_pro, &locale, &theme, cx,
+                )))
+            })
+            .when_some(join_requests_save_bar, |panel, join_requests| {
+                panel.child(deferred(render_join_requests_save_bar(
+                    join_requests,
+                    &locale,
+                    &theme,
+                    cx,
                 )))
             })
             .when_some(role_save_bar, |panel, roles| {
