@@ -1279,7 +1279,7 @@
   "setting.chat.quickReplies.title": "Risposte rapide",
   "setting.chat.onlyFriendsDm.title": "Non ricevere messaggi da sconosciuti.",
   "setting.chat.onlyFriendsDm.description": "Se attivo, solo le persone che sono tue amiche possono iniziare una conversazione con te.",
-  "setting.chat.onlyFriendsDm.denied": "Non puoi inviare un messaggio perché questa persona accetta solo messaggi dagli amici.",
+  "setting.chat.onlyFriendsDm.denied": "Non puoi inviare un messaggio a questo utente.",
   "chat.replyingTo": "Risposta a",
   "chat.replyingToSomeone": "Risposta a qualcuno",
   "chat.send": "Invia",

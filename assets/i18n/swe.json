@@ -1279,7 +1279,7 @@
   "setting.chat.quickReplies.title": "Snabbsvar",
   "setting.chat.onlyFriendsDm.title": "Ta inte emot meddelanden från främlingar.",
   "setting.chat.onlyFriendsDm.description": "När det är på kan bara personer som är dina vänner starta en konversation med dig.",
-  "setting.chat.onlyFriendsDm.denied": "Du kan inte skicka ett meddelande eftersom den här personen bara tar emot meddelanden från vänner.",
+  "setting.chat.onlyFriendsDm.denied": "Du kan inte skicka ett meddelande till den här användaren.",
   "chat.replyingTo": "Svarar",
   "chat.replyingToSomeone": "Svarar någon",
   "chat.send": "Skicka",
