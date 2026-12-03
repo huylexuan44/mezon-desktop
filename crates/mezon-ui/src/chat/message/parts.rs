@@ -26,6 +26,7 @@ use super::content::{
 };
 use super::context::{REPLY_USERNAME_COLOR, ROW_MEMO_CAPACITY, RecentEmojiCell, RowCtx};
 use super::gif_video::GifVideoView;
+use super::holdable_emoji::HoldableEmoji;
 use super::inline_content::{IconOverlay, ImageOverlay, InlineContent, StyledRun};
 use super::quick_reaction::{corner_cell, mark_corner, pop_pill_emoji, render_pill_fly};
 use super::reaction_detail::{UserReactionPanel, emoji_error_fallback};
@@ -935,7 +936,7 @@ pub fn render_attachments(
         .mt_1()
         .w_full();
     if private_source_hidden {
-        col = col.child(render_private_source_placeholder(ctx));
+        col = col.child(render_private_source_placeholder(msg.id, ctx));
     }
     for &(att_index, att) in videos.iter() {
         col = col.child(mark_corner(
@@ -1050,12 +1051,12 @@ pub(crate) fn render_private_media_tile(theme: &Theme, width: f32, height: f32) 
         .into_any_element()
 }
 
-fn render_private_source_placeholder(ctx: &RowCtx) -> AnyElement {
+fn render_private_source_placeholder(message_id: MessageId, ctx: &RowCtx) -> AnyElement {
     let theme = ctx.theme;
     div()
         .w_full()
         .py_1()
-        .child(
+        .child(mark_corner(
             div()
                 .flex()
                 .flex_col()
@@ -1079,7 +1080,10 @@ fn render_private_source_placeholder(ctx: &RowCtx) -> AnyElement {
                             "message.attachment.fromPrivateChannel",
                         )),
                 ),
-        )
+            message_id,
+            CornerKind::Content,
+            ctx,
+        ))
         .into_any_element()
 }
 
@@ -2480,20 +2484,16 @@ pub fn render_hover_actions(msg: &Message, is_different_day: bool, ctx: &RowCtx)
         for emoji in ctx.emoji_recent {
             let emoji_id = emoji.id.clone();
             let shortname = emoji.shortname.clone();
+            let hold_host = ctx.video_host.clone();
             let mut cell = div()
-                .id((emoji.element_key.clone(), msg.row_anchor_id.0 as usize))
+                .id("recent-emoji-button")
                 .flex()
                 .items_center()
                 .justify_center()
                 .p_1()
                 .rounded_md()
                 .cursor_pointer()
-                .hover(move |s| s.bg(bg_hover))
-                .on_click(move |_, _, cx| {
-                    MessagesStore::global(cx).update(cx, |store, cx| {
-                        store.add_reaction(target, emoji_id.to_string(), shortname.to_string(), cx);
-                    });
-                });
+                .hover(move |s| s.bg(bg_hover));
             if !emoji.src.is_empty() {
                 cell = cell.child(
                     img(emoji.src.clone())
@@ -2508,7 +2508,18 @@ pub fn render_hover_actions(msg: &Message, is_different_day: bool, ctx: &RowCtx)
                         )),
                 );
             }
-            row = row.child(cell);
+            row = row.child(HoldableEmoji::new(
+                (emoji.element_key.clone(), msg.row_anchor_id.0 as usize),
+                cell,
+                move |cx| {
+                    MessagesStore::global(cx).update(cx, |store, cx| {
+                        store.add_reaction(target, emoji_id.to_string(), shortname.to_string(), cx);
+                    });
+                },
+                move |cx| {
+                    let _ = hold_host.update(cx, |this, cx| this.open_quick_reaction_settings(cx));
+                },
+            ));
         }
         row.child(
             div()

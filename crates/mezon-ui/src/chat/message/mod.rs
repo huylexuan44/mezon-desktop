@@ -13,6 +13,7 @@ mod embed_card;
 mod embed_fields;
 mod forward_modal;
 mod gif_video;
+mod holdable_emoji;
 pub mod inline_content;
 pub(crate) mod invite_card;
 mod location_card;

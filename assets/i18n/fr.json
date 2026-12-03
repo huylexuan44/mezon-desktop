@@ -1273,7 +1273,7 @@
   "chat.newMessages": "Nouveau",
   "setting.appSettings.streaming": "Streaming",
   "setting.chat.quickReaction.change": "Modifier",
-  "setting.chat.quickReaction.description": "S'affiche dans le coin du message au survol.",
+  "setting.chat.quickReaction.description": "S'affiche à côté du message au survol. Maintenez un emoji enfoncé à côté du message ou dans sa barre d'outils pour ouvrir ce réglage.",
   "setting.chat.quickReaction.title": "Réaction rapide",
   "setting.chat.quickReplies.description": "Affiche des réponses rapides d'après le dernier message du salon.",
   "setting.chat.quickReplies.title": "Réponses rapides",

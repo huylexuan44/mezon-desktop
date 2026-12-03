@@ -26,6 +26,9 @@ impl ChatPage {
     pub fn new(settings: Entity<Settings>, cx: &mut Context<Self>) -> Self {
         cx.observe(&settings, |this, _, cx| {
             this.refresh_quick_reaction(cx);
+            if !this.settings.read(cx).quick_reaction_enabled {
+                this.close_quick_reaction_picker(cx);
+            }
             cx.notify();
         })
         .detach();
@@ -105,11 +108,46 @@ impl ChatPage {
         cx.notify();
     }
 
+    fn toggle_quick_reaction(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| {
+            settings.quick_reaction_enabled = !settings.quick_reaction_enabled;
+            cx.notify();
+        });
+        mezon_store::schedule_settings_save(&self.settings, cx);
+    }
+
     fn quick_reaction_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
+        let enabled = self.settings.read(cx).quick_reaction_enabled;
         let current_src = self.quick_reaction.as_ref().map(|cell| cell.src.clone());
         let bg_hover = theme.bg_hover;
+        let change_button = enabled.then(|| {
+            div()
+                .id("quick-reaction-change")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .text_color(theme.text_primary)
+                .hover(move |style| style.bg(bg_hover))
+                .children(current_src.map(|src| {
+                    img(src)
+                        .size(px(QUICK_REACTION_PREVIEW_PX))
+                        .object_fit(ObjectFit::ScaleDown)
+                        .image_cache(&self.quick_reaction_cache)
+                }))
+                .child(mezon_i18n::t(&locale, "setting.chat.quickReaction.change"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_quick_reaction_picker(window, cx);
+                }))
+        });
         let header = h_flex()
             .w_full()
             .items_center()
@@ -135,30 +173,18 @@ impl ChatPage {
                     ),
             )
             .child(
-                div()
-                    .id("quick-reaction-change")
-                    .flex()
+                h_flex()
                     .flex_none()
                     .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_1p5()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .cursor_pointer()
-                    .text_color(theme.text_primary)
-                    .hover(move |style| style.bg(bg_hover))
-                    .children(current_src.map(|src| {
-                        img(src)
-                            .size(px(QUICK_REACTION_PREVIEW_PX))
-                            .object_fit(ObjectFit::ScaleDown)
-                            .image_cache(&self.quick_reaction_cache)
-                    }))
-                    .child(mezon_i18n::t(&locale, "setting.chat.quickReaction.change"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_quick_reaction_picker(window, cx);
-                    })),
+                    .gap_3()
+                    .children(change_button)
+                    .child(
+                        Switch::new("quick-reaction-enabled")
+                            .checked(enabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_quick_reaction(cx);
+                            })),
+                    ),
             );
         v_flex()
             .w_full()

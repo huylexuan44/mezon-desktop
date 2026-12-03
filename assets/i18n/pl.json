@@ -1273,7 +1273,7 @@
   "chat.newMessages": "Nowe",
   "setting.appSettings.streaming": "Streaming",
   "setting.chat.quickReaction.change": "Zmień",
-  "setting.chat.quickReaction.description": "Pojawia się w rogu wiadomości po najechaniu kursorem.",
+  "setting.chat.quickReaction.description": "Pojawia się obok wiadomości po najechaniu kursorem. Przytrzymaj emoji obok wiadomości lub na jej pasku narzędzi, aby otworzyć to ustawienie.",
   "setting.chat.quickReaction.title": "Szybka reakcja",
   "setting.chat.quickReplies.description": "Pokazuje szybkie odpowiedzi na podstawie ostatniej wiadomości na kanale.",
   "setting.chat.quickReplies.title": "Szybkie odpowiedzi",

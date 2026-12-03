@@ -1273,7 +1273,7 @@
   "chat.newMessages": "Mới",
   "setting.appSettings.streaming": "Phát trực tiếp",
   "setting.chat.quickReaction.change": "Đổi",
-  "setting.chat.quickReaction.description": "Hiển thị ở góc tin nhắn khi rê chuột vào.",
+  "setting.chat.quickReaction.description": "Hiển thị bên cạnh tin nhắn khi rê chuột vào. Nhấn giữ một emoji cạnh tin nhắn hoặc trên thanh công cụ của tin nhắn để mở cài đặt này.",
   "setting.chat.quickReaction.title": "Biểu cảm nhanh",
   "setting.chat.quickReplies.description": "Hiện chip trả lời nhanh dựa trên tin nhắn cuối trong kênh.",
   "setting.chat.quickReplies.title": "Trả lời nhanh",

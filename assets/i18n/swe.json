@@ -1273,7 +1273,7 @@
   "chat.newMessages": "NY",
   "setting.appSettings.streaming": "Streaming",
   "setting.chat.quickReaction.change": "Ändra",
-  "setting.chat.quickReaction.description": "Visas i hörnet av ett meddelande när du för musen över det.",
+  "setting.chat.quickReaction.description": "Visas bredvid ett meddelande när du för musen över det. Håll ned en emoji bredvid meddelandet eller i dess verktygsfält för att öppna den här inställningen.",
   "setting.chat.quickReaction.title": "Snabbreaktion",
   "setting.chat.quickReplies.description": "Visar snabbsvar utifrån det senaste meddelandet i kanalen.",
   "setting.chat.quickReplies.title": "Snabbsvar",

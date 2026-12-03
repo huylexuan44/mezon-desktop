@@ -2154,9 +2154,7 @@ impl ChannelMessages {
             .cloned()
             .collect();
         let emoji_recent: Rc<Vec<RecentEmojiCell>> = Rc::new(recent_emoji_cells(&recent, cx));
-        let quick_reaction =
-            QuickReactionCell::resolve(settings.read(cx).quick_reaction_emoji_id.as_deref(), cx)
-                .map(Rc::new);
+        let quick_reaction = QuickReactionCell::for_messages(settings.read(cx), cx).map(Rc::new);
         let emoji_observe = cx.observe(&emoji_store, |this, store, cx| {
             let next: Vec<Emoji> = store
                 .read(cx)
@@ -3051,15 +3049,18 @@ impl ChannelMessages {
     }
 
     fn refresh_quick_reaction(&mut self, cx: &App) -> bool {
-        let next = QuickReactionCell::resolve(
-            self.settings.read(cx).quick_reaction_emoji_id.as_deref(),
-            cx,
-        );
+        let next = QuickReactionCell::for_messages(self.settings.read(cx), cx);
         if self.quick_reaction.as_deref() == next.as_ref() {
             return false;
         }
         self.quick_reaction = next.map(Rc::new);
         true
+    }
+
+    pub(crate) fn open_quick_reaction_settings(&mut self, cx: &mut Context<Self>) {
+        self.clear_hover();
+        cx.notify();
+        crate::router::navigate(cx, crate::router::Route::SettingsChat);
     }
 
     fn viewer_banned_here(cx: &App) -> bool {
@@ -3115,6 +3116,13 @@ impl ChannelMessages {
             self.overlay_hover = None;
         }
         self.sync_hover_tasks(cx);
+    }
+
+    fn clear_hover(&mut self) {
+        self.hovered_row = None;
+        self.raw_hover = None;
+        self.overlay_hover = None;
+        self.clear_hover_tasks();
     }
 
     fn clear_hover_tasks(&mut self) {
@@ -3956,10 +3964,7 @@ impl ChannelMessages {
         self.mention_popover = None;
         self._mention_popover_sub = None;
         self.context_menu_target = None;
-        self.hovered_row = None;
-        self.raw_hover = None;
-        self.overlay_hover = None;
-        self.clear_hover_tasks();
+        self.clear_hover();
         self.edit_input = None;
         self._edit_input_sub = None;
         Rc::make_mut(&mut self.active_videos).clear();

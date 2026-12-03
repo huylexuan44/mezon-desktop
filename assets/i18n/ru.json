@@ -1282,7 +1282,7 @@
   "chat.newMessages": "Новый",
   "setting.appSettings.streaming": "Трансляции",
   "setting.chat.quickReaction.change": "Изменить",
-  "setting.chat.quickReaction.description": "Появляется в углу сообщения при наведении.",
+  "setting.chat.quickReaction.description": "Появляется рядом с сообщением при наведении. Нажмите и удерживайте эмодзи рядом с сообщением или на его панели, чтобы открыть эту настройку.",
   "setting.chat.quickReaction.title": "Быстрая реакция",
   "setting.chat.quickReplies.description": "Показывает быстрые ответы по последнему сообщению в канале.",
   "setting.chat.quickReplies.title": "Быстрые ответы",

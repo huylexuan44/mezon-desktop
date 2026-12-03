@@ -1273,7 +1273,7 @@
   "chat.newMessages": "新着",
   "setting.appSettings.streaming": "配信",
   "setting.chat.quickReaction.change": "変更",
-  "setting.chat.quickReaction.description": "メッセージにカーソルを合わせると隅に表示されます。",
+  "setting.chat.quickReaction.description": "メッセージにカーソルを合わせると横に表示されます。メッセージの横またはツールバーの絵文字を長押しすると、この設定が開きます。",
   "setting.chat.quickReaction.title": "クイックリアクション",
   "setting.chat.quickReplies.description": "チャンネルの最後のメッセージに基づいてクイック返信を表示します。",
   "setting.chat.quickReplies.title": "クイック返信",
