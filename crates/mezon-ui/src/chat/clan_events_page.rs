@@ -1241,12 +1241,12 @@ impl Render for ClanEventsModal {
             EventsStore::global(cx)
                 .read(cx)
                 .visible_events(self.clan_id, current_user, cx);
-        if let Some(event_id) = self.selected_event_id {
-            if let Some(event) = events.iter().find(|event| event.id == event_id).cloned() {
-                self.sync_detail_title(&event.title, cx);
-                self.sync_detail_description(&event.description, cx);
-                return self.event_detail(&event, cx);
-            }
+        if let Some(event_id) = self.selected_event_id
+            && let Some(event) = events.iter().find(|event| event.id == event_id).cloned()
+        {
+            self.sync_detail_title(&event.title, cx);
+            self.sync_detail_description(&event.description, cx);
+            return self.event_detail(&event, cx);
         }
         let release_detail_focus =
             self.selected_event_id.is_some() && self.detail_field_focused(window, cx);
