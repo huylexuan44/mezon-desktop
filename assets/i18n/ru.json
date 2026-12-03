@@ -1361,6 +1361,7 @@
   "clan.createClanModal.description": "Дайте Вашему новому клану индивидуальность с именем и значком. Вы всегда сможете изменить их позже.",
   "clan.createClanModal.duplicateName": "Это название клана уже существует. Придумайте другое.",
   "clan.createClanModal.invalidName": "Введите допустимое имя клана (не более 64 символов, только слова, числа, _ или -).",
+  "clan.createClanModal.logoUploadFailed": "Не удалось загрузить логотип клана. Попробуйте ещё раз.",
   "clan.createClanModal.placeholder": "Введите название клана",
   "clan.createClanModal.title": "Кастомизируйте Ваш клан",
   "clan.createClanModal.toast.limitImageSize": "Размер изображения должен быть меньше {{size}}МБ",

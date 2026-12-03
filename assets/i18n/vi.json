@@ -1352,6 +1352,7 @@
   "clan.createClanModal.description": "Hãy tạo sắc màu cho clan mới của bạn bằng cách chọn một tên và biểu tượng nhé! Bạn có thể thay đổi sau nếu thích!",
   "clan.createClanModal.duplicateName": "Tên clan đã tồn tại. Vui lòng chọn tên khác.",
   "clan.createClanModal.invalidName": "Vui lòng nhập tên clan hợp lệ (tối đa 64 ký tự, chỉ từ, số, _ hoặc -).",
+  "clan.createClanModal.logoUploadFailed": "Không tải lên được logo clan. Vui lòng thử lại.",
   "clan.createClanModal.placeholder": "Nhập tên clan",
   "clan.createClanModal.title": "Tùy chỉnh Clan của bạn",
   "clan.createClanModal.toast.limitImageSize": "Kích thước hình ảnh phải nhỏ hơn {{size}}MB",

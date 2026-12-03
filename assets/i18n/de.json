@@ -1352,6 +1352,7 @@
   "clan.createClanModal.description": "Verleihe deinem neuen Clan mit einem Namen und einem Icon eine eigene Note! Du kannst dies später jederzeit ändern!",
   "clan.createClanModal.duplicateName": "Dieser Clan-Name existiert bereits. Bitte wähle einen anderen.",
   "clan.createClanModal.invalidName": "Bitte gib einen gültigen Clan-Namen ein (maximal 64 Zeichen, nur Buchstaben, Zahlen, _ oder -).",
+  "clan.createClanModal.logoUploadFailed": "Das Clan-Logo konnte nicht hochgeladen werden. Bitte versuche es erneut.",
   "clan.createClanModal.placeholder": "Clan-Namen eingeben",
   "clan.createClanModal.title": "Dein Clan anpassen",
   "clan.createClanModal.toast.limitImageSize": "Die Bildgröße muss kleiner als {{size}} MB sein",

@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, PathPromptOptions,
-    SharedString, Subscription, Task, Window, div, img, prelude::*, px, rgb,
+    AnyElement, AnyWindowHandle, App, AsyncApp, Context, Entity, EntityId, FocusHandle, Focusable,
+    PathPromptOptions, SharedString, Subscription, Task, Window, div, img, prelude::*, px, rgb,
 };
 use mezon_store::{
     ChannelList, ClanId, ClanImageMimeType, ClanList, ClanSaveError, ClanTemplateError,
@@ -29,6 +29,63 @@ enum Validation {
 }
 
 const MODAL_WIDTH: f32 = 480.;
+const BYTES_PER_MB: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogoError {
+    UnsupportedType,
+    TooLarge,
+    UploadFailed,
+}
+
+impl LogoError {
+    fn from_upload(error: &str) -> Self {
+        if error == "Unsupported image file type" {
+            Self::UnsupportedType
+        } else {
+            Self::UploadFailed
+        }
+    }
+
+    fn show(self, locale: &str, window: AnyWindowHandle, cx: &mut AsyncApp) {
+        let (title, content) = match self {
+            Self::UnsupportedType => (
+                mezon_i18n::t(locale, "common.onlyImageFiles"),
+                mezon_i18n::t(locale, "common.uploadImageTypes").to_string(),
+            ),
+            Self::TooLarge => (
+                mezon_i18n::t(locale, "common.filesTooPowerful"),
+                mezon_i18n::t(locale, "common.maxFileSize").replace(
+                    "{{sizeLimit}}",
+                    &format!("{} MB", MAX_CLAN_LOGO_BYTES / BYTES_PER_MB),
+                ),
+            ),
+            Self::UploadFailed => {
+                let message = mezon_i18n::t(locale, "clan.createClanModal.logoUploadFailed");
+                cx.update(|cx| {
+                    Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
+                });
+                return;
+            }
+        };
+        let _ = window.update(cx, |_, window, cx| {
+            Shell::global(cx).update(cx, |shell, cx| {
+                shell.show_upload_limit(title, content, window, cx);
+            });
+        });
+    }
+}
+
+fn check_logo_file(extension: &str, size: Option<u64>) -> Result<(), LogoError> {
+    if !ClanImageMimeType::is_allowed_extension(extension) {
+        return Err(LogoError::UnsupportedType);
+    }
+    match size {
+        None => Err(LogoError::UploadFailed),
+        Some(size) if size > MAX_CLAN_LOGO_BYTES => Err(LogoError::TooLarge),
+        Some(_) => Ok(()),
+    }
+}
 
 pub struct CreateClanModal {
     focus_handle: FocusHandle,
@@ -133,7 +190,7 @@ impl CreateClanModal {
         cx.notify();
     }
 
-    fn pick_logo(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_logo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.settings.read(cx).language.clone();
         let prompt: SharedString = mezon_i18n::t(&locale, "setting.profile.chooseAvatar")
             .to_string()
@@ -144,6 +201,7 @@ impl CreateClanModal {
             multiple: false,
             prompt: Some(prompt),
         });
+        let window = window.window_handle();
         self._logo_task.take();
         self._logo_task = Some(cx.spawn(async move |this, cx| {
             let finish = |this: &mut CreateClanModal| {
@@ -167,30 +225,13 @@ impl CreateClanModal {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !ClanImageMimeType::is_allowed_extension(&ext) {
-                tracing::warn!("logo pick rejected: unsupported file type .{ext}");
-                let _ = this.update(cx, |this, _| finish(this));
-                return;
-            }
-
             let path_buf = path.clone();
-            let file_size = match cx
+            let file_size = cx
                 .background_spawn(async move { std::fs::metadata(&path_buf).ok().map(|m| m.len()) })
-                .await
-            {
-                Some(size) => size,
-                None => {
-                    tracing::warn!("logo pick: cannot read file metadata");
-                    let _ = this.update(cx, |this, _| finish(this));
-                    return;
-                }
-            };
-            if file_size > MAX_CLAN_LOGO_BYTES {
-                tracing::warn!(
-                    "logo pick rejected: file size {} > {} bytes",
-                    file_size,
-                    MAX_CLAN_LOGO_BYTES
-                );
+                .await;
+            if let Err(error) = check_logo_file(&ext, file_size) {
+                tracing::warn!("logo pick rejected: {error:?}, .{ext}, {file_size:?} bytes");
+                error.show(&locale, window, cx);
                 let _ = this.update(cx, |this, _| finish(this));
                 return;
             }
@@ -216,6 +257,7 @@ impl CreateClanModal {
                 }
                 Err(e) => {
                     tracing::error!("logo upload failed: {e}");
+                    LogoError::from_upload(&e).show(&locale, window, cx);
                     let _ = this.update(cx, |this, _| finish(this));
                 }
             }
@@ -554,7 +596,7 @@ fn apply_template(
                 .map(|settings| settings.read(cx).language.clone())
                 .unwrap_or_default();
             Shell::global(cx).update(cx, |shell, cx| {
-                shell.close_modal_view(modal_id, cx);
+                shell.close_modal_if_current(modal_id, cx);
                 if outcome == Err(ClanTemplateError::Incomplete) {
                     shell.error(
                         mezon_i18n::t(&locale, "clan.clanTemplateModal.incomplete"),
@@ -678,5 +720,68 @@ impl Render for CreateClanModal {
             )
             .child(content)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Empty, TestAppContext};
+
+    #[test]
+    fn a_logo_is_rejected_for_its_type_before_its_size() {
+        let too_large = Some(MAX_CLAN_LOGO_BYTES + 1);
+        assert_eq!(
+            check_logo_file("pdf", too_large),
+            Err(LogoError::UnsupportedType)
+        );
+        assert_eq!(
+            check_logo_file("", Some(1)),
+            Err(LogoError::UnsupportedType)
+        );
+        assert_eq!(check_logo_file("png", too_large), Err(LogoError::TooLarge));
+        assert_eq!(check_logo_file("png", None), Err(LogoError::UploadFailed));
+        assert_eq!(check_logo_file("png", Some(MAX_CLAN_LOGO_BYTES)), Ok(()));
+    }
+
+    #[test]
+    fn a_renamed_non_image_is_reported_as_a_wrong_type() {
+        let path = std::env::temp_dir().join(format!("mezon-fake-logo-{}.png", std::process::id()));
+        std::fs::write(&path, b"not an image").expect("write temp file");
+        let error = mezon_store::validate_clan_image_file(&path, MAX_CLAN_LOGO_BYTES)
+            .expect_err("non-image bytes must fail");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(LogoError::from_upload(&error), LogoError::UnsupportedType);
+        assert_eq!(
+            LogoError::from_upload("network timeout"),
+            LogoError::UploadFailed
+        );
+    }
+
+    #[gpui::test]
+    fn a_rejected_logo_shows_a_popup_and_returns_to_the_modal(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let (shell, modal_id) = cx.update(|cx| {
+            crate::router::Router::init(cx);
+            let shell = Shell::init(cx);
+            let modal = cx.new(|_| Empty);
+            let modal_id = modal.entity_id();
+            shell.update(cx, |shell, cx| shell.show_modal(modal.into(), cx));
+            (shell, modal_id)
+        });
+        for error in [LogoError::TooLarge, LogoError::UnsupportedType] {
+            error.show("en", window.into(), &mut cx.to_async());
+            shell.read_with(cx, |shell, _| {
+                assert!(shell.modal_view_id().is_some_and(|id| id != modal_id));
+            });
+            window
+                .update(cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| shell.dismiss_modal(window, cx));
+                })
+                .expect("window is open");
+            shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.modal_view_id(), Some(modal_id));
+            });
+        }
     }
 }

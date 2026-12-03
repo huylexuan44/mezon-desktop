@@ -1352,6 +1352,7 @@
   "clan.createClanModal.description": "Надайце вашаму новаму клану ўнікальны стыль, абраўшы назву і значок! Вы заўсёды можаце змяніць пазней, калі хочаце!",
   "clan.createClanModal.duplicateName": "Назва клана ўжо існуе. Абярыце іншую назву.",
   "clan.createClanModal.invalidName": "Увядзіце сапраўдную назву клана (максімум 64 сімвалы, толькі словы, лічбы, _ або -).",
+  "clan.createClanModal.logoUploadFailed": "Не ўдалося загрузіць лагатып клана. Паспрабуйце яшчэ раз.",
   "clan.createClanModal.placeholder": "Увядзіце назву клана",
   "clan.createClanModal.title": "Наладзьце ваш клан",
   "clan.createClanModal.toast.limitImageSize": "Памер выявы павінен быць менш за {{size}}MB",

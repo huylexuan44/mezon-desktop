@@ -1352,6 +1352,7 @@
   "clan.createClanModal.description": "Ge din nya clan färg genom att välja ett namn och en ikon! Du kan ändra senare om du vill!",
   "clan.createClanModal.duplicateName": "Clan namn finns redan. Vänligen välj ett annat namn.",
   "clan.createClanModal.invalidName": "Vänligen ange giltigt clan namn (max 64 tecken, bara ord, siffror, _ eller -).",
+  "clan.createClanModal.logoUploadFailed": "Det gick inte att ladda upp klanens logotyp. Försök igen.",
   "clan.createClanModal.placeholder": "Ange clan namn",
   "clan.createClanModal.title": "Anpassa din Clan",
   "clan.createClanModal.toast.limitImageSize": "Bildstorlek måste vara mindre än {{size}}MB",

@@ -1351,6 +1351,7 @@
   "clan.createClanModal.description": "Give your new clan a personality with a name and an icon. You can always change it later.",
   "clan.createClanModal.duplicateName": "This clan name is already in use. Please choose a different name.",
   "clan.createClanModal.invalidName": "Please enter a valid clan name (max 64 characters, only words, numbers, _ or -).",
+  "clan.createClanModal.logoUploadFailed": "Couldn't upload the clan logo. Please try again.",
   "clan.createClanModal.placeholder": "Enter the clan name",
   "clan.createClanModal.title": "Customize Your Clan",
   "clan.createClanModal.toast.limitImageSize": "Image size must be less than {{size}}MB",

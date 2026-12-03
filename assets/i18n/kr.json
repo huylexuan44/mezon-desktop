@@ -1352,6 +1352,7 @@
   "clan.createClanModal.description": "이름과 아이콘을 선택하여 새 클랜에 색상을 입히세요! 원하면 나중에 변경할 수 있습니다!",
   "clan.createClanModal.duplicateName": "클랜 이름이 이미 존재합니다. 다른 이름을 선택하세요.",
   "clan.createClanModal.invalidName": "유효한 클랜 이름을 입력하세요 (최대 64 자, 문자, 숫자, _ 또는 - 만 포함).",
+  "clan.createClanModal.logoUploadFailed": "클랜 로고를 업로드하지 못했습니다. 다시 시도해 주세요.",
   "clan.createClanModal.placeholder": "클랜 이름 입력",
   "clan.createClanModal.title": "클랜 커스터마이징",
   "clan.createClanModal.toast.limitImageSize": "이미지 크기는 {{size}}MB 보다 작아야 합니다",

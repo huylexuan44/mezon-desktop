@@ -1352,6 +1352,7 @@
   "clan.createClanModal.description": "Dê cor ao seu novo clã escolhendo um nome e um ícone! Você pode mudar depois, se quiser!",
   "clan.createClanModal.duplicateName": "Este nome de clã já existe. Por favor, escolha outro nome.",
   "clan.createClanModal.invalidName": "Por favor, insira um nome de clã válido (máximo de 64 caracteres, apenas letras, números, _ ou -).",
+  "clan.createClanModal.logoUploadFailed": "Não foi possível enviar o logo do clã. Tente novamente.",
   "clan.createClanModal.placeholder": "Digite o nome do clã",
   "clan.createClanModal.title": "Personalize seu Clã",
   "clan.createClanModal.toast.limitImageSize": "O tamanho da imagem deve ser menor que {{size}} MB",

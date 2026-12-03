@@ -1352,6 +1352,7 @@
   "clan.createClanModal.description": "名前とアイコンを選んで、新しいクランに色をつけたら？気に入らなければいつでも変更できます!",
   "clan.createClanModal.duplicateName": "クラン名はすでに存在します。別の名前を選択してください。",
   "clan.createClanModal.invalidName": "有効なクラン名を入力してください（最大64文字、文字、数字、_または-のみ）。",
+  "clan.createClanModal.logoUploadFailed": "クランのロゴをアップロードできませんでした。もう一度お試しください。",
   "clan.createClanModal.placeholder": "クラン名を入力",
   "clan.createClanModal.title": "あなたのクランをカスタマイズ",
   "clan.createClanModal.toast.limitImageSize": "画像サイズは{{size}}MB未満である必要があります",

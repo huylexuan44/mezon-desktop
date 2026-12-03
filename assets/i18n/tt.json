@@ -1361,6 +1361,7 @@
   "clan.createClanModal.description": "Яңа кланыгызга исем һәм тамга белән шәхес бирегез. Сез аларны соңрак үзгәртә аласыз.",
   "clan.createClanModal.duplicateName": "Бу клан исеме инде бар. Башка исем уйлагыз.",
   "clan.createClanModal.invalidName": "Дөрес клан исемен керетегез (64 символдан да ким, бары тик хәрефләр, саннар, _ яки -).",
+  "clan.createClanModal.logoUploadFailed": "Клан логотибын йөкләп булмады. Кабатлап карагыз.",
   "clan.createClanModal.placeholder": "Клан исемен керетегез",
   "clan.createClanModal.title": "Кланыгызны персонализацияләгез",
   "clan.createClanModal.toast.limitImageSize": "Рәсем зурлыгы {{size}}МБ дан ким булырга тиеш",
