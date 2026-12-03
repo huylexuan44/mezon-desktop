@@ -1279,7 +1279,7 @@
   "setting.chat.quickReplies.title": "Schnellantworten",
   "setting.chat.onlyFriendsDm.title": "Keine Nachrichten von Fremden erhalten.",
   "setting.chat.onlyFriendsDm.description": "Wenn aktiviert, können nur Personen, die mit dir befreundet sind, eine Unterhaltung mit dir beginnen.",
-  "setting.chat.onlyFriendsDm.denied": "Du kannst keine Nachricht senden, da diese Person nur Nachrichten von Freunden annimmt.",
+  "setting.chat.onlyFriendsDm.denied": "Du kannst dieser Person keine Nachricht senden.",
   "chat.replyingTo": "Antwort an",
   "chat.replyingToSomeone": "Antwort an jemanden",
   "chat.send": "Senden",

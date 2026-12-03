@@ -1279,7 +1279,7 @@
   "setting.chat.quickReplies.title": "Швидкі відповіді",
   "setting.chat.onlyFriendsDm.title": "Не отримувати повідомлення від незнайомців.",
   "setting.chat.onlyFriendsDm.description": "Коли увімкнено, розпочати з вами розмову можуть лише ті, хто є у вашому списку друзів.",
-  "setting.chat.onlyFriendsDm.denied": "Ви не можете надіслати повідомлення, бо цей користувач приймає повідомлення лише від друзів.",
+  "setting.chat.onlyFriendsDm.denied": "Ви не можете надіслати повідомлення цьому користувачу.",
   "chat.replyingTo": "Відповідь",
   "chat.replyingToSomeone": "Відповідає комусь",
   "chat.send": "Надіслати",
