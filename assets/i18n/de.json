@@ -1273,7 +1273,7 @@
   "chat.newMessages": "Neu",
   "setting.appSettings.streaming": "Streaming",
   "setting.chat.quickReaction.change": "Ändern",
-  "setting.chat.quickReaction.description": "Wird in der Ecke einer Nachricht angezeigt, wenn du mit der Maus darüberfährst.",
+  "setting.chat.quickReaction.description": "Wird neben einer Nachricht angezeigt, wenn du mit der Maus darüberfährst. Halte ein Emoji neben der Nachricht oder in ihrer Symbolleiste gedrückt, um diese Einstellung zu öffnen.",
   "setting.chat.quickReaction.title": "Schnellreaktion",
   "setting.chat.quickReplies.description": "Zeigt Schnellantworten anhand der letzten Nachricht im Kanal.",
   "setting.chat.quickReplies.title": "Schnellantworten",

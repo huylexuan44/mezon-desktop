@@ -468,17 +468,18 @@ impl MessageSelectionState {
             .trailing_marks
             .get(&message_id)
             .and_then(|mark| mark.get());
-        let Some(entry) = self.segment_registry.get(&message_id) else {
-            let layout = self.registry.get(&message_id)?;
-            return text_layout_trailing(layout).map(|geometry| geometry.after_mark(mark));
-        };
-        entry
-            .segments
-            .iter()
-            .filter(|segment| segment.range.end <= limit)
-            .max_by_key(|segment| segment.range.end)?
-            .trailing()
-            .map(|geometry| geometry.after_mark(mark))
+        let last_segment = self.segment_registry.get(&message_id).and_then(|entry| {
+            entry
+                .segments
+                .iter()
+                .filter(|segment| segment.range.end <= limit)
+                .max_by_key(|segment| segment.range.end)
+        });
+        match last_segment {
+            Some(segment) => segment.trailing(),
+            None => text_layout_trailing(self.registry.get(&message_id)?),
+        }
+        .map(|geometry| geometry.after_mark(mark))
     }
 
     pub fn has_selection(&self) -> bool {

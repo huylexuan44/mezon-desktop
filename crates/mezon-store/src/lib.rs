@@ -319,10 +319,10 @@ pub use voice::{
     ScreenShareListError, ScreenShareMode, ScreenShareOption, ScreenSharePreview, SfuRole,
     VideoFrameData, VideoFrameStore, VoiceCallStatus, VoiceConnection, VoiceModerationError,
     VoiceParticipant, VoiceRenderFrame, VoiceStore, VoiceStoreEvent, VoiceWaitingUser,
-    camera_tile_id,
-    capture_screen_share_preview, list_screen_share_options, peek_screen_share_options,
-    request_screen_capture_access, screen_capture_permitted, screen_tile_id,
-    system_screen_share_pick, upload_sound_bytes, upload_sound_file, validate_sound_file,
+    camera_tile_id, capture_screen_share_preview, list_screen_share_options,
+    peek_screen_share_options, request_screen_capture_access, screen_capture_permitted,
+    screen_tile_id, system_screen_share_pick, upload_sound_bytes, upload_sound_file,
+    validate_sound_file,
 };
 pub use wallet::{
     SendTokenRequest, TransactionCursor, WalletDetail, WalletEvent, WalletStore, WalletTransaction,
@@ -630,6 +630,8 @@ pub struct Settings {
     pub voice_user_volumes: HashMap<String, u16>,
     #[serde(default)]
     pub last_download_dir: Option<std::path::PathBuf>,
+    #[serde(default = "quick_reaction_enabled_default")]
+    pub quick_reaction_enabled: bool,
     #[serde(default)]
     pub quick_reaction_emoji_id: Option<String>,
 }
@@ -673,12 +675,17 @@ impl Default for Settings {
             stream_default_quality: StreamQuality::default(),
             voice_user_volumes: HashMap::new(),
             last_download_dir: None,
+            quick_reaction_enabled: true,
             quick_reaction_emoji_id: None,
         }
     }
 }
 
 fn icon_motion_default() -> bool {
+    true
+}
+
+fn quick_reaction_enabled_default() -> bool {
     true
 }
 
@@ -929,6 +936,21 @@ mod settings_tests {
         let restored: super::Settings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert!(!restored.icon_motion);
+    }
+
+    #[test]
+    fn quick_reaction_is_on_for_older_settings_and_keeps_being_turned_off() {
+        let older: super::Settings =
+            serde_json::from_str(r#"{"quick_reaction_emoji_id":"42"}"#).unwrap();
+        assert!(older.quick_reaction_enabled);
+        let disabled = super::Settings {
+            quick_reaction_enabled: false,
+            ..older
+        };
+        let restored: super::Settings =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.quick_reaction_enabled);
+        assert_eq!(restored.quick_reaction_emoji_id.as_deref(), Some("42"));
     }
 
     use super::{ActivityStripDismissal, Settings};

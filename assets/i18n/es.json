@@ -1276,7 +1276,7 @@
   "chat.newMessages": "Nuevos",
   "setting.appSettings.streaming": "Transmisión",
   "setting.chat.quickReaction.change": "Cambiar",
-  "setting.chat.quickReaction.description": "Aparece en la esquina del mensaje al pasar el cursor.",
+  "setting.chat.quickReaction.description": "Aparece junto al mensaje al pasar el cursor. Mantén pulsado un emoji junto al mensaje o en su barra de herramientas para abrir este ajuste.",
   "setting.chat.quickReaction.title": "Reacción rápida",
   "setting.chat.quickReplies.description": "Muestra respuestas rápidas según el último mensaje del canal.",
   "setting.chat.quickReplies.title": "Respuestas rápidas",

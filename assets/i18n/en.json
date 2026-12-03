@@ -1272,7 +1272,7 @@
   "chat.newMessages": "New",
   "setting.appSettings.streaming": "Streaming",
   "setting.chat.quickReaction.change": "Change",
-  "setting.chat.quickReaction.description": "Shows in the corner of a message when you hover over it.",
+  "setting.chat.quickReaction.description": "Shows next to a message when you hover over it. Press and hold an emoji next to a message or in its toolbar to open this setting.",
   "setting.chat.quickReaction.title": "Quick reaction",
   "setting.chat.quickReplies.description": "Show quick reply chips based on the last message in the channel.",
   "setting.chat.quickReplies.title": "Quick replies",

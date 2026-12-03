@@ -19,7 +19,8 @@ use super::parts::{
 };
 use super::poll_card::render_poll_card;
 use super::quick_reaction::{
-    has_trailing_preview, mark_corner, quick_reaction_scope, render_quick_reaction,
+    has_trailing_media, has_trailing_preview, mark_corner, quick_reaction_scope,
+    render_quick_reaction,
 };
 use super::selection::CornerKind;
 use super::token_transaction_card::render_token_transaction_card;
@@ -275,13 +276,14 @@ pub fn render_user_message(
     let quick_reaction =
         (show_hover_actions && !editing && !msg.send_failed && !msg.is_deleted_placeholder)
             .then(|| {
-                let is_card = msg.call_log.is_some()
+                let ends_with_block = has_trailing_media(msg)
+                    || msg.call_log.is_some()
                     || display_location.is_some()
                     || msg.code == MessageCode::Location
                     || msg.code == MessageCode::SendToken
                     || msg.poll.is_some();
                 let scope = quick_reaction_scope(
-                    is_card,
+                    ends_with_block,
                     has_trailing_preview(msg),
                     selection_layout
                         .as_ref()

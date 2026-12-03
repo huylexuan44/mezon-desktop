@@ -1273,7 +1273,7 @@
   "chat.newMessages": "Новае",
   "setting.appSettings.streaming": "Трансляцыі",
   "setting.chat.quickReaction.change": "Змяніць",
-  "setting.chat.quickReaction.description": "З'яўляецца ў куце паведамлення, калі навесці курсор.",
+  "setting.chat.quickReaction.description": "З'яўляецца побач з паведамленнем, калі навесці курсор. Націсніце і ўтрымлівайце эмодзі побач з паведамленнем або на яго панэлі, каб адкрыць гэтую наладу.",
   "setting.chat.quickReaction.title": "Хуткая рэакцыя",
   "setting.chat.quickReplies.description": "Паказвае хуткія адказы па апошнім паведамленні ў канале.",
   "setting.chat.quickReplies.title": "Хуткія адказы",

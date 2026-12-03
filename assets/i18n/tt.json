@@ -1282,7 +1282,7 @@
   "chat.newMessages": "Яңа",
   "setting.appSettings.streaming": "Трансляцияләр",
   "setting.chat.quickReaction.change": "Үзгәртү",
-  "setting.chat.quickReaction.description": "Хәбәргә курсор китергәндә аның почмагында күренә.",
+  "setting.chat.quickReaction.description": "Хәбәргә курсор китергәндә аның янында күренә. Бу көйләүне ачу өчен хәбәр янындагы яки аның панелендәге эмодзига басып тотыгыз.",
   "setting.chat.quickReaction.title": "Тиз реакция",
   "setting.chat.quickReplies.description": "Каналдагы соңгы хәбәр буенча тиз җавапларны күрсәтә.",
   "setting.chat.quickReplies.title": "Тиз җаваплар",
