@@ -788,6 +788,9 @@ pub struct ChannelList {
     ctrlk_focus: Option<CtrlKFocusChannel>,
     channel_details_for_settings: HashSet<ChannelId>,
     archived_threads_to_open: HashSet<ChannelId>,
+    thread_active_confirmed: HashSet<ChannelId>,
+    thread_active_detail_failed: HashSet<ChannelId>,
+    thread_active_loads: HashMap<ChannelId, Shared<Task<()>>>,
     detached_channel_details: HashMap<(ClanId, ChannelId), Channel>,
     linked_channels: HashMap<ChannelId, Channel>,
     linked_channel_loading: HashMap<ChannelId, Shared<Task<Option<ClanId>>>>,
@@ -972,6 +975,9 @@ impl ChannelList {
         self.ctrlk_focus = None;
         self.channel_details_for_settings.clear();
         self.archived_threads_to_open.clear();
+        self.thread_active_confirmed.clear();
+        self.thread_active_detail_failed.clear();
+        self.thread_active_loads.clear();
         self.detached_channel_details.clear();
         self.linked_channels.clear();
         self.linked_channel_loading.clear();
@@ -1105,6 +1111,9 @@ impl ChannelList {
             ctrlk_focus: None,
             channel_details_for_settings: HashSet::new(),
             archived_threads_to_open: HashSet::new(),
+            thread_active_confirmed: HashSet::new(),
+            thread_active_detail_failed: HashSet::new(),
+            thread_active_loads: HashMap::new(),
             detached_channel_details: HashMap::new(),
             linked_channels: HashMap::new(),
             linked_channel_loading: HashMap::new(),
@@ -2336,42 +2345,95 @@ impl ChannelList {
         self.archived_threads_to_open.insert(channel_id);
     }
 
-    pub fn refresh_thread_active_from_server(
+    pub fn mark_thread_active_confirmed(&mut self, channel_id: ChannelId) {
+        self.thread_active_detail_failed.remove(&channel_id);
+        self.thread_active_confirmed.insert(channel_id);
+    }
+
+    pub fn open_thread_active_from_server(
         &mut self,
         clan_id: ClanId,
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) {
-        if self.is_locally_removed(channel_id) || !self.channel_detail_pending.insert(channel_id) {
+        self.thread_active_detail_failed.remove(&channel_id);
+        if self.thread_active_confirmed.contains(&channel_id)
+            && (self.channel(clan_id, channel_id).is_some() || self.is_locally_archived(channel_id))
+        {
             return;
+        }
+        self.thread_active_confirmed.remove(&channel_id);
+        drop(self.load_thread_active_from_server(clan_id, channel_id, cx));
+    }
+
+    pub fn send_needs_thread_active_detail(&self, clan_id: ClanId, channel_id: ChannelId) -> bool {
+        if self.thread_active_confirmed.contains(&channel_id)
+            || self.thread_active_detail_failed.contains(&channel_id)
+            || self.is_locally_removed(channel_id)
+        {
+            return false;
+        }
+        match self.channel(clan_id, channel_id) {
+            Some(channel) => channel.last_sent_timestamp <= 0 && !channel.is_archived(),
+            None => true,
+        }
+    }
+
+    pub fn load_thread_active_from_server(
+        &mut self,
+        clan_id: ClanId,
+        channel_id: ChannelId,
+        cx: &mut Context<Self>,
+    ) -> Shared<Task<()>> {
+        if self.thread_active_confirmed.contains(&channel_id)
+            || self.thread_active_detail_failed.contains(&channel_id)
+            || self.is_locally_deleted(channel_id)
+        {
+            return Task::ready(()).shared();
+        }
+        if let Some(task) = self.thread_active_loads.get(&channel_id) {
+            return task.clone();
         }
         let api = self.api.clone();
         let generation = self.reset_generation;
-        cx.spawn(async move |this, cx| {
-            let desc = match api.list_channel_detail(channel_id.get()).await {
-                Ok(desc) => Some(desc),
-                Err(e) => {
-                    tracing::warn!(
-                        "list_channel_detail for thread active {channel_id} failed: {e}"
-                    );
-                    None
-                }
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.channel_detail_pending.remove(&channel_id);
-                if this.reset_generation != generation {
-                    return;
-                }
-                let Some(desc) = desc else {
-                    return;
+        self.channel_detail_pending.insert(channel_id);
+        let task = cx
+            .spawn(async move |this, cx| {
+                let desc = match api.list_channel_detail(channel_id.get()).await {
+                    Ok(desc) => Some(desc),
+                    Err(e) => {
+                        tracing::warn!(
+                            "list_channel_detail for thread active {channel_id} failed: {e}"
+                        );
+                        None
+                    }
                 };
-                if desc.channel_id != channel_id.get() {
-                    return;
-                }
-                this.apply_thread_active_from_detail(clan_id, desc, cx);
-            });
-        })
-        .detach();
+                this.update(cx, |this, cx| {
+                    this.thread_active_loads.remove(&channel_id);
+                    this.channel_detail_pending.remove(&channel_id);
+                    if this.reset_generation != generation {
+                        return;
+                    }
+                    let Some(desc) = desc else {
+                        this.thread_active_detail_failed.insert(channel_id);
+                        return;
+                    };
+                    if desc.channel_id != channel_id.get() {
+                        this.thread_active_detail_failed.insert(channel_id);
+                        return;
+                    }
+                    this.apply_thread_active_from_detail(clan_id, desc, cx);
+                    if !this.thread_active_confirmed.contains(&channel_id) {
+                        this.thread_active_detail_failed.insert(channel_id);
+                    }
+                })
+                .ok();
+            })
+            .shared();
+        self.thread_active_loads.insert(channel_id, task.clone());
+        let drive = task.clone();
+        cx.spawn(async move |_, _| drive.await).detach();
+        task
     }
 
     fn apply_thread_active_from_detail(
@@ -2392,11 +2454,15 @@ impl ChannelList {
                     existing.last_sent_message_id = MessageId(desc.last_sent_message_id);
                 }
             }
+            self.mark_thread_active_confirmed(channel_id);
             cx.notify();
             return;
         }
         self.allow_archived_thread(channel_id);
         self.apply_channel_detail(clan_id, desc, cx);
+        if self.channel(clan_id, channel_id).is_some() {
+            self.mark_thread_active_confirmed(channel_id);
+        }
     }
 
     fn apply_channel_detail(
@@ -5548,6 +5614,7 @@ impl ChannelList {
 
         self.resort_thread_block_for(clan_id, channel_id);
         self.reactivating.remove(&channel_id);
+        self.mark_thread_active_confirmed(channel_id);
         self.archived_channel_ids.remove(&channel_id);
         self.archived_channel_parents.remove(&channel_id);
         self.upsert_user_channel_from_cache(clan_id, channel_id, cx);
@@ -6022,6 +6089,7 @@ impl ChannelList {
         let is_archive = e.active == CHANNEL_ACTIVE_ARCHIVED;
 
         if is_archive {
+            self.thread_active_confirmed.remove(&channel_id);
             let was_viewing = self.active_channel_id == Some(channel_id);
             let is_thread = !parent_id.is_zero();
             let archived_by_other = crate::badge::BadgeService::try_global(cx)
@@ -6067,6 +6135,7 @@ impl ChannelList {
                 }
             }
             self.resort_thread_block_for(clan_id, channel_id);
+            self.mark_thread_active_confirmed(channel_id);
         } else if let Some(ch) = self.channel_mut(clan_id, channel_id) {
             ch.active = CHANNEL_ACTIVE_JOINED;
             if !label.is_empty() {
@@ -16405,12 +16474,44 @@ mod tests {
                 assert!(ch.is_archived());
                 assert_eq!(ch.last_sent_timestamp, 1_700_000_000);
                 assert_eq!(ch.last_sent_message_id, MessageId(42));
+                assert!(channels.thread_active_confirmed.contains(&ChannelId(9)));
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                let again = channels.load_thread_active_from_server(ClanId(1), ChannelId(9), cx);
+                assert!(channels.thread_active_loads.is_empty());
+                drop(again);
                 assert!(channels.begin_reactivate_for_send(
                     ChannelId(9),
                     ClanId(1),
                     STREAM_MODE_THREAD,
                     cx
                 ));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn send_skips_thread_active_detail_when_last_sent_or_archived(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let channels = init_channel_list_with_threads(cx);
+            channels.update(cx, |channels, cx| {
+                channels.apply_clan_structure(ClanId(1), structure_with_a_thread(), None, cx);
+                assert!(channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                channels
+                    .channel_mut(ClanId(1), ChannelId(9))
+                    .expect("thread")
+                    .last_sent_timestamp = 50;
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                {
+                    let thread = channels
+                        .channel_mut(ClanId(1), ChannelId(9))
+                        .expect("thread");
+                    thread.last_sent_timestamp = 0;
+                    thread.active = CHANNEL_ACTIVE_ARCHIVED;
+                }
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                channels.archived_channel_ids.insert(ChannelId(11));
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(11)));
+                assert!(channels.send_needs_thread_active_detail(ClanId(1), ChannelId(12)));
             });
         });
     }

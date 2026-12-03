@@ -6,16 +6,19 @@ use crate::components::primitives::{
     InputEvent, InputState, Label, h_flex, v_flex,
 };
 use gpui::{
-    Context, Entity, FontWeight, PathPromptOptions, Rgba, SharedString, Subscription, Task, Window,
-    div, prelude::*, px,
+    AnyElement, Context, Entity, FontWeight, PathPromptOptions, Rgba, SharedString, Subscription,
+    Task, Window, div, prelude::*, px,
 };
 use mezon_store::{
-    AccountEvent, AccountStore, ClanList, ClanProfileSaveError, Settings,
+    AccountEvent, AccountStore, ClanList, ClanProfileSaveError, Settings, UserId,
     prepare_clan_nickname_for_update,
 };
 
 use super::edit_avatar::EditAvatar;
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    UserDecor, decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::theme::{ActiveTheme, Theme};
 use crate::{image_cache::LruImageCache, util::avatar_color::spawn_banner_color_task};
 
@@ -50,6 +53,9 @@ pub struct ClanProfileSection {
     banner_source: String,
     banner_task: Option<Task<()>>,
     custom_status_bubble: Entity<CustomStatusBubble>,
+    user_id: Option<UserId>,
+    pro_plan: bool,
+    _decor_sub: Option<Subscription>,
 }
 
 impl ClanProfileSection {
@@ -62,10 +68,15 @@ impl ClanProfileSection {
         cx.observe(&clan_list, |_, _, cx| cx.notify()).detach();
         cx.observe(&AccountStore::global(cx), |this, store, cx| {
             if let Some(account) = store.read(cx).account.as_ref() {
+                let next_user_id = Some(UserId(account.user_id));
                 let presence_changed = this.status.as_ref() != account.status
                     || this.custom_status.as_ref() != account.user_status
                     || this.user_avatar_url.as_ref().map(|url| url.as_ref())
-                        != account.avatar_url.as_deref();
+                        != account.avatar_url.as_deref()
+                    || this.user_id != next_user_id
+                    || this.pro_plan != account.pro_plan;
+                this.user_id = next_user_id;
+                this.pro_plan = account.pro_plan;
                 this.user_avatar_url = account.avatar_url.clone().map(Into::into);
                 this.status = account.status.clone().into();
                 this.custom_status = account.user_status.clone().into();
@@ -184,6 +195,14 @@ impl ClanProfileSection {
             },
         )
         .detach();
+        let (user_id, pro_plan) = AccountStore::global(cx)
+            .read(cx)
+            .account
+            .as_ref()
+            .map(|account| (Some(UserId(account.user_id)), account.pro_plan))
+            .unwrap_or((None, false));
+        let decor_sub =
+            subscribe_decorations(cx, |this, matches| this.user_id.is_some_and(matches));
         let mut this = Self {
             settings,
             clan_list,
@@ -202,6 +221,9 @@ impl ClanProfileSection {
             banner_source: String::new(),
             banner_task: None,
             custom_status_bubble: cx.new(|_| CustomStatusBubble::new()),
+            user_id,
+            pro_plan,
+            _decor_sub: decor_sub,
         };
         this.refresh_banner_color(cx);
         this
@@ -465,6 +487,15 @@ impl Render for ClanProfileSection {
             );
         });
 
+        let user_id = AccountStore::global(cx)
+            .read(cx)
+            .account
+            .as_ref()
+            .map(|account| UserId(account.user_id))
+            .unwrap_or(UserId(0));
+        let decor = resolve_user_decor(user_id, cx);
+        let pro_badge = name_pro_badge("clan-profile-preview-pro", decor.pro, &locale, cx);
+
         let form = self.render_clan_form(
             &theme,
             &clan_options,
@@ -487,6 +518,8 @@ impl Render for ClanProfileSection {
             &self.custom_status,
             self.banner_color,
             self.avatar_image_cache.clone(),
+            decor,
+            pro_badge,
         );
 
         v_flex()
@@ -739,6 +772,7 @@ impl ClanProfileSection {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_clan_preview(
         &self,
         theme: &Theme,
@@ -752,6 +786,8 @@ impl ClanProfileSection {
         custom_status: &SharedString,
         banner_color: Option<Rgba>,
         avatar_image_cache: Entity<LruImageCache>,
+        decor: UserDecor,
+        pro_badge: Option<AnyElement>,
     ) -> impl IntoElement {
         let display_label = if nick_name.is_empty() {
             display_name.clone()
@@ -810,12 +846,23 @@ impl ClanProfileSection {
                                     .max_w_full()
                                     .min_w_0()
                                     .child(
-                                        Label::new(display_label.clone())
+                                        h_flex()
                                             .w_full()
-                                            .truncate()
-                                            .text_xl()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.text_secondary),
+                                            .min_w_0()
+                                            .items_center()
+                                            .child(
+                                                Label::new(display_label.clone())
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xl()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme.text_secondary),
+                                            )
+                                            .when_some(pro_badge, |el, badge| {
+                                                el.child(
+                                                    div().ml(px(4.)).flex_shrink_0().child(badge),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         Label::new(username.clone())
@@ -838,7 +885,7 @@ impl ClanProfileSection {
                             .child({
                                 let mut avatar = Avatar::new()
                                     .size_px(px(80.))
-                                    .image_cache(avatar_image_cache);
+                                    .image_cache(avatar_image_cache.clone());
                                 if let Some(url) = avatar_url {
                                     avatar = avatar.src(url.clone());
                                     if let Some(raw) = avatar_raw
@@ -847,7 +894,7 @@ impl ClanProfileSection {
                                         avatar = avatar.fallback_src(raw);
                                     }
                                 }
-                                avatar
+                                decorate_avatar(avatar, px(80.), decor.frame, avatar_image_cache)
                             })
                             .when(show_avatar_status, |avatar| {
                                 avatar.child(

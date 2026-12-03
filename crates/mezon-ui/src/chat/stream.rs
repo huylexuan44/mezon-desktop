@@ -8,12 +8,15 @@ use mezon_store::{AudioStore, DeviceKind};
 use mezon_store::{
     AuthState, Channel, ChannelId, ChannelList, ClanId, ClanList, LIVE_PREVIEW_KEY, LivePhase,
     LiveStore, STREAM_QUALITIES, Settings, StreamMember, StreamPhase, StreamQuality, StreamStore,
-    VoiceRenderFrame,
+    UserId, VoiceRenderFrame,
 };
 
 use crate::chat::layout::ChatLayout;
 use crate::chat::live_comments::{
     LiveCommentSide, LiveCommentView, live_comment_input, live_comment_stack,
+};
+use crate::chat::profile_badges::{
+    UserDecor, decorated_avatar_shared_cache, name_pro_badge, resolve_user_decor,
 };
 use crate::chat::screen_share_modal::{start_go_live_flow, start_live_switch_flow};
 use crate::chat::stream_video::StreamVideoView;
@@ -1660,17 +1663,34 @@ fn render_top_overlay(
             linear_color_stop(gpui::rgba(0x00000000), 1.),
         ))
         .when_some(publisher_display, |el, display| {
+            let pro_badge = name_pro_badge(
+                ("stream-publisher-pro", display.user_id.0 as usize),
+                display.decor.pro,
+                locale,
+                cx,
+            );
             el.child(stream_member_avatar_sized(
                 &display,
                 PUBLISHER_STAGE_AVATAR_SIZE,
             ))
             .child(
                 div()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(gpui::white())
-                    .child(display.name),
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::white())
+                            .child(display.name),
+                    )
+                    .when_some(pro_badge, |row, badge| {
+                        row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                    }),
             )
         })
         .child(render_live_badge(locale))
@@ -2342,12 +2362,14 @@ fn stream_member_avatar_sized(display: &MemberDisplay, size_px: f32) -> AnyEleme
     } else if !display.avatar_raw.is_empty() {
         avatar = avatar.src(display.avatar_raw.clone());
     }
-    avatar.into_any_element()
+    decorated_avatar_shared_cache(avatar, size, display.decor.frame)
 }
 
 fn resolve_member_display(cx: &App, clan_id: ClanId, member: &StreamMember) -> MemberDisplay {
     let resolved = crate::util::voice_member::resolve_stream_display(cx, Some(clan_id), member);
     MemberDisplay {
+        user_id: member.user_id,
+        decor: resolve_user_decor(member.user_id, cx),
         name: SharedString::from(resolved.name),
         avatar_src: SharedString::from(resolved.avatar_src),
         avatar_raw: SharedString::from(resolved.avatar_raw),
@@ -2355,6 +2377,8 @@ fn resolve_member_display(cx: &App, clan_id: ClanId, member: &StreamMember) -> M
 }
 
 struct MemberDisplay {
+    user_id: UserId,
+    decor: UserDecor,
     name: SharedString,
     avatar_src: SharedString,
     avatar_raw: SharedString,
@@ -2391,4 +2415,78 @@ fn darken(color: impl Into<gpui::Hsla>, amount: f32) -> gpui::Hsla {
     let mut hsla = color.into();
     hsla.l = (hsla.l - amount).max(0.);
     hsla
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{AppContext, TestAppContext};
+    use mezon_store::{
+        AccountStore, AuthState, BadgeService, ChannelId, ClanId, ClanMembersStore,
+        RealtimeDispatch, StreamMember, UserAccount, UserId,
+    };
+
+    use super::resolve_member_display;
+    use crate::chat::profile_badges::UserDecor;
+
+    #[gpui::test]
+    fn resolve_member_display_attaches_decor_and_skips_zero_user(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let auth = cx.new(|_| AuthState::NotAuthenticated);
+            BadgeService::init(auth, cx);
+            ClanMembersStore::init(api.clone(), cx);
+            let account_store = AccountStore::init(api, cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id: 101,
+                    pro_plan: true,
+                    ..Default::default()
+                });
+            });
+
+            let pro_member = StreamMember {
+                user_id: UserId(101),
+                channel_id: ChannelId(1),
+                display_name: "Pro".to_string(),
+                avatar: String::new(),
+                is_publisher: true,
+                seq: 1,
+            };
+            let pro_display = resolve_member_display(cx, ClanId(10), &pro_member);
+            assert!(pro_display.decor.pro);
+            assert!(pro_display.decor.frame.is_some());
+
+            let free_member = StreamMember {
+                user_id: UserId(202),
+                channel_id: ChannelId(1),
+                display_name: "Free".to_string(),
+                avatar: String::new(),
+                is_publisher: false,
+                seq: 2,
+            };
+            assert_eq!(
+                resolve_member_display(cx, ClanId(10), &free_member).decor,
+                UserDecor::default()
+            );
+
+            let zero_member = StreamMember {
+                user_id: UserId(0),
+                channel_id: ChannelId(1),
+                display_name: "Anon".to_string(),
+                avatar: String::new(),
+                is_publisher: false,
+                seq: 3,
+            };
+            assert_eq!(
+                resolve_member_display(cx, ClanId(10), &zero_member).decor,
+                UserDecor::default()
+            );
+        });
+    }
 }

@@ -8,6 +8,8 @@ use mezon_store::{AcceptInviteError, AcceptInviteResult, ClanId, ClanList, Invit
 use super::content::{SelectableSectionCursor, SelectableTextContext, open_message_link};
 use super::context::RowCtx;
 use crate::app::shell::Shell;
+use crate::chat::avatar_frames::clan_frame_for_id;
+use crate::chat::profile_badges::decorate_avatar;
 use crate::router::{Route, navigate};
 
 const COMMUNITY_GREEN: u32 = 0x22_c5_5e;
@@ -64,6 +66,17 @@ pub fn render_invite_card(
     let clan_list = ClanList::global(ctx.app);
     let clans = clan_list.read(ctx.app);
     let joined_clan = joined_clan_id(invite, clans);
+    let clan_frame = joined_clan.and_then(|id| clan_frame_for_id(id, ctx.app));
+    let box_radius = if clan_frame.is_some() {
+        px(INVITE_AVATAR_BOX / 2.)
+    } else {
+        px(INVITE_AVATAR_RADIUS)
+    };
+    let inner_radius = if clan_frame.is_some() {
+        px(INVITE_AVATAR_BOX / 2.)
+    } else {
+        px(INVITE_AVATAR_INNER_RADIUS)
+    };
     let is_joined = joined_clan.is_some();
     let joining = clans.is_joining_invite(&invite.url);
     let join_failed = clans.has_invite_join_error(&invite.url);
@@ -85,7 +98,7 @@ pub fn render_invite_card(
         avatar_inner = avatar_inner.child(
             img(invite.image_proxied.clone())
                 .size_full()
-                .rounded(px(INVITE_AVATAR_INNER_RADIUS))
+                .rounded(inner_radius)
                 .object_fit(ObjectFit::Cover),
         );
     }
@@ -257,6 +270,17 @@ pub fn render_invite_card(
     }
     let body = body.child(button);
 
+    let avatar_box = div()
+        .w(px(INVITE_AVATAR_BOX))
+        .h(px(INVITE_AVATAR_BOX))
+        .overflow_hidden()
+        .rounded(box_radius)
+        .border_4()
+        .border_color(theme.tokens.border_primary)
+        .bg(theme.tokens.theme_setting_primary)
+        .image_cache(ctx.avatar_cache.clone())
+        .child(avatar_inner);
+
     let card = div()
         .relative()
         .w_full()
@@ -271,15 +295,12 @@ pub fn render_invite_card(
                 .absolute()
                 .top(px(40.))
                 .left(px(16.))
-                .w(px(INVITE_AVATAR_BOX))
-                .h(px(INVITE_AVATAR_BOX))
-                .overflow_hidden()
-                .rounded(px(INVITE_AVATAR_RADIUS))
-                .border_4()
-                .border_color(theme.tokens.border_primary)
-                .bg(theme.tokens.theme_setting_primary)
-                .image_cache(ctx.avatar_cache.clone())
-                .child(avatar_inner),
+                .child(decorate_avatar(
+                    avatar_box,
+                    px(INVITE_AVATAR_BOX),
+                    clan_frame,
+                    ctx.avatar_cache.clone(),
+                )),
         )
         .child(body);
 

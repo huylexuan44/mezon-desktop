@@ -16,7 +16,7 @@ use crate::app::shell::Shell;
 use crate::chat::message::format_relative_time_from_seconds;
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, Sizable, Size,
-    Spinner, h_flex, v_flex,
+    Spinner, TriggerBounds, h_flex, v_flex,
 };
 use crate::image_cache::shared_avatar_cache;
 use crate::theme::ActiveTheme;
@@ -464,7 +464,8 @@ impl ChannelWebhookTab {
             .items_stretch()
             .child(trigger)
             .when(open, |menu| {
-                menu.child(deferred(
+                let trigger_bounds = TriggerBounds::new();
+                menu.child(trigger_bounds.tracker()).child(deferred(
                     div()
                         .absolute()
                         .top_full()
@@ -479,12 +480,14 @@ impl ChannelWebhookTab {
                         .bg(theme.surfaces.input_primary)
                         .shadow_lg()
                         .occlude()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            if this.channel_menu_open {
-                                this.channel_menu_open = false;
-                                cx.notify();
-                            }
-                        }))
+                        .on_mouse_down_out(trigger_bounds.dismiss_outside(cx.listener(
+                            |this, _, _, cx| {
+                                if this.channel_menu_open {
+                                    this.channel_menu_open = false;
+                                    cx.notify();
+                                }
+                            },
+                        )))
                         .child(
                             div()
                                 .id("channel-webhook-filter-menu")

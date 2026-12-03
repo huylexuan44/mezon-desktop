@@ -17,6 +17,9 @@ use mezon_store::{
 };
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::command_palette::SEARCH_CTRLK_DEBOUNCE_MS;
 use crate::components::compositions::channel_row::{ChannelIcon, render_channel_icon};
 use crate::components::primitives::{
@@ -116,6 +119,7 @@ struct RowStyle {
 #[derive(Clone)]
 struct ForwardOption {
     key: TargetKey,
+    user_id: Option<UserId>,
     label: SharedString,
     avatar: SharedString,
     avatar_raw: SharedString,
@@ -123,6 +127,23 @@ struct ForwardOption {
     filter_key: String,
     sort_key: i64,
     target: ForwardTarget,
+}
+
+fn dm_option_user_id(kind: DirectKind, peer_user_id: Option<UserId>) -> Option<UserId> {
+    matches!(kind, DirectKind::Dm)
+        .then_some(peer_user_id)
+        .flatten()
+        .filter(|id| id.get() > 0)
+}
+
+fn friend_option_user_id(user_id: UserId) -> Option<UserId> {
+    (user_id.get() > 0).then_some(user_id)
+}
+
+fn options_contain_user(options: &[ForwardOption], matches: impl Fn(UserId) -> bool) -> bool {
+    options
+        .iter()
+        .any(|option| option.user_id.is_some_and(&matches))
 }
 
 #[derive(Default)]
@@ -247,6 +268,7 @@ fn build_options(cx: &App) -> Vec<ForwardOption> {
         let is_group = matches!(dm.kind, DirectKind::Group);
         options.push(ForwardOption {
             key: TargetKey::Channel(dm.id),
+            user_id: dm_option_user_id(dm.kind, dm.peer_user_id),
             label: SharedString::from(dm.label.clone()),
             avatar,
             avatar_raw: SharedString::from(dm.avatar.clone()),
@@ -289,6 +311,7 @@ fn build_options(cx: &App) -> Vec<ForwardOption> {
         };
         options.push(ForwardOption {
             key: TargetKey::User(friend.id),
+            user_id: friend_option_user_id(friend.id),
             label: SharedString::from(friend.label().to_string()),
             avatar,
             avatar_raw: SharedString::from(friend.avatar_url.clone()),
@@ -530,6 +553,7 @@ fn channel_option(row: ChannelRow<'_>) -> Option<ForwardOption> {
     let (icon, lock) = channel_icon(row.channel_type, row.private, row.age_restricted);
     Some(ForwardOption {
         key: TargetKey::Channel(row.channel_id),
+        user_id: None,
         label: SharedString::from(row.name.to_string()),
         avatar: SharedString::default(),
         avatar_raw: SharedString::default(),
@@ -794,6 +818,7 @@ pub struct ForwardMessageModal {
     _clan_obs: Subscription,
     _messages_sub: Subscription,
     _access_lost_sub: Subscription,
+    _decor_subs: Vec<Subscription>,
     _server_search_task: Task<()>,
 }
 
@@ -890,6 +915,9 @@ impl ForwardMessageModal {
                     }
                 },
             );
+            let decor_subs = subscribe_user_decor(cx, |this, matches| {
+                options_contain_user(&this.options, matches)
+            });
             let image_cache = crate::image_cache::shared_avatar_cache(cx);
             let built = build_forward_lists(cx, excluded_forward_channel(&sources, cx));
             let shared = build_shared_content(&sources, cx);
@@ -933,6 +961,7 @@ impl ForwardMessageModal {
                 _clan_obs: clan_obs,
                 _messages_sub: messages_sub,
                 _access_lost_sub: access_lost_sub,
+                _decor_subs: decor_subs,
                 _server_search_task: Task::ready(()),
             }
         });
@@ -1293,6 +1322,7 @@ impl Render for ForwardMessageModal {
             icon: theme.tokens.bg_icon_theme,
             icon_active: theme.tokens.bg_icon_theme_active,
         };
+        let list_locale = locale.clone();
         let list = uniform_list("forward-target-list", count, move |range, _window, cx| {
             let this = list_entity.read(cx);
             range
@@ -1306,6 +1336,8 @@ impl Render for ForwardMessageModal {
                                 option,
                                 selected,
                                 &list_entity,
+                                &list_locale,
+                                cx,
                             )
                         }
                         None => div().h(px(ROW_PX)).into_any_element(),
@@ -1573,12 +1605,21 @@ fn render_option_row(
     option: &ForwardOption,
     selected: bool,
     entity: &Entity<ForwardMessageModal>,
+    locale: &str,
+    cx: &App,
 ) -> AnyElement {
     let ent = entity.clone();
     let key = option.key;
     let element_id = key.element_id() as usize;
 
     let is_channel = matches!(option.kind, OptionKind::Channel { .. });
+    let decor = option
+        .user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let pro_badge = option
+        .user_id
+        .and_then(|_| name_pro_badge(("forward-option-pro", element_id), decor.pro, locale, cx));
 
     let leading: Option<AnyElement> = if let OptionKind::Channel { icon, lock, .. } = option.kind {
         let glyph_color = if lock.is_some() {
@@ -1616,7 +1657,17 @@ fn render_option_row(
         } else if !option.avatar_raw.is_empty() {
             avatar = avatar.src(option.avatar_raw.clone());
         }
-        Some(div().flex_shrink_0().child(avatar).into_any_element())
+        Some(
+            div()
+                .flex_shrink_0()
+                .child(decorate_avatar(
+                    avatar,
+                    px(16.),
+                    decor.frame,
+                    image_cache.clone(),
+                ))
+                .into_any_element(),
+        )
     };
 
     let sub_text: Option<SharedString> = match &option.kind {
@@ -1646,11 +1697,22 @@ fn render_option_row(
                 .children(leading)
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(style.text)
-                        .child(option.label.clone()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(style.text)
+                                .child(option.label.clone()),
+                        )
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
                 ),
         );
     if let Some(sub_text) = sub_text {
@@ -1837,6 +1899,7 @@ pub struct ShareContactModal {
     _friend_obs: Subscription,
     _clan_obs: Subscription,
     _messages_sub: Subscription,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl Focusable for ShareContactModal {
@@ -1894,6 +1957,9 @@ impl ShareContactModal {
                     }
                 },
             );
+            let decor_subs = subscribe_user_decor(cx, |this, matches| {
+                matches(this.contact.user_id) || options_contain_user(&this.options, matches)
+            });
             let image_cache = crate::image_cache::shared_avatar_cache(cx);
             let options = build_share_options(cx, exclude);
             let filtered = (0..options.len().min(MAX_RESULTS)).collect();
@@ -1915,6 +1981,7 @@ impl ShareContactModal {
                 _friend_obs: friend_obs,
                 _clan_obs: clan_obs,
                 _messages_sub: messages_sub,
+                _decor_subs: decor_subs,
             }
         });
         let focus_handle = view.read(cx).search_input.read(cx).focus_handle(cx);
@@ -2063,6 +2130,7 @@ impl Render for ShareContactModal {
             icon_active: theme.tokens.bg_icon_theme_active,
         };
         let count = self.filtered.len();
+        let list_locale = locale.clone();
         let list = uniform_list("share-contact-list", count, move |range, _window, cx| {
             let this = list_entity.read(cx);
             range
@@ -2079,6 +2147,8 @@ impl Render for ShareContactModal {
                                 &list_entity,
                                 option.key,
                                 element_id,
+                                &list_locale,
+                                cx,
                             )
                         }
                         None => div().h(px(ROW_PX)).into_any_element(),
@@ -2098,6 +2168,10 @@ impl Render for ShareContactModal {
             .overflow_hidden()
             .child(list);
 
+        let contact_decor = resolve_user_decor(self.contact.user_id, cx);
+        let contact_pro_badge =
+            name_pro_badge("share-contact-preview-pro", contact_decor.pro, &locale, cx);
+
         let avatar_raw = self.contact.avatar.clone();
         let avatar_proxied = if avatar_raw.is_empty() {
             SharedString::default()
@@ -2115,6 +2189,12 @@ impl Render for ShareContactModal {
         } else if !avatar_raw.is_empty() {
             preview_avatar = preview_avatar.src(SharedString::from(avatar_raw));
         }
+        let preview_avatar = decorate_avatar(
+            preview_avatar,
+            px(40.),
+            contact_decor.frame,
+            self.image_cache.clone(),
+        );
 
         let preview = div()
             .px_4()
@@ -2147,11 +2227,22 @@ impl Render for ShareContactModal {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.tokens.text_theme_primary)
-                                    .truncate()
-                                    .child(self.contact.display_name.clone()),
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.tokens.text_theme_primary)
+                                            .truncate()
+                                            .child(self.contact.display_name.clone()),
+                                    )
+                                    .when_some(contact_pro_badge, |row, badge| {
+                                        row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    }),
                             )
                             .child(
                                 div()
@@ -2246,9 +2337,18 @@ fn render_share_option_row(
     ent: &Entity<ShareContactModal>,
     key: TargetKey,
     element_id: usize,
+    locale: &str,
+    cx: &App,
 ) -> AnyElement {
     let ent = ent.clone();
     let is_channel = matches!(option.kind, OptionKind::Channel { .. });
+    let decor = option
+        .user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let pro_badge = option
+        .user_id
+        .and_then(|_| name_pro_badge(("share-option-pro", element_id), decor.pro, locale, cx));
 
     let leading: Option<AnyElement> = if let OptionKind::Channel { icon, lock, .. } = option.kind {
         let glyph_color = if lock.is_some() {
@@ -2285,7 +2385,17 @@ fn render_share_option_row(
         } else if !option.avatar_raw.is_empty() {
             avatar = avatar.src(option.avatar_raw.clone());
         }
-        Some(div().flex_shrink_0().child(avatar).into_any_element())
+        Some(
+            div()
+                .flex_shrink_0()
+                .child(decorate_avatar(
+                    avatar,
+                    px(16.),
+                    decor.frame,
+                    image_cache.clone(),
+                ))
+                .into_any_element(),
+        )
     };
 
     let sub_text: Option<SharedString> = match &option.kind {
@@ -2312,11 +2422,22 @@ fn render_share_option_row(
                 .children(leading)
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(style.text)
-                        .child(option.label.clone()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(style.text)
+                                .child(option.label.clone()),
+                        )
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
                 ),
         );
     if let Some(sub_text) = sub_text {
@@ -2694,5 +2815,33 @@ mod tests {
             last_seen_timestamp: 0,
             create_time_seconds: 0,
         }
+    }
+
+    #[test]
+    fn option_user_ids_cover_dm_peers_and_friends_only() {
+        assert_eq!(
+            dm_option_user_id(DirectKind::Dm, Some(UserId(42))),
+            Some(UserId(42))
+        );
+        assert_eq!(dm_option_user_id(DirectKind::Dm, Some(UserId(0))), None);
+        assert_eq!(dm_option_user_id(DirectKind::Dm, None), None);
+        assert_eq!(dm_option_user_id(DirectKind::Group, Some(UserId(42))), None);
+
+        assert_eq!(friend_option_user_id(UserId(7)), Some(UserId(7)));
+        assert_eq!(friend_option_user_id(UserId(0)), None);
+        assert_eq!(friend_option_user_id(UserId(-3)), None);
+
+        let channel = channel_named(1, "general", 0);
+        assert_eq!(channel.user_id, None);
+
+        let dm_option = ForwardOption {
+            key: TargetKey::Channel(ChannelId(10)),
+            user_id: dm_option_user_id(DirectKind::Dm, Some(UserId(42))),
+            ..channel.clone()
+        };
+        let options = vec![channel, dm_option];
+        assert!(options_contain_user(&options, |id| id == UserId(42)));
+        assert!(!options_contain_user(&options, |id| id == UserId(99)));
+        assert!(!options_contain_user(&options, |_| false));
     }
 }

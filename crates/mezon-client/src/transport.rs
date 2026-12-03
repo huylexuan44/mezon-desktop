@@ -14731,6 +14731,7 @@ mod tests {
             realtime::UserDecorationUpdatedEvent {
                 user_id: 7,
                 frame: 5,
+                pro_plan: true,
             },
         );
         let event = RealtimeEvent::try_from(msg).unwrap();
@@ -14740,6 +14741,7 @@ mod tests {
             RealtimeEvent::UserDecorationUpdated(realtime::UserDecorationUpdatedEvent {
                 user_id: 7,
                 frame: 5,
+                pro_plan: true,
             })
         ));
     }
@@ -15284,10 +15286,11 @@ mod tests {
         let body = api::UserDecoration {
             user_id: 7,
             frame: -1,
+            pro_plan: true,
         }
         .encode_to_vec();
         let saved = user_decoration_from_body(&body).unwrap();
-        assert_eq!((saved.user_id, saved.frame), (7, -1));
+        assert_eq!((saved.user_id, saved.frame, saved.pro_plan), (7, -1, true));
     }
 
     #[test]

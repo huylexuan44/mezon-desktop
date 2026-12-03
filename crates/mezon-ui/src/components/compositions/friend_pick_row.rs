@@ -1,9 +1,11 @@
+use crate::chat::profile_badges::{decorate_avatar, name_pro_badge, resolve_user_decor};
 use crate::components::primitives::{Icon, IconName};
+use crate::image_cache::shared_small_avatar_cache;
 
-use gpui::{AnyElement, App, ClickEvent, FontWeight, SharedString, div, prelude::*, px};
-use mezon_store::{Friend, UserId};
+use gpui::{AnyElement, App, ClickEvent, FontWeight, SharedString, Window, div, prelude::*, px};
+use mezon_store::{Friend, Settings, UserId};
 
-use crate::theme::Theme;
+use crate::theme::{ActiveTheme, Theme};
 use crate::util::imgproxy;
 
 pub const FRIEND_PICK_ROW_HEIGHT: f32 = 40.;
@@ -47,35 +49,53 @@ impl FriendPickRow {
     }
 }
 
-pub fn render_friend_pick_row(
-    theme: &Theme,
-    row: &FriendPickRow,
+#[derive(IntoElement)]
+struct FriendPickRowElement {
+    row: FriendPickRow,
     selected: bool,
-    on_toggle: impl Fn(UserId, &mut App) + 'static,
-) -> AnyElement {
-    let mut avatar = crate::components::primitives::Avatar::new().size_px(px(32.));
-    if !row.avatar_src.is_empty() {
-        avatar = avatar.src(row.avatar_src.clone());
-        if !row.avatar_raw.is_empty() && row.avatar_raw != row.avatar_src {
-            avatar = avatar.fallback_src(row.avatar_raw.clone());
+    on_toggle: Box<dyn Fn(UserId, &mut App) + 'static>,
+}
+
+impl RenderOnce for FriendPickRowElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let avatar_cache = shared_small_avatar_cache(cx);
+        let decor = resolve_user_decor(self.row.user_id, cx);
+        let locale = Settings::try_global(cx)
+            .map(|s| s.read(cx).language.clone())
+            .unwrap_or_else(|| "en".to_string());
+        let pro_badge = name_pro_badge(
+            ("friend-pick-pro", self.row.user_id.get() as usize),
+            decor.pro,
+            &locale,
+            cx,
+        );
+        let theme = cx.theme();
+
+        let mut avatar = crate::components::primitives::Avatar::new()
+            .size_px(px(32.))
+            .image_cache(avatar_cache.clone());
+        if !self.row.avatar_src.is_empty() {
+            avatar = avatar.src(self.row.avatar_src.clone());
+            if !self.row.avatar_raw.is_empty() && self.row.avatar_raw != self.row.avatar_src {
+                avatar = avatar.fallback_src(self.row.avatar_raw.clone());
+            }
+        } else if !self.row.avatar_raw.is_empty() {
+            avatar = avatar.src(self.row.avatar_raw.clone());
         }
-    } else if !row.avatar_raw.is_empty() {
-        avatar = avatar.src(row.avatar_raw.clone());
-    }
+        let avatar = decorate_avatar(avatar, px(32.), decor.frame, avatar_cache);
 
-    let user_id = row.user_id;
-    let checkbox_border = if selected {
-        theme.brand
-    } else {
-        theme.interactive_normal
-    };
+        let user_id = self.row.user_id;
+        let selected = self.selected;
+        let on_toggle = self.on_toggle;
+        let checkbox_border = if selected {
+            theme.brand
+        } else {
+            theme.interactive_normal
+        };
 
-    div()
-        .pl(px(12.))
-        .pr(px(8.))
-        .child(
+        div().pl(px(12.)).pr(px(8.)).child(
             div()
-                .id(SharedString::from(format!("pick-row-{}", row.key)))
+                .id(SharedString::from(format!("pick-row-{}", self.row.key)))
                 .h(px(FRIEND_PICK_ROW_HEIGHT))
                 .w_full()
                 .px(px(8.))
@@ -97,11 +117,22 @@ pub fn render_friend_pick_row(
                         .child(avatar)
                         .child(
                             div()
-                                .truncate()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.tokens.text_theme_primary)
-                                .child(row.name.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.tokens.text_theme_primary)
+                                        .child(self.row.name),
+                                )
+                                .when_some(pro_badge, |el, badge| {
+                                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                }),
                         )
                         .child(
                             div()
@@ -109,7 +140,7 @@ pub fn render_friend_pick_row(
                                 .text_size(px(14.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_secondary)
-                                .child(row.username.clone()),
+                                .child(self.row.username),
                         ),
                 )
                 .child(
@@ -132,7 +163,21 @@ pub fn render_friend_pick_row(
                         }),
                 ),
         )
-        .into_any_element()
+    }
+}
+
+pub fn render_friend_pick_row(
+    _theme: &Theme,
+    row: &FriendPickRow,
+    selected: bool,
+    on_toggle: impl Fn(UserId, &mut App) + 'static,
+) -> AnyElement {
+    FriendPickRowElement {
+        row: row.clone(),
+        selected,
+        on_toggle: Box::new(on_toggle),
+    }
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -163,5 +208,24 @@ mod tests {
         assert!(row.matches_lowercase_query("nguyen"));
         assert!(row.matches_lowercase_query("alice9"));
         assert!(!row.matches_lowercase_query("bob"));
+    }
+
+    #[gpui::test]
+    fn from_friend_preserves_user_id_and_zero_id_has_no_decor(cx: &mut gpui::TestAppContext) {
+        let friend = Friend {
+            id: UserId(42),
+            username: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            avatar_url: String::new(),
+            state: mezon_store::FriendState::Friend,
+            source_id: UserId(0),
+        };
+        cx.update(|cx| {
+            let picked = FriendPickRow::from_friend(&friend, cx);
+            assert_eq!(picked.user_id, UserId(42));
+            let decor = resolve_user_decor(UserId(0), cx);
+            assert!(!decor.pro);
+            assert_eq!(decor.frame, None);
+        });
     }
 }

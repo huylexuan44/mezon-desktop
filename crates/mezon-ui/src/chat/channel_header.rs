@@ -8,7 +8,7 @@ use gpui::{
 use mezon_store::{
     ChannelEvent, ChannelId, ChannelList, DirectKind, DirectMessageStore, DmAvatarPresence,
     FriendEvent, FriendStore, InVoiceInfo, PinnedMessagesStore, Settings, StreamStore,
-    ThreadsStore,
+    ThreadsStore, UserId,
 };
 use ui::{Clickable, PopoverMenu, PopoverMenuHandle, Toggleable, Tooltip};
 
@@ -21,11 +21,15 @@ use crate::chat::files_popover::{FilesPopoverPanel, files_popover_on_open};
 use crate::chat::inbox::{InboxPopoverPanel, clan_has_inbox_badge};
 use crate::chat::layout::ChatLayout;
 use crate::chat::pinned_popover::{PinnedPopoverPanel, pin_popover_on_open};
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::chat::threads_popover::{ThreadsPopoverPanel, thread_popover_on_open};
 use crate::chat::{CanvasPopoverPanel, canvas_popover_on_open};
 use crate::components::compositions::channel_row::{ChannelIcon, render_channel_icon};
 use crate::components::primitives::{Avatar, Divider, Icon, IconName, InputState};
 use crate::components::{Button, ButtonVariant, ButtonVariants, Sizable, Size};
+use crate::image_cache::LruImageCache;
 use crate::sidebar::create_message_group_modal::CreateMessageGroupModal;
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::user_status::VoiceActivityBadge;
@@ -44,6 +48,7 @@ fn canvas_popover_y_offset() -> Pixels {
 #[derive(Clone, PartialEq)]
 pub struct DmHeaderInfo {
     pub channel_id: ChannelId,
+    pub peer_user_id: Option<UserId>,
     pub is_group: bool,
     pub is_self: bool,
     pub blocked_by_me: bool,
@@ -87,6 +92,7 @@ pub struct ChannelHeader {
     timeline_active: bool,
     timeline_tooltip: SharedString,
     on_toggle_timeline: Option<ToggleHandler>,
+    avatar_image_cache: Option<Entity<LruImageCache>>,
 }
 
 impl ChannelHeader {
@@ -120,7 +126,13 @@ impl ChannelHeader {
             timeline_active: false,
             timeline_tooltip: SharedString::default(),
             on_toggle_timeline: None,
+            avatar_image_cache: None,
         }
+    }
+
+    pub fn avatar_image_cache(mut self, cache: Entity<LruImageCache>) -> Self {
+        self.avatar_image_cache = Some(cache);
+        self
     }
 
     pub fn dm(mut self, dm: bool) -> Self {
@@ -311,7 +323,22 @@ impl ChannelHeader {
             timeline_active,
             timeline_tooltip,
             on_toggle_timeline,
+            avatar_image_cache,
         } = self;
+        let dm_peer_user_id = dm_header
+            .as_ref()
+            .and_then(|info| dm_header_peer_user_id(info.is_group, info.peer_user_id));
+        let dm_decor = dm_peer_user_id
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
+        let dm_locale = dm_header
+            .as_ref()
+            .map(|info| info.locale.as_ref())
+            .or(locale.as_deref())
+            .unwrap_or("en");
+        let dm_pro_badge = dm_peer_user_id.and_then(|id| {
+            name_pro_badge(("hdr-dm-pro", id.0 as usize), dm_decor.pro, dm_locale, cx)
+        });
         let inbox_el = if show_inbox && !dm {
             Some(Self::render_inbox_button_for(
                 theme,
@@ -382,7 +409,6 @@ impl ChannelHeader {
                     .flex_row()
                     .items_center()
                     .min_w_0()
-                    .overflow_hidden()
                     .gap_1()
                     .when_some(icon.filter(|_| !dm), |this, icon| {
                         let glyph: Hsla = if icon.lock.is_some() {
@@ -401,6 +427,9 @@ impl ChannelHeader {
                         let mut avatar = Avatar::new()
                             .size_px(px(32.))
                             .group_default(info.is_group && info.avatar_raw.is_empty());
+                        if let Some(cache) = avatar_image_cache.clone() {
+                            avatar = avatar.image_cache(cache);
+                        }
                         if !info.avatar_src.is_empty() {
                             avatar = avatar.src(info.avatar_src.clone());
                             if !info.avatar_raw.is_empty() && info.avatar_raw != info.avatar_src {
@@ -409,6 +438,10 @@ impl ChannelHeader {
                         } else if !info.avatar_raw.is_empty() {
                             avatar = avatar.src(info.avatar_raw.clone());
                         }
+                        let avatar = match avatar_image_cache.clone() {
+                            Some(cache) => decorate_avatar(avatar, px(32.), dm_decor.frame, cache),
+                            None => avatar.into_any_element(),
+                        };
                         div()
                             .relative()
                             .flex_shrink_0()
@@ -484,7 +517,20 @@ impl ChannelHeader {
                                     .overflow_hidden()
                                     .justify_center()
                                     .gap(px(4.))
-                                    .child(name_el.line_height(px(18.)))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .child(name_el.line_height(px(18.)))
+                                            .when_some(dm_pro_badge, |row, badge| {
+                                                row.child(
+                                                    div().ml(px(4.)).flex_shrink_0().child(badge),
+                                                )
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .id("hdr-in-voice")
@@ -520,7 +566,17 @@ impl ChannelHeader {
                                     )
                                     .into_any_element()
                                 }
-                                None => name_el.into_any_element(),
+                                None => div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(name_el)
+                                    .when_some(dm_pro_badge, |row, badge| {
+                                        row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    })
+                                    .into_any_element(),
                             }
                         }
                     }),
@@ -588,6 +644,7 @@ impl ChannelHeader {
             timeline_active: false,
             timeline_tooltip: SharedString::default(),
             on_toggle_timeline: None,
+            avatar_image_cache: None,
         };
         header.render_inbox_button(theme, cx)
     }
@@ -728,6 +785,7 @@ impl ChannelHeader {
             timeline_active,
             timeline_tooltip,
             on_toggle_timeline,
+            avatar_image_cache: None,
         };
         header.action_buttons(
             actions,
@@ -1101,6 +1159,10 @@ fn dm_header_actions(state: DmHeaderState) -> &'static [(&'static str, IconName)
     }
 }
 
+fn dm_header_peer_user_id(is_group: bool, peer_user_id: Option<UserId>) -> Option<UserId> {
+    (!is_group).then_some(peer_user_id).flatten()
+}
+
 /// The DM peer's badge, matching the sidebar row: the live presence, with the
 /// DM list's `online` flag only bootstrapping it until presence is known.
 /// Groups never carry one.
@@ -1146,6 +1208,7 @@ pub struct ChatHeader {
     canvas_handle: Option<PopoverMenuHandle<CanvasPopoverPanel>>,
     layout: WeakEntity<ChatLayout>,
     settings: Entity<Settings>,
+    avatar_image_cache: Entity<LruImageCache>,
     _settings_observe: Subscription,
     _notification_observe: Subscription,
     _clan_observe: Subscription,
@@ -1157,6 +1220,7 @@ pub struct ChatHeader {
     _presence_subscribe: Subscription,
     _account_subscribe: Subscription,
     _channel_subscribe: Subscription,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl ChatHeader {
@@ -1238,6 +1302,12 @@ impl ChatHeader {
                 }
             },
         );
+        let _decor_subs = subscribe_user_decor(cx, |this, matches| {
+            this.dm_header
+                .as_ref()
+                .and_then(|info| info.peer_user_id)
+                .is_some_and(matches)
+        });
         Self {
             name: SharedString::default(),
             icon: None,
@@ -1264,6 +1334,7 @@ impl ChatHeader {
             canvas_handle: None,
             layout,
             settings: settings.clone(),
+            avatar_image_cache: crate::image_cache::shared_small_avatar_cache(cx),
             _settings_observe,
             _notification_observe,
             _clan_observe,
@@ -1275,6 +1346,7 @@ impl ChatHeader {
             _presence_subscribe,
             _account_subscribe,
             _channel_subscribe,
+            _decor_subs,
         }
     }
 
@@ -1326,6 +1398,7 @@ impl ChatHeader {
         });
         Some(DmHeaderInfo {
             channel_id: dm.id,
+            peer_user_id: dm_header_peer_user_id(is_group, dm.peer_user_id),
             is_group,
             is_self,
             blocked_by_me,
@@ -1645,6 +1718,7 @@ impl Render for ChatHeader {
             .icon(self.icon)
             .dm(self.dm)
             .dm_header(dm_header)
+            .avatar_image_cache(self.avatar_image_cache.clone())
             .create_group_popover(self.create_group_handle.clone())
             .members_action(self.members_action)
             .members_active(self.members_active)
@@ -2329,9 +2403,9 @@ impl IntoElement for NotificationSettingTrigger {
 #[cfg(test)]
 mod tests {
     use gpui::SharedString;
-    use mezon_store::{ChannelId, DmAvatarPresence};
+    use mezon_store::{ChannelId, DmAvatarPresence, UserId};
 
-    use super::{DmHeaderInfo, DmHeaderState, dm_header_actions};
+    use super::{DmHeaderInfo, DmHeaderState, dm_header_actions, dm_header_peer_user_id};
 
     fn action_ids(state: DmHeaderState) -> Vec<&'static str> {
         dm_header_actions(state).iter().map(|(id, _)| *id).collect()
@@ -2375,6 +2449,7 @@ mod tests {
     fn self_chat_hides_call_and_group_actions() {
         let info = DmHeaderInfo {
             channel_id: ChannelId(1),
+            peer_user_id: Some(UserId(1)),
             is_group: false,
             is_self: true,
             blocked_by_me: false,
@@ -2401,5 +2476,15 @@ mod tests {
         assert_eq!(actions, ["hdr-add-members", "hdr-members", "hdr-pin"]);
         assert!(!actions.contains(&"hdr-gallery"));
         assert!(!actions.contains(&"hdr-files"));
+    }
+
+    #[test]
+    fn dm_header_peer_user_id_skips_groups() {
+        assert_eq!(
+            dm_header_peer_user_id(false, Some(UserId(42))),
+            Some(UserId(42))
+        );
+        assert_eq!(dm_header_peer_user_id(false, None), None);
+        assert_eq!(dm_header_peer_user_id(true, Some(UserId(42))), None);
     }
 }

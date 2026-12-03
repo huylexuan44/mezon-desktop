@@ -7,6 +7,7 @@ use crate::account::{AccountStore, UserAccount};
 use crate::badge::BadgeService;
 use crate::clan::ClanList;
 use crate::clan_members::{ClanMember, ClanMembersStore, User};
+use crate::decoration::DecorationStore;
 use crate::direct::{DirectChannel, DirectKind, DirectMessageStore};
 use crate::friend::FriendStore;
 use crate::group_members::{GroupMember, GroupMembersStore};
@@ -311,7 +312,9 @@ pub fn is_pro_user(user_id: UserId, cx: &App) -> bool {
     {
         return account.pro_plan;
     }
-    ClanMembersStore::try_global(cx).is_some_and(|store| store.read(cx).user_has_pro_plan(user_id))
+    DecorationStore::try_global(cx).and_then(|s| s.read(cx).pro(user_id)) == Some(true)
+        || ClanMembersStore::try_global(cx)
+            .is_some_and(|store| store.read(cx).user_has_pro_plan(user_id))
 }
 
 pub fn resolve_profile_badges(user_id: UserId, cx: &App) -> Vec<ProfileBadge> {
@@ -743,6 +746,70 @@ mod tests {
                 super::resolve_profile_badges(UserId(1), cx),
                 vec![super::ProfileBadge::Pro]
             );
+        });
+    }
+
+    #[gpui::test]
+    fn is_pro_user_true_from_decoration_store_alone(cx: &mut gpui::TestAppContext) {
+        let api = cx.update(|cx| {
+            let api = std::sync::Arc::new(mezon_client::AppApi::new(
+                std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let account_store = crate::account::AccountStore::init(api.clone(), cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(crate::account::UserAccount {
+                    user_id: 1,
+                    username: "me".into(),
+                    pro_plan: false,
+                    ..Default::default()
+                });
+            });
+            crate::clan_members::ClanMembersStore::init(api.clone(), cx);
+            crate::decoration::DecorationStore::init(api.clone(), cx);
+            api
+        });
+        cx.run_until_parked();
+
+        api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(
+            mezon_proto::realtime::UserDecorationUpdatedEvent {
+                user_id: 42,
+                frame: 0,
+                pro_plan: true,
+            },
+        ));
+        api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(
+            mezon_proto::realtime::UserDecorationUpdatedEvent {
+                user_id: 1,
+                frame: 3,
+                pro_plan: true,
+            },
+        ));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(super::is_pro_user(UserId(42), cx));
+            assert_eq!(
+                super::resolve_profile_badges(UserId(42), cx),
+                vec![super::ProfileBadge::Pro]
+            );
+            assert!(!super::is_pro_user(UserId(1), cx));
+            assert!(!super::is_pro_user(UserId(99), cx));
+        });
+
+        api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(
+            mezon_proto::realtime::UserDecorationUpdatedEvent {
+                user_id: 42,
+                frame: 0,
+                pro_plan: false,
+            },
+        ));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(!super::is_pro_user(UserId(42), cx));
+            assert!(super::resolve_profile_badges(UserId(42), cx).is_empty());
         });
     }
 }

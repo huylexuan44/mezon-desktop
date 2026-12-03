@@ -351,7 +351,7 @@ impl UserProfileModal {
         let frame = mezon_store::DecorationStore::try_global(cx)
             .and_then(|store| store.read(cx).frame(user_id))
             .unwrap_or(0);
-        user_frame_id(pro_plan, frame, &user_id.0.to_string())
+        user_frame_id(pro_plan, frame, user_id)
     }
 
     fn sync_pro_plan(&mut self, cx: &App) -> bool {
@@ -1166,7 +1166,9 @@ mod pro_observer_tests {
         cx.update(|cx| {
             assert_eq!(
                 modal.read(cx).avatar_frame,
-                Some(crate::chat::avatar_frames::default_frame_for_user("1"))
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(1)
+                ))
             );
             DecorationStore::global(cx).update(cx, |_, cx| {
                 cx.emit(DecorationEvent::Changed {
@@ -1192,7 +1194,9 @@ mod pro_observer_tests {
         cx.update(|cx| {
             assert_eq!(
                 modal.read(cx).avatar_frame,
-                Some(crate::chat::avatar_frames::default_frame_for_user("1"))
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(1)
+                ))
             );
             DecorationStore::global(cx).update(cx, |_, cx| {
                 cx.emit(DecorationEvent::Invalidated);

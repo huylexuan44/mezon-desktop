@@ -16,6 +16,7 @@ use super::content::{
 use super::context::{CONTENT_INSET, OnboardingContext, RowCtx, WelcomeContext};
 use super::time::format_message_time;
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{decorate_avatar, name_pro_badge};
 use crate::clan::create_channel_modal::CreateChannelModal;
 use crate::clan::invite_people_modal::open_invite_people_modal;
 use crate::components::compositions::channel_row::{channel_icon, render_channel_icon};
@@ -989,18 +990,42 @@ pub fn render_welcome(_msg: &Message, ctx: &RowCtx) -> AnyElement {
                 ));
         }
         WelcomeContext::Direct {
+            peer_user_id,
             display_name,
             username,
             avatar,
         } => {
+            let decor = peer_user_id
+                .map(|id| ctx.user_decor(id))
+                .unwrap_or_default();
+            let pro_badge = peer_user_id.and_then(|id| {
+                name_pro_badge(
+                    ("dm-welcome-pro", id.0 as usize),
+                    decor.pro,
+                    ctx.locale,
+                    ctx.app,
+                )
+            });
             col = col
-                .child(welcome_avatar(&avatar, false, ctx))
+                .child(welcome_avatar(&avatar, false, decor.frame, ctx))
                 .child(
                     div()
-                        .text_size(px(28.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(title_color)
-                        .child(display_name.clone()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(28.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(title_color)
+                                .child(display_name.clone()),
+                        )
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
                 )
                 .child(
                     div()
@@ -1019,7 +1044,7 @@ pub fn render_welcome(_msg: &Message, ctx: &RowCtx) -> AnyElement {
         }
         WelcomeContext::Group { name, avatar } => {
             col = col
-                .child(welcome_avatar(&avatar, true, ctx))
+                .child(welcome_avatar(&avatar, true, None, ctx))
                 .child(
                     div()
                         .text_size(px(28.))
@@ -1080,7 +1105,12 @@ fn welcome_icon_circle(icon: impl IntoElement, bg: Option<gpui::Rgba>) -> AnyEle
         .into_any_element()
 }
 
-fn welcome_avatar(avatar: &str, is_group: bool, ctx: &RowCtx) -> AnyElement {
+fn welcome_avatar(
+    avatar: &str,
+    is_group: bool,
+    frame: Option<&'static str>,
+    ctx: &RowCtx,
+) -> AnyElement {
     let mut av = Avatar::new()
         .size_px(px(75.))
         .image_cache(ctx.avatar_cache.clone())
@@ -1088,7 +1118,16 @@ fn welcome_avatar(avatar: &str, is_group: bool, ctx: &RowCtx) -> AnyElement {
     if !avatar.is_empty() {
         av = av.src(avatar.to_string());
     }
-    div().w(px(75.)).h(px(75.)).child(av).into_any_element()
+    div()
+        .w(px(75.))
+        .h(px(75.))
+        .child(decorate_avatar(
+            av,
+            px(75.),
+            frame,
+            ctx.avatar_cache.clone(),
+        ))
+        .into_any_element()
 }
 
 fn welcome_subtext(color: gpui::Rgba, text: String) -> AnyElement {
@@ -1149,6 +1188,7 @@ pub fn build_welcome_context(
         return Some(match ch.kind {
             mezon_store::DirectKind::Group => WelcomeContext::Group { name, avatar },
             mezon_store::DirectKind::Dm => WelcomeContext::Direct {
+                peer_user_id: ch.peer_user_id,
                 display_name: name.clone(),
                 username: name,
                 avatar,

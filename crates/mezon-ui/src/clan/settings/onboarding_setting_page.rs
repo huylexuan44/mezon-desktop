@@ -2,19 +2,23 @@ use std::path::PathBuf;
 
 use gpui::{
     App, Context, Entity, Focusable, FontWeight, InteractiveElement, ListAlignment, ListState,
-    PathPromptOptions, SharedString, StatefulInteractiveElement, Task, Window, deferred, div, img,
-    linear_color_stop, linear_gradient, list, prelude::*, px, rgb,
+    PathPromptOptions, SharedString, StatefulInteractiveElement, Subscription, Task, Window,
+    deferred, div, img, linear_color_stop, linear_gradient, list, prelude::*, px, rgb,
 };
 use mezon_store::{
     ChannelList, ClanId, ClanList, ClanMembersStore, OnboardingAnswer, OnboardingContent,
-    OnboardingItem, OnboardingStore, Settings,
+    OnboardingItem, OnboardingStore, Settings, UserId,
 };
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, Input, InputState, Sizable, Size,
     UnsavedChangesBar, h_flex, v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::theme::theme_is_light;
 
@@ -113,6 +117,9 @@ pub struct OnboardingSettingPage {
     channels_expanded: bool,
     editor: Option<Editor>,
     editor_generation: u64,
+    owner_id: Option<UserId>,
+    avatar_cache: Entity<LruImageCache>,
+    _decor_subs: Vec<Subscription>,
     _fetch_task: Option<Task<()>>,
     _mutation_task: Option<Task<()>>,
     _upload_task: Option<Task<()>>,
@@ -275,10 +282,12 @@ impl OnboardingSettingPage {
         settings: Entity<Settings>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let enabled = clan_list
-            .read(cx)
-            .clan_by_id(clan_id)
-            .is_some_and(|clan| clan.is_onboarding);
+        let clan_snapshot = clan_list.read(cx).clan_by_id(clan_id);
+        let enabled = clan_snapshot.is_some_and(|clan| clan.is_onboarding);
+        let owner_id = clan_snapshot.map(|clan| clan.creator_id);
+        let avatar_cache = shared_avatar_cache(cx);
+        let decor_subs =
+            subscribe_user_decor(cx, |this, matches| this.owner_id.is_some_and(matches));
         let mut this = Self {
             clan_id,
             clan_list,
@@ -304,6 +313,9 @@ impl OnboardingSettingPage {
             channels_expanded: false,
             editor: None,
             editor_generation: 0,
+            owner_id,
+            avatar_cache,
+            _decor_subs: decor_subs,
             _fetch_task: None,
             _mutation_task: None,
             _upload_task: None,
@@ -1441,7 +1453,11 @@ impl OnboardingSettingPage {
         let back = cx.entity().downgrade();
         let add_mission = cx.entity().downgrade();
         let add_resource = cx.entity().downgrade();
-        let (owner_name, owner_avatar) = self.owner_display(cx);
+        let (owner_id, owner_name, owner_avatar) = self.owner_display(cx);
+        let owner_decor = owner_id
+            .map(|id| resolve_user_decor(id, cx))
+            .unwrap_or_default();
+        let owner_pro_badge = name_pro_badge("onboarding-owner-pro", owner_decor.pro, locale, cx);
         let public_channels = self.public_channels(cx);
         if self.mission_list.item_count() != self.missions.len() {
             self.mission_list.reset(self.missions.len());
@@ -1580,18 +1596,31 @@ impl OnboardingSettingPage {
                                     .gap_3()
                                     .items_center()
                                     .child({
-                                        let mut avatar = Avatar::new().size_px(px(48.0));
+                                        let mut avatar = Avatar::new()
+                                            .size_px(px(48.0))
+                                            .image_cache(self.avatar_cache.clone());
                                         if let Some(src) = owner_avatar {
                                             avatar = avatar.src(src);
                                         }
-                                        avatar
+                                        decorate_avatar(
+                                            avatar,
+                                            px(48.0),
+                                            owner_decor.frame,
+                                            self.avatar_cache.clone(),
+                                        )
                                     })
                                     .child(
                                         h_flex()
                                             .gap_1()
+                                            .items_center()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(0xffffff))
                                             .child(owner_name)
+                                            .when_some(owner_pro_badge, |el, badge| {
+                                                el.child(
+                                                    div().ml(px(4.)).flex_shrink_0().child(badge),
+                                                )
+                                            })
                                             .child(
                                                 Icon::new(IconName::Owner)
                                                     .size(px(16.))
@@ -1896,20 +1925,24 @@ impl OnboardingSettingPage {
             .into_any_element()
     }
 
-    fn owner_display(&self, cx: &App) -> (SharedString, Option<SharedString>) {
+    fn owner_display(&self, cx: &App) -> (Option<UserId>, SharedString, Option<SharedString>) {
         let Some(clan) = self.clan_list.read(cx).clan(self.clan_id) else {
-            return (SharedString::default(), None);
+            return (None, SharedString::default(), None);
         };
         let Some(member) = ClanMembersStore::global(cx)
             .read(cx)
             .member(self.clan_id, clan.creator_id)
         else {
-            return (SharedString::from(clan.name.clone()), None);
+            return (
+                Some(clan.creator_id),
+                SharedString::from(clan.name.clone()),
+                None,
+            );
         };
         let name = SharedString::from(member.name().to_string());
         let avatar = (!member.avatar().is_empty())
             .then(|| SharedString::from(crate::util::imgproxy::avatar_url(cx, member.avatar())));
-        (name, avatar)
+        (Some(clan.creator_id), name, avatar)
     }
 
     fn task_label(&self, task_type: i32, locale: &str) -> SharedString {

@@ -2260,7 +2260,7 @@ impl TopicsStore {
         self.inbox_message_avatar(topic)
     }
 
-    fn inbox_display_sender(&self, topic: &TopicDiscussion) -> UserId {
+    pub fn inbox_display_sender(&self, topic: &TopicDiscussion) -> UserId {
         inbox_topic_sender(self.inbox_lsent.get(&topic.id), topic)
     }
 

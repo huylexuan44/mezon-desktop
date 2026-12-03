@@ -10,7 +10,7 @@ use mezon_store::{
     ChannelId, ChannelList, ClanEvent, ClanId, ClanList, ClanMembersStore, DirectEvent,
     DirectMessageStore, FriendEvent, FriendStore, InboxCategory, InboxEvent, InboxNotification,
     InboxStore, MessageId, MessagesStore, RolesStore, TopicBadgeEvent, TopicBadgeStore,
-    TopicDiscussion, TopicsEvent, TopicsStore, UsersByUserEvent, UsersByUserStore,
+    TopicDiscussion, TopicsEvent, TopicsStore, UserId, UsersByUserEvent, UsersByUserStore,
 };
 use ui::{ScrollAxes, Scrollbars, WithScrollbar};
 
@@ -25,6 +25,7 @@ use crate::chat::inbox::row::{
     render_notification_body, render_topic_body,
 };
 use crate::chat::inbox::{InboxTab, row_height_for_tab};
+use crate::chat::profile_badges::subscribe_user_decor;
 use crate::components::primitives::{Icon, IconName};
 use crate::router::{Route, navigate};
 use crate::theme::{ActiveTheme, Theme};
@@ -56,6 +57,7 @@ pub struct InboxPopoverPanel {
     _direct_sub: Subscription,
     _friends_sub: Subscription,
     _cdn_access_sub: Option<Subscription>,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl InboxPopoverPanel {
@@ -191,6 +193,9 @@ impl InboxPopoverPanel {
                 this.refresh_global_profiles(cx);
             }
         });
+        let _decor_subs = subscribe_user_decor(cx, |this, matches| {
+            inbox_rows_contain_user(&this.cached_items, matches)
+        });
 
         let mut this = Self {
             tab: InboxTab::Mentions,
@@ -213,6 +218,7 @@ impl InboxPopoverPanel {
             _direct_sub,
             _friends_sub,
             _cdn_access_sub: crate::chat::message::parts::observe_cdn_access(cx),
+            _decor_subs,
         };
         this.sync_from_store(cx, false);
         this
@@ -434,6 +440,13 @@ impl InboxPopoverPanel {
             });
         }
     }
+}
+
+fn inbox_rows_contain_user(rows: &[ListRow], matches: impl Fn(UserId) -> bool) -> bool {
+    rows.iter().any(|row| match row {
+        ListRow::Notification { view, .. } => view.sender_user_id.is_some_and(&matches),
+        ListRow::Topic { view, .. } => view.sender_user_id.is_some_and(&matches),
+    })
 }
 
 #[derive(Clone)]
