@@ -2332,6 +2332,7 @@ pub fn is_mention_or_reply(
         return true;
     }
     if let Ok(parsed) = serde_json::from_str::<ApiMessageContent>(content)
+        && !parsed.fwd
         && parsed
             .mentions
             .iter()
@@ -2379,7 +2380,9 @@ pub fn classify_message_targets(
         classification.direct_user |= mention.user_id != 0 && mention.user_id == user_id;
         classification.matching_role |= mention.role_id != 0 && role_ids.contains(&mention.role_id);
     }
-    if let Ok(parsed) = serde_json::from_str::<ApiMessageContent>(content) {
+    if let Ok(parsed) = serde_json::from_str::<ApiMessageContent>(content)
+        && !parsed.fwd
+    {
         for token in parsed.mentions {
             if let Some(id) = token.user_id.as_deref() {
                 classification.has_here |= is_here_user_id(id);
@@ -3481,11 +3484,11 @@ impl OutgoingMention {
     }
 }
 
-/// Build the content JSON of a forwarded message: the source message's content
-/// object re-sent verbatim with `fwd: true` added, mirroring mezon-react's
-/// `{ ...message.content, fwd: true }`. Falls back to a plain `{ "t": text }`
-/// object when the source payload is absent or not a JSON object (optimistic
-/// messages that never round-tripped through the server).
+/// Build the content JSON of a forwarded message. The source object is re-sent
+/// with `fwd: true`, matching mezon-react's `{ ...message.content, fwd: true }`,
+/// except mention tokens are dropped so the copy is plain text. Presign markers
+/// are removed. Falls back to `{ "t": text }` when the source payload is absent
+/// or not a JSON object.
 pub fn forward_content_json(content_raw: &str, text: &str) -> String {
     let mut obj = match serde_json::from_str::<serde_json::Value>(content_raw) {
         Ok(serde_json::Value::Object(map)) => map,
@@ -3496,6 +3499,7 @@ pub fn forward_content_json(content_raw: &str, text: &str) -> String {
     }
     obj.remove("presign_finish");
     obj.remove("presign_ingest");
+    obj.remove("mentions");
     obj.insert("fwd".into(), serde_json::Value::Bool(true));
     serde_json::Value::Object(obj).to_string()
 }
@@ -12662,6 +12666,18 @@ mod tests {
     }
 
     #[test]
+    fn forward_content_json_drops_mention_tokens() {
+        let raw = r#"{"t":"@bob","mentions":[{"s":0,"e":4,"user_id":"7"}],"mk":[{"s":0,"e":4,"type":"b"}]}"#;
+        let json = forward_content_json(raw, "@bob");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(value["fwd"], serde_json::Value::Bool(true));
+        assert_eq!(value["t"], "@bob");
+        assert!(value.get("mentions").is_none());
+        assert_eq!(value["mk"][0]["type"], "b");
+    }
+
+    #[test]
     fn forward_content_json_drops_the_presign_markers() {
         let raw = r#"{"t":"clip","presign_finish":["k1"],"presign_ingest":["k1"]}"#;
 
@@ -13801,6 +13817,39 @@ mod tests {
         assert!(targets.direct_user);
         assert!(targets.is_inbox_mention());
         assert!(!targets.is_here_only());
+    }
+
+    #[test]
+    fn forwarded_content_tokens_do_not_classify_as_mentions() {
+        let here = MENTION_HERE_USER_ID;
+        let content = format!(
+            r#"{{"t":"@here @bob @mods","fwd":true,"mentions":[{{"user_id":"{here}","s":0,"e":5}},{{"user_id":"7","s":6,"e":10}},{{"role_id":"9","s":11,"e":16}}]}}"#
+        );
+        let forwarded = classify_message_targets(&content, &[], &[], 7, &[9]);
+        assert!(!forwarded.has_here);
+        assert!(!forwarded.direct_user);
+        assert!(!forwarded.matching_role);
+        assert!(!forwarded.is_badge_mention());
+        assert!(!forwarded.is_inbox_mention());
+        assert!(!is_mention_or_reply(&content, &[], &[], 7, &[9]));
+
+        let live = content.replacen(r#""fwd":true"#, r#""fwd":false"#, 1);
+        let original = classify_message_targets(&live, &[], &[], 7, &[9]);
+        assert!(original.has_here);
+        assert!(original.direct_user);
+        assert!(original.matching_role);
+        assert!(is_mention_or_reply(&live, &[], &[], 7, &[9]));
+
+        let bytes = api::MessageMentionList {
+            mentions: vec![api::MessageMention {
+                user_id: 7,
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let from_proto = classify_message_targets(&content, &[], &bytes, 7, &[]);
+        assert!(from_proto.direct_user);
+        assert!(!from_proto.has_here);
     }
 
     #[test]

@@ -803,7 +803,6 @@ struct ForwardSource {
     content_raw: String,
     text: String,
     attachments: Vec<mezon_client::transport::ApiAttachment>,
-    mentions: Vec<TransportMention>,
 }
 
 fn attachment_to_api(a: &MessageAttachment) -> mezon_client::transport::ApiAttachment {
@@ -912,104 +911,10 @@ fn content_json_without_ogp(raw: &str, internal_domain: Option<&str>) -> Option<
     (mk.len() < before).then(|| content.to_string())
 }
 
-fn blank_mention_id(id: &str) -> &str {
-    if id.is_empty() || id == "0" { "" } else { id }
-}
-
-fn json_offset(token: &serde_json::Value, key: &str) -> Option<i64> {
-    match token.get(key)? {
-        serde_json::Value::Number(number) => number.as_i64(),
-        serde_json::Value::String(raw) => raw.parse().ok(),
-        _ => None,
-    }
-}
-
-fn display_mention_token(mention: &TransportMention) -> Option<serde_json::Value> {
-    let user_id = blank_mention_id(&mention.user_id);
-    let role_id = blank_mention_id(&mention.role_id);
-    if user_id.is_empty() && role_id.is_empty() {
-        return None;
-    }
-    let mut token = serde_json::Map::new();
-    token.insert("s".into(), serde_json::json!(mention.s));
-    token.insert("e".into(), serde_json::json!(mention.e));
-    if user_id.is_empty() {
-        token.insert("role_id".into(), role_id.into());
-    } else {
-        token.insert("user_id".into(), user_id.into());
-        if !mention.username.is_empty() {
-            token.insert("username".into(), mention.username.clone().into());
-        }
-    }
-    Some(serde_json::Value::Object(token))
-}
-
-fn content_object(content_raw: &str) -> Option<serde_json::Value> {
-    let value: serde_json::Value = serde_json::from_str(content_raw.trim()).ok()?;
-    let value = match value {
-        serde_json::Value::String(inner) => serde_json::from_str(inner.trim()).ok()?,
-        other => other,
-    };
-    value.is_object().then_some(value)
-}
-
-fn content_keeping_mention_highlight(content_raw: &str, mentions: &[TransportMention]) -> String {
-    let parsed = serde_json::from_str::<serde_json::Value>(content_raw.trim()).ok();
-    let stringified = parsed.as_ref().is_some_and(serde_json::Value::is_string);
-    let mut value = match content_object(content_raw) {
-        Some(value) => value,
-        None if mentions.is_empty() => return content_raw.to_string(),
-        None => serde_json::json!({}),
-    };
-    let Some(obj) = value.as_object_mut() else {
-        return content_raw.to_string();
-    };
-    let mut kept = obj
-        .get("mentions")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut added = false;
-    for mention in mentions {
-        let present = kept.iter().any(|token| {
-            json_offset(token, "s") == Some(i64::from(mention.s))
-                && json_offset(token, "e") == Some(i64::from(mention.e))
-        });
-        if present {
-            continue;
-        }
-        let Some(token) = display_mention_token(mention) else {
-            continue;
-        };
-        kept.push(token);
-        added = true;
-    }
-    if !added && !stringified {
-        return content_raw.to_string();
-    }
-    if added {
-        obj.insert("mentions".into(), serde_json::Value::Array(kept));
-    }
-    value.to_string()
-}
-
-struct ForwardWire {
-    content_raw: String,
-    mentions: Vec<TransportMention>,
-}
-
-fn forward_wire(source: &ForwardSource) -> ForwardWire {
-    ForwardWire {
-        content_raw: content_keeping_mention_highlight(&source.content_raw, &source.mentions),
-        mentions: Vec::new(),
-    }
-}
-
 fn forward_source(msg: &Message) -> ForwardSource {
-    let content_raw = msg.raw_content.as_deref().unwrap_or_default().to_string();
+    let content_raw = msg.raw_content.as_deref().unwrap_or_default();
     ForwardSource {
-        mentions: message_mentions(msg),
-        content_raw,
+        content_raw: mezon_client::transport::forward_content_json(content_raw, &msg.content),
         text: msg.content.clone(),
         attachments: msg.attachments.iter().map(attachment_to_api).collect(),
     }
@@ -1102,11 +1007,9 @@ async fn send_forward(
     api: &AppApi,
     dest: ResolvedTarget,
     sources: &[ForwardSource],
-    _source_channel_id: ChannelId,
     note: Option<&str>,
 ) -> anyhow::Result<()> {
     for source in sources {
-        let wire = forward_wire(source);
         let attachments = api
             .link_attachments_into_channel(source.attachments.clone(), dest.channel_id)
             .await;
@@ -1114,12 +1017,12 @@ async fn send_forward(
             .forward_channel_message(
                 dest.clan_id,
                 dest.channel_id,
-                &wire.content_raw,
+                &source.content_raw,
                 &source.text,
                 dest.is_public,
                 dest.mode,
                 attachments,
-                wire.mentions,
+                Vec::new(),
             )
             .await
         {
@@ -4701,9 +4604,9 @@ impl MessagesStore {
         if messages.is_empty() || targets.is_empty() || self.forward_in_flight {
             return ForwardStart::NotStarted;
         }
-        let Some(source_channel_id) = self.active_channel_id else {
+        if self.active_channel_id.is_none() {
             return ForwardStart::NotStarted;
-        };
+        }
         let sources: Vec<ForwardSource> = messages
             .iter()
             .filter_map(|target| self.message_in_channel(self.bucket_of(*target), target.id))
@@ -4713,12 +4616,11 @@ impl MessagesStore {
             return ForwardStart::NotStarted;
         }
         if sources.iter().any(|source| {
-            let wire = forward_wire(source);
             mezon_client::transport::forward_blocked_for_realtime(
-                &wire.content_raw,
+                &source.content_raw,
                 &source.text,
                 &source.attachments,
-                &wire.mentions,
+                &[],
             )
         }) {
             return ForwardStart::PayloadTooLarge;
@@ -4735,10 +4637,7 @@ impl MessagesStore {
             for (index, target) in targets.iter().enumerate() {
                 match resolve_forward_target(target, cx).await {
                     Ok(dest) => {
-                        if let Err(e) =
-                            send_forward(&api, dest, &sources, source_channel_id, note.as_deref())
-                                .await
-                        {
+                        if let Err(e) = send_forward(&api, dest, &sources, note.as_deref()).await {
                             tracing::error!("forward to channel {} failed: {e}", dest.channel_id);
                             failed.push(dest_send_failed(target.label(), &e));
                         }
@@ -14302,15 +14201,13 @@ mod tests {
         .with_raw_content(raw);
 
         let source = forward_source(&msg);
+        let value: serde_json::Value =
+            serde_json::from_str(&source.content_raw).expect("forward content");
 
-        assert_eq!(
-            source.content_raw, raw,
-            "the server content payload must be forwarded verbatim, not collapsed to plain text"
-        );
-        assert_eq!(source.mentions.len(), 1);
-        assert_eq!(source.mentions[0].user_id, "77");
-        assert_eq!(source.mentions[0].s, 4);
-        assert_eq!(source.mentions[0].e, 8);
+        assert_eq!(value["t"], "hey @bob");
+        assert_eq!(value["fwd"], serde_json::Value::Bool(true));
+        assert!(value.get("mentions").is_none());
+        assert_eq!(value["mk"][0]["type"], "b");
     }
 
     #[gpui::test]
@@ -14363,7 +14260,7 @@ mod tests {
             false,
             2,
             &source.attachments,
-            &source.mentions,
+            &[],
         );
         assert!(!mezon_client::transport::forward_blocked_for_realtime_message(&message));
     }
@@ -14379,10 +14276,12 @@ mod tests {
         );
 
         let source = forward_source(&msg);
+        let value: serde_json::Value =
+            serde_json::from_str(&source.content_raw).expect("forward content");
 
-        assert!(source.content_raw.is_empty());
+        assert_eq!(value["t"], "hello");
+        assert_eq!(value["fwd"], serde_json::Value::Bool(true));
         assert_eq!(source.text, "hello");
-        assert!(source.mentions.is_empty());
     }
 
     #[test]
@@ -14413,31 +14312,13 @@ mod tests {
     }
 
     #[test]
-    fn forward_mentions_come_from_the_proto_targets_not_the_content_json() {
-        let mut msg = Message::new(MessageId(1), "hey @bob", "7", "alice", 100);
-        msg.raw_content = Some(r#"{"t":"hey @bob"}"#.into());
-        msg.mention_targets = vec![MentionTarget {
-            user_id: Some("42".into()),
-            role_id: None,
-            username: "bob".into(),
-            s: 4,
-            e: 8,
-        }];
-
-        let source = forward_source(&msg);
-
-        assert_eq!(source.mentions.len(), 1);
-        assert_eq!(source.mentions[0].user_id, "42");
-        assert_eq!(source.mentions[0].username, "bob");
-        assert_eq!((source.mentions[0].s, source.mentions[0].e), (4, 8));
-    }
-
-    #[test]
-    fn forward_wire_highlights_mentions_without_notifying_again() {
+    fn forward_sends_mention_text_without_chips_or_a_new_notification() {
         let here_id = mezon_client::transport::MENTION_HERE_USER_ID;
-        let raw = r#"{"t":"@here @bob @mods"}"#;
+        let raw = format!(
+            r#"{{"t":"@here @bob @mods","mentions":[{{"s":0,"e":5,"user_id":"{here_id}","username":"@here"}},{{"s":6,"e":10,"user_id":"42","username":"bob"}},{{"s":11,"e":16,"role_id":"9","username":"@mods"}}]}}"#
+        );
         let msg = Message::new(MessageId(1), "@here @bob @mods", "7", "alice", 100)
-            .with_raw_content(raw)
+            .with_raw_content(&raw)
             .with_mention_targets(vec![
                 MentionTarget {
                     user_id: Some(here_id.into()),
@@ -14462,56 +14343,28 @@ mod tests {
                 },
             ]);
         let source = forward_source(&msg);
-        let wire = forward_wire(&source);
-        assert!(wire.mentions.is_empty());
-
         let message = mezon_client::transport::build_forward_channel_message_send(
             1,
             2,
-            &wire.content_raw,
+            &source.content_raw,
             &source.text,
             false,
             2,
             &[],
-            &wire.mentions,
+            &[],
         );
+
         assert!(message.mentions.is_empty());
         assert!(!message.mention_everyone);
-
         let tokens: ApiMessageContent = serde_json::from_str(&message.content).expect("content");
-        let spans = parse_spans(&tokens);
-        assert!(spans.iter().any(|span| matches!(
-            span,
-            MessageSpan::Mention { user_id, role_id, .. }
-                if user_id.as_deref() == Some(here_id) && role_id.is_none()
-        )));
-        assert!(spans.iter().any(|span| matches!(
-            span,
-            MessageSpan::Mention { user_id, role_id, .. }
-                if user_id.as_deref() == Some("42") && role_id.is_none()
-        )));
-        assert!(spans.iter().any(|span| matches!(
-            span,
-            MessageSpan::Mention { user_id, role_id, .. }
-                if user_id.is_none() && role_id.as_deref() == Some("9")
-        )));
-    }
-
-    #[test]
-    fn forward_wire_keeps_mention_tokens_already_in_content() {
-        let raw = r#"{"t":"hey @bob","mentions":[{"s":4,"e":8,"user_id":"77","username":"bob"}]}"#;
-        let msg = Message::new(MessageId(1), "hey @bob", "7", "alice", 100)
-            .with_raw_content(raw)
-            .with_mention_targets(vec![MentionTarget {
-                user_id: Some("77".into()),
-                role_id: None,
-                username: "bob".into(),
-                s: 4,
-                e: 8,
-            }]);
-        let wire = forward_wire(&forward_source(&msg));
-        assert_eq!(wire.content_raw, raw);
-        assert!(wire.mentions.is_empty());
+        assert!(tokens.fwd);
+        assert!(tokens.mentions.is_empty());
+        assert_eq!(tokens.t, "@here @bob @mods");
+        assert!(
+            parse_spans(&tokens)
+                .iter()
+                .all(|span| !matches!(span, MessageSpan::Mention { .. }))
+        );
     }
 
     #[test]
