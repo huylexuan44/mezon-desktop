@@ -43,15 +43,15 @@ pub enum EffectMode {
 #[derive(Debug, Clone)]
 pub struct EffectOptions {
     pub mode: EffectMode,
-    /// Natural edge lighting bleed around hair/silhouette (0.0 to 0.5, typical: 0.20)
+    /// Natural edge lighting bleed around hair/silhouette (0.0 to 0.5, typical: 0.16)
     pub light_wrap: f32,
     /// Threshold above which alpha is locked to 1.0 (typical: 0.96 to preserve soft hair)
     pub solid_threshold: f32,
-    /// Threshold below which alpha is locked to 0.0 (typical: 0.02)
+    /// Threshold below which alpha is locked to 0.0 (typical: 0.025)
     pub background_cut: f32,
-    /// Blend neural decontaminated foreground (`fgr`) in semi-transparent boundary regions
+    /// Blend interior-extrapolated + neural decontaminated foreground (`fgr`) in boundary regions
     pub enable_decontam: bool,
-    /// Motion-adaptive temporal EMA stability on static pixels (0.0 = off, 0.75 = smooth)
+    /// Motion-adaptive temporal EMA stability on static pixels (0.0 = off, 0.65 = smooth)
     pub temporal_stability: f32,
     /// Sensitivity of temporal filter to pixel luminance motion (higher = faster release on motion)
     pub motion_sensitivity: f32,
@@ -60,25 +60,36 @@ pub struct EffectOptions {
     /// Enable conservative online static-room background prior to suppress low/mid-confidence
     /// chair-headrest and wall leaks on stationary desktop webcams (zero-cost reset on camera switch)
     pub enable_static_bg_suppress: bool,
-    /// Enable fast connected-component distractor filter (V2.3): removes stationary detached
+    /// Enable fast connected-component distractor filter: removes stationary detached
     /// background objects (draped jackets on side chairs, hanging wall lanyards) while preserving
     /// moving hands/limbs and secondary people.
     pub enable_distractor_filter: bool,
+    /// Enable native full-resolution RGB Color-Line upsampling for HD webcams (`width > model_width`),
+    /// using neural V2.4 `(dgf_a, dgf_b)` coefficients when present or a fast fused 3x3 fit otherwise.
+    pub enable_hd_edge_refine: bool,
+    /// Enable self-calibrating LR persistent background model for V2.4 `(bg_diff, bg_conf)`
+    /// conditioning and V2.3+ static chair lock-in breaking (auto-resets on camera pan/cut).
+    pub enable_bg_memory: bool,
+    /// Optional subtle lens-depth blur on VirtualBackground images (0.0 = sharp, 0.25 = subtle bokeh).
+    pub bg_soft_blur: f32,
 }
 
 impl Default for EffectOptions {
     fn default() -> Self {
         Self {
             mode: EffectMode::Blur { strength: 0.75 },
-            light_wrap: 0.20,
+            light_wrap: 0.16,
             solid_threshold: 0.96,
-            background_cut: 0.02,
+            background_cut: 0.025,
             enable_decontam: true,
             temporal_stability: 0.65,
             motion_sensitivity: 24.0,
             enable_guided_filter: false,
             enable_static_bg_suppress: true,
             enable_distractor_filter: true,
+            enable_hd_edge_refine: true,
+            enable_bg_memory: true,
+            bg_soft_blur: 0.0,
         }
     }
 }
@@ -134,6 +145,34 @@ impl TemporalAlphaFilter {
         motion_sensitivity: f32,
         out_alpha: &mut [f32],
     ) {
+        self.apply_in_rect(
+            src_chw,
+            raw_alpha,
+            RegionRect {
+                x: 0,
+                y: 0,
+                w: self.width,
+                h: self.height,
+            },
+            stability,
+            motion_sensitivity,
+            out_alpha,
+        );
+    }
+
+    /// Filters `raw_alpha` using background-only AE-compensated 7x7 max-dilated RGB motion,
+    /// restricting the global AE estimate strictly to pixels inside `active_rect` so constant
+    /// gray letterbox padding (e.g. 25% of the plane on 4:3 webcams) never dilutes AE drift
+    /// or bleeds fake AE motion across the active border during 7x7 dilation.
+    pub fn apply_in_rect(
+        &mut self,
+        src_chw: &[f32],
+        raw_alpha: &[f32],
+        active_rect: RegionRect,
+        stability: f32,
+        motion_sensitivity: f32,
+        out_alpha: &mut [f32],
+    ) {
         let w = self.width;
         let h = self.height;
         let n = w * h;
@@ -163,24 +202,35 @@ impl TemporalAlphaFilter {
         const DILATE_R: usize = 3;
 
         // Pass 0: Estimate global webcam Auto-Exposure (AE) drift strictly over known
-        // background pixels (prev_alpha < 0.15), strided by 4 for <0.03 ms overhead.
-        // Prevents near-camera AE surges from wiping out temporal stability on static chairs/walls
-        // without being biased by large foreground person motion.
+        // background pixels (prev_alpha < 0.15) INSIDE `active_rect` (skipping 4:3 gray padding),
+        // strided 2x2 for <0.03 ms overhead.
+        let rx0 = active_rect.x.min(w);
+        let rx1 = (active_rect.x + active_rect.w).min(w);
+        let ry0 = active_rect.y.min(h);
+        let ry1 = (active_rect.y + active_rect.h).min(h);
+        let active_area = rx1.saturating_sub(rx0) * ry1.saturating_sub(ry0);
+
         let mut sum_dr = 0.0f32;
         let mut sum_dg = 0.0f32;
         let mut sum_db = 0.0f32;
         let mut bg_cnt = 0usize;
-        let mut idx = 0usize;
-        while idx < n {
-            if self.prev_alpha[idx] < 0.15 {
-                sum_dr += r_plane[idx] - self.prev_r[idx];
-                sum_dg += g_plane[idx] - self.prev_g[idx];
-                sum_db += b_plane[idx] - self.prev_b[idx];
-                bg_cnt += 1;
+        let mut y = ry0;
+        while y < ry1 {
+            let row = y * w;
+            let mut x = rx0;
+            while x < rx1 {
+                let idx = row + x;
+                if self.prev_alpha[idx] < 0.15 {
+                    sum_dr += r_plane[idx] - self.prev_r[idx];
+                    sum_dg += g_plane[idx] - self.prev_g[idx];
+                    sum_db += b_plane[idx] - self.prev_b[idx];
+                    bg_cnt += 1;
+                }
+                x += 2;
             }
-            idx += 4;
+            y += 2;
         }
-        let (ae_dr, ae_dg, ae_db) = if bg_cnt >= (n / 64).max(16) {
+        let (ae_dr, ae_dg, ae_db) = if bg_cnt >= (active_area / 64).max(16) {
             let inv_cnt = 1.0 / bg_cnt as f32;
             (
                 (sum_dr * inv_cnt).clamp(-0.35, 0.35),
@@ -191,19 +241,34 @@ impl TemporalAlphaFilter {
             (0.0, 0.0, 0.0)
         };
 
-        // Pass 1: planar SoA per-pixel AE-compensated max-channel RGB motion + 2-frame RGB EMA
-        // (SIMD-vectorizable contiguous slices!)
-        let chunk = (PAR_MIN_ROWS * w).max(4096);
+        // Pass 1: planar SoA per-pixel AE-compensated max-channel RGB motion + 2-frame RGB EMA.
+        // Pixels outside `active_rect` get zero motion so 7x7 dilation never bleeds fake AE delta
+        // from constant gray 4:3 letterbox padding into the active frame border.
         self.motion_raw
-            .par_chunks_mut(chunk)
-            .zip(self.prev_r.par_chunks_mut(chunk))
-            .zip(self.prev_g.par_chunks_mut(chunk))
-            .zip(self.prev_b.par_chunks_mut(chunk))
-            .zip(r_plane.par_chunks(chunk))
-            .zip(g_plane.par_chunks(chunk))
-            .zip(b_plane.par_chunks(chunk))
-            .for_each(|((((((m_out, pr), pg), pb), sr), sg), sb)| {
-                for i in 0..m_out.len() {
+            .par_chunks_exact_mut(w)
+            .zip(self.prev_r.par_chunks_exact_mut(w))
+            .zip(self.prev_g.par_chunks_exact_mut(w))
+            .zip(self.prev_b.par_chunks_exact_mut(w))
+            .zip(r_plane.par_chunks_exact(w))
+            .zip(g_plane.par_chunks_exact(w))
+            .zip(b_plane.par_chunks_exact(w))
+            .with_min_len(PAR_MIN_ROWS)
+            .enumerate()
+            .for_each(|(y, ((((((m_out, pr), pg), pb), sr), sg), sb))| {
+                if y < ry0 || y >= ry1 {
+                    m_out.fill(0.0);
+                    pr.copy_from_slice(sr);
+                    pg.copy_from_slice(sg);
+                    pb.copy_from_slice(sb);
+                    return;
+                }
+                if rx0 > 0 {
+                    m_out[..rx0].fill(0.0);
+                    pr[..rx0].copy_from_slice(&sr[..rx0]);
+                    pg[..rx0].copy_from_slice(&sg[..rx0]);
+                    pb[..rx0].copy_from_slice(&sb[..rx0]);
+                }
+                for i in rx0..rx1 {
                     let r = sr[i];
                     let g = sg[i];
                     let b = sb[i];
@@ -217,6 +282,12 @@ impl TemporalAlphaFilter {
                     pr[i] = 0.5 * (or + r);
                     pg[i] = 0.5 * (og + g);
                     pb[i] = 0.5 * (ob + b);
+                }
+                if rx1 < w {
+                    m_out[rx1..].fill(0.0);
+                    pr[rx1..].copy_from_slice(&sr[rx1..]);
+                    pg[rx1..].copy_from_slice(&sg[rx1..]);
+                    pb[rx1..].copy_from_slice(&sb[rx1..]);
                 }
             });
 
@@ -729,6 +800,935 @@ impl FastGuidedFilter {
                 + self.mean_ab[i] * b_plane[i]
                 + self.mean_bias[i];
             *dst_alpha = q.clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Borrowed per-pixel 3-channel RGB Color-Line coefficients `(A_r, A_g, A_b, b)` at model
+/// resolution `(mw, mh)` used to evaluate crisp sub-pixel alpha directly on full-res camera RGB.
+#[derive(Clone, Copy)]
+pub struct ColorLineGuide<'a> {
+    pub a_r: &'a [f32],
+    pub a_g: &'a [f32],
+    pub a_b: &'a [f32],
+    pub b: &'a [f32],
+}
+
+/// Native Full-Resolution 3-Channel RGB Color-Line Guided Upsampler (He & Sun Fast Guided Filter).
+/// Uses either V2.4 neural `(dgf_a, dgf_b)` coefficients or a fused 3x3 Rayon solver that skips
+/// ~90% solid foreground/background pixels (~1 ms at 640x360), evaluating native 720p/1080p edges
+/// directly on full-resolution camera pixels.
+#[derive(Default)]
+pub struct ColorLineUpsampler {
+    w: usize,
+    h: usize,
+    mean_r: Vec<f32>,
+    mean_g: Vec<f32>,
+    mean_b: Vec<f32>,
+    mean_p: Vec<f32>,
+    a_r_raw: Vec<f32>,
+    a_g_raw: Vec<f32>,
+    a_b_raw: Vec<f32>,
+    b_raw: Vec<f32>,
+    pub a_r: Vec<f32>,
+    pub a_g: Vec<f32>,
+    pub a_b: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+impl ColorLineUpsampler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_dims(&mut self, w: usize, h: usize) {
+        if self.w == w && self.h == h && self.a_r.len() == w * h {
+            return;
+        }
+        let n = w * h;
+        self.w = w;
+        self.h = h;
+        for buf in [
+            &mut self.mean_r,
+            &mut self.mean_g,
+            &mut self.mean_b,
+            &mut self.mean_p,
+            &mut self.a_r_raw,
+            &mut self.a_g_raw,
+            &mut self.a_b_raw,
+            &mut self.b_raw,
+            &mut self.a_r,
+            &mut self.a_g,
+            &mut self.a_b,
+            &mut self.b,
+        ] {
+            buf.resize(n, 0.0);
+        }
+    }
+
+    /// Fits 3-channel RGB Color-Line coefficients `(a_r, a_g, a_b, b)` at `(w, h)` from `src_chw` -> `alpha`
+    /// using a fused 3x3 Rayon pipeline that skips solid interior/background regions.
+    pub fn fit(
+        &mut self,
+        src_chw: &[f32],
+        alpha: &[f32],
+        w: usize,
+        h: usize,
+        _radius: usize,
+        eps: f32,
+    ) {
+        let n = w * h;
+        if n == 0 || w < 3 || h < 3 || src_chw.len() < 3 * n || alpha.len() < n {
+            return;
+        }
+        self.ensure_dims(w, h);
+        let r_p = &src_chw[0..n];
+        let g_p = &src_chw[n..2 * n];
+        let b_p = &src_chw[2 * n..3 * n];
+        let max_y = h - 1;
+        let max_x = w - 1;
+        const INV9: f32 = 1.0 / 9.0;
+
+        // Pass 1: Fused 4-channel 3x3 box mean (RGB + alpha) in a single Rayon sweep
+        self.mean_r
+            .par_chunks_exact_mut(w)
+            .zip(self.mean_g.par_chunks_exact_mut(w))
+            .zip(self.mean_b.par_chunks_exact_mut(w))
+            .zip(self.mean_p.par_chunks_exact_mut(w))
+            .with_min_len(PAR_MIN_ROWS)
+            .enumerate()
+            .for_each(|(y, (((mr, mg), mb), mp))| {
+                let y0 = y.saturating_sub(1) * w;
+                let y1 = y * w;
+                let y2 = (y + 1).min(max_y) * w;
+                for x in 0..w {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(max_x);
+                    let sum_p = alpha[y0 + xm]
+                        + alpha[y0 + x]
+                        + alpha[y0 + xp]
+                        + alpha[y1 + xm]
+                        + alpha[y1 + x]
+                        + alpha[y1 + xp]
+                        + alpha[y2 + xm]
+                        + alpha[y2 + x]
+                        + alpha[y2 + xp];
+                    let p_m = sum_p * INV9;
+                    mp[x] = p_m;
+                    if p_m <= 0.004 || p_m >= 0.996 {
+                        mr[x] = 0.0;
+                        mg[x] = 0.0;
+                        mb[x] = 0.0;
+                        continue;
+                    }
+                    mr[x] = (r_p[y0 + xm]
+                        + r_p[y0 + x]
+                        + r_p[y0 + xp]
+                        + r_p[y1 + xm]
+                        + r_p[y1 + x]
+                        + r_p[y1 + xp]
+                        + r_p[y2 + xm]
+                        + r_p[y2 + x]
+                        + r_p[y2 + xp])
+                        * INV9;
+                    mg[x] = (g_p[y0 + xm]
+                        + g_p[y0 + x]
+                        + g_p[y0 + xp]
+                        + g_p[y1 + xm]
+                        + g_p[y1 + x]
+                        + g_p[y1 + xp]
+                        + g_p[y2 + xm]
+                        + g_p[y2 + x]
+                        + g_p[y2 + xp])
+                        * INV9;
+                    mb[x] = (b_p[y0 + xm]
+                        + b_p[y0 + x]
+                        + b_p[y0 + xp]
+                        + b_p[y1 + xm]
+                        + b_p[y1 + x]
+                        + b_p[y1 + xp]
+                        + b_p[y2 + xm]
+                        + b_p[y2 + x]
+                        + b_p[y2 + xp])
+                        * INV9;
+                }
+            });
+
+        // Pass 2: Fused 3x3 centered covariance/variance + 3x3 linear solve STRICTLY on boundary pixels
+        let mean_r = &self.mean_r;
+        let mean_g = &self.mean_g;
+        let mean_b = &self.mean_b;
+        let mean_p = &self.mean_p;
+
+        self.a_r_raw
+            .par_chunks_exact_mut(w)
+            .zip(self.a_g_raw.par_chunks_exact_mut(w))
+            .zip(self.a_b_raw.par_chunks_exact_mut(w))
+            .zip(self.b_raw.par_chunks_exact_mut(w))
+            .with_min_len(PAR_MIN_ROWS)
+            .enumerate()
+            .for_each(|(y, (((ar_row, ag_row), ab_row), b_row))| {
+                let y0 = y.saturating_sub(1) * w;
+                let y1 = y * w;
+                let y2 = (y + 1).min(max_y) * w;
+                let rows = [y0, y1, y2];
+                for x in 0..w {
+                    let i = y1 + x;
+                    let mp = mean_p[i];
+                    if mp <= 0.004 || mp >= 0.996 {
+                        ar_row[x] = 0.0;
+                        ag_row[x] = 0.0;
+                        ab_row[x] = 0.0;
+                        b_row[x] = mp;
+                        continue;
+                    }
+                    let mr = mean_r[i];
+                    let mg = mean_g[i];
+                    let mb = mean_b[i];
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(max_x);
+                    let xs = [xm, x, xp];
+
+                    let (mut rr, mut rg, mut rb, mut gg, mut gb, mut bb) =
+                        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    let (mut cr, mut cg, mut cb) = (0.0f32, 0.0f32, 0.0f32);
+
+                    for &ry in &rows {
+                        for &rx in &xs {
+                            let k = ry + rx;
+                            let dr = r_p[k] - mr;
+                            let dg = g_p[k] - mg;
+                            let db = b_p[k] - mb;
+                            let dp = alpha[k] - mp;
+                            rr += dr * dr;
+                            rg += dr * dg;
+                            rb += dr * db;
+                            gg += dg * dg;
+                            gb += dg * db;
+                            bb += db * db;
+                            cr += dr * dp;
+                            cg += dg * dp;
+                            cb += db * dp;
+                        }
+                    }
+
+                    rr = rr * INV9 + eps;
+                    rg *= INV9;
+                    rb *= INV9;
+                    gg = gg * INV9 + eps;
+                    gb *= INV9;
+                    bb = bb * INV9 + eps;
+                    cr *= INV9;
+                    cg *= INV9;
+                    cb *= INV9;
+
+                    let c00 = gg * bb - gb * gb;
+                    let c01 = rb * gb - rg * bb;
+                    let c02 = rg * gb - rb * gg;
+                    let c11 = rr * bb - rb * rb;
+                    let c12 = rg * rb - rr * gb;
+                    let c22 = rr * gg - rg * rg;
+
+                    let det = rr * c00 + rg * c01 + rb * c02;
+                    if det <= 1e-10 {
+                        ar_row[x] = 0.0;
+                        ag_row[x] = 0.0;
+                        ab_row[x] = 0.0;
+                        b_row[x] = mp;
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let ar = ((c00 * cr + c01 * cg + c02 * cb) * inv_det).clamp(-4.0, 4.0);
+                    let ag = ((c01 * cr + c11 * cg + c12 * cb) * inv_det).clamp(-4.0, 4.0);
+                    let ab = ((c02 * cr + c12 * cg + c22 * cb) * inv_det).clamp(-4.0, 4.0);
+
+                    ar_row[x] = ar;
+                    ag_row[x] = ag;
+                    ab_row[x] = ab;
+                    b_row[x] = mp - (ar * mr + ag * mg + ab * mb);
+                }
+            });
+
+        // Pass 3: Fused 3x3 smoothing of (a_r, a_g, a_b, b), fast-pathing flat solid FG/BG pixels
+        let ar_in = &self.a_r_raw;
+        let ag_in = &self.a_g_raw;
+        let ab_in = &self.a_b_raw;
+        let b_in = &self.b_raw;
+
+        self.a_r
+            .par_chunks_exact_mut(w)
+            .zip(self.a_g.par_chunks_exact_mut(w))
+            .zip(self.a_b.par_chunks_exact_mut(w))
+            .zip(self.b.par_chunks_exact_mut(w))
+            .with_min_len(PAR_MIN_ROWS)
+            .enumerate()
+            .for_each(|(y, (((ar_out, ag_out), ab_out), b_out))| {
+                let y0 = y.saturating_sub(1) * w;
+                let y1 = y * w;
+                let y2 = (y + 1).min(max_y) * w;
+                for x in 0..w {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(max_x);
+                    let mp_sum = mean_p[y0 + xm]
+                        + mean_p[y0 + x]
+                        + mean_p[y0 + xp]
+                        + mean_p[y1 + xm]
+                        + mean_p[y1 + x]
+                        + mean_p[y1 + xp]
+                        + mean_p[y2 + xm]
+                        + mean_p[y2 + x]
+                        + mean_p[y2 + xp];
+                    if mp_sum <= 0.01 {
+                        ar_out[x] = 0.0;
+                        ag_out[x] = 0.0;
+                        ab_out[x] = 0.0;
+                        b_out[x] = 0.0;
+                        continue;
+                    }
+                    if mp_sum >= 8.99 {
+                        ar_out[x] = 0.0;
+                        ag_out[x] = 0.0;
+                        ab_out[x] = 0.0;
+                        b_out[x] = 1.0;
+                        continue;
+                    }
+                    ar_out[x] = (ar_in[y0 + xm]
+                        + ar_in[y0 + x]
+                        + ar_in[y0 + xp]
+                        + ar_in[y1 + xm]
+                        + ar_in[y1 + x]
+                        + ar_in[y1 + xp]
+                        + ar_in[y2 + xm]
+                        + ar_in[y2 + x]
+                        + ar_in[y2 + xp])
+                        * INV9;
+                    ag_out[x] = (ag_in[y0 + xm]
+                        + ag_in[y0 + x]
+                        + ag_in[y0 + xp]
+                        + ag_in[y1 + xm]
+                        + ag_in[y1 + x]
+                        + ag_in[y1 + xp]
+                        + ag_in[y2 + xm]
+                        + ag_in[y2 + x]
+                        + ag_in[y2 + xp])
+                        * INV9;
+                    ab_out[x] = (ab_in[y0 + xm]
+                        + ab_in[y0 + x]
+                        + ab_in[y0 + xp]
+                        + ab_in[y1 + xm]
+                        + ab_in[y1 + x]
+                        + ab_in[y1 + xp]
+                        + ab_in[y2 + xm]
+                        + ab_in[y2 + x]
+                        + ab_in[y2 + xp])
+                        * INV9;
+                    b_out[x] = (b_in[y0 + xm]
+                        + b_in[y0 + x]
+                        + b_in[y0 + xp]
+                        + b_in[y1 + xm]
+                        + b_in[y1 + x]
+                        + b_in[y1 + xp]
+                        + b_in[y2 + xm]
+                        + b_in[y2 + x]
+                        + b_in[y2 + xp])
+                        * INV9;
+                }
+            });
+    }
+
+    /// Loads native V2.4 ONNX Color-Line coefficients `(dgf_a [3, lh, lw], dgf_b [1, lh, lw])`
+    /// upsampled cleanly to `(mw, mh)` and adjusted by the temporal filter delta `smooth - raw`.
+    pub fn load_neural_coeffs(
+        &mut self,
+        dgf_a: &[f32],
+        dgf_b: &[f32],
+        lw: usize,
+        lh: usize,
+        raw_alpha: &[f32],
+        smooth_alpha: &[f32],
+        mw: usize,
+        mh: usize,
+    ) {
+        let lr_n = lw * lh;
+        let hr_n = mw * mh;
+        if lr_n == 0 || hr_n == 0 || dgf_a.len() < 3 * lr_n || dgf_b.len() < lr_n {
+            return;
+        }
+        self.ensure_dims(mw, mh);
+        let ar_lr = &dgf_a[0..lr_n];
+        let ag_lr = &dgf_a[lr_n..2 * lr_n];
+        let ab_lr = &dgf_a[2 * lr_n..3 * lr_n];
+
+        let scale_x = lw as f32 / mw as f32;
+        let scale_y = lh as f32 / mh as f32;
+        let max_lx = lw - 1;
+        let max_ly = lh - 1;
+
+        self.a_r
+            .par_chunks_exact_mut(mw)
+            .zip(self.a_g.par_chunks_exact_mut(mw))
+            .zip(self.a_b.par_chunks_exact_mut(mw))
+            .zip(self.b.par_chunks_exact_mut(mw))
+            .with_min_len(PAR_MIN_ROWS)
+            .enumerate()
+            .for_each(|(y, (((ar_row, ag_row), ab_row), b_row))| {
+                let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_ly as f32);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(max_ly);
+                let wy = fy - y0 as f32;
+                let inv_wy = 1.0 - wy;
+                let r0 = y0 * lw;
+                let r1 = y1 * lw;
+                let hr_row = y * mw;
+                for x in 0..mw {
+                    let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_lx as f32);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(max_lx);
+                    let wx = fx - x0 as f32;
+                    let inv_wx = 1.0 - wx;
+                    let w00 = inv_wy * inv_wx;
+                    let w01 = inv_wy * wx;
+                    let w10 = wy * inv_wx;
+                    let w11 = wy * wx;
+                    let i00 = r0 + x0;
+                    let i01 = r0 + x1;
+                    let i10 = r1 + x0;
+                    let i11 = r1 + x1;
+
+                    ar_row[x] =
+                        w00 * ar_lr[i00] + w01 * ar_lr[i01] + w10 * ar_lr[i10] + w11 * ar_lr[i11];
+                    ag_row[x] =
+                        w00 * ag_lr[i00] + w01 * ag_lr[i01] + w10 * ag_lr[i10] + w11 * ag_lr[i11];
+                    ab_row[x] =
+                        w00 * ab_lr[i00] + w01 * ab_lr[i01] + w10 * ab_lr[i10] + w11 * ab_lr[i11];
+                    let b_val =
+                        w00 * dgf_b[i00] + w01 * dgf_b[i01] + w10 * dgf_b[i10] + w11 * dgf_b[i11];
+                    let delta_t = smooth_alpha[hr_row + x] - raw_alpha[hr_row + x];
+                    b_row[x] = b_val + delta_t;
+                }
+            });
+    }
+
+    pub fn as_guide(&self) -> ColorLineGuide<'_> {
+        ColorLineGuide {
+            a_r: &self.a_r,
+            a_g: &self.a_g,
+            a_b: &self.a_b,
+            b: &self.b,
+        }
+    }
+}
+
+/// Fast multi-scale Interior-to-Edge Foreground Color Extrapolator (<0.25 ms at 320x180).
+/// Propagates clean opaque interior colors (`alpha > 0.88`) outward across semi-transparent
+/// hair, headphone, and shoulder borders to eliminate white/bright wall halos even on
+/// legacy V2/V2.3+ models, while seamlessly fusing with neural `fgr` when available.
+#[derive(Default)]
+pub struct ForegroundDecontaminator {
+    lw: usize,
+    lh: usize,
+    col_r: Vec<f32>,
+    col_g: Vec<f32>,
+    col_b: Vec<f32>,
+    conf: Vec<f32>,
+    pre_r: Vec<f32>,
+    pre_g: Vec<f32>,
+    pre_b: Vec<f32>,
+    blur_r: Vec<f32>,
+    blur_g: Vec<f32>,
+    blur_b: Vec<f32>,
+    blur_w: Vec<f32>,
+    scratch: Vec<f32>,
+    col_sum: Vec<f32>,
+    pub clean_fgr_chw: Vec<f32>,
+}
+
+impl ForegroundDecontaminator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_dims(&mut self, lw: usize, lh: usize, mw: usize, mh: usize) {
+        let lr_n = lw * lh;
+        let hr_n = mw * mh;
+        if self.lw != lw || self.lh != lh || self.col_r.len() != lr_n {
+            self.lw = lw;
+            self.lh = lh;
+            for buf in [
+                &mut self.col_r,
+                &mut self.col_g,
+                &mut self.col_b,
+                &mut self.conf,
+                &mut self.pre_r,
+                &mut self.pre_g,
+                &mut self.pre_b,
+                &mut self.blur_r,
+                &mut self.blur_g,
+                &mut self.blur_b,
+                &mut self.blur_w,
+                &mut self.scratch,
+            ] {
+                buf.resize(lr_n, 0.0);
+            }
+            self.col_sum.resize(lw, 0.0);
+        }
+        if self.clean_fgr_chw.len() != 3 * hr_n {
+            self.clean_fgr_chw.resize(3 * hr_n, 0.0);
+        }
+    }
+
+    /// Computes decontaminated CHW RGB `[3 * mw * mh]` in `[0, 1]` into `self.clean_fgr_chw`.
+    pub fn compute(
+        &mut self,
+        src_chw: &[f32],
+        alpha: &[f32],
+        neural_fgr: Option<&[f32]>,
+        mw: usize,
+        mh: usize,
+        lw: usize,
+        lh: usize,
+    ) -> &[f32] {
+        let hr_n = mw * mh;
+        let lr_n = lw * lh;
+        self.ensure_dims(lw, lh, mw, mh);
+
+        let r_hr = &src_chw[0..hr_n];
+        let g_hr = &src_chw[hr_n..2 * hr_n];
+        let b_hr = &src_chw[2 * hr_n..3 * hr_n];
+
+        // 1. Seed strictly from high-confidence opaque interior pixels (`alpha > 0.88`)
+        if mw == lw * 2 && mh == lh * 2 {
+            for ly in 0..lh {
+                let y0 = (ly * 2) * mw;
+                let y1 = y0 + mw;
+                let dst = ly * lw;
+                for lx in 0..lw {
+                    let x0 = lx * 2;
+                    let x1 = x0 + 1;
+                    let w00 = ((alpha[y0 + x0] - 0.88) * 10.0).clamp(0.0, 1.0);
+                    let w01 = ((alpha[y0 + x1] - 0.88) * 10.0).clamp(0.0, 1.0);
+                    let w10 = ((alpha[y1 + x0] - 0.88) * 10.0).clamp(0.0, 1.0);
+                    let w11 = ((alpha[y1 + x1] - 0.88) * 10.0).clamp(0.0, 1.0);
+                    let wsum = w00 + w01 + w10 + w11;
+                    let i = dst + lx;
+                    if wsum > 1e-4 {
+                        let inv = 1.0 / wsum;
+                        self.col_r[i] = (r_hr[y0 + x0] * w00
+                            + r_hr[y0 + x1] * w01
+                            + r_hr[y1 + x0] * w10
+                            + r_hr[y1 + x1] * w11)
+                            * inv;
+                        self.col_g[i] = (g_hr[y0 + x0] * w00
+                            + g_hr[y0 + x1] * w01
+                            + g_hr[y1 + x0] * w10
+                            + g_hr[y1 + x1] * w11)
+                            * inv;
+                        self.col_b[i] = (b_hr[y0 + x0] * w00
+                            + b_hr[y0 + x1] * w01
+                            + b_hr[y1 + x0] * w10
+                            + b_hr[y1 + x1] * w11)
+                            * inv;
+                        self.conf[i] = (0.25 * wsum).clamp(0.0, 1.0);
+                    } else {
+                        self.col_r[i] = 0.0;
+                        self.col_g[i] = 0.0;
+                        self.col_b[i] = 0.0;
+                        self.conf[i] = 0.0;
+                    }
+                }
+            }
+        } else {
+            for ly in 0..lh {
+                let sy = ((ly * mh) / lh).min(mh - 1);
+                let src_row = sy * mw;
+                let dst = ly * lw;
+                for lx in 0..lw {
+                    let sx = ((lx * mw) / lw).min(mw - 1);
+                    let s = src_row + sx;
+                    let w = ((alpha[s] - 0.88) * 10.0).clamp(0.0, 1.0);
+                    let i = dst + lx;
+                    self.col_r[i] = r_hr[s] * w;
+                    self.col_g[i] = g_hr[s] * w;
+                    self.col_b[i] = b_hr[s] * w;
+                    self.conf[i] = w;
+                }
+            }
+        }
+
+        // 2. Three progressively wider normalized box propagations (r=1 -> r=3 -> r=6 at LR)
+        for radius in [1usize, 3usize, 6usize] {
+            for i in 0..lr_n {
+                let w = self.conf[i];
+                self.pre_r[i] = self.col_r[i] * w;
+                self.pre_g[i] = self.col_g[i] * w;
+                self.pre_b[i] = self.col_b[i] * w;
+            }
+            FastGuidedFilter::box_filter_separable(
+                &self.pre_r,
+                lw,
+                lh,
+                radius,
+                &mut self.scratch,
+                &mut self.col_sum,
+                &mut self.blur_r,
+            );
+            FastGuidedFilter::box_filter_separable(
+                &self.pre_g,
+                lw,
+                lh,
+                radius,
+                &mut self.scratch,
+                &mut self.col_sum,
+                &mut self.blur_g,
+            );
+            FastGuidedFilter::box_filter_separable(
+                &self.pre_b,
+                lw,
+                lh,
+                radius,
+                &mut self.scratch,
+                &mut self.col_sum,
+                &mut self.blur_b,
+            );
+            FastGuidedFilter::box_filter_separable(
+                &self.conf,
+                lw,
+                lh,
+                radius,
+                &mut self.scratch,
+                &mut self.col_sum,
+                &mut self.blur_w,
+            );
+
+            for i in 0..lr_n {
+                if self.conf[i] < 0.25 && self.blur_w[i] > 1e-4 {
+                    let inv = 1.0 / self.blur_w[i];
+                    self.col_r[i] = (self.blur_r[i] * inv).clamp(0.0, 1.0);
+                    self.col_g[i] = (self.blur_g[i] * inv).clamp(0.0, 1.0);
+                    self.col_b[i] = (self.blur_b[i] * inv).clamp(0.0, 1.0);
+                    self.conf[i] = (self.blur_w[i] * 3.0).clamp(0.0, 0.90);
+                }
+            }
+        }
+
+        // 3. Upsample to (mw, mh) and fuse cleanly with neural `fgr`
+        let (out_r, rest) = self.clean_fgr_chw.split_at_mut(hr_n);
+        let (out_g, out_b) = rest.split_at_mut(hr_n);
+        let col_r = &self.col_r;
+        let col_g = &self.col_g;
+        let col_b = &self.col_b;
+        let conf = &self.conf;
+        let scale_x = lw as f32 / mw as f32;
+        let scale_y = lh as f32 / mh as f32;
+        let max_lx = lw - 1;
+        let max_ly = lh - 1;
+
+        out_r
+            .par_chunks_exact_mut(mw)
+            .zip(out_g.par_chunks_exact_mut(mw))
+            .zip(out_b.par_chunks_exact_mut(mw))
+            .with_min_len(PAR_MIN_ROWS)
+            .enumerate()
+            .for_each(|(y, ((dr, dg), db))| {
+                let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_ly as f32);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(max_ly);
+                let wy = fy - y0 as f32;
+                let inv_wy = 1.0 - wy;
+                let r0 = y0 * lw;
+                let r1 = y1 * lw;
+                let row_hr = y * mw;
+                for x in 0..mw {
+                    let idx = row_hr + x;
+                    let a = alpha[idx];
+                    if a >= 0.985 || a <= 0.005 {
+                        if let Some(nf) = neural_fgr {
+                            dr[x] = nf[idx];
+                            dg[x] = nf[hr_n + idx];
+                            db[x] = nf[2 * hr_n + idx];
+                        } else {
+                            dr[x] = r_hr[idx];
+                            dg[x] = g_hr[idx];
+                            db[x] = b_hr[idx];
+                        }
+                        continue;
+                    }
+                    let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_lx as f32);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(max_lx);
+                    let wx = fx - x0 as f32;
+                    let inv_wx = 1.0 - wx;
+                    let w00 = inv_wy * inv_wx;
+                    let w01 = inv_wy * wx;
+                    let w10 = wy * inv_wx;
+                    let w11 = wy * wx;
+                    let i00 = r0 + x0;
+                    let i01 = r0 + x1;
+                    let i10 = r1 + x0;
+                    let i11 = r1 + x1;
+
+                    let c = w00 * conf[i00] + w01 * conf[i01] + w10 * conf[i10] + w11 * conf[i11];
+                    let er =
+                        w00 * col_r[i00] + w01 * col_r[i01] + w10 * col_r[i10] + w11 * col_r[i11];
+                    let eg =
+                        w00 * col_g[i00] + w01 * col_g[i01] + w10 * col_g[i10] + w11 * col_g[i11];
+                    let eb =
+                        w00 * col_b[i00] + w01 * col_b[i01] + w10 * col_b[i10] + w11 * col_b[i11];
+
+                    let (br, bg, bb) = if let Some(nf) = neural_fgr {
+                        (nf[idx], nf[hr_n + idx], nf[2 * hr_n + idx])
+                    } else {
+                        (r_hr[idx], g_hr[idx], b_hr[idx])
+                    };
+
+                    if c > 0.05 {
+                        let max_mix = if neural_fgr.is_some() { 0.78 } else { 0.95 };
+                        let mix = (c * 1.8).clamp(0.0, max_mix);
+                        dr[x] = (br + (er - br) * mix).clamp(0.0, 1.0);
+                        dg[x] = (bg + (eg - bg) * mix).clamp(0.0, 1.0);
+                        db[x] = (bb + (eb - bb) * mix).clamp(0.0, 1.0);
+                    } else {
+                        dr[x] = br;
+                        dg[x] = bg;
+                        db[x] = bb;
+                    }
+                }
+            });
+
+        &self.clean_fgr_chw
+    }
+}
+
+/// Self-Calibrating Persistent Static Background Model at LR resolution (<0.15 ms/frame).
+/// Slowly learns the clean room + stationary ergonomic chair behind the speaker strictly on
+/// confirmed static background pixels (`alpha < 0.06`, low motion) inside `lr_active`,
+/// auto-resets on camera pan/scene cuts, and outputs `(bg_diff, bg_conf)` for V2.4 neural
+/// conditioning + V2.3+ chair lock-in breaking.
+#[derive(Default)]
+pub struct AdaptiveBackgroundModel {
+    lw: usize,
+    lh: usize,
+    bg_r: Vec<f32>,
+    bg_g: Vec<f32>,
+    bg_b: Vec<f32>,
+    pub bg_conf: Vec<f32>,
+    pub bg_diff: Vec<f32>,
+}
+
+impl AdaptiveBackgroundModel {
+    pub fn new(lw: usize, lh: usize) -> Self {
+        let n = lw * lh;
+        Self {
+            lw,
+            lh,
+            bg_r: vec![0.0; n],
+            bg_g: vec![0.0; n],
+            bg_b: vec![0.0; n],
+            bg_conf: vec![0.0; n],
+            bg_diff: vec![0.0; n],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.bg_r.fill(0.0);
+        self.bg_g.fill(0.0);
+        self.bg_b.fill(0.0);
+        self.bg_conf.fill(0.0);
+        self.bg_diff.fill(0.0);
+    }
+
+    /// Computes AE-compensated `bg_diff` in `[0, 1]` before inference over the full LR plane.
+    pub fn prepare_inputs(&mut self, cur_r: &[f32], cur_g: &[f32], cur_b: &[f32]) {
+        self.prepare_inputs_in_rect(
+            cur_r,
+            cur_g,
+            cur_b,
+            RegionRect {
+                x: 0,
+                y: 0,
+                w: self.lw,
+                h: self.lh,
+            },
+        );
+    }
+
+    /// Computes AE-compensated `bg_diff` strictly inside `lr_active` so 4:3 letterbox padding
+    /// never dilutes global AE estimation or pan/scene-cut ratios.
+    pub fn prepare_inputs_in_rect(
+        &mut self,
+        cur_r: &[f32],
+        cur_g: &[f32],
+        cur_b: &[f32],
+        lr_active: RegionRect,
+    ) {
+        let lw = self.lw;
+        let lh = self.lh;
+        let n = lw * lh;
+        if n == 0 || cur_r.len() < n {
+            return;
+        }
+        let rx0 = lr_active.x.min(lw);
+        let rx1 = (lr_active.x + lr_active.w).min(lw);
+        let ry0 = lr_active.y.min(lh);
+        let ry1 = (lr_active.y + lr_active.h).min(lh);
+
+        let mut sum_dr = 0.0f32;
+        let mut sum_dg = 0.0f32;
+        let mut sum_db = 0.0f32;
+        let mut cnt = 0usize;
+        for ly in ry0..ry1 {
+            let row = ly * lw;
+            let mut lx = rx0;
+            while lx < rx1 {
+                let idx = row + lx;
+                if self.bg_conf[idx] > 0.45 {
+                    sum_dr += cur_r[idx] - self.bg_r[idx];
+                    sum_dg += cur_g[idx] - self.bg_g[idx];
+                    sum_db += cur_b[idx] - self.bg_b[idx];
+                    cnt += 1;
+                }
+                lx += 2;
+            }
+        }
+        if cnt < 24 {
+            self.bg_diff.fill(0.0);
+            return;
+        }
+        let inv = 1.0 / cnt as f32;
+        let ae_r = (sum_dr * inv).clamp(-0.35, 0.35);
+        let ae_g = (sum_dg * inv).clamp(-0.35, 0.35);
+        let ae_b = (sum_db * inv).clamp(-0.35, 0.35);
+
+        const NOISE_FLOOR: f32 = 0.025;
+        const SCALE: f32 = 4.0;
+        let mut changed_cnt = 0usize;
+        let mut checked_cnt = 0usize;
+
+        for ly in 0..lh {
+            let row = ly * lw;
+            let in_y = ly >= ry0 && ly < ry1;
+            for lx in 0..lw {
+                let idx = row + lx;
+                if !in_y || lx < rx0 || lx >= rx1 {
+                    self.bg_diff[idx] = 0.0;
+                    continue;
+                }
+                let c = self.bg_conf[idx];
+                if c <= 0.01 {
+                    self.bg_diff[idx] = 0.0;
+                    continue;
+                }
+                let dr = ((cur_r[idx] - self.bg_r[idx]) - ae_r).abs();
+                let dg = ((cur_g[idx] - self.bg_g[idx]) - ae_g).abs();
+                let db = ((cur_b[idx] - self.bg_b[idx]) - ae_b).abs();
+                let d = dr.max(dg).max(db);
+                self.bg_diff[idx] = (((d - NOISE_FLOOR) * SCALE).clamp(0.0, 1.0)) * c;
+                if c > 0.55 {
+                    checked_cnt += 1;
+                    if d > 0.09 {
+                        changed_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        // Camera pan / scene cut detection: if >35% of confident background changed, decay memory fast
+        if checked_cnt >= 64 && (changed_cnt * 100) / checked_cnt > 35 {
+            for idx in 0..n {
+                self.bg_conf[idx] *= 0.25;
+                self.bg_diff[idx] *= 0.25;
+            }
+        }
+    }
+
+    /// Updates clean static background pixels after inference over the full LR plane.
+    pub fn update_from_mask(
+        &mut self,
+        cur_r: &[f32],
+        cur_g: &[f32],
+        cur_b: &[f32],
+        next_mask: &[f32],
+        motion_diff: &[f32],
+    ) {
+        self.update_from_mask_in_rect(
+            cur_r,
+            cur_g,
+            cur_b,
+            next_mask,
+            motion_diff,
+            RegionRect {
+                x: 0,
+                y: 0,
+                w: self.lw,
+                h: self.lh,
+            },
+        );
+    }
+
+    /// Updates clean static background pixels strictly inside `lr_active` (zeroes padded margins).
+    pub fn update_from_mask_in_rect(
+        &mut self,
+        cur_r: &[f32],
+        cur_g: &[f32],
+        cur_b: &[f32],
+        next_mask: &[f32],
+        motion_diff: &[f32],
+        lr_active: RegionRect,
+    ) {
+        let lw = self.lw;
+        let lh = self.lh;
+        let n = lw * lh;
+        if n == 0 || cur_r.len() < n || next_mask.len() < n {
+            return;
+        }
+        let rx0 = lr_active.x.min(lw);
+        let rx1 = (lr_active.x + lr_active.w).min(lw);
+        let ry0 = lr_active.y.min(lh);
+        let ry1 = (lr_active.y + lr_active.h).min(lh);
+
+        for ly in 0..lh {
+            let row = ly * lw;
+            let in_y = ly >= ry0 && ly < ry1;
+            for lx in 0..lw {
+                let i = row + lx;
+                if !in_y || lx < rx0 || lx >= rx1 {
+                    self.bg_conf[i] = 0.0;
+                    continue;
+                }
+                if next_mask[i] < 0.06 && motion_diff[i] < 0.08 {
+                    let c = self.bg_conf[i];
+                    if c < 0.01 {
+                        self.bg_r[i] = cur_r[i];
+                        self.bg_g[i] = cur_g[i];
+                        self.bg_b[i] = cur_b[i];
+                        self.bg_conf[i] = 0.20;
+                    } else {
+                        const RATE: f32 = 0.06;
+                        self.bg_r[i] += (cur_r[i] - self.bg_r[i]) * RATE;
+                        self.bg_g[i] += (cur_g[i] - self.bg_g[i]) * RATE;
+                        self.bg_b[i] += (cur_b[i] - self.bg_b[i]) * RATE;
+                        self.bg_conf[i] = (c + 0.08).min(1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Conservative chair/background lock-in breaker for V2/V2.3+ models without `bg_diff` stem inputs:
+    /// damps `prev_mask` feedback ONLY on uncertain static pixels matching confirmed background RGB.
+    pub fn damp_static_bg_feedback(&self, prev_mask: &mut [f32], motion_diff: &[f32]) {
+        let n = self.lw * self.lh;
+        if n == 0 || prev_mask.len() < n {
+            return;
+        }
+        for i in 0..n {
+            if self.bg_conf[i] > 0.72
+                && self.bg_diff[i] < 0.04
+                && motion_diff[i] < 0.05
+                && prev_mask[i] < 0.86
+            {
+                prev_mask[i] *= 0.50;
+            }
         }
     }
 }
@@ -1675,7 +2675,10 @@ impl Compositor {
         let mut fg_b = in_fg[in_px_idx + b_idx] as f32;
 
         if let Some((nr, ng, nb)) = neural_rgb {
-            let edge_w = (4.0 * alpha * inv_alpha).clamp(0.0, 1.0) * 0.85;
+            // Monotonic foreground spill decontamination: stays at peak strength down to alpha -> 0
+            // (where outer hair/shoulder fringe pixels are most contaminated by the real room wall)
+            // and smoothly releases toward 0.0 near alpha -> 1.0 so opaque interiors stay full-res sharp.
+            let edge_w = ((0.98 - alpha) * 4.0).clamp(0.0, 1.0) * 0.95;
             fg_r += (nr - fg_r) * edge_w;
             fg_g += (ng - fg_g) * edge_w;
             fg_b += (nb - fg_b) * edge_w;
@@ -1691,7 +2694,7 @@ impl Compositor {
             let wr = wrap_bg[in_px_idx + r_idx] as f32;
             let wg = wrap_bg[in_px_idx + 1] as f32;
             let wb = wrap_bg[in_px_idx + b_idx] as f32;
-            let wrap_bleed = (4.0 * alpha * inv_alpha) * wrap_coeff * 0.4;
+            let wrap_bleed = (4.0 * alpha * inv_alpha) * wrap_coeff * 0.25;
             fg_r += (wr - fg_r) * wrap_bleed;
             fg_g += (wg - fg_g) * wrap_bleed;
             fg_b += (wb - fg_b) * wrap_bleed;
@@ -1906,11 +2909,50 @@ impl Compositor {
         opts: &EffectOptions,
         out_pixels: &mut [u8],
     ) {
+        Self::composite_with_lut_and_wrap_and_guide(
+            in_fg,
+            in_bg,
+            wrap_bg,
+            alpha_matte,
+            fgr_chw,
+            None,
+            mw,
+            mh,
+            active_rect,
+            x_lut,
+            width,
+            height,
+            format,
+            opts,
+            out_pixels,
+        );
+    }
+
+    /// Scaled/letterboxed compositing with optional pre-blurred light-wrap and native full-resolution
+    /// RGB Color-Line edge upsampling (`color_line`).
+    pub fn composite_with_lut_and_wrap_and_guide(
+        in_fg: &[u8],
+        in_bg: &[u8],
+        wrap_bg: Option<&[u8]>,
+        alpha_matte: &[f32],
+        fgr_chw: Option<&[f32]>,
+        color_line: Option<ColorLineGuide<'_>>,
+        mw: usize,
+        mh: usize,
+        active_rect: RegionRect,
+        x_lut: &[BilinearTap],
+        width: usize,
+        height: usize,
+        format: PixelFormat,
+        opts: &EffectOptions,
+        out_pixels: &mut [u8],
+    ) {
         let wrap_src = wrap_bg.filter(|w| w.len() == in_bg.len()).unwrap_or(in_bg);
         let inv_range = 1.0 / (opts.solid_threshold - opts.background_cut).max(0.01);
         let wrap_coeff = opts.light_wrap.clamp(0.0, 0.5);
         let plane_len = mw * mh;
         let use_fgr = if opts.enable_decontam { fgr_chw } else { None };
+        let inv_255 = 1.0f32 / 255.0;
 
         let (r_idx, b_idx) = match format {
             PixelFormat::Rgba => (0usize, 2usize),
@@ -1947,13 +2989,51 @@ impl Compositor {
                     let w10 = wy * inv_wx;
                     let w11 = wy * wx;
 
-                    let raw_alpha = w00 * a_row0[tap.i0]
+                    let bilin_alpha = w00 * a_row0[tap.i0]
                         + w01 * a_row0[tap.i1]
                         + w10 * a_row1[tap.i0]
                         + w11 * a_row1[tap.i1];
 
                     let px_idx = x * 4;
                     let in_px_idx = in_row_start + px_idx;
+
+                    let raw_alpha = if let Some(cl) = color_line {
+                        if bilin_alpha >= 0.995 {
+                            row_out[px_idx..px_idx + 4]
+                                .copy_from_slice(&in_fg[in_px_idx..in_px_idx + 4]);
+                            continue;
+                        }
+                        if bilin_alpha <= 0.005 {
+                            row_out[px_idx..px_idx + 4]
+                                .copy_from_slice(&in_bg[in_px_idx..in_px_idx + 4]);
+                            continue;
+                        }
+                        let i00 = row0_base + tap.i0;
+                        let i01 = row0_base + tap.i1;
+                        let i10 = row1_base + tap.i0;
+                        let i11 = row1_base + tap.i1;
+                        let ar = w00 * cl.a_r[i00]
+                            + w01 * cl.a_r[i01]
+                            + w10 * cl.a_r[i10]
+                            + w11 * cl.a_r[i11];
+                        let ag = w00 * cl.a_g[i00]
+                            + w01 * cl.a_g[i01]
+                            + w10 * cl.a_g[i10]
+                            + w11 * cl.a_g[i11];
+                        let ab = w00 * cl.a_b[i00]
+                            + w01 * cl.a_b[i01]
+                            + w10 * cl.a_b[i10]
+                            + w11 * cl.a_b[i11];
+                        let bv =
+                            w00 * cl.b[i00] + w01 * cl.b[i01] + w10 * cl.b[i10] + w11 * cl.b[i11];
+                        let rf = in_fg[in_px_idx + r_idx] as f32 * inv_255;
+                        let gf = in_fg[in_px_idx + 1] as f32 * inv_255;
+                        let bf = in_fg[in_px_idx + b_idx] as f32 * inv_255;
+                        let guided = (ar * rf + ag * gf + ab * bf + bv).clamp(0.0, 1.0);
+                        guided.clamp((bilin_alpha - 0.55).max(0.0), (bilin_alpha + 0.55).min(1.0))
+                    } else {
+                        bilin_alpha
+                    };
 
                     if raw_alpha >= opts.solid_threshold {
                         row_out[px_idx..px_idx + 4]

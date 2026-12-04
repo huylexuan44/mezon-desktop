@@ -8,8 +8,9 @@ use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::compositor::{
-    BilinearTap, Compositor, DualKawaseBlur, EffectMode, EffectOptions, FastGuidedFilter,
-    PixelFormat, RegionRect, TemporalAlphaFilter,
+    AdaptiveBackgroundModel, BilinearTap, ColorLineUpsampler, Compositor, DualKawaseBlur,
+    EffectMode, EffectOptions, FastGuidedFilter, ForegroundDecontaminator, PixelFormat, RegionRect,
+    TemporalAlphaFilter,
 };
 
 /// Precomputed u8 -> f32 [0.0, 1.0] LUT (eliminates int->float casts & multiplications in 1:1 preproc).
@@ -109,12 +110,14 @@ struct PreprocXTap {
     wx: f32,
 }
 
-/// MezonMatte V2 / V2.3 Native Desktop Matting Engine.
+/// MezonMatte V2 / V2.3 / V2.4 Native Desktop Matting Engine.
 pub struct MatteEngine {
     session: Session,
     backend: HardwareBackend,
     prev_mask_decay: f32,
     has_motion_diff: bool,
+    has_bg_ref: bool,
+    has_dgf_coeffs: bool,
 
     // Auto-detected static model geometry
     model_width: usize,
@@ -126,6 +129,7 @@ pub struct MatteEngine {
     src_buf: Vec<f32>,
     prev_mask: Vec<f32>,
     motion_diff_buf: Vec<f32>,
+    zero_lr: Vec<f32>,
     cur_lr_r: Vec<f32>,
     cur_lr_g: Vec<f32>,
     cur_lr_b: Vec<f32>,
@@ -136,6 +140,8 @@ pub struct MatteEngine {
     raw_alpha: Vec<f32>,
     smooth_alpha: Vec<f32>,
     fgr_buf: Vec<f32>,
+    dgf_a_buf: Vec<f32>,
+    dgf_b_buf: Vec<f32>,
 
     // Conservative online static-room exposure-normalized background model at (mw, mh)
     static_bg_r: Vec<f32>,
@@ -152,11 +158,16 @@ pub struct MatteEngine {
     // Filters & scratch buffers
     temporal_filter: TemporalAlphaFilter,
     guided_filter: FastGuidedFilter,
+    color_line: ColorLineUpsampler,
+    decontaminator: ForegroundDecontaminator,
+    bg_model: AdaptiveBackgroundModel,
     blur: DualKawaseBlur,
     blurred_bg: Vec<u8>,
     wrap_blur: DualKawaseBlur,
     wrap_bg_buf: Vec<u8>,
     cached_wrap_bg_key: (usize, usize, u64),
+    soft_vbg_buf: Vec<u8>,
+    cached_soft_vbg_key: (usize, usize, u64, u32),
     last_stats: EngineStats,
 }
 
@@ -214,6 +225,10 @@ impl MatteEngine {
         let has_src = session.inputs.iter().any(|i| i.name == "src");
         let has_prev = session.inputs.iter().any(|i| i.name == "prev_mask");
         let has_motion_diff = session.inputs.iter().any(|i| i.name == "motion_diff");
+        let has_bg_ref = session.inputs.iter().any(|i| i.name == "bg_diff")
+            && session.inputs.iter().any(|i| i.name == "bg_conf");
+        let has_dgf_coeffs = session.outputs.iter().any(|o| o.name == "dgf_a")
+            && session.outputs.iter().any(|o| o.name == "dgf_b");
         if !has_src || !has_prev {
             return Err(MatteError::InvalidModel(format!(
                 "Found inputs: {:?}",
@@ -231,6 +246,13 @@ impl MatteEngine {
         let (lr_height, lr_width) = Self::extract_input_hw(&session, "prev_mask")
             .unwrap_or((model_height / 2, model_width / 2));
 
+        let version_label = if has_bg_ref || has_dgf_coeffs {
+            "MezonMatte V2.4 initialized"
+        } else if has_motion_diff {
+            "MezonMatte V2.3 initialized"
+        } else {
+            "MezonMatte V2 initialized"
+        };
         tracing::info!(
             backend = ?active_backend,
             model_width,
@@ -238,13 +260,10 @@ impl MatteEngine {
             lr_width,
             lr_height,
             motion_diff = has_motion_diff,
+            bg_ref = has_bg_ref,
+            dgf_coeffs = has_dgf_coeffs,
             threads = config.num_threads.max(1),
-            "{}",
-            if has_motion_diff {
-                "MezonMatte V2.3 initialized"
-            } else {
-                "MezonMatte V2 initialized"
-            }
+            "{version_label}"
         );
 
         let hr_pixels = model_width * model_height;
@@ -256,6 +275,8 @@ impl MatteEngine {
             backend: active_backend,
             prev_mask_decay,
             has_motion_diff,
+            has_bg_ref,
+            has_dgf_coeffs,
             model_width,
             model_height,
             lr_width,
@@ -263,6 +284,7 @@ impl MatteEngine {
             src_buf: vec![0.0f32; 3 * hr_pixels],
             prev_mask: vec![0.0f32; lr_pixels],
             motion_diff_buf: vec![0.0f32; lr_pixels],
+            zero_lr: vec![0.0f32; lr_pixels],
             cur_lr_r: vec![0.0f32; lr_pixels],
             cur_lr_g: vec![0.0f32; lr_pixels],
             cur_lr_b: vec![0.0f32; lr_pixels],
@@ -273,6 +295,8 @@ impl MatteEngine {
             raw_alpha: vec![0.0f32; hr_pixels],
             smooth_alpha: vec![0.0f32; hr_pixels],
             fgr_buf: vec![0.0f32; 3 * hr_pixels],
+            dgf_a_buf: vec![0.0f32; 3 * lr_pixels],
+            dgf_b_buf: vec![0.0f32; lr_pixels],
             static_bg_r: vec![0.0f32; hr_pixels],
             static_bg_g: vec![0.0f32; hr_pixels],
             static_bg_b: vec![0.0f32; hr_pixels],
@@ -288,11 +312,16 @@ impl MatteEngine {
             comp_x_lut: Vec::new(),
             temporal_filter: TemporalAlphaFilter::new(model_width, model_height),
             guided_filter: FastGuidedFilter::new(),
+            color_line: ColorLineUpsampler::new(),
+            decontaminator: ForegroundDecontaminator::new(),
+            bg_model: AdaptiveBackgroundModel::new(lr_width, lr_height),
             blur: DualKawaseBlur::new(),
             blurred_bg: Vec::new(),
             wrap_blur: DualKawaseBlur::new(),
             wrap_bg_buf: Vec::new(),
             cached_wrap_bg_key: (0, 0, 0),
+            soft_vbg_buf: Vec::new(),
+            cached_soft_vbg_key: (0, 0, 0, 0),
             last_stats: EngineStats {
                 inference_ms: 0.0,
                 composite_ms: 0.0,
@@ -318,7 +347,7 @@ impl MatteEngine {
         None
     }
 
-    /// Resets `prev_mask`, static-room background prior, and temporal smoothing buffers
+    /// Resets `prev_mask`, persistent/static background models, and temporal smoothing buffers
     /// (call on camera switch / scene cut).
     pub fn reset(&mut self) {
         self.prev_mask.fill(0.0);
@@ -334,12 +363,41 @@ impl MatteEngine {
         self.static_bg_b.fill(0.0);
         self.static_bg_conf.fill(0.0);
         self.cached_wrap_bg_key = (0, 0, 0);
+        self.cached_soft_vbg_key = (0, 0, 0, 0);
+        self.bg_model.reset();
         self.temporal_filter.reset();
     }
 
-    /// Returns whether the loaded ONNX model accepts the V2.3+ 3rd `motion_diff` input tensor.
+    /// Returns whether the loaded ONNX model accepts the V2.3+ `motion_diff` input tensor.
     pub fn has_motion_diff(&self) -> bool {
         self.has_motion_diff
+    }
+
+    /// Returns whether the loaded ONNX model accepts V2.4 persistent background inputs (`bg_diff`, `bg_conf`).
+    pub fn has_bg_ref(&self) -> bool {
+        self.has_bg_ref
+    }
+
+    /// Returns whether the loaded ONNX model exports native V2.4 Color-Line coefficients (`dgf_a`, `dgf_b`).
+    pub fn has_dgf_coeffs(&self) -> bool {
+        self.has_dgf_coeffs
+    }
+
+    fn lr_active_rect(&self, active_rect: RegionRect) -> RegionRect {
+        let mw = self.model_width.max(1);
+        let mh = self.model_height.max(1);
+        let lw = self.lr_width;
+        let lh = self.lr_height;
+        let x0 = (active_rect.x * lw) / mw;
+        let x1 = ((active_rect.x + active_rect.w) * lw).div_ceil(mw).min(lw);
+        let y0 = (active_rect.y * lh) / mh;
+        let y1 = ((active_rect.y + active_rect.h) * lh).div_ceil(mh).min(lh);
+        RegionRect {
+            x: x0,
+            y: y0,
+            w: x1.saturating_sub(x0),
+            h: y1.saturating_sub(y0),
+        }
     }
 
     /// Computes exposure-compensated inter-frame RGB motion map `[1, 1, lh, lw]` matching
@@ -391,15 +449,29 @@ impl MatteEngine {
             }
         }
 
+        let lr_rect = self.lr_active_rect(active_rect);
+        let lr_x0 = lr_rect.x;
+        let lr_x1 = lr_rect.x + lr_rect.w;
+        let lr_y0 = lr_rect.y;
+        let lr_y1 = lr_rect.y + lr_rect.h;
+
+        // Compute spatial mean RGB strictly over active camera pixels so constant gray
+        // letterbox padding (e.g. 25% of a 4:3 frame) never dilutes AE compensation.
         let mut sr = 0.0f32;
         let mut sg = 0.0f32;
         let mut sb = 0.0f32;
-        for i in 0..lr_pixels {
-            sr += self.cur_lr_r[i];
-            sg += self.cur_lr_g[i];
-            sb += self.cur_lr_b[i];
+        let mut active_cnt = 0usize;
+        for ly in lr_y0..lr_y1 {
+            let row = ly * lw;
+            for lx in lr_x0..lr_x1 {
+                let i = row + lx;
+                sr += self.cur_lr_r[i];
+                sg += self.cur_lr_g[i];
+                sb += self.cur_lr_b[i];
+                active_cnt += 1;
+            }
         }
-        let inv_n = 1.0 / lr_pixels.max(1) as f32;
+        let inv_n = 1.0 / active_cnt.max(1) as f32;
         let mr = sr * inv_n;
         let mg = sg * inv_n;
         let mb = sb * inv_n;
@@ -417,14 +489,6 @@ impl MatteEngine {
 
         const NOISE_FLOOR: f32 = 0.025;
         const SCALE: f32 = 4.0;
-        let lr_x0 = (active_rect.x * lw) / mw.max(1);
-        let lr_x1 = ((active_rect.x + active_rect.w) * lw)
-            .div_ceil(mw.max(1))
-            .min(lw);
-        let lr_y0 = (active_rect.y * lh) / mh.max(1);
-        let lr_y1 = ((active_rect.y + active_rect.h) * lh)
-            .div_ceil(mh.max(1))
-            .min(lh);
 
         for ly in 0..lh {
             let row = ly * lw;
@@ -452,10 +516,12 @@ impl MatteEngine {
 
     /// Conservative online static-room background prior at model resolution (mw x mh).
     /// Learns confident static background pixels (`alpha < 0.04`) in exposure-normalized RGB
-    /// and gently suppresses uncertain low/mid/fringe leaks (`0.04 < alpha < 0.78`) where the
-    /// current pixel tightly matches the learned static room (e.g. ergonomic chair headrest / wall edges).
-    fn apply_static_bg_prior(&mut self) {
-        let n = self.model_width * self.model_height;
+    /// strictly inside `active_rect` (skipping 4:3 letterbox padding) and gently suppresses
+    /// uncertain low/mid/fringe leaks (`0.04 < alpha < 0.78`) matching the learned static room.
+    fn apply_static_bg_prior(&mut self, active_rect: RegionRect) {
+        let mw = self.model_width;
+        let mh = self.model_height;
+        let n = mw * mh;
         if n == 0 {
             return;
         }
@@ -463,30 +529,53 @@ impl MatteEngine {
         let g_plane = &self.src_buf[n..2 * n];
         let b_plane = &self.src_buf[2 * n..3 * n];
 
-        let step = (n / 2048).max(1);
+        let rx0 = active_rect.x.min(mw);
+        let rx1 = (active_rect.x + active_rect.w).min(mw);
+        let ry0 = active_rect.y.min(mh);
+        let ry1 = (active_rect.y + active_rect.h).min(mh);
+        let active_w = rx1.saturating_sub(rx0);
+        let active_h = ry1.saturating_sub(ry0);
+        if active_w == 0 || active_h == 0 {
+            return;
+        }
+
+        // Sample spatial luma strictly inside active_rect (~2048 samples) so 4:3 gray padding
+        // never skews exposure normalization.
+        let stride = (((active_w * active_h) / 2048) as f32).sqrt().round() as usize;
+        let stride = stride.max(1);
         let mut luma_sum = 0.0f32;
         let mut luma_cnt = 0usize;
-        let mut i = 0;
-        while i < n {
-            luma_sum += r_plane[i] + g_plane[i] + b_plane[i];
-            luma_cnt += 1;
-            i += step;
+        let mut y = ry0;
+        while y < ry1 {
+            let row = y * mw;
+            let mut x = rx0;
+            while x < rx1 {
+                let idx = row + x;
+                luma_sum += r_plane[idx] + g_plane[idx] + b_plane[idx];
+                luma_cnt += 1;
+                x += stride;
+            }
+            y += stride;
         }
         let cur_luma = (luma_sum / (3.0 * luma_cnt.max(1) as f32)).clamp(0.01, 1.0);
         let inv_luma = 0.30 / (cur_luma + 0.08);
 
-        let chunk = (PAR_MIN_ROWS * self.model_width).max(4096);
         self.smooth_alpha
-            .par_chunks_mut(chunk)
-            .zip(self.static_bg_r.par_chunks_mut(chunk))
-            .zip(self.static_bg_g.par_chunks_mut(chunk))
-            .zip(self.static_bg_b.par_chunks_mut(chunk))
-            .zip(self.static_bg_conf.par_chunks_mut(chunk))
-            .zip(r_plane.par_chunks(chunk))
-            .zip(g_plane.par_chunks(chunk))
-            .zip(b_plane.par_chunks(chunk))
-            .for_each(|(((((((a_s, br), bg), bb), bconf), sr), sg), sb)| {
-                for j in 0..a_s.len() {
+            .par_chunks_exact_mut(mw)
+            .zip(self.static_bg_r.par_chunks_exact_mut(mw))
+            .zip(self.static_bg_g.par_chunks_exact_mut(mw))
+            .zip(self.static_bg_b.par_chunks_exact_mut(mw))
+            .zip(self.static_bg_conf.par_chunks_exact_mut(mw))
+            .zip(r_plane.par_chunks_exact(mw))
+            .zip(g_plane.par_chunks_exact(mw))
+            .zip(b_plane.par_chunks_exact(mw))
+            .with_min_len(PAR_MIN_ROWS)
+            .enumerate()
+            .for_each(|(y, (((((((a_s, br), bg), bb), bconf), sr), sg), sb))| {
+                if y < ry0 || y >= ry1 {
+                    return;
+                }
+                for j in rx0..rx1 {
                     let rn = (sr[j] * inv_luma).min(1.5);
                     let gn = (sg[j] * inv_luma).min(1.5);
                     let bn = (sb[j] * inv_luma).min(1.5);
@@ -751,10 +840,8 @@ impl MatteEngine {
         }
     }
 
-    fn suppress_detached_distractors(&mut self) {
-        let mot_opt = self
-            .has_motion_diff
-            .then_some(self.motion_diff_buf.as_slice());
+    fn suppress_detached_distractors(&mut self, has_motion_map: bool) {
+        let mot_opt = has_motion_map.then_some(self.motion_diff_buf.as_slice());
         Self::filter_detached_distractors(
             &mut self.smooth_alpha,
             mot_opt,
@@ -837,11 +924,14 @@ impl MatteEngine {
 
         self.cached_src_dims = (src_w, src_h);
         self.cached_active_rect = active_rect;
-        // Clear stale temporal buffers on camera resolution/aspect change
+        // Clear ALL stale temporal buffers on camera resolution/aspect change so old silhouettes
+        // and AE baselines never bleed into the new layout.
         self.prev_mask.fill(0.0);
         self.motion_diff_buf.fill(0.0);
         self.has_prev_lr = false;
         self.static_bg_conf.fill(0.0);
+        self.bg_model.reset();
+        self.temporal_filter.reset();
         active_rect
     }
 
@@ -1095,11 +1185,24 @@ impl MatteEngine {
 
         // 1. Aspect-preserving anti-aliased letterbox downsample -> planar RGB [1, 3, mh, mw]
         let active_rect = self.preprocess_letterbox(in_pixels, width, height, format);
-        if self.has_motion_diff {
+        let lr_active = self.lr_active_rect(active_rect);
+        let track_lr = self.has_motion_diff || self.has_bg_ref || opts.enable_bg_memory;
+        if track_lr {
             self.update_motion_diff(active_rect);
         }
+        if opts.enable_bg_memory {
+            self.bg_model.prepare_inputs_in_rect(
+                &self.cur_lr_r,
+                &self.cur_lr_g,
+                &self.cur_lr_b,
+                lr_active,
+            );
+        }
 
-        // 2. Zero-copy ONNX Runtime inference: (src, prev_mask[, motion_diff]) -> (pha, fgr, next_mask)
+        // 2. Zero-copy ONNX Runtime inference:
+        //    V2:   (src, prev_mask) -> (pha, fgr, next_mask)
+        //    V2.3: (src, prev_mask, motion_diff) -> (pha, fgr, next_mask)
+        //    V2.4: (src, prev_mask, motion_diff, bg_diff, bg_conf) -> (pha, fgr, next_mask, dgf_a, dgf_b)
         let t_inf = Instant::now();
         let mw = self.model_width;
         let mh = self.model_height;
@@ -1112,8 +1215,33 @@ impl MatteEngine {
             TensorRef::<f32>::from_array_view(([1usize, 1, lh, lw], self.prev_mask.as_slice()))?;
 
         let mut has_fgr = false;
+        let mut got_dgf_coeffs = false;
         {
-            let outputs = if self.has_motion_diff {
+            let outputs = if self.has_bg_ref && self.has_motion_diff {
+                let motion_ref = TensorRef::<f32>::from_array_view((
+                    [1usize, 1, lh, lw],
+                    self.motion_diff_buf.as_slice(),
+                ))?;
+                let (bg_d_slice, bg_c_slice) = if opts.enable_bg_memory {
+                    (
+                        self.bg_model.bg_diff.as_slice(),
+                        self.bg_model.bg_conf.as_slice(),
+                    )
+                } else {
+                    (self.zero_lr.as_slice(), self.zero_lr.as_slice())
+                };
+                let bg_diff_ref =
+                    TensorRef::<f32>::from_array_view(([1usize, 1, lh, lw], bg_d_slice))?;
+                let bg_conf_ref =
+                    TensorRef::<f32>::from_array_view(([1usize, 1, lh, lw], bg_c_slice))?;
+                self.session.run(ort::inputs![
+                    "src" => src_ref,
+                    "prev_mask" => prev_ref,
+                    "motion_diff" => motion_ref,
+                    "bg_diff" => bg_diff_ref,
+                    "bg_conf" => bg_conf_ref,
+                ])?
+            } else if self.has_motion_diff {
                 let motion_ref = TensorRef::<f32>::from_array_view((
                     [1usize, 1, lh, lw],
                     self.motion_diff_buf.as_slice(),
@@ -1151,6 +1279,18 @@ impl MatteEngine {
                 }
             }
 
+            if self.has_dgf_coeffs
+                && let (Some(a_val), Some(b_val)) = (outputs.get("dgf_a"), outputs.get("dgf_b"))
+            {
+                let (_, a_slice) = a_val.try_extract_tensor::<f32>()?;
+                let (_, b_slice) = b_val.try_extract_tensor::<f32>()?;
+                if a_slice.len() == self.dgf_a_buf.len() && b_slice.len() == self.dgf_b_buf.len() {
+                    self.dgf_a_buf.copy_from_slice(a_slice);
+                    self.dgf_b_buf.copy_from_slice(b_slice);
+                    got_dgf_coeffs = true;
+                }
+            }
+
             let next_val = outputs
                 .get("next_mask")
                 .ok_or_else(|| MatteError::InvalidModel("missing 'next_mask' output".into()))?;
@@ -1161,6 +1301,16 @@ impl MatteEngine {
                     self.prev_mask.len(),
                     next_slice.len()
                 )));
+            }
+            if opts.enable_bg_memory {
+                self.bg_model.update_from_mask_in_rect(
+                    &self.cur_lr_r,
+                    &self.cur_lr_g,
+                    &self.cur_lr_b,
+                    next_slice,
+                    &self.motion_diff_buf,
+                    lr_active,
+                );
             }
             let decay = self.prev_mask_decay;
             if decay <= 1e-4 {
@@ -1179,14 +1329,10 @@ impl MatteEngine {
                 } else {
                     // Zero out padded letterbox margins in prev_mask so non-camera borders
                     // never accumulate ghost feedback on 4:3 / portrait webcams.
-                    let lr_x0 = (active_rect.x * lw) / mw.max(1);
-                    let lr_x1 = ((active_rect.x + active_rect.w) * lw)
-                        .div_ceil(mw.max(1))
-                        .min(lw);
-                    let lr_y0 = (active_rect.y * lh) / mh.max(1);
-                    let lr_y1 = ((active_rect.y + active_rect.h) * lh)
-                        .div_ceil(mh.max(1))
-                        .min(lh);
+                    let lr_x0 = lr_active.x;
+                    let lr_x1 = lr_active.x + lr_active.w;
+                    let lr_y0 = lr_active.y;
+                    let lr_y1 = lr_active.y + lr_active.h;
                     for ly in 0..lh {
                         let base = ly * lw;
                         if ly < lr_y0 || ly >= lr_y1 {
@@ -1201,26 +1347,32 @@ impl MatteEngine {
                         }
                     }
                 }
+                // On V2/V2.3+ models lacking native bg_diff conditioning, break static chair lock-in
+                if opts.enable_bg_memory && !self.has_bg_ref {
+                    self.bg_model
+                        .damp_static_bg_feedback(&mut self.prev_mask, &self.motion_diff_buf);
+                }
             }
         }
         let inference_ms = t_inf.elapsed().as_secs_f32() * 1000.0;
 
-        // 3. Exposure-compensated temporal EMA + static-room prior + distractor filter + RGB guided filter
+        // 3. Active-rect AE-compensated temporal EMA + static-room prior + distractor filter + RGB guided filter
         let t_comp = Instant::now();
-        self.temporal_filter.apply(
+        self.temporal_filter.apply_in_rect(
             &self.src_buf,
             &self.raw_alpha,
+            active_rect,
             opts.temporal_stability,
             opts.motion_sensitivity,
             &mut self.smooth_alpha,
         );
 
         if opts.enable_static_bg_suppress {
-            self.apply_static_bg_prior();
+            self.apply_static_bg_prior(active_rect);
         }
 
         if opts.enable_distractor_filter {
-            self.suppress_detached_distractors();
+            self.suppress_detached_distractors(track_lr);
         }
 
         if opts.enable_guided_filter {
@@ -1228,7 +1380,34 @@ impl MatteEngine {
                 .apply(&self.src_buf, &mut self.smooth_alpha, mw, mh, 3, 2e-3);
         }
 
+        let is_1to1 = width == mw
+            && height == mh
+            && active_rect.x == 0
+            && active_rect.y == 0
+            && active_rect.w == mw
+            && active_rect.h == mh;
+        let use_hd_color_line =
+            opts.enable_hd_edge_refine && !is_1to1 && (width > mw || height > mh);
+        if use_hd_color_line {
+            if got_dgf_coeffs {
+                self.color_line.load_neural_coeffs(
+                    &self.dgf_a_buf,
+                    &self.dgf_b_buf,
+                    lw,
+                    lh,
+                    &self.raw_alpha,
+                    &self.smooth_alpha,
+                    mw,
+                    mh,
+                );
+            } else {
+                self.color_line
+                    .fit(&self.src_buf, &self.smooth_alpha, mw, mh, 1, 2e-3);
+            }
+        }
+
         // 4. Prepare background or return alpha visualization
+        let mut cached_vbg_fp = 0u64;
         let target_bg = match opts.mode {
             EffectMode::None => in_pixels,
             EffectMode::Blur { strength } => {
@@ -1256,32 +1435,130 @@ impl MatteEngine {
                         got: bg.len(),
                     });
                 }
-                bg
+                cached_vbg_fp = Self::bg_content_fingerprint(bg);
+                if opts.bg_soft_blur > 0.01 {
+                    let strength = opts.bg_soft_blur.clamp(0.0, 1.0);
+                    let soft_key = (width, height, cached_vbg_fp, strength.to_bits());
+                    if self.cached_soft_vbg_key != soft_key
+                        || self.soft_vbg_buf.len() < expected_len
+                    {
+                        if self.soft_vbg_buf.len() < expected_len {
+                            self.soft_vbg_buf.resize(expected_len, 0);
+                        }
+                        self.blur.process_rgba(
+                            bg,
+                            width,
+                            height,
+                            strength,
+                            &mut self.soft_vbg_buf[..expected_len],
+                        );
+                        self.cached_soft_vbg_key = soft_key;
+                    }
+                    &self.soft_vbg_buf[..expected_len]
+                } else {
+                    bg
+                }
             }
             EffectMode::AlphaOnly => {
-                let rx0 = active_rect.x as f32;
                 let ry0 = active_rect.y as f32;
-                let rw = active_rect.w as f32;
                 let rh = active_rect.h as f32;
-                let inv_w = 1.0 / width.max(1) as f32;
                 let inv_h = 1.0 / height.max(1) as f32;
-                out_pixels
-                    .par_chunks_exact_mut(width * 4)
-                    .with_min_len(PAR_MIN_ROWS)
-                    .enumerate()
-                    .for_each(|(y, row)| {
-                        let my = ((ry0 + ((y as f32 + 0.5) * inv_h) * rh) as usize).min(mh - 1);
-                        let alpha_row = &self.smooth_alpha[my * mw..][..mw];
-                        for x in 0..width {
-                            let mx = ((rx0 + ((x as f32 + 0.5) * inv_w) * rw) as usize).min(mw - 1);
-                            let a_u8 = (alpha_row[mx] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                            let i = x * 4;
-                            row[i] = a_u8;
-                            row[i + 1] = a_u8;
-                            row[i + 2] = a_u8;
-                            row[i + 3] = 255;
-                        }
-                    });
+                let max_y = mh.saturating_sub(1);
+                let (r_idx, b_idx) = match format {
+                    PixelFormat::Rgba => (0usize, 2usize),
+                    PixelFormat::Bgra => (2usize, 0usize),
+                };
+                let inv_255 = 1.0f32 / 255.0;
+                let cl_opt = use_hd_color_line.then(|| self.color_line.as_guide());
+                let x_lut = &self.comp_x_lut;
+
+                if is_1to1 {
+                    out_pixels
+                        .par_chunks_exact_mut(width * 4)
+                        .with_min_len(PAR_MIN_ROWS)
+                        .enumerate()
+                        .for_each(|(y, row)| {
+                            let alpha_row = &self.smooth_alpha[y * mw..][..mw];
+                            for (x, &a_val) in alpha_row.iter().enumerate().take(width) {
+                                let a_u8 = (a_val * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                let i = x * 4;
+                                row[i] = a_u8;
+                                row[i + 1] = a_u8;
+                                row[i + 2] = a_u8;
+                                row[i + 3] = 255;
+                            }
+                        });
+                } else {
+                    out_pixels
+                        .par_chunks_exact_mut(width * 4)
+                        .with_min_len(PAR_MIN_ROWS)
+                        .enumerate()
+                        .for_each(|(y, row)| {
+                            let my = ry0 + ((y as f32 + 0.5) * inv_h) * rh - 0.5;
+                            let my0 = (my.floor() as isize).clamp(0, max_y as isize) as usize;
+                            let my1 = (my0 + 1).min(max_y);
+                            let wy = (my - my0 as f32).clamp(0.0, 1.0);
+                            let inv_wy = 1.0 - wy;
+                            let row0 = my0 * mw;
+                            let row1 = my1 * mw;
+                            let a0 = &self.smooth_alpha[row0..row0 + mw];
+                            let a1 = &self.smooth_alpha[row1..row1 + mw];
+                            let in_row = y * width * 4;
+
+                            for (x, tap) in x_lut.iter().enumerate().take(width) {
+                                let wx = tap.w;
+                                let inv_wx = 1.0 - wx;
+                                let w00 = inv_wy * inv_wx;
+                                let w01 = inv_wy * wx;
+                                let w10 = wy * inv_wx;
+                                let w11 = wy * wx;
+                                let bilin = w00 * a0[tap.i0]
+                                    + w01 * a0[tap.i1]
+                                    + w10 * a1[tap.i0]
+                                    + w11 * a1[tap.i1];
+                                let a = if let Some(cl) = cl_opt {
+                                    if bilin <= 0.005 || bilin >= 0.995 {
+                                        bilin
+                                    } else {
+                                        let i00 = row0 + tap.i0;
+                                        let i01 = row0 + tap.i1;
+                                        let i10 = row1 + tap.i0;
+                                        let i11 = row1 + tap.i1;
+                                        let ar = w00 * cl.a_r[i00]
+                                            + w01 * cl.a_r[i01]
+                                            + w10 * cl.a_r[i10]
+                                            + w11 * cl.a_r[i11];
+                                        let ag = w00 * cl.a_g[i00]
+                                            + w01 * cl.a_g[i01]
+                                            + w10 * cl.a_g[i10]
+                                            + w11 * cl.a_g[i11];
+                                        let ab = w00 * cl.a_b[i00]
+                                            + w01 * cl.a_b[i01]
+                                            + w10 * cl.a_b[i10]
+                                            + w11 * cl.a_b[i11];
+                                        let bv = w00 * cl.b[i00]
+                                            + w01 * cl.b[i01]
+                                            + w10 * cl.b[i10]
+                                            + w11 * cl.b[i11];
+                                        let ipx = in_row + x * 4;
+                                        let rf = in_pixels[ipx + r_idx] as f32 * inv_255;
+                                        let gf = in_pixels[ipx + 1] as f32 * inv_255;
+                                        let bf = in_pixels[ipx + b_idx] as f32 * inv_255;
+                                        (ar * rf + ag * gf + ab * bf + bv)
+                                            .clamp((bilin - 0.55).max(0.0), (bilin + 0.55).min(1.0))
+                                    }
+                                } else {
+                                    bilin
+                                };
+                                let a_u8 = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                let i = x * 4;
+                                row[i] = a_u8;
+                                row[i + 1] = a_u8;
+                                row[i + 2] = a_u8;
+                                row[i + 3] = 255;
+                            }
+                        });
+                }
                 let composite_ms = t_comp.elapsed().as_secs_f32() * 1000.0;
                 self.last_stats.inference_ms = inference_ms;
                 self.last_stats.composite_ms = composite_ms;
@@ -1295,13 +1572,14 @@ impl MatteEngine {
         let use_blurred_wrap =
             matches!(opts.mode, EffectMode::VirtualBackground) && opts.light_wrap > 0.001;
         if use_blurred_wrap {
-            let key = (width, height, Self::bg_content_fingerprint(target_bg));
+            let src_for_wrap = virtual_bg.unwrap_or(target_bg);
+            let key = (width, height, cached_vbg_fp);
             if self.cached_wrap_bg_key != key || self.wrap_bg_buf.len() < expected_len {
                 if self.wrap_bg_buf.len() < expected_len {
                     self.wrap_bg_buf.resize(expected_len, 0);
                 }
                 self.wrap_blur.process_rgba(
-                    target_bg,
+                    src_for_wrap,
                     width,
                     height,
                     0.85,
@@ -1312,15 +1590,24 @@ impl MatteEngine {
         }
         let wrap_bg_opt = use_blurred_wrap.then(|| &self.wrap_bg_buf[..expected_len]);
 
-        // 6. High-fidelity alpha compositing (1:1 direct or cached-LUT scaled)
-        let fgr_opt = has_fgr.then_some(self.fgr_buf.as_slice());
-        if width == mw
-            && height == mh
-            && active_rect.x == 0
-            && active_rect.y == 0
-            && active_rect.w == mw
-            && active_rect.h == mh
-        {
+        // 6. Interior-to-edge + neural foreground spill decontamination (<0.25 ms)
+        let fgr_opt = if opts.enable_decontam {
+            let clean = self.decontaminator.compute(
+                &self.src_buf,
+                &self.smooth_alpha,
+                has_fgr.then_some(self.fgr_buf.as_slice()),
+                mw,
+                mh,
+                lw,
+                lh,
+            );
+            Some(clean)
+        } else {
+            None
+        };
+
+        // 7. High-fidelity alpha compositing (1:1 direct or cached-LUT + HD Color-Line guided)
+        if is_1to1 {
             Compositor::composite_1to1_with_wrap(
                 in_pixels,
                 target_bg,
@@ -1334,12 +1621,13 @@ impl MatteEngine {
                 out_pixels,
             );
         } else {
-            Compositor::composite_with_lut_and_wrap(
+            Compositor::composite_with_lut_and_wrap_and_guide(
                 in_pixels,
                 target_bg,
                 wrap_bg_opt,
                 &self.smooth_alpha,
                 fgr_opt,
+                use_hd_color_line.then(|| self.color_line.as_guide()),
                 mw,
                 mh,
                 active_rect,
@@ -1456,8 +1744,10 @@ mod tests {
             assert!(st.inference_ms > 0.0);
             assert!(st.total_ms.is_finite());
             println!(
-                "[MezonMatte {} Pro FP32 {}x{} {:?} motion_diff={}] inf={:.2}ms | comp={:.2}ms | total={:.2}ms ({:.1} FPS)",
-                if engine.has_motion_diff() {
+                "[MezonMatte {} Pro FP32 {}x{} {:?} motion_diff={} bg_ref={} dgf_coeffs={}] inf={:.2}ms | comp={:.2}ms | total={:.2}ms ({:.1} FPS)",
+                if engine.has_bg_ref() || engine.has_dgf_coeffs() {
+                    "V2.4"
+                } else if engine.has_motion_diff() {
                     "V2.3"
                 } else {
                     "V2"
@@ -1466,6 +1756,8 @@ mod tests {
                 h,
                 fmt,
                 engine.has_motion_diff(),
+                engine.has_bg_ref(),
+                engine.has_dgf_coeffs(),
                 st.inference_ms,
                 st.composite_ms,
                 st.total_ms,
@@ -1775,5 +2067,287 @@ mod tests {
         let center_idx = 180 * 640 + 320;
         assert!((engine.src_buf[center_idx] - 1.0).abs() < 1e-3);
         assert!(engine.src_buf[plane + center_idx] < 1e-3);
+    }
+
+    #[test]
+    fn padding_43_does_not_dilute_temporal_ae_or_border() {
+        // 4:3 active region inside 64x36 plane: x=8..56 (75% active, 25% constant gray padding)
+        let (w, h) = (64, 36);
+        let n = w * h;
+        let rect = RegionRect {
+            x: 8,
+            y: 0,
+            w: 48,
+            h: 36,
+        };
+        let mut tf = TemporalAlphaFilter::new(w, h);
+        let mut frame0 = vec![0.45f32; 3 * n];
+        let mut frame1 = vec![0.45f32; 3 * n];
+        for y in 0..h {
+            for x in rect.x..(rect.x + rect.w) {
+                let i = y * w + x;
+                frame0[i] = 0.30;
+                frame0[n + i] = 0.30;
+                frame0[2 * n + i] = 0.30;
+                frame1[i] = 0.50;
+                frame1[n + i] = 0.50;
+                frame1[2 * n + i] = 0.50;
+            }
+        }
+        let alpha0 = vec![0.0f32; n];
+        let mut flicker = vec![0.0f32; n];
+        flicker[18 * w + 8] = 0.80; // right on 4:3 border
+        flicker[18 * w + 32] = 0.80; // interior
+
+        let mut out = vec![0.0f32; n];
+        tf.apply_in_rect(&frame0, &alpha0, rect, 0.75, 24.0, &mut out);
+        tf.apply_in_rect(&frame1, &flicker, rect, 0.75, 24.0, &mut out);
+
+        assert!(
+            out[18 * w + 32] < 0.25,
+            "4:3 padding must not dilute interior AE estimate (got {:.3})",
+            out[18 * w + 32]
+        );
+        assert!(
+            out[18 * w + 8] < 0.25,
+            "4:3 padding must not bleed AE delta across active border (got {:.3})",
+            out[18 * w + 8]
+        );
+    }
+
+    #[test]
+    fn resolution_change_resets_temporal_filter_and_43_motion_mean() {
+        let Some(model_path) = find_test_model_path() else {
+            return;
+        };
+        let mut engine =
+            MatteEngine::new(&model_path, MatteConfig::default()).expect("load v2_pro model");
+        let (mw, mh) = engine.model_dims();
+        let n = mw * mh;
+
+        // Prime temporal_filter on 16:9 layout with solid foreground silhouette (alpha=1.0)
+        let _ = engine.ensure_geometry_luts(640, 360);
+        let dummy_src = vec![0.5f32; 3 * n];
+        let solid_alpha = vec![1.0f32; n];
+        let mut out = vec![0.0f32; n];
+        engine
+            .temporal_filter
+            .apply(&dummy_src, &solid_alpha, 0.80, 24.0, &mut out);
+        assert!((out[0] - 1.0).abs() < 1e-5);
+
+        // Switch to 4:3 layout -> ensure_geometry_luts must reset temporal_filter too
+        let rect_43 = engine.ensure_geometry_luts(640, 480);
+        let zero_alpha = vec![0.0f32; n];
+        engine.temporal_filter.apply_in_rect(
+            &dummy_src,
+            &zero_alpha,
+            rect_43,
+            0.80,
+            24.0,
+            &mut out,
+        );
+        assert!(
+            out[0] < 1e-5,
+            "Resolution/aspect change must reset temporal_filter (got {:.4})",
+            out[0]
+        );
+
+        // Global AE surge (+60/255) on 4:3 letterboxed camera must yield zero false motion_diff
+        let frame_dark = vec![70u8; 640 * 480 * 4];
+        let frame_bright = vec![130u8; 640 * 480 * 4];
+        let r0 = engine.preprocess_letterbox(&frame_dark, 640, 480, PixelFormat::Rgba);
+        engine.update_motion_diff(r0);
+        let r1 = engine.preprocess_letterbox(&frame_bright, 640, 480, PixelFormat::Rgba);
+        engine.update_motion_diff(r1);
+        let max_mot = engine
+            .motion_diff_buf
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_mot < 1e-4,
+            "4:3 padding must not dilute motion_diff spatial mean (max_mot={:.4})",
+            max_mot
+        );
+    }
+
+    #[test]
+    fn decontaminator_eliminates_white_wall_fringe_halo() {
+        let (mw, mh) = (32, 32);
+        let (lw, lh) = (16, 16);
+        let n = mw * mh;
+        let mut src = vec![0.0f32; 3 * n];
+        let mut alpha = vec![0.0f32; n];
+        for y in 0..mh {
+            for x in 0..mw {
+                let i = y * mw + x;
+                let (rgb, a) = if x < 14 {
+                    (0.08, 1.0)
+                } else if x == 14 {
+                    (0.45, 0.55)
+                } else if x == 15 {
+                    (0.82, 0.15)
+                } else {
+                    (0.95, 0.0)
+                };
+                src[i] = rgb;
+                src[n + i] = rgb;
+                src[2 * n + i] = rgb;
+                alpha[i] = a;
+            }
+        }
+        let mut dec = ForegroundDecontaminator::new();
+        let clean = dec.compute(&src, &alpha, None, mw, mh, lw, lh);
+        let fringe_idx = 16 * mw + 15;
+        assert!(
+            clean[fringe_idx] < 0.35,
+            "Expected dark extrapolated foreground on white-wall fringe (<0.35), got {}",
+            clean[fringe_idx]
+        );
+    }
+
+    #[test]
+    fn adaptive_bg_learns_chair_skips_43_padding_and_resets_on_pan() {
+        let (lw, lh) = (32, 18);
+        let n = lw * lh;
+        let rect = RegionRect {
+            x: 4,
+            y: 0,
+            w: 24,
+            h: 18,
+        };
+        let mut bgm = AdaptiveBackgroundModel::new(lw, lh);
+        let room_r = vec![0.40f32; n];
+        let room_g = vec![0.42f32; n];
+        let room_b = vec![0.45f32; n];
+        let zero_mask = vec![0.0f32; n];
+        let zero_mot = vec![0.0f32; n];
+
+        for _ in 0..15 {
+            bgm.prepare_inputs_in_rect(&room_r, &room_g, &room_b, rect);
+            bgm.update_from_mask_in_rect(&room_r, &room_g, &room_b, &zero_mask, &zero_mot, rect);
+        }
+        assert!(bgm.bg_conf[0] < 1e-5, "Padded margin must stay zero conf");
+        assert!(
+            bgm.bg_conf[9 * lw + 16] > 0.9,
+            "Active static room should reach high bg_conf"
+        );
+
+        let mut prev_mask = vec![0.65f32; n];
+        bgm.prepare_inputs_in_rect(&room_r, &room_g, &room_b, rect);
+        bgm.damp_static_bg_feedback(&mut prev_mask, &zero_mot);
+        assert!(
+            prev_mask[9 * lw + 16] < 0.40,
+            "Static confirmed background must damp uncertain prev_mask lock-in"
+        );
+
+        let panned_r = vec![0.85f32; n];
+        let panned_g = vec![0.15f32; n];
+        let panned_b = vec![0.10f32; n];
+        bgm.prepare_inputs_in_rect(&panned_r, &panned_g, &panned_b, rect);
+        assert!(
+            bgm.bg_conf[9 * lw + 16] < 0.50,
+            "Camera pan must auto-decay bg_conf, got {}",
+            bgm.bg_conf[9 * lw + 16]
+        );
+    }
+
+    #[test]
+    fn color_line_upsampler_sharpens_hd_edge() {
+        let (mw, mh) = (32, 16);
+        let (w, h) = (64, 32);
+        let n = mw * mh;
+        let mut src_chw = vec![0.0f32; 3 * n];
+        let mut alpha = vec![0.0f32; n];
+        for y in 0..mh {
+            for x in 0..mw {
+                let i = y * mw + x;
+                let v = if x < 16 { 0.1 } else { 0.9 };
+                src_chw[i] = v;
+                src_chw[n + i] = v;
+                src_chw[2 * n + i] = v;
+                alpha[i] = if x < 15 {
+                    1.0
+                } else if x == 15 {
+                    0.75
+                } else if x == 16 {
+                    0.25
+                } else {
+                    0.0
+                };
+            }
+        }
+        let mut cl = ColorLineUpsampler::new();
+        cl.fit(&src_chw, &alpha, mw, mh, 1, 2e-3);
+
+        let mut in_fg = vec![0u8; w * h * 4];
+        let in_bg = vec![20u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let v = if x < 32 { 25u8 } else { 235u8 };
+                in_fg[i] = v;
+                in_fg[i + 1] = v;
+                in_fg[i + 2] = v;
+                in_fg[i + 3] = 255;
+            }
+        }
+        let mut x_lut = Vec::new();
+        let rect = RegionRect {
+            x: 0,
+            y: 0,
+            w: mw,
+            h: mh,
+        };
+        Compositor::build_x_lut(w, mw, rect, &mut x_lut);
+        let opts = EffectOptions {
+            mode: EffectMode::VirtualBackground,
+            light_wrap: 0.0,
+            enable_decontam: false,
+            ..Default::default()
+        };
+        let mut out_bilin = vec![0u8; w * h * 4];
+        let mut out_cl = vec![0u8; w * h * 4];
+        Compositor::composite_with_lut_and_wrap_and_guide(
+            &in_fg,
+            &in_bg,
+            None,
+            &alpha,
+            None,
+            None,
+            mw,
+            mh,
+            rect,
+            &x_lut,
+            w,
+            h,
+            PixelFormat::Rgba,
+            &opts,
+            &mut out_bilin,
+        );
+        Compositor::composite_with_lut_and_wrap_and_guide(
+            &in_fg,
+            &in_bg,
+            None,
+            &alpha,
+            None,
+            Some(cl.as_guide()),
+            mw,
+            mh,
+            rect,
+            &x_lut,
+            w,
+            h,
+            PixelFormat::Rgba,
+            &opts,
+            &mut out_cl,
+        );
+        let px = (16 * w + 32) * 4;
+        assert!(
+            out_cl[px] < out_bilin[px],
+            "ColorLine HD upsampler should reduce white wall bleed on x=32: cl={} vs bilin={}",
+            out_cl[px],
+            out_bilin[px]
+        );
     }
 }
