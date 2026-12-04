@@ -3461,6 +3461,9 @@ impl ChatLayout {
                                 this.voice_store.update(cx, |store, cx| {
                                     store.set_push_to_talk(false, cx);
                                 });
+                                crate::app::voice_call_pip::sync_voice_call_pip_auto_open(
+                                    cx, false,
+                                );
                             }
                             cx.notify();
                         }));

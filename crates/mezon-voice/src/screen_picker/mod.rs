@@ -50,6 +50,15 @@ pub(crate) fn pick_is_window(pick: &PickedScreen) -> bool {
     matches!(pick, PickedScreen::Target(Target::Window(_)))
 }
 
+pub fn pick_is_full_display(pick: &PickedScreen) -> bool {
+    match pick {
+        #[cfg(target_os = "linux")]
+        PickedScreen::LinuxPortal => true,
+        PickedScreen::Target(Target::Display(_)) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn portal_source_types_for_pick(pick: &PickedScreen) -> Option<u32> {
     match pick {
         PickedScreen::Target(Target::Window(_)) => Some(2),

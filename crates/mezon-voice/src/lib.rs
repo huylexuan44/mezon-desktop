@@ -87,7 +87,7 @@ pub fn record_file_extension() -> &'static str {
 }
 
 pub use screen_mode::ScreenShareMode;
-pub use screen_picker::{PickedScreen, system_screen_share_pick};
+pub use screen_picker::{PickedScreen, pick_is_full_display, system_screen_share_pick};
 pub use screen_previews::{ScreenSharePreview, capture_screen_share_preview};
 pub use screen_targets::{
     ScreenShareKind, ScreenShareListError, ScreenShareOption, list_screen_share_options,
