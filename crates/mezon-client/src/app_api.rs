@@ -1769,7 +1769,6 @@ impl AppApi {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn forward_channel_message(
         &self,
         clan_id: i64,
@@ -1779,7 +1778,6 @@ impl AppApi {
         is_public: bool,
         mode: i32,
         attachments: Vec<ApiAttachment>,
-        mentions: Vec<crate::transport::OutgoingMention>,
     ) -> Result<()> {
         let proto = attachments
             .into_iter()
@@ -1803,7 +1801,6 @@ impl AppApi {
                 is_public,
                 mode,
                 proto,
-                mentions,
             )
             .await
     }

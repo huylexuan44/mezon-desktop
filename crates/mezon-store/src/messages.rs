@@ -912,9 +912,8 @@ fn content_json_without_ogp(raw: &str, internal_domain: Option<&str>) -> Option<
 }
 
 fn forward_source(msg: &Message) -> ForwardSource {
-    let content_raw = msg.raw_content.as_deref().unwrap_or_default();
     ForwardSource {
-        content_raw: mezon_client::transport::forward_content_json(content_raw, &msg.content),
+        content_raw: msg.raw_content.as_deref().unwrap_or_default().to_string(),
         text: msg.content.clone(),
         attachments: msg.attachments.iter().map(attachment_to_api).collect(),
     }
@@ -1022,7 +1021,6 @@ async fn send_forward(
                 dest.is_public,
                 dest.mode,
                 attachments,
-                Vec::new(),
             )
             .await
         {
@@ -4620,7 +4618,6 @@ impl MessagesStore {
                 &source.content_raw,
                 &source.text,
                 &source.attachments,
-                &[],
             )
         }) {
             return ForwardStart::PayloadTooLarge;
@@ -14201,13 +14198,11 @@ mod tests {
         .with_raw_content(raw);
 
         let source = forward_source(&msg);
-        let value: serde_json::Value =
-            serde_json::from_str(&source.content_raw).expect("forward content");
 
-        assert_eq!(value["t"], "hey @bob");
-        assert_eq!(value["fwd"], serde_json::Value::Bool(true));
-        assert!(value.get("mentions").is_none());
-        assert_eq!(value["mk"][0]["type"], "b");
+        assert_eq!(
+            source.content_raw, raw,
+            "the server content payload must be forwarded verbatim, not collapsed to plain text"
+        );
     }
 
     #[gpui::test]
@@ -14260,7 +14255,6 @@ mod tests {
             false,
             2,
             &source.attachments,
-            &[],
         );
         assert!(!mezon_client::transport::forward_blocked_for_realtime_message(&message));
     }
@@ -14276,12 +14270,22 @@ mod tests {
         );
 
         let source = forward_source(&msg);
-        let value: serde_json::Value =
-            serde_json::from_str(&source.content_raw).expect("forward content");
 
+        assert!(source.content_raw.is_empty());
+        assert_eq!(source.text, "hello");
+        let message = mezon_client::transport::build_forward_channel_message_send(
+            1,
+            2,
+            &source.content_raw,
+            &source.text,
+            false,
+            2,
+            &[],
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&message.content).expect("forward content");
         assert_eq!(value["t"], "hello");
         assert_eq!(value["fwd"], serde_json::Value::Bool(true));
-        assert_eq!(source.text, "hello");
     }
 
     #[test]
@@ -14350,7 +14354,6 @@ mod tests {
             &source.text,
             false,
             2,
-            &[],
             &[],
         );
 

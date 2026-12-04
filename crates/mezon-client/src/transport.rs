@@ -3525,7 +3525,6 @@ fn api_attachment_to_proto(a: &ApiAttachment) -> api::MessageAttachment {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_forward_channel_message_send(
     clan_id: i64,
     channel_id: i64,
@@ -3534,23 +3533,16 @@ pub fn build_forward_channel_message_send(
     is_public: bool,
     mode: i32,
     attachments: &[ApiAttachment],
-    mentions: &[OutgoingMention],
 ) -> realtime::ChannelMessageSend {
-    let content_json = forward_content_json(content_raw, text);
-    let mention_everyone = mentions.iter().any(OutgoingMention::is_here);
-    let proto_mentions: Vec<api::MessageMention> = mentions
-        .iter()
-        .filter_map(OutgoingMention::to_proto)
-        .collect();
     realtime::ChannelMessageSend {
         clan_id,
         channel_id,
-        content: content_json,
-        mentions: proto_mentions,
+        content: forward_content_json(content_raw, text),
+        mentions: Vec::new(),
         attachments: attachments.iter().map(api_attachment_to_proto).collect(),
         mode,
         is_public,
-        mention_everyone,
+        mention_everyone: false,
         ..Default::default()
     }
 }
@@ -3589,18 +3581,9 @@ pub fn forward_blocked_for_realtime(
     content_raw: &str,
     text: &str,
     attachments: &[ApiAttachment],
-    mentions: &[OutgoingMention],
 ) -> bool {
-    let message = build_forward_channel_message_send(
-        1,
-        1,
-        content_raw,
-        text,
-        false,
-        2,
-        attachments,
-        mentions,
-    );
+    let message =
+        build_forward_channel_message_send(1, 1, content_raw, text, false, 2, attachments);
     forward_blocked_for_realtime_message(&message)
 }
 
@@ -7768,7 +7751,6 @@ impl MezonTransport {
             .collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn forward_channel_message(
         &self,
         clan_id: i64,
@@ -7778,7 +7760,6 @@ impl MezonTransport {
         is_public: bool,
         mode: i32,
         attachments: Vec<api::MessageAttachment>,
-        mentions: Vec<OutgoingMention>,
     ) -> Result<()> {
         let api_attachments: Vec<ApiAttachment> = attachments
             .into_iter()
@@ -7801,7 +7782,6 @@ impl MezonTransport {
             is_public,
             mode,
             &api_attachments,
-            &mentions,
         );
         let _ack = self.write_or_http_channel_message(message).await?;
         Ok(())
@@ -12704,16 +12684,8 @@ mod tests {
             url: "data:image/png;base64,abcd".into(),
             ..Default::default()
         }];
-        let message = build_forward_channel_message_send(
-            1,
-            2,
-            r#"{"t":"hi"}"#,
-            "hi",
-            false,
-            2,
-            &attachments,
-            &[],
-        );
+        let message =
+            build_forward_channel_message_send(1, 2, r#"{"t":"hi"}"#, "hi", false, 2, &attachments);
         assert!(forward_blocked_for_realtime_message(&message));
     }
 
@@ -12723,16 +12695,8 @@ mod tests {
             url: "https://cdn.example/a.png".into(),
             ..Default::default()
         }];
-        let message = build_forward_channel_message_send(
-            1,
-            2,
-            r#"{"t":"hi"}"#,
-            "hi",
-            false,
-            2,
-            &attachments,
-            &[],
-        );
+        let message =
+            build_forward_channel_message_send(1, 2, r#"{"t":"hi"}"#, "hi", false, 2, &attachments);
         assert!(!forward_blocked_for_realtime_message(&message));
     }
 
@@ -12743,23 +12707,15 @@ mod tests {
             url: format!("https://cdn.example/{pad}.png"),
             ..Default::default()
         }];
-        let message = build_forward_channel_message_send(
-            1,
-            2,
-            r#"{"t":"hi"}"#,
-            "hi",
-            false,
-            2,
-            &attachments,
-            &[],
-        );
+        let message =
+            build_forward_channel_message_send(1, 2, r#"{"t":"hi"}"#, "hi", false, 2, &attachments);
         assert!(forward_blocked_for_realtime_message(&message));
     }
 
     #[test]
     fn encoded_envelope_cid_last_len_matches_encode() {
         let message =
-            build_forward_channel_message_send(1, 2, r#"{"t":"hi"}"#, "hi", false, 2, &[], &[]);
+            build_forward_channel_message_send(1, 2, r#"{"t":"hi"}"#, "hi", false, 2, &[]);
         let envelope = realtime::Envelope {
             cid: 9,
             message: Some(realtime::envelope::Message::ChannelMessageSend(message)),

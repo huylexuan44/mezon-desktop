@@ -2819,7 +2819,6 @@ impl TransportClient {
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn forward_channel_message(
         &self,
         clan_id: i64,
@@ -2829,7 +2828,6 @@ impl TransportClient {
         is_public: bool,
         mode: i32,
         attachments: Vec<mezon_proto::api::MessageAttachment>,
-        mentions: Vec<crate::transport::OutgoingMention>,
     ) -> Result<()> {
         let transport = self.inner.clone();
         let content_raw = content_raw.to_string();
@@ -2845,7 +2843,6 @@ impl TransportClient {
                         is_public,
                         mode,
                         attachments,
-                        mentions,
                     )
                     .await
             })
