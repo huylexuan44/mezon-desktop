@@ -6,33 +6,26 @@ pub struct ChannelAppLaunchParams<'a> {
     pub clan_name: Option<&'a str>,
 }
 
-pub fn build_channel_app_url(app_url: &str, params: ChannelAppLaunchParams<'_>) -> String {
-    match Url::parse(app_url) {
-        Ok(mut url) => {
-            {
-                let mut pairs = url.query_pairs_mut();
-                pairs.append_pair("data", params.web_app_data);
-                pairs.append_pair("clanId", params.clan_id);
-                if let Some(clan_name) = params.clan_name.filter(|name| !name.is_empty()) {
-                    pairs.append_pair("clanName", clan_name);
-                }
-            }
-            url.to_string()
-        }
-        Err(_) => {
-            let sep = if app_url.contains('?') { '&' } else { '?' };
-            let mut query = format!(
-                "data={}&clanId={}",
-                encode_url_param(params.web_app_data),
-                encode_url_param(params.clan_id),
-            );
-            if let Some(clan_name) = params.clan_name.filter(|name| !name.is_empty()) {
-                query.push_str("&clanName=");
-                query.push_str(&encode_url_param(clan_name));
-            }
-            format!("{app_url}{sep}{query}")
+fn parse_launchable_app_url(app_url: &str) -> Option<Url> {
+    let url = Url::parse(app_url).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+pub fn is_launchable_app_url(app_url: &str) -> bool {
+    parse_launchable_app_url(app_url).is_some()
+}
+
+pub fn build_channel_app_url(app_url: &str, params: ChannelAppLaunchParams<'_>) -> Option<String> {
+    let mut url = parse_launchable_app_url(app_url)?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("data", params.web_app_data);
+        pairs.append_pair("clanId", params.clan_id);
+        if let Some(clan_name) = params.clan_name.filter(|name| !name.is_empty()) {
+            pairs.append_pair("clanName", clan_name);
         }
     }
+    Some(url.to_string())
 }
 
 pub fn encode_url_param(value: &str) -> String {
@@ -52,22 +45,50 @@ mod tests {
                 clan_id: "42",
                 clan_name: Some("My Clan"),
             },
-        );
+        )
+        .expect("expected Some");
         assert!(url.contains("data=hash123"));
         assert!(url.contains("clanId=42"));
         assert!(url.contains("clanName=My+Clan") || url.contains("clanName=My%20Clan"));
     }
 
     #[test]
-    fn falls_back_for_invalid_base_url() {
-        let url = build_channel_app_url(
+    fn rejects_non_http_and_unparsable_urls() {
+        for bad_url in [
+            "mailto:user@example.com",
+            "javascript:alert(1)",
             "not-a-url",
+            "",
+        ] {
+            assert!(!is_launchable_app_url(bad_url));
+            assert_eq!(
+                build_channel_app_url(
+                    bad_url,
+                    ChannelAppLaunchParams {
+                        web_app_data: "hash",
+                        clan_id: "1",
+                        clan_name: None,
+                    },
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_uppercase_http_scheme() {
+        assert!(is_launchable_app_url("HTTP://Example.com/x"));
+        let url = build_channel_app_url(
+            "HTTP://Example.com/x",
             ChannelAppLaunchParams {
                 web_app_data: "hash",
                 clan_id: "1",
                 clan_name: None,
             },
-        );
-        assert_eq!(url, "not-a-url?data=hash&clanId=1");
+        )
+        .expect("expected Some");
+        assert!(url.starts_with("http://example.com/x?"));
+        assert!(url.contains("data=hash"));
+        assert!(url.contains("clanId=1"));
     }
 }

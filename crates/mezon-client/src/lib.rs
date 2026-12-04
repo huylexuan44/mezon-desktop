@@ -47,7 +47,9 @@ pub use auth::{
     HealthyEndpointStatusError, MeetLinkRejected, MezonClient, ProtoHttpStatusError,
     is_meeting_code, meeting_room_id,
 };
-pub use channel_app_launch::{ChannelAppLaunchParams, build_channel_app_url, encode_url_param};
+pub use channel_app_launch::{
+    ChannelAppLaunchParams, build_channel_app_url, encode_url_param, is_launchable_app_url,
+};
 pub use endpoint_health::{EndpointHealth, RealtimeEndpoint};
 pub use gotify::{GotifyExtras, GotifyNotification, StreamEnd};
 pub use inbox::{
