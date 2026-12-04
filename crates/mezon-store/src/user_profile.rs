@@ -230,6 +230,13 @@ impl UserProfileView {
             online,
         }
     }
+
+    pub fn since_time_seconds(&self, context: ProfileContext) -> u32 {
+        match context {
+            ProfileContext::Clan(_) => self.join_time_seconds,
+            ProfileContext::Direct(_) => self.conversation_create_time_seconds,
+        }
+    }
 }
 
 /// Avatar for the signed-in user in the active clan context (clan profile avatar, then account avatar).
@@ -810,6 +817,73 @@ mod tests {
         cx.update(|cx| {
             assert!(!super::is_pro_user(UserId(42), cx));
             assert!(super::resolve_profile_badges(UserId(42), cx).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn direct_profile_carries_peer_bio_and_conversation_date(cx: &mut gpui::TestAppContext) {
+        let context = super::ProfileContext::Direct(ChannelId(100));
+        let api = std::sync::Arc::new(mezon_client::AppApi::new(
+            std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
+            String::new(),
+        ));
+        cx.update(|cx| {
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let auth = gpui::AppContext::new(cx, |_| crate::AuthState::NotAuthenticated);
+            crate::badge::BadgeService::init(auth, cx);
+            crate::clan::ClanList::init(api.clone(), cx);
+            crate::channel::ChannelList::init(api.clone(), cx);
+            crate::account::AccountStore::init(api.clone(), cx);
+            crate::clan_members::ClanMembersStore::init(api.clone(), cx);
+            crate::presence::PresenceStore::init(api.clone(), cx);
+            crate::users_by_user::UsersByUserStore::init(api.clone(), cx);
+            crate::direct::DirectMessageStore::init(api.clone(), cx);
+        });
+        cx.run_until_parked();
+        api.publish_event(mezon_client::RealtimeEvent::UserChannelAdded(
+            mezon_proto::realtime::UserChannelAdded {
+                channel_desc: Some(mezon_proto::api::ChannelDescription {
+                    channel_id: 100,
+                    r#type: 3,
+                    create_time_seconds: 1_777_574_400,
+                    ..Default::default()
+                }),
+                users: vec![mezon_proto::realtime::UserProfileRedis {
+                    user_id: 5,
+                    username: "alice".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let view = super::resolve_user_profile(UserId(5), context, cx).unwrap();
+            assert!(view.about_me.is_empty());
+            assert_eq!(view.since_time_seconds(context), 1_777_574_400);
+
+            crate::clan_members::ClanMembersStore::global(cx).update(cx, |store, _| {
+                store.seed_members_for_test(
+                    crate::ids::ClanId(10),
+                    vec![ClanMember {
+                        user: user(5, "alice", "Alice"),
+                        ..Default::default()
+                    }],
+                );
+            });
+            crate::users_by_user::UsersByUserStore::global(cx).update(cx, |store, cx| {
+                store.ensure_cover_profile(UserId(5), cx);
+            });
+
+            let view = super::resolve_user_profile(UserId(5), context, cx).unwrap();
+            assert_eq!(view.about_me, "hi there");
+            assert_eq!(view.since_time_seconds(context), 1_777_574_400);
+
+            let clan = super::ProfileContext::Clan(crate::ids::ClanId(10));
+            let view = super::resolve_user_profile(UserId(5), clan, cx).unwrap();
+            assert_eq!(view.about_me, "hi there");
+            assert_eq!(view.since_time_seconds(clan), 1_700_000_100);
         });
     }
 }

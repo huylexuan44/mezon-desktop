@@ -6,7 +6,7 @@ use crate::chat::profile_badges::{
 };
 use crate::chat::user_profile_popover::{
     accept_friend_icon, add_person_icon, banner_icon_shell, format_member_since, friend_icon,
-    share_contact_icon,
+    share_contact_icon, since_label_key,
 };
 use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::Tooltip;
@@ -17,12 +17,14 @@ use crate::theme::{ActiveTheme, Theme};
 use crate::util::avatar_color::spawn_banner_color_task_with_fallback;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
-    MouseDownEvent, Render, Rgba, Subscription, Task, Window, deferred, div, img, prelude::*, px,
+    MouseDownEvent, Render, Rgba, SharedString, Subscription, Task, Window, deferred, div, img,
+    prelude::*, px,
 };
 use mezon_store::{
     AccountStore, BadgeService, ChannelId, ClanId, ClanMembersStore, DecorationEvent,
     DecorationStore, DirectChannel, DirectMessageStore, FriendState, FriendStore, PresenceStore,
     ProfileBadge, ProfileContext, Settings, UserId, UsersByUserStore, resolve_profile_badges,
+    resolve_user_profile,
 };
 
 pub struct UserProfileModal {
@@ -37,6 +39,8 @@ pub struct UserProfileModal {
     banner_color: Option<Rgba>,
     banner_source: (String, String),
     banner_url: Option<String>,
+    about_me: SharedString,
+    since: SharedString,
     is_self: bool,
     edit_options_open: bool,
     friend_menu_open: bool,
@@ -119,6 +123,7 @@ impl UserProfileModal {
         // the banner source all have to be re-derived when the stores fill in.
         let members_sub = cx.observe(&ClanMembersStore::global(cx), |this, _, cx| {
             this.sync_identity(cx);
+            this.sync_about(cx);
             this.refresh_banner_source(cx);
             this.sync_pro_plan(cx);
             cx.notify();
@@ -133,8 +138,9 @@ impl UserProfileModal {
             let identity_changed = this.sync_identity(cx);
             let status_changed = this.sync_account_status(cx);
             let pro_changed = this.sync_pro_plan(cx);
+            let about_changed = this.sync_about(cx);
             this.refresh_banner_source(cx);
-            if identity_changed || status_changed || pro_changed {
+            if identity_changed || status_changed || pro_changed || about_changed {
                 cx.notify();
             }
         });
@@ -142,11 +148,15 @@ impl UserProfileModal {
         users.update(cx, |store, cx| store.ensure_cover_profile(user_id, cx));
         let users_sub = cx.observe(&users, |this, _, cx| {
             this.refresh_banner_source(cx);
+            if this.sync_about(cx) {
+                cx.notify();
+            }
         });
         let direct_sub = direct_id
             .and_then(|_| DirectMessageStore::try_global(cx))
             .map(|store| {
                 cx.observe(&store, |this, _, cx| {
+                    this.sync_about(cx);
                     this.refresh_banner_source(cx);
                     cx.notify();
                 })
@@ -181,6 +191,8 @@ impl UserProfileModal {
             banner_color: None,
             banner_source: (String::new(), String::new()),
             banner_url: None,
+            about_me: SharedString::default(),
+            since: SharedString::default(),
             is_self,
             edit_options_open: false,
             friend_menu_open: false,
@@ -197,6 +209,7 @@ impl UserProfileModal {
             _direct_sub: direct_sub,
             _decoration_sub: decoration_sub,
         };
+        modal.sync_about(cx);
         modal.refresh_banner_source(cx);
         modal
     }
@@ -212,14 +225,12 @@ impl UserProfileModal {
         (channel.peer_user_id == Some(user_id)).then(|| channel.clone())
     }
 
-    fn identity(&self, cx: &App) -> (String, String, String, String, u32) {
+    fn identity(&self, cx: &App) -> (String, String, String) {
         if let Some(peer) = Self::direct_peer(self.direct_id, self.user_id, cx) {
             return (
                 peer.label.clone(),
                 peer.peer_username.clone(),
                 peer.avatar.clone(),
-                String::new(),
-                0,
             );
         }
         ClanMembersStore::global(cx)
@@ -230,11 +241,26 @@ impl UserProfileModal {
                     member.name().to_string(),
                     member.user.username.clone(),
                     member.avatar().to_string(),
-                    member.user.about_me.clone(),
-                    member.user.join_time_seconds,
                 )
             })
             .unwrap_or_default()
+    }
+
+    fn profile_context(&self) -> ProfileContext {
+        self.direct_id
+            .map_or(ProfileContext::Clan(self.clan_id), ProfileContext::Direct)
+    }
+
+    fn sync_about(&mut self, cx: &App) -> bool {
+        let context = self.profile_context();
+        let profile = resolve_user_profile(self.user_id, context, cx).unwrap_or_default();
+        let since = format_member_since(profile.since_time_seconds(context));
+        if self.about_me == profile.about_me && self.since == since {
+            return false;
+        }
+        self.about_me = profile.about_me.into();
+        self.since = since.into();
+        true
     }
 
     fn resolve_is_self(user_id: UserId, clan_id: ClanId, cx: &App) -> bool {
@@ -381,7 +407,11 @@ impl Render for UserProfileModal {
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
         let icon_motion = self.settings.read(cx).icon_motion;
-        let (display_name, username, raw_avatar, about_me, created_at) = self.identity(cx);
+        let (display_name, username, raw_avatar) = self.identity(cx);
+        let about_me = self.about_me.clone();
+        let has_about_me = !about_me.is_empty();
+        let since = self.since.clone();
+        let since_label = since_label_key(self.profile_context());
         let avatar = crate::util::imgproxy::profile_url(cx, &raw_avatar);
         let is_self = self.is_self;
         let custom_status = self.live_custom_status.clone();
@@ -409,7 +439,6 @@ impl Render for UserProfileModal {
         let is_pro = profile_badges.contains(&ProfileBadge::Pro);
         let pro_palette = active_pro_palette(cx);
 
-        let member_since = format_member_since(created_at);
         let mut avatar_view = Avatar::new()
             .size_px(px(96.))
             .image_cache(self.avatar_image_cache.clone());
@@ -548,45 +577,48 @@ impl Render for UserProfileModal {
                                     .bg(theme.surfaces.secondary)
                                     .shadow_sm()
                                     .p_4()
-                                    .child(
-                                        div()
-                                            .pb_2()
-                                            .border_b_1()
-                                            .border_color(theme.border)
-                                            .text_sm()
-                                            .text_color(theme.text_secondary)
-                                            .child(mezon_i18n::t(
-                                                &locale,
-                                                "userProfile.labels.aboutMe",
-                                            )),
-                                    )
-                                    .when(!about_me.is_empty(), |content| {
+                                    .when(has_about_me, |content| {
+                                        content
+                                            .child(
+                                                div()
+                                                    .pb_2()
+                                                    .border_b_1()
+                                                    .border_color(theme.border)
+                                                    .text_sm()
+                                                    .text_color(theme.text_secondary)
+                                                    .child(mezon_i18n::t(
+                                                        &locale,
+                                                        "userProfile.labels.aboutMe",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt_4()
+                                                    .text_sm()
+                                                    .text_color(theme.text_secondary)
+                                                    .child(about_me),
+                                            )
+                                    })
+                                    .when(!since.is_empty(), |content| {
                                         content.child(
                                             div()
-                                                .mt_4()
-                                                .text_sm()
-                                                .text_color(theme.text_secondary)
-                                                .child(about_me),
+                                                .when(has_about_me, |section| section.mt_4())
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text_secondary)
+                                                        .child(mezon_i18n::t(&locale, since_label)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .mt_2()
+                                                        .text_sm()
+                                                        .text_color(theme.text_secondary)
+                                                        .child(since),
+                                                ),
                                         )
-                                    })
-                                    .child(
-                                        div()
-                                            .mt_4()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_secondary)
-                                            .child(mezon_i18n::t(
-                                                &locale,
-                                                "userProfile.labels.memberSince",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_2()
-                                            .text_sm()
-                                            .text_color(theme.text_secondary)
-                                            .child(member_since),
-                                    ),
+                                    }),
                             ),
                     )
                     .child(deferred(
@@ -1033,12 +1065,12 @@ mod pro_observer_tests {
 
     use gpui::{AppContext, TestAppContext};
     use mezon_store::{
-        AccountStore, AuthState, BadgeService, ChannelList, ClanId, ClanList, ClanMembersStore,
-        FriendStore, PresenceStore, RealtimeDispatch, Settings, UserAccount, UserId,
-        UsersByUserStore,
+        AccountStore, AuthState, BadgeService, ChannelId, ChannelList, ClanId, ClanList,
+        ClanMembersStore, DirectMessageStore, FriendStore, PresenceStore, RealtimeDispatch,
+        Settings, UserAccount, UserId, UsersByUserStore,
     };
 
-    use super::UserProfileModal;
+    use super::{UserProfileModal, since_label_key};
 
     #[gpui::test]
     fn profile_modal_notifies_when_account_pro_plan_flips(cx: &mut TestAppContext) {
@@ -1204,5 +1236,143 @@ mod pro_observer_tests {
         });
         cx.run_until_parked();
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
+    }
+
+    struct DirectModal {
+        api: Arc<mezon_client::AppApi>,
+        modal: gpui::Entity<UserProfileModal>,
+        notifications: Arc<AtomicUsize>,
+        _sub: gpui::Subscription,
+    }
+
+    fn open_direct_modal(user_id: UserId, cx: &mut TestAppContext) -> DirectModal {
+        let opened = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let auth = cx.new(|_| {
+                AuthState::Authenticated(mezon_client::Session {
+                    user_id: "1".into(),
+                    ..Default::default()
+                })
+            });
+            BadgeService::init(auth, cx);
+            ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            AccountStore::init(api.clone(), cx);
+            ClanMembersStore::init(api.clone(), cx);
+            PresenceStore::init(api.clone(), cx);
+            FriendStore::init(api.clone(), cx);
+            UsersByUserStore::init(api.clone(), cx);
+            DirectMessageStore::init(api.clone(), cx);
+            let settings = cx.new(|_| Settings::default());
+            let cache = crate::image_cache::shared_avatar_cache(cx);
+            let modal = cx.new(|cx| {
+                UserProfileModal::new_for_direct(user_id, ChannelId(100), settings, cache, cx)
+            });
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let sink = notifications.clone();
+            let sub = cx.observe(&modal, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            DirectModal {
+                api,
+                modal,
+                notifications,
+                _sub: sub,
+            }
+        });
+        cx.run_until_parked();
+        opened
+    }
+
+    fn publish_direct(api: &mezon_client::AppApi, peer_id: i64, create_time_seconds: u32) {
+        let mut event = mezon_client::RealtimeEvent::UserChannelAdded(Default::default());
+        if let mezon_client::RealtimeEvent::UserChannelAdded(added) = &mut event {
+            let channel = added.channel_desc.get_or_insert_default();
+            channel.channel_id = 100;
+            channel.r#type = 3;
+            channel.create_time_seconds = create_time_seconds;
+            added.users = vec![Default::default()];
+            added.users[0].user_id = peer_id;
+            added.users[0].username = "alice".into();
+        }
+        api.publish_event(event);
+    }
+
+    #[gpui::test]
+    fn direct_modal_shows_conversation_date_when_channel_arrives_late(cx: &mut TestAppContext) {
+        let opened = open_direct_modal(UserId(5), cx);
+        cx.update(|cx| {
+            let modal = opened.modal.read(cx);
+            assert!(modal.about_me.is_empty());
+            assert!(modal.since.is_empty());
+        });
+
+        publish_direct(&opened.api, 5, 1_777_574_400);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let modal = opened.modal.read(cx);
+            assert_eq!(modal.since, "Apr 30, 2026");
+            assert_eq!(
+                since_label_key(modal.profile_context()),
+                "userProfile.labels.conversationSince"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn direct_modal_leaves_date_empty_when_channel_has_none(cx: &mut TestAppContext) {
+        let opened = open_direct_modal(UserId(5), cx);
+        publish_direct(&opened.api, 5, 0);
+        cx.run_until_parked();
+        cx.update(|cx| assert!(opened.modal.read(cx).since.is_empty()));
+    }
+
+    #[gpui::test]
+    fn direct_modal_resyncs_bio_only_when_the_users_store_changes_it(cx: &mut TestAppContext) {
+        let opened = open_direct_modal(UserId(5), cx);
+        publish_direct(&opened.api, 5, 1_777_574_400);
+        cx.run_until_parked();
+        opened
+            .modal
+            .update(cx, |modal, _| modal.about_me = "stale".into());
+        opened.notifications.store(0, Ordering::SeqCst);
+
+        for _ in 0..2 {
+            cx.update(|cx| UsersByUserStore::global(cx).update(cx, |_, cx| cx.notify()));
+            cx.run_until_parked();
+            cx.update(|cx| assert!(opened.modal.read(cx).about_me.is_empty()));
+            assert_eq!(opened.notifications.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[gpui::test]
+    fn direct_modal_follows_own_account_bio(cx: &mut TestAppContext) {
+        let opened = open_direct_modal(UserId(1), cx);
+        publish_direct(&opened.api, 1, 1_777_574_400);
+        cx.run_until_parked();
+
+        for bio in [Some("hello"), Some("updated"), None] {
+            opened.notifications.store(0, Ordering::SeqCst);
+            cx.update(|cx| {
+                AccountStore::global(cx).update(cx, |store, cx| {
+                    store.account = Some(UserAccount {
+                        user_id: 1,
+                        username: "me".into(),
+                        about_me: bio.map(str::to_string),
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert_eq!(opened.modal.read(cx).about_me, bio.unwrap_or_default());
+            });
+            assert_eq!(opened.notifications.load(Ordering::SeqCst), 1);
+        }
     }
 }
