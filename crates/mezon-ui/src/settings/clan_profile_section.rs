@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::{
@@ -6,11 +6,11 @@ use crate::components::primitives::{
     InputEvent, InputState, Label, h_flex, v_flex,
 };
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, PathPromptOptions, Rgba, SharedString, Subscription,
-    Task, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FontWeight, PathPromptOptions, Rgba, SharedString,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 use mezon_store::{
-    AccountEvent, AccountStore, ClanList, ClanProfileSaveError, Settings, UserId,
+    AccountEvent, AccountStore, ClanId, ClanList, ClanProfileSaveError, Settings, UserId,
     prepare_clan_nickname_for_update,
 };
 
@@ -21,6 +21,11 @@ use crate::chat::profile_badges::{
 };
 use crate::theme::{ActiveTheme, Theme};
 use crate::{image_cache::LruImageCache, util::avatar_color::spawn_banner_color_task};
+
+const NICKNAME_CHECK_DEBOUNCE: Duration = Duration::from_millis(600);
+const NICKNAME_CHECK_MIN_BYTES: usize = 2;
+
+type NicknameCheck = Rc<dyn Fn(ClanId, String, &mut App) -> Task<bool>>;
 
 struct ClanProfileState {
     selected_clan_id: SharedString,
@@ -45,6 +50,8 @@ pub struct ClanProfileSection {
     status: SharedString,
     custom_status: SharedString,
     nick_name_input: Option<Entity<InputState>>,
+    check_nickname: NicknameCheck,
+    nickname_check_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     selected_clan_id: String,
     clan_dropdown_open: bool,
@@ -100,6 +107,7 @@ impl ClanProfileSection {
                         let avatar = clan_profile.avatar_url.clone().map(Into::into);
                         this._subscriptions.clear();
                         this.nick_name_input = None;
+                        this.nickname_check_task = None;
                         this.profile = Some(ClanProfileState {
                             selected_clan_id: clan_profile.clan_id.to_string().into(),
                             nick_name: nick.clone(),
@@ -108,7 +116,7 @@ impl ClanProfileSection {
                             original_avatar_url: avatar,
                             loading: false,
                             saving: false,
-                            duplicate_error: store.nickname_duplicate,
+                            duplicate_error: false,
                             fetched: true,
                         });
                         this.refresh_banner_color(cx);
@@ -130,10 +138,6 @@ impl ClanProfileSection {
                         state.saving = false;
                         if matches!(err, ClanProfileSaveError::DuplicateNickname) {
                             state.duplicate_error = true;
-                            AccountStore::global(cx).update(cx, |store, cx| {
-                                store.nickname_duplicate = true;
-                                cx.notify();
-                            });
                         }
                     }
                     cx.notify();
@@ -166,12 +170,6 @@ impl ClanProfileSection {
                         msg
                     );
                     Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
-                }
-                AccountEvent::NicknameDuplicateChecked(is_dup) => {
-                    if let Some(state) = &mut this.profile {
-                        state.duplicate_error = *is_dup;
-                    }
-                    cx.notify();
                 }
                 AccountEvent::ClanAvatarUploaded(clan_id, url) => {
                     if let Some(state) = &mut this.profile
@@ -213,6 +211,12 @@ impl ClanProfileSection {
             status: SharedString::default(),
             custom_status: SharedString::default(),
             nick_name_input: None,
+            check_nickname: Rc::new(|clan_id, nick_name, cx| {
+                AccountStore::global(cx)
+                    .read(cx)
+                    .check_clan_nickname(clan_id, nick_name, cx)
+            }),
+            nickname_check_task: None,
             _subscriptions: Vec::new(),
             selected_clan_id: String::new(),
             clan_dropdown_open: false,
@@ -265,36 +269,44 @@ impl ClanProfileSection {
                     if let Some(state) = &mut this.profile
                         && !state.saving
                     {
-                        state.nick_name = value.clone().into();
+                        state.nick_name = value.into();
                         state.duplicate_error = false;
+                        this.schedule_nickname_check(cx);
                     }
                     cx.notify();
-
-                    let value = value.trim().to_string();
-                    if value.len() >= 2 {
-                        let clan_id = this.selected_clan_id.clone();
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(600))
-                                .await;
-                            this.update(cx, |_, cx| {
-                                AccountStore::global(cx).update(cx, |store, cx| {
-                                    store.check_clan_nickname(
-                                        clan_id.parse().unwrap_or_default(),
-                                        &value,
-                                        cx,
-                                    );
-                                });
-                            })
-                            .ok();
-                        })
-                        .detach();
-                    }
                 }
             }
         }));
 
         self.nick_name_input = Some(nick);
+    }
+
+    fn schedule_nickname_check(&mut self, cx: &mut Context<Self>) {
+        self.nickname_check_task = None;
+        let Some(state) = &self.profile else {
+            return;
+        };
+        let nick_name = state.nick_name.trim().to_string();
+        if nick_name.len() < NICKNAME_CHECK_MIN_BYTES {
+            return;
+        }
+        let Ok(clan_id) = state.selected_clan_id.parse::<ClanId>() else {
+            return;
+        };
+        let check_nickname = self.check_nickname.clone();
+        self.nickname_check_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(NICKNAME_CHECK_DEBOUNCE)
+                .await;
+            let is_duplicate = cx.update(|cx| check_nickname(clan_id, nick_name, cx)).await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = &mut this.profile {
+                    state.duplicate_error = is_duplicate;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn is_dirty(&self) -> bool {
@@ -353,6 +365,7 @@ impl ClanProfileSection {
         };
 
         state.saving = true;
+        self.nickname_check_task = None;
         cx.notify();
 
         let clan_id: String = state.selected_clan_id.to_string();
@@ -375,6 +388,7 @@ impl ClanProfileSection {
     }
 
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.nickname_check_task = None;
         if let Some(state) = &mut self.profile {
             state.nick_name = state.original_nick_name.clone();
             state.avatar_url = state.original_avatar_url.clone();
@@ -392,6 +406,7 @@ impl ClanProfileSection {
         let clan_id_value = clan_id.parse().unwrap_or_default();
         self._subscriptions.clear();
         self.nick_name_input = None;
+        self.nickname_check_task = None;
         self.selected_clan_id = clan_id.to_string();
         self.profile = Some(ClanProfileState {
             selected_clan_id: clan_id.into(),
@@ -947,5 +962,248 @@ impl ClanProfileSection {
                         .child(self.custom_status_bubble.clone()),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, sync::Arc};
+
+    use futures::channel::oneshot;
+    use gpui::{TestAppContext, VisualTestContext};
+    use mezon_store::{AppConfig, ChannelList, RealtimeDispatch, UserClanProfile};
+
+    use super::*;
+
+    const CLAN_A: ClanId = ClanId(1);
+    const CLAN_B: ClanId = ClanId(2);
+    const SAVED_NICKNAME: &str = "saved";
+
+    struct PendingCheck {
+        clan_id: ClanId,
+        nick_name: String,
+        response: oneshot::Sender<bool>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeServer(Rc<RefCell<Vec<PendingCheck>>>);
+
+    impl FakeServer {
+        fn checker(&self) -> NicknameCheck {
+            let pending = self.0.clone();
+            Rc::new(move |clan_id, nick_name, cx| {
+                let (response, answer) = oneshot::channel();
+                pending.borrow_mut().push(PendingCheck {
+                    clan_id,
+                    nick_name,
+                    response,
+                });
+                cx.spawn(async move |_| answer.await.unwrap_or(false))
+            })
+        }
+
+        fn requests(&self) -> Vec<(ClanId, String)> {
+            self.0
+                .borrow()
+                .iter()
+                .map(|check| (check.clan_id, check.nick_name.clone()))
+                .collect()
+        }
+
+        fn answer(&self, nick_name: &str, is_duplicate: bool, cx: &mut VisualTestContext) {
+            let check = {
+                let mut pending = self.0.borrow_mut();
+                let index = pending
+                    .iter()
+                    .position(|check| check.nick_name == nick_name)
+                    .expect("nickname was never checked");
+                pending.remove(index)
+            };
+            let _ = check.response.send(is_duplicate);
+            cx.run_until_parked();
+        }
+    }
+
+    fn open_section(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<ClanProfileSection>,
+        FakeServer,
+        &mut VisualTestContext,
+    ) {
+        let (clan_list, settings) = cx.update(|cx| {
+            mezon_theme::set_theme(mezon_theme::resolve_theme("dark"), cx);
+            AppConfig::init_global(Arc::new(AppConfig::default()), cx);
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let clan_list = ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            AccountStore::init(api, cx);
+            Shell::init(cx);
+            (clan_list, cx.new(|_| Settings::default()))
+        });
+        let server = FakeServer::default();
+        let (section, cx) = cx.add_window_view(|_, cx| {
+            let mut section = ClanProfileSection::new(settings, clan_list, cx);
+            section.check_nickname = server.checker();
+            section.fetch(&CLAN_A.to_string(), cx);
+            section
+        });
+        select_clan(&section, CLAN_A, cx);
+        (section, server, cx)
+    }
+
+    fn select_clan(
+        section: &Entity<ClanProfileSection>,
+        clan_id: ClanId,
+        cx: &mut VisualTestContext,
+    ) {
+        section.update(cx, |section, cx| section.fetch(&clan_id.to_string(), cx));
+        cx.update(|_, cx| {
+            AccountStore::global(cx).update(cx, |store, cx| {
+                store.clan_profile = Some(UserClanProfile {
+                    clan_id,
+                    nick_name: SAVED_NICKNAME.into(),
+                    avatar_url: None,
+                });
+                cx.emit(AccountEvent::ClanProfileLoaded);
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    fn enter_nickname(
+        section: &Entity<ClanProfileSection>,
+        nick_name: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        let input = section.read_with(cx, |section, _| {
+            section.nick_name_input.clone().expect("nickname input")
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_value(nick_name.to_string(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    fn elapse_debounce(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(NICKNAME_CHECK_DEBOUNCE);
+        cx.run_until_parked();
+    }
+
+    fn shows_duplicate(section: &Entity<ClanProfileSection>, cx: &mut VisualTestContext) -> bool {
+        section.read_with(cx, |section, _| {
+            section.profile.as_ref().expect("profile").duplicate_error
+        })
+    }
+
+    fn save_starts(section: &Entity<ClanProfileSection>, cx: &mut VisualTestContext) -> bool {
+        section.update(cx, |section, cx| {
+            section.save_changes(cx);
+            section.is_saving()
+        })
+    }
+
+    #[gpui::test]
+    fn rapid_edits_check_only_the_final_nickname(cx: &mut TestAppContext) {
+        let (section, server, cx) = open_section(cx);
+        for nick_name in ["ta", "tak", "taken"] {
+            enter_nickname(&section, nick_name, cx);
+            cx.executor().advance_clock(NICKNAME_CHECK_DEBOUNCE / 2);
+            cx.run_until_parked();
+        }
+        assert!(server.requests().is_empty());
+
+        elapse_debounce(cx);
+        assert_eq!(server.requests(), vec![(CLAN_A, "taken".to_string())]);
+    }
+
+    #[gpui::test]
+    fn duplicate_nickname_blocks_save_until_it_is_edited(cx: &mut TestAppContext) {
+        let (section, server, cx) = open_section(cx);
+        enter_nickname(&section, "taken", cx);
+        elapse_debounce(cx);
+        server.answer("taken", true, cx);
+        assert!(shows_duplicate(&section, cx));
+        assert!(!save_starts(&section, cx));
+
+        enter_nickname(&section, "free", cx);
+        elapse_debounce(cx);
+        server.answer("free", false, cx);
+        assert!(!shows_duplicate(&section, cx));
+        assert!(save_starts(&section, cx));
+    }
+
+    #[gpui::test]
+    fn clearing_the_nickname_discards_pending_checks(cx: &mut TestAppContext) {
+        let (section, server, cx) = open_section(cx);
+        enter_nickname(&section, "waiting", cx);
+        enter_nickname(&section, "", cx);
+        elapse_debounce(cx);
+        assert!(server.requests().is_empty());
+
+        enter_nickname(&section, "taken", cx);
+        elapse_debounce(cx);
+        enter_nickname(&section, "", cx);
+        server.answer("taken", true, cx);
+        assert!(!shows_duplicate(&section, cx));
+        assert!(save_starts(&section, cx));
+    }
+
+    #[gpui::test]
+    fn out_of_order_responses_keep_the_latest_result(cx: &mut TestAppContext) {
+        let (section, server, cx) = open_section(cx);
+        enter_nickname(&section, "taken", cx);
+        elapse_debounce(cx);
+        enter_nickname(&section, "free", cx);
+        elapse_debounce(cx);
+        server.answer("free", false, cx);
+        server.answer("taken", true, cx);
+        assert!(!shows_duplicate(&section, cx));
+
+        enter_nickname(&section, "free", cx);
+        elapse_debounce(cx);
+        enter_nickname(&section, "taken", cx);
+        elapse_debounce(cx);
+        server.answer("taken", true, cx);
+        server.answer("free", false, cx);
+        assert!(shows_duplicate(&section, cx));
+    }
+
+    #[gpui::test]
+    fn switching_clan_discards_the_previous_clan_check(cx: &mut TestAppContext) {
+        let (section, server, cx) = open_section(cx);
+        enter_nickname(&section, "taken", cx);
+        elapse_debounce(cx);
+        select_clan(&section, CLAN_B, cx);
+        server.answer("taken", true, cx);
+        assert!(!shows_duplicate(&section, cx));
+
+        enter_nickname(&section, "other", cx);
+        elapse_debounce(cx);
+        assert_eq!(server.requests(), vec![(CLAN_B, "other".to_string())]);
+    }
+
+    #[gpui::test]
+    fn reset_and_save_discard_the_pending_check(cx: &mut TestAppContext) {
+        let (section, server, cx) = open_section(cx);
+        enter_nickname(&section, "taken", cx);
+        elapse_debounce(cx);
+        cx.update(|window, cx| {
+            section.update(cx, |section, cx| section.discard_changes(window, cx));
+        });
+        server.answer("taken", true, cx);
+        assert!(!shows_duplicate(&section, cx));
+
+        enter_nickname(&section, "submitted", cx);
+        elapse_debounce(cx);
+        assert!(save_starts(&section, cx));
+        server.answer("submitted", true, cx);
+        assert!(!shows_duplicate(&section, cx));
     }
 }
