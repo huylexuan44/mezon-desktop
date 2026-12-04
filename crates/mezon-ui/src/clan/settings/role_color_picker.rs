@@ -403,7 +403,7 @@ impl RoleSettingPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let cursor_x = (hue / 360.0) * SV_WIDTH;
+        let cursor_x = hue / 360.0;
         let entity = cx.entity().clone();
         let entity_id = entity.entity_id();
         let entity_for_bounds = entity.clone();
@@ -427,7 +427,8 @@ impl RoleSettingPage {
                     .absolute()
                     .top(px(-4.0))
                     .h(px(HUE_HEIGHT + 8.0))
-                    .left(px(cursor_x - 1.5))
+                    .left(gpui::relative(cursor_x))
+                    .ml(px(-1.5))
                     .w(px(3.0))
                     .rounded(px(1.5))
                     .bg(gpui::white())
