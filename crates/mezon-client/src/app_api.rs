@@ -1769,6 +1769,7 @@ impl AppApi {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn forward_channel_message(
         &self,
         clan_id: i64,
