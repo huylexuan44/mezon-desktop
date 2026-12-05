@@ -1,10 +1,15 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use gpui::{
     Animation, AnimationExt as _, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
     MouseButton, RenderImage, SharedString, Subscription, Task, Window, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, white,
+};
+use mezon_client::{
+    CaptchaApiError, CaptchaChallengeMode, CaptchaChallengeResponse, MezonCaptchaClient,
+    solve_captcha_pow,
 };
 use mezon_store::{
     AppConfig, AuthState, LoginMethod, LoginStore, PlatformStore, Session, Settings, WalletStore,
@@ -22,6 +27,47 @@ use crate::phone_util::{LOGIN_COUNTRIES, build_login_phone, mask_phone, phone_er
 enum OtpKind {
     Email,
     Sms,
+}
+
+impl OtpKind {
+    fn captcha_action(self) -> &'static str {
+        match self {
+            OtpKind::Email => "email_otp",
+            OtpKind::Sms => "sms_otp",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CaptchaOptionItem {
+    id: String,
+    image: Arc<RenderImage>,
+}
+
+struct CaptchaModalState {
+    kind: OtpKind,
+    target: String,
+    challenge_id: String,
+    pow_salt: String,
+    pow_difficulty: u8,
+    pow_nonce: Option<u64>,
+    bot_name: String,
+    prompt_text: String,
+    prompt_image: Arc<RenderImage>,
+    options: Vec<CaptchaOptionItem>,
+    verifying: bool,
+    hint_error: Option<String>,
+    _pow_task: Option<Task<()>>,
+}
+
+struct DecodedChatCaptcha {
+    challenge_id: String,
+    pow_salt: String,
+    pow_difficulty: u8,
+    bot_name: String,
+    prompt_text: String,
+    prompt_image: Arc<RenderImage>,
+    options: Vec<CaptchaOptionItem>,
 }
 
 pub struct LoginView {
@@ -55,10 +101,12 @@ pub struct LoginView {
     is_remember: bool,
     pending_reset: bool,
     pending_otp_clear: bool,
+    captcha_modal: Option<CaptchaModalState>,
     _field_subs: Vec<Subscription>,
     _loading_task: Option<Task<()>>,
     _countdown_task: Option<Task<()>>,
     _qr_poll_task: Option<Task<()>>,
+    _captcha_task: Option<Task<()>>,
 }
 
 impl LoginView {
@@ -89,6 +137,8 @@ impl LoginView {
                     this._qr_poll_task = None;
                     this._countdown_task = None;
                     this._loading_task = None;
+                    this._captcha_task = None;
+                    this.captcha_modal = None;
                 }
             }
             cx.notify();
@@ -120,10 +170,12 @@ impl LoginView {
             is_remember: false,
             pending_reset: false,
             pending_otp_clear: false,
+            captcha_modal: None,
             _field_subs: Vec::new(),
             _loading_task: None,
             _countdown_task: None,
             _qr_poll_task: None,
+            _captcha_task: None,
         };
         if matches!(
             view.auth_state.read(cx),
@@ -154,6 +206,8 @@ impl LoginView {
         self._loading_task = None;
         self._countdown_task = None;
         self._qr_poll_task = None;
+        self._captcha_task = None;
+        self.captcha_modal = None;
         self.pending_reset = true;
     }
 
@@ -162,6 +216,8 @@ impl LoginView {
         self.otp_req_id.clear();
         self.countdown = 0;
         self._countdown_task = None;
+        self._captcha_task = None;
+        self.captcha_modal = None;
         self.signin_failed = false;
         self.error = None;
     }
@@ -377,7 +433,8 @@ impl LoginView {
             .email_input
             .as_ref()
             .map(|input| input.read(cx).value().to_string())
-            .unwrap_or_default();
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| entity.read(cx).otp_email.clone());
         if let Some(err_key) = email_error_key(&email) {
             entity.update(cx, |this, cx| {
                 let locale = this.settings.read(cx).language.clone();
@@ -387,36 +444,382 @@ impl LoginView {
             return;
         }
 
-        if entity.read(cx).loading {
+        if entity.read(cx).loading || entity.read(cx).captcha_modal.is_some() {
             return;
         }
 
+        if entity.read(cx).otp_step == 0 {
+            Self::start_otp_with_captcha(entity, OtpKind::Email, email, cx);
+        } else {
+            Self::dispatch_otp_request(entity, OtpKind::Email, email, None, cx);
+        }
+    }
+
+    fn handle_send_sms_otp(entity: &Entity<LoginView>, _window: &mut Window, cx: &mut App) {
+        let raw = entity.read(cx).phone_form_values(cx);
+        let full_phone = if raw.trim().is_empty() && !entity.read(cx).otp_phone.is_empty() {
+            entity.read(cx).otp_phone.clone()
+        } else {
+            if let Some(err_key) = phone_error_key(&raw) {
+                entity.update(cx, |this, cx| {
+                    let locale = this.settings.read(cx).language.clone();
+                    this.error = Some(mezon_i18n::t(&locale, err_key).to_string());
+                    cx.notify();
+                });
+                return;
+            }
+            let Some(phone) = build_login_phone(&raw) else {
+                return;
+            };
+            phone
+        };
+
+        if entity.read(cx).loading || entity.read(cx).captcha_modal.is_some() {
+            return;
+        }
+
+        if entity.read(cx).otp_step == 0 {
+            Self::start_otp_with_captcha(entity, OtpKind::Sms, full_phone, cx);
+        } else {
+            Self::dispatch_otp_request(entity, OtpKind::Sms, full_phone, None, cx);
+        }
+    }
+
+    fn captcha_client(cx: &App) -> Option<MezonCaptchaClient> {
+        let cfg = AppConfig::try_global(cx)?;
+        let client = MezonCaptchaClient::new(&cfg.captcha_url, &cfg.captcha_site_key);
+        client.is_configured().then_some(client)
+    }
+
+    fn start_otp_with_captcha(
+        entity: &Entity<LoginView>,
+        kind: OtpKind,
+        target: String,
+        cx: &mut App,
+    ) {
+        let Some(captcha_client) = Self::captcha_client(cx) else {
+            Self::dispatch_otp_request(entity, kind, target, None, cx);
+            return;
+        };
+
+        let locale = entity.read(cx).settings.read(cx).language.clone();
         entity.update(cx, |this, cx| {
             this.begin_loading(cx);
         });
 
+        let entity_clone = entity.clone();
+        let target_clone = target.clone();
+        let locale_clone = locale.clone();
+        let task = cx.spawn(async move |cx| {
+            let challenge_res = captcha_client
+                .request_challenge(kind.captcha_action(), "dark", &locale_clone)
+                .await;
+
+            match challenge_res {
+                Ok(ch) if ch.mode == CaptchaChallengeMode::Pow => {
+                    let salt = ch.pow.salt.clone();
+                    let diff = ch.pow.difficulty;
+                    let nonce = cx
+                        .background_executor()
+                        .spawn(async move { solve_captcha_pow(&salt, diff) })
+                        .await;
+                    let solve_res = captcha_client
+                        .solve_challenge(&ch.challenge_id, nonce, None)
+                        .await;
+                    match solve_res {
+                        Ok(solved) => {
+                            cx.update(|cx| {
+                                Self::dispatch_otp_request(
+                                    &entity_clone,
+                                    kind,
+                                    target_clone,
+                                    Some(solved.pass_token),
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(err) => {
+                            entity_clone.update(cx, |this, cx| {
+                                this.end_loading(cx);
+                                this.error = Some(captcha_error_message(&locale_clone, &err));
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                Ok(ch) => {
+                    let decoded = cx
+                        .background_executor()
+                        .spawn(async move { decode_chat_captcha(ch) })
+                        .await;
+                    entity_clone.update(cx, |this, cx| {
+                        this.end_loading(cx);
+                        match decoded {
+                            Some(chat) => {
+                                this.open_captcha_modal(kind, target_clone, chat, None, cx);
+                            }
+                            None => {
+                                this.error = Some(captcha_generic_message(&locale_clone));
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    entity_clone.update(cx, |this, cx| {
+                        this.end_loading(cx);
+                        this.error = Some(captcha_error_message(&locale_clone, &err));
+                        cx.notify();
+                    });
+                }
+            }
+        });
+
+        entity.update(cx, |this, _| {
+            this._captcha_task = Some(task);
+        });
+    }
+
+    fn open_captcha_modal(
+        &mut self,
+        kind: OtpKind,
+        target: String,
+        chat: DecodedChatCaptcha,
+        hint_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let salt = chat.pow_salt.clone();
+        let diff = chat.pow_difficulty;
+        let challenge_id = chat.challenge_id.clone();
+        let pow_task = cx.spawn(async move |this, cx| {
+            let nonce = cx
+                .background_executor()
+                .spawn(async move { solve_captcha_pow(&salt, diff) })
+                .await;
+            let _ = this.update(cx, |this, _| {
+                if let Some(modal) = this.captcha_modal.as_mut()
+                    && modal.challenge_id == challenge_id
+                {
+                    modal.pow_nonce = Some(nonce);
+                }
+            });
+        });
+
+        self.captcha_modal = Some(CaptchaModalState {
+            kind,
+            target,
+            challenge_id: chat.challenge_id,
+            pow_salt: chat.pow_salt,
+            pow_difficulty: chat.pow_difficulty,
+            pow_nonce: None,
+            bot_name: chat.bot_name,
+            prompt_text: chat.prompt_text,
+            prompt_image: chat.prompt_image,
+            options: chat.options,
+            verifying: false,
+            hint_error,
+            _pow_task: Some(pow_task),
+        });
+    }
+
+    fn handle_captcha_option_click(entity: &Entity<LoginView>, option_id: String, cx: &mut App) {
+        let Some(captcha_client) = Self::captcha_client(cx) else {
+            return;
+        };
+
+        let locale = entity.read(cx).settings.read(cx).language.clone();
+        let snapshot = entity.update(cx, |this, cx| {
+            let modal = this.captcha_modal.as_mut()?;
+            if modal.verifying {
+                return None;
+            }
+            modal.verifying = true;
+            modal.hint_error = None;
+            let info = (
+                modal.kind,
+                modal.target.clone(),
+                modal.challenge_id.clone(),
+                modal.pow_salt.clone(),
+                modal.pow_difficulty,
+                modal.pow_nonce,
+            );
+            cx.notify();
+            Some(info)
+        });
+
+        let Some((kind, target, challenge_id, salt, difficulty, cached_nonce)) = snapshot else {
+            return;
+        };
+
+        let entity_clone = entity.clone();
+        let task = cx.spawn(async move |cx| {
+            let nonce = match cached_nonce {
+                Some(n) => n,
+                None => {
+                    cx.background_executor()
+                        .spawn(async move { solve_captcha_pow(&salt, difficulty) })
+                        .await
+                }
+            };
+
+            let solve_res = captcha_client
+                .solve_challenge(&challenge_id, nonce, Some(&option_id))
+                .await;
+
+            match solve_res {
+                Ok(solved) => {
+                    cx.update(|cx| {
+                        entity_clone.update(cx, |this, cx| {
+                            this.captcha_modal = None;
+                            cx.notify();
+                        });
+                        Self::dispatch_otp_request(
+                            &entity_clone,
+                            kind,
+                            target,
+                            Some(solved.pass_token),
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    let retryable = err.downcast_ref::<CaptchaApiError>().is_some_and(|e| {
+                        matches!(
+                            e,
+                            CaptchaApiError::Api {
+                                retryable: true,
+                                ..
+                            }
+                        )
+                    });
+
+                    if retryable {
+                        let next_res = captcha_client
+                            .request_challenge(kind.captcha_action(), "dark", &locale)
+                            .await;
+                        match next_res {
+                            Ok(next_ch) if next_ch.mode == CaptchaChallengeMode::ChatReaction => {
+                                let decoded = cx
+                                    .background_executor()
+                                    .spawn(async move { decode_chat_captcha(next_ch) })
+                                    .await;
+                                entity_clone.update(cx, |this, cx| {
+                                    if let Some(chat) = decoded {
+                                        let hint = if locale.to_lowercase().starts_with("vi") {
+                                            "Chưa khớp — thử lại hình mới nhé!".to_string()
+                                        } else {
+                                            "Not a match — try this new sticker!".to_string()
+                                        };
+                                        this.open_captcha_modal(kind, target, chat, Some(hint), cx);
+                                    } else {
+                                        this.captcha_modal = None;
+                                        this.error = Some(captcha_generic_message(&locale));
+                                    }
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                            Ok(next_ch) => {
+                                let s = next_ch.pow.salt.clone();
+                                let d = next_ch.pow.difficulty;
+                                let n = cx
+                                    .background_executor()
+                                    .spawn(async move { solve_captcha_pow(&s, d) })
+                                    .await;
+                                if let Ok(solved) = captcha_client
+                                    .solve_challenge(&next_ch.challenge_id, n, None)
+                                    .await
+                                {
+                                    cx.update(|cx| {
+                                        entity_clone.update(cx, |this, cx| {
+                                            this.captcha_modal = None;
+                                            cx.notify();
+                                        });
+                                        Self::dispatch_otp_request(
+                                            &entity_clone,
+                                            kind,
+                                            target,
+                                            Some(solved.pass_token),
+                                            cx,
+                                        );
+                                    });
+                                    return;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+
+                    entity_clone.update(cx, |this, cx| {
+                        this.captcha_modal = None;
+                        this.error = Some(captcha_error_message(&locale, &err));
+                        cx.notify();
+                    });
+                }
+            }
+        });
+
+        entity.update(cx, |this, _| {
+            this._captcha_task = Some(task);
+        });
+    }
+
+    fn dispatch_otp_request(
+        entity: &Entity<LoginView>,
+        kind: OtpKind,
+        target: String,
+        captcha_token: Option<String>,
+        cx: &mut App,
+    ) {
+        entity.update(cx, |this, cx| {
+            if !this.loading {
+                this.begin_loading(cx);
+            }
+        });
+
         let client = LoginStore::global(cx).read(cx).client();
-        let email_clone = email.clone();
+        let target_clone = target.clone();
         let entity_clone = entity.clone();
 
         cx.spawn(async move |cx| {
-            let result = client.request_otp(&email_clone).await;
+            let result = match kind {
+                OtpKind::Email => {
+                    client
+                        .request_otp_with_captcha(&target_clone, captcha_token.as_deref())
+                        .await
+                }
+                OtpKind::Sms => {
+                    client
+                        .request_sms_otp_with_captcha(&target_clone, captcha_token.as_deref())
+                        .await
+                }
+            };
             entity_clone.update(cx, |this, cx| {
                 this.end_loading(cx);
                 match result {
                     Ok(req_id) => {
                         this.otp_req_id = req_id.clone();
-                        this.otp_email = email_clone.clone();
-                        this.otp_kind = OtpKind::Email;
+                        match kind {
+                            OtpKind::Email => this.otp_email = target_clone.clone(),
+                            OtpKind::Sms => this.otp_phone = target_clone.clone(),
+                        }
+                        this.otp_kind = kind;
                         this.otp_step = 1;
                         this.countdown = OTP_COOLDOWN_SECS;
                         this.error = None;
                         this.pending_otp_clear = true;
                         this.auth_state.update(cx, |state, cx| {
-                            *state = AuthState::OtpRequested {
-                                req_id,
-                                email: Some(email_clone),
-                                phone: None,
+                            *state = match kind {
+                                OtpKind::Email => AuthState::OtpRequested {
+                                    req_id,
+                                    email: Some(target_clone),
+                                    phone: None,
+                                },
+                                OtpKind::Sms => AuthState::OtpRequested {
+                                    req_id,
+                                    email: None,
+                                    phone: Some(target_clone),
+                                },
                             };
                             cx.notify();
                         });
@@ -437,68 +840,178 @@ impl LoginView {
         .detach();
     }
 
-    fn handle_send_sms_otp(entity: &Entity<LoginView>, _window: &mut Window, cx: &mut App) {
-        let raw = entity.read(cx).phone_form_values(cx);
-        if let Some(err_key) = phone_error_key(&raw) {
-            entity.update(cx, |this, cx| {
-                let locale = this.settings.read(cx).language.clone();
-                this.error = Some(mezon_i18n::t(&locale, err_key).to_string());
-                cx.notify();
-            });
-            return;
+    fn render_captcha_overlay(
+        &self,
+        locale: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let modal = self.captcha_modal.as_ref()?;
+        let is_vi = locale.to_lowercase().starts_with("vi");
+        let verifying = modal.verifying;
+
+        let entity_close = cx.entity().clone();
+        let mut pills = div().flex().flex_wrap().gap_2().ml(px(36.));
+        for (idx, opt) in modal.options.iter().enumerate() {
+            let opt_id = opt.id.clone();
+            let entity_click = cx.entity().clone();
+            pills = pills.child(
+                div()
+                    .id(SharedString::from(format!("captcha-opt-{idx}")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(50.))
+                    .h(px(40.))
+                    .rounded(px(10.))
+                    .bg(rgb(0x2b2e3f))
+                    .border_1()
+                    .border_color(rgb(0x3a3f57))
+                    .when(!verifying, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x353950)).border_color(rgb(0x5865f2)))
+                            .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                                Self::handle_captcha_option_click(
+                                    &entity_click,
+                                    opt_id.clone(),
+                                    cx,
+                                );
+                            })
+                    })
+                    .when(verifying, |el| el.opacity(0.6))
+                    .child(img(opt.image.clone()).w(px(28.)).h(px(28.))),
+            );
         }
-        let Some(full_phone) = build_login_phone(&raw) else {
-            return;
+
+        let status_text = if verifying {
+            Some((
+                if is_vi {
+                    "Đang xác minh...".to_string()
+                } else {
+                    "Verifying...".to_string()
+                },
+                rgb(0x9ca3af),
+            ))
+        } else {
+            modal
+                .hint_error
+                .as_ref()
+                .map(|e| (e.clone(), rgb(0xf87171)))
         };
 
-        if entity.read(cx).loading {
-            return;
-        }
-
-        entity.update(cx, |this, cx| {
-            this.begin_loading(cx);
-        });
-
-        let client = LoginStore::global(cx).read(cx).client();
-        let phone_clone = full_phone.clone();
-        let entity_clone = entity.clone();
-
-        cx.spawn(async move |cx| {
-            let result = client.request_sms_otp(&phone_clone).await;
-            entity_clone.update(cx, |this, cx| {
-                this.end_loading(cx);
-                match result {
-                    Ok(req_id) => {
-                        this.otp_req_id = req_id.clone();
-                        this.otp_phone = phone_clone.clone();
-                        this.otp_kind = OtpKind::Sms;
-                        this.otp_step = 1;
-                        this.countdown = OTP_COOLDOWN_SECS;
-                        this.error = None;
-                        this.pending_otp_clear = true;
-                        this.auth_state.update(cx, |state, cx| {
-                            *state = AuthState::OtpRequested {
-                                req_id,
-                                email: None,
-                                phone: Some(phone_clone),
-                            };
-                            cx.notify();
-                        });
-                        this.start_countdown(cx);
-                    }
-                    Err(e) => {
-                        let locale = this.settings.read(cx).language.clone();
-                        this.error = Some(friendly_error(&locale, &e));
-                        if is_rate_limited(&e) {
-                            this.countdown = OTP_COOLDOWN_SECS;
-                            this.start_countdown(cx);
-                        }
-                    }
-                }
-                cx.notify();
+        let card = div()
+            .flex()
+            .flex_col()
+            .w(px(344.))
+            .p(px(16.))
+            .rounded(px(16.))
+            .bg(rgb(0x1e202b))
+            .border_1()
+            .border_color(rgb(0x32364a))
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .mb_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(28.))
+                                    .rounded_full()
+                                    .bg(rgb(0x5865f2))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(white())
+                                    .child("M"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(white())
+                                    .child(modal.bot_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(0x5865f2))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(white())
+                                    .child("BOT"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("captcha-close")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .text_sm()
+                            .text_color(rgb(0x9ca3af))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(white()).bg(rgb(0x2b2e3f)))
+                            .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                                entity_close.update(cx, |this, cx| {
+                                    this.captcha_modal = None;
+                                    this._captcha_task = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child("×"),
+                    ),
+            )
+            .child(
+                div()
+                    .ml(px(36.))
+                    .mb_2()
+                    .text_xs()
+                    .text_color(rgb(0xd1d5db))
+                    .child(modal.prompt_text.clone()),
+            )
+            .child(
+                div()
+                    .ml(px(36.))
+                    .mb_3()
+                    .child(img(modal.prompt_image.clone()).w(px(240.)).h(px(104.))),
+            )
+            .child(pills)
+            .when_some(status_text, |el, (msg, col)| {
+                el.child(
+                    div()
+                        .ml(px(36.))
+                        .mt_2()
+                        .text_xs()
+                        .text_color(col)
+                        .child(msg),
+                )
             });
-        })
-        .detach();
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000099))
+                .occlude()
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     fn phone_form_values(&self, cx: &App) -> String {
@@ -1313,7 +1826,63 @@ impl Render for LoginView {
             .px_4()
             .child(login_background())
             .child(card)
+            .when_some(self.render_captcha_overlay(&locale, cx), |el, overlay| {
+                el.child(overlay)
+            })
     }
+}
+
+fn decode_data_uri_render_image(data_uri: &str) -> Option<Arc<RenderImage>> {
+    let b64 = data_uri
+        .split_once("base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(data_uri)
+        .trim();
+    let png_bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let mut rgba = image::load_from_memory(&png_bytes).ok()?.into_rgba8();
+    // GPUI RenderImage expects BGRA pixel order.
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
+
+fn decode_chat_captcha(ch: CaptchaChallengeResponse) -> Option<DecodedChatCaptcha> {
+    let chat = ch.chat?;
+    let prompt_image = decode_data_uri_render_image(&chat.prompt_image)?;
+    let mut options = Vec::with_capacity(chat.options.len());
+    for opt in chat.options {
+        let image = decode_data_uri_render_image(&opt.image)?;
+        options.push(CaptchaOptionItem { id: opt.id, image });
+    }
+    Some(DecodedChatCaptcha {
+        challenge_id: ch.challenge_id,
+        pow_salt: ch.pow.salt,
+        pow_difficulty: ch.pow.difficulty,
+        bot_name: chat.bot_name,
+        prompt_text: chat.prompt_text,
+        prompt_image,
+        options,
+    })
+}
+
+fn captcha_generic_message(locale: &str) -> String {
+    if locale.to_lowercase().starts_with("vi") {
+        "Xác minh bảo mật thất bại. Vui lòng thử lại.".to_string()
+    } else {
+        "Security verification failed. Please try again.".to_string()
+    }
+}
+
+fn captcha_error_message(locale: &str, err: &anyhow::Error) -> String {
+    if let Some(CaptchaApiError::Api { status: 429, .. }) = err.downcast_ref::<CaptchaApiError>() {
+        return if locale.to_lowercase().starts_with("vi") {
+            "Bạn thử quá nhiều lần. Vui lòng chờ một lát rồi thử lại.".to_string()
+        } else {
+            "Too many verification attempts. Please wait a moment and try again.".to_string()
+        };
+    }
+    captcha_generic_message(locale)
 }
 
 pub(super) fn login_background() -> gpui::AnyElement {

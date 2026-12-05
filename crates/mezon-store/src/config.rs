@@ -102,6 +102,8 @@ pub struct AppConfig {
     pub anonymous_user_id: String,
     pub max_length_name_allowed: u32,
     pub update_url: String,
+    pub captcha_url: String,
+    pub captcha_site_key: String,
 
     pub pro_plan: ProPlanConfig,
 }
@@ -200,6 +202,8 @@ impl AppConfig {
             anonymous_user_id: "1767478432163172999".into(),
             max_length_name_allowed: 64,
             update_url: "https://cdn.komu.vn/desktop/release/latest/".into(),
+            captcha_url: String::new(),
+            captcha_site_key: "mzc_pk_dev_mezon".into(),
 
             pro_plan: ProPlanConfig {
                 recipient_wallet: String::new(),
@@ -378,6 +382,11 @@ impl AppConfig {
                 defaults.max_length_name_allowed,
             ),
             update_url: opt_str(baked_env::NX_UPDATE_URL, &defaults.update_url),
+            captcha_url: opt_str(baked_env::NX_CHAT_APP_CAPTCHA_URL, &defaults.captcha_url),
+            captcha_site_key: opt_str(
+                baked_env::NX_CHAT_APP_CAPTCHA_SITE_KEY,
+                &defaults.captcha_site_key,
+            ),
 
             pro_plan: ProPlanConfig {
                 recipient_wallet: opt_str(
