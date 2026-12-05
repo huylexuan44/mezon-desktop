@@ -110,7 +110,7 @@ pub const SOUND_ALLOWED_EXTENSIONS: &[&str] = &["mp3", "wav", "mpeg"];
 const KICK_SUPPRESS_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONNECT_STALL_TIMEOUT: Duration = Duration::from_secs(40);
 const RECONNECT_RETRY_DELAY: Duration = Duration::from_secs(5);
-const VOICE_JOIN_SOUND_MAX_MEMBERS: usize = 50;
+const VOICE_JOIN_SOUND_SILENT_FROM_MEMBERS: usize = 20;
 static RAISE_HAND_SOUND: &[u8] = include_bytes!("../assets/audio/raising-hand.mp3");
 static JOIN_VOICE_SOUND: &[u8] = include_bytes!("../assets/audio/joincallsound.mp3");
 static GIVE_FLOWER_SOUND: &[u8] = include_bytes!("../assets/audio/give-flower.mp3");
@@ -3453,7 +3453,7 @@ impl VoiceStore {
     }
 
     fn play_join_sound(&mut self, cx: &mut Context<Self>) {
-        if self.participants.len() > VOICE_JOIN_SOUND_MAX_MEMBERS {
+        if self.participants.len() >= VOICE_JOIN_SOUND_SILENT_FROM_MEMBERS {
             return;
         }
         tracing::info!(
