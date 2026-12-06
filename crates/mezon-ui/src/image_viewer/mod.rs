@@ -165,6 +165,7 @@ pub struct OpenViewerRequest {
 pub struct GalleryScope {
     pub filter: MediaFilter,
     pub after: u32,
+    pub oldest_fetched: Option<u32>,
 }
 
 struct GlobalImageViewer(WindowHandle<ImageViewer>);
@@ -585,7 +586,7 @@ impl ImageViewer {
         self.attachments = request.attachments;
         self.has_more_before = request.paginate;
         self.has_more_after = false;
-        self.oldest_fetched = None;
+        self.oldest_fetched = request.gallery_scope.and_then(|scope| scope.oldest_fetched);
         self.gallery_scope = request.gallery_scope;
 
         if let Some(url) = &request.selected_url {

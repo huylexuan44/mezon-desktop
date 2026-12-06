@@ -604,6 +604,12 @@ impl GalleryStore {
             .is_some_and(|c| c.has_more_before)
     }
 
+    pub fn oldest_fetched(&self, channel_id: ChannelId) -> Option<u32> {
+        self.by_channel
+            .get(&channel_id)
+            .and_then(|c| c.oldest_fetched)
+    }
+
     pub fn has_more_after(&self, channel_id: ChannelId) -> bool {
         self.by_channel
             .get(&channel_id)
@@ -1117,6 +1123,33 @@ mod tests {
         ));
         assert!(!keeps_paging_past_empty_page(1, true, 1));
         assert!(!keeps_paging_past_empty_page(0, false, 1));
+    }
+
+    #[test]
+    fn oldest_fetched_is_the_scanned_cursor_until_the_channel_resets() {
+        let api = Arc::new(AppApi::new(
+            Arc::new(mezon_client::TransportClient::new(String::new())),
+            String::new(),
+        ));
+        let mut store = GalleryStore {
+            by_channel: HashMap::new(),
+            api,
+        };
+        let channel = ChannelId(1);
+        assert_eq!(store.oldest_fetched(channel), None);
+
+        store.by_channel.insert(
+            channel,
+            GalleryChannel {
+                attachments: vec![att(1, 2_000, "image/png")],
+                oldest_fetched: Some(1_500),
+                ..GalleryChannel::default()
+            },
+        );
+        assert_eq!(store.oldest_fetched(channel), Some(1_500));
+
+        store.reset_channel_attachments(channel);
+        assert_eq!(store.oldest_fetched(channel), None);
     }
 
     #[test]
