@@ -12,9 +12,16 @@ pub const MODEL_FILE: &str = "mezon_matte_v2_pro.onnx";
 const MODEL_META_FILE: &str = "mezon_matte_v2_pro.json";
 pub const DEFAULT_MODEL_URL: &str = "https://cdn.komu.vn/matte/mezon_matte_v2_pro.onnx";
 
+pub const FACE_DETECTOR_FILE: &str = "face_detection_yunet_2023mar.onnx";
+pub const FACE_LANDMARKS_FILE: &str = "face_landmarks_478.onnx";
+pub const DEFAULT_FACE_DETECTOR_URL: &str =
+    "https://cdn.komu.vn/matte/face_detection_yunet_2023mar.onnx";
+pub const DEFAULT_FACE_LANDMARKS_URL: &str = "https://cdn.komu.vn/matte/face_landmarks_478.onnx";
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+const FACE_RETRY_COOLDOWN: Duration = Duration::from_secs(120);
 
 struct ModelSlot {
     model: Option<Arc<[u8]>>,
@@ -308,6 +315,187 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+struct FaceModelsSlot {
+    pair: Option<(Arc<[u8]>, Arc<[u8]>)>,
+    generation: u64,
+    loading: bool,
+    last_attempt: Option<Instant>,
+}
+
+pub(super) enum FaceModelLookup {
+    Ready {
+        yunet: Arc<[u8]>,
+        landmarks: Arc<[u8]>,
+        generation: u64,
+    },
+    Loading,
+    Unavailable,
+}
+
+static FACE_MODELS: Mutex<FaceModelsSlot> = Mutex::new(FaceModelsSlot {
+    pair: None,
+    generation: 0,
+    loading: false,
+    last_attempt: None,
+});
+
+/// Starts loading/caching the optional YuNet + 478-point MediaPipe FaceTracker ONNX models
+/// in the background so studio beauty gains iris catchlights, 3D contour, and zero-BG-warp sculpting.
+pub fn prefetch_face_models() {
+    let mut slot = FACE_MODELS.lock();
+    if slot.pair.is_some() || slot.loading {
+        return;
+    }
+    if let Some(last) = slot.last_attempt
+        && last.elapsed() < FACE_RETRY_COOLDOWN
+    {
+        return;
+    }
+    start_face_models_load(&mut slot);
+}
+
+pub(super) fn try_face_model_bytes() -> FaceModelLookup {
+    let mut slot = FACE_MODELS.lock();
+    if let Some((yunet, landmarks)) = &slot.pair {
+        return FaceModelLookup::Ready {
+            yunet: yunet.clone(),
+            landmarks: landmarks.clone(),
+            generation: slot.generation,
+        };
+    }
+    if slot.loading {
+        return FaceModelLookup::Loading;
+    }
+    if let Some(last) = slot.last_attempt
+        && last.elapsed() < FACE_RETRY_COOLDOWN
+    {
+        return FaceModelLookup::Unavailable;
+    }
+    start_face_models_load(&mut slot);
+    if slot.loading {
+        FaceModelLookup::Loading
+    } else {
+        FaceModelLookup::Unavailable
+    }
+}
+
+fn start_face_models_load(slot: &mut FaceModelsSlot) {
+    slot.loading = true;
+    slot.last_attempt = Some(Instant::now());
+    let spawned = std::thread::Builder::new()
+        .name("mezon-face-models".into())
+        .spawn(|| {
+            let loaded = load_face_models();
+            let mut slot = FACE_MODELS.lock();
+            slot.loading = false;
+            match loaded {
+                Ok((yunet, landmarks)) => {
+                    slot.pair = Some((yunet.into(), landmarks.into()));
+                    slot.generation = slot.generation.saturating_add(1);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        "Optional 478-pt FaceTracker models unavailable ({error}); beauty will use skin-color mode"
+                    );
+                }
+            }
+        });
+    if spawned.is_err() {
+        slot.loading = false;
+    }
+}
+
+fn face_model_candidates(env_key: &str, filename: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(p) = std::env::var(env_key)
+        && !p.trim().is_empty()
+    {
+        out.push(PathBuf::from(p));
+    }
+    if let Ok(matte_path) = std::env::var("MEZON_MATTE_MODEL_PATH")
+        && let Some(parent) = Path::new(&matte_path).parent()
+    {
+        out.push(parent.join(filename));
+    }
+    if let Some(dir) = cache_dir() {
+        out.push(dir.join(filename));
+    }
+    out.push(PathBuf::from("crates/mezon-voice/assets").join(filename));
+    out.push(PathBuf::from("assets").join(filename));
+    out.push(PathBuf::from("../mezon-matte/model_v2/weights").join(filename));
+    out
+}
+
+fn read_first_valid_file(candidates: &[PathBuf]) -> Option<Vec<u8>> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path)
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn load_face_models() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let det_local = read_first_valid_file(&face_model_candidates(
+        "MEZON_FACE_DETECTOR_PATH",
+        FACE_DETECTOR_FILE,
+    ));
+    let lms_local = read_first_valid_file(&face_model_candidates(
+        "MEZON_FACE_LANDMARKS_PATH",
+        FACE_LANDMARKS_FILE,
+    ));
+
+    let (yunet, landmarks) = match (det_local, lms_local) {
+        (Some(d), Some(l)) => (d, l),
+        (det_opt, lms_opt) => {
+            let det_url = std::env::var("MEZON_FACE_DETECTOR_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_FACE_DETECTOR_URL.to_string());
+            let lms_url = std::env::var("MEZON_FACE_LANDMARKS_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_FACE_LANDMARKS_URL.to_string());
+
+            let yunet = match det_opt {
+                Some(bytes) => bytes,
+                None => {
+                    runtime::runtime()
+                        .block_on(download_model(&det_url, None))?
+                        .ok_or_else(|| "missing face detector payload".to_string())?
+                        .model
+                }
+            };
+            let landmarks = match lms_opt {
+                Some(bytes) => bytes,
+                None => {
+                    runtime::runtime()
+                        .block_on(download_model(&lms_url, None))?
+                        .ok_or_else(|| "missing face landmarks payload".to_string())?
+                        .model
+                }
+            };
+            if let Some(dir) = cache_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = write_atomically(&dir.join(FACE_DETECTOR_FILE), &yunet);
+                let _ = write_atomically(&dir.join(FACE_LANDMARKS_FILE), &landmarks);
+            }
+            (yunet, landmarks)
+        }
+    };
+
+    // Validate both ONNX sessions before publishing
+    mezon_matte::FaceTracker::from_memory(&yunet, &landmarks, 1).map_err(|e| e.to_string())?;
+    tracing::info!(
+        yunet_bytes = yunet.len(),
+        landmarks_bytes = landmarks.len(),
+        "478-point FaceTracker models loaded"
+    );
+    Ok((yunet, landmarks))
 }
 
 #[cfg(test)]
