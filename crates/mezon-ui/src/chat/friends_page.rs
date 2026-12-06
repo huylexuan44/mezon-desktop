@@ -308,7 +308,7 @@ fn recent_dm_peers(channels: &[DirectChannel]) -> Vec<UserId> {
     let mut seen = HashSet::new();
     channels
         .iter()
-        .filter(|c| c.kind == DirectKind::Dm)
+        .filter(|c| c.kind == DirectKind::Dm && c.last_sent_timestamp > 0)
         .filter_map(|c| c.peer_user_id)
         .filter(|peer| seen.insert(*peer))
         .collect()
@@ -2375,13 +2375,27 @@ mod tests {
     #[test]
     fn recent_dm_peers_keeps_one_to_one_order_and_drops_groups_and_duplicates() {
         let dms = [
-            conversation(10, DirectKind::Dm, Some(5), "e"),
-            conversation(11, DirectKind::Group, Some(6), "group"),
-            conversation(12, DirectKind::Dm, None, "no peer"),
-            conversation(13, DirectKind::Dm, Some(7), "g"),
-            conversation(14, DirectKind::Dm, Some(5), "e again"),
+            messaged(conversation(10, DirectKind::Dm, Some(5), "e")),
+            messaged(conversation(11, DirectKind::Group, Some(6), "group")),
+            messaged(conversation(12, DirectKind::Dm, None, "no peer")),
+            messaged(conversation(13, DirectKind::Dm, Some(7), "g")),
+            messaged(conversation(14, DirectKind::Dm, Some(5), "e again")),
         ];
         assert_eq!(recent_dm_peers(&dms), vec![UserId(5), UserId(7)]);
+    }
+
+    #[test]
+    fn recent_dm_peers_skip_conversations_without_messages() {
+        let dms = [
+            conversation(10, DirectKind::Dm, Some(5), "opened only"),
+            messaged(conversation(11, DirectKind::Dm, Some(6), "chatted")),
+        ];
+        assert_eq!(recent_dm_peers(&dms), vec![UserId(6)]);
+    }
+
+    fn messaged(mut channel: DirectChannel) -> DirectChannel {
+        channel.last_sent_timestamp = 1;
+        channel
     }
 
     #[test]
