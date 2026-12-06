@@ -38,11 +38,25 @@ pub struct CaptchaReactionOption {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct CaptchaSpoilerPayload {
+    pub lens_image: String,
+    pub stage_width: u32,
+    pub stage_height: u32,
+    pub lens_width: u32,
+    pub lens_height: u32,
+    pub initial_offset_x: u32,
+    #[serde(default)]
+    pub has_decoy: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CaptchaChatPayload {
     pub bot_name: String,
     pub prompt_text: String,
     pub prompt_image: String,
     pub options: Vec<CaptchaReactionOption>,
+    #[serde(default)]
+    pub spoiler: Option<CaptchaSpoilerPayload>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +93,7 @@ struct ChallengeRequest<'a> {
     action: &'a str,
     theme: &'a str,
     locale: &'a str,
+    chat_style: &'a str,
 }
 
 #[derive(Serialize)]
@@ -131,6 +146,7 @@ impl MezonCaptchaClient {
             action,
             theme,
             locale,
+            chat_style: "spoiler",
         };
         self.post_json("/v1/challenge", &body).await
     }

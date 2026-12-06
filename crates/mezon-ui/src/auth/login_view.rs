@@ -1,11 +1,14 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use gpui::{
-    Animation, AnimationExt as _, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    MouseButton, RenderImage, SharedString, Subscription, Task, Window, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, white,
+    Animation, AnimationExt as _, App, Bounds, Context, DragMoveEvent, Empty, Entity, FocusHandle,
+    Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels, RenderImage, SharedString,
+    Subscription, Task, Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*,
+    px, rgb, rgba, white,
 };
 use mezon_client::{
     CaptchaApiError, CaptchaChallengeMode, CaptchaChallengeResponse, MezonCaptchaClient,
@@ -19,7 +22,7 @@ use crate::app::window_controls;
 use crate::components::compositions::OtpInput;
 use crate::components::primitives::{
     Dropdown, DropdownTriggerStyle, FocusCycle, Icon, IconName, Input, InputEvent, InputState,
-    Spinner,
+    Slider, SliderEvent, SliderState, Spinner,
 };
 use crate::phone_util::{LOGIN_COUNTRIES, build_login_phone, mask_phone, phone_error_key};
 
@@ -39,9 +42,41 @@ impl OtpKind {
 }
 
 #[derive(Clone)]
+struct DragSpoilerLens;
+
+impl Render for DragSpoilerLens {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone)]
 struct CaptchaOptionItem {
     id: String,
     image: Arc<RenderImage>,
+}
+
+struct DecodedSpoilerLens {
+    lens_image: Arc<RenderImage>,
+    stage_width: u32,
+    stage_height: u32,
+    lens_width: u32,
+    lens_height: u32,
+    initial_offset_x: u32,
+}
+
+struct CaptchaSpoilerState {
+    lens_image: Arc<RenderImage>,
+    stage_width: u32,
+    stage_height: u32,
+    lens_width: u32,
+    lens_height: u32,
+    offset_x: u32,
+    dragged: bool,
+    drag_grab_offset: f32,
+    stage_bounds: Rc<Cell<Bounds<Pixels>>>,
+    slider: Entity<SliderState>,
+    _slider_sub: Subscription,
 }
 
 struct CaptchaModalState {
@@ -54,6 +89,7 @@ struct CaptchaModalState {
     bot_name: String,
     prompt_text: String,
     prompt_image: Arc<RenderImage>,
+    spoiler: Option<CaptchaSpoilerState>,
     options: Vec<CaptchaOptionItem>,
     verifying: bool,
     hint_error: Option<String>,
@@ -67,6 +103,7 @@ struct DecodedChatCaptcha {
     bot_name: String,
     prompt_text: String,
     prompt_image: Arc<RenderImage>,
+    spoiler: Option<DecodedSpoilerLens>,
     options: Vec<CaptchaOptionItem>,
 }
 
@@ -605,6 +642,47 @@ impl LoginView {
             });
         });
 
+        let spoiler = chat.spoiler.map(|sp| {
+            let max_x = sp.stage_width.saturating_sub(sp.lens_width);
+            let init_x = sp.initial_offset_x.min(max_x);
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(max_x.max(1) as f32)
+                    .step(1.0)
+                    .default_value(init_x as f32)
+            });
+            let slider_sub = cx.subscribe(
+                &slider,
+                move |this, _slider, event: &SliderEvent, cx| {
+                    let SliderEvent::Change(val) = event;
+                    if let Some(modal) = this.captcha_modal.as_mut()
+                        && let Some(sp_state) = modal.spoiler.as_mut()
+                    {
+                        let next_x = val.start().round().clamp(0.0, max_x as f32) as u32;
+                        if sp_state.offset_x != next_x || !sp_state.dragged {
+                            sp_state.offset_x = next_x;
+                            sp_state.dragged = true;
+                            cx.notify();
+                        }
+                    }
+                },
+            );
+            CaptchaSpoilerState {
+                lens_image: sp.lens_image,
+                stage_width: sp.stage_width,
+                stage_height: sp.stage_height,
+                lens_width: sp.lens_width,
+                lens_height: sp.lens_height,
+                offset_x: init_x,
+                dragged: false,
+                drag_grab_offset: sp.lens_width as f32 * 0.5,
+                stage_bounds: Rc::new(Cell::new(Bounds::default())),
+                slider,
+                _slider_sub: slider_sub,
+            }
+        });
+
         self.captcha_modal = Some(CaptchaModalState {
             kind,
             target,
@@ -615,11 +693,28 @@ impl LoginView {
             bot_name: chat.bot_name,
             prompt_text: chat.prompt_text,
             prompt_image: chat.prompt_image,
+            spoiler,
             options: chat.options,
             verifying: false,
             hint_error,
             _pow_task: Some(pow_task),
         });
+    }
+
+    fn set_spoiler_offset(&mut self, next_x: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.captcha_modal.as_mut() else {
+            return;
+        };
+        let Some(sp) = modal.spoiler.as_mut() else {
+            return;
+        };
+        let max_x = sp.stage_width.saturating_sub(sp.lens_width);
+        let clamped = next_x.round().clamp(0.0, max_x as f32) as u32;
+        sp.offset_x = clamped;
+        sp.dragged = true;
+        let slider = sp.slider.clone();
+        slider.update(cx, |s, cx| s.set_value(clamped as f32, window, cx));
+        cx.notify();
     }
 
     fn handle_captcha_option_click(entity: &Entity<LoginView>, option_id: String, cx: &mut App) {
@@ -982,12 +1077,177 @@ impl LoginView {
                     .text_color(rgb(0xd1d5db))
                     .child(modal.prompt_text.clone()),
             )
-            .child(
-                div()
-                    .ml(px(36.))
-                    .mb_3()
-                    .child(img(modal.prompt_image.clone()).w(px(240.)).h(px(104.))),
-            )
+            .child({
+                if let Some(sp) = modal.spoiler.as_ref() {
+                    let stage_w = sp.stage_width as f32;
+                    let stage_h = sp.stage_height as f32;
+                    let lens_w = sp.lens_width as f32;
+                    let lens_h = sp.lens_height as f32;
+                    let offset_x = sp.offset_x as f32;
+                    let dragged = sp.dragged;
+                    let bounds_cell = sp.stage_bounds.clone();
+                    let slider = sp.slider.clone();
+
+                    div()
+                        .ml(px(36.))
+                        .mb_3()
+                        .w(px(stage_w))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("captcha-spoiler-stage")
+                                .relative()
+                                .w(px(stage_w))
+                                .h(px(stage_h))
+                                .rounded(px(12.))
+                                .overflow_hidden()
+                                .cursor_col_resize()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                        let Some(sp_state) = this
+                                            .captcha_modal
+                                            .as_mut()
+                                            .and_then(|m| m.spoiler.as_mut())
+                                        else {
+                                            return;
+                                        };
+                                        let left: f32 = sp_state.stage_bounds.get().left().into();
+                                        let pos_x: f32 = e.position.x.into();
+                                        let local_x = pos_x - left;
+                                        let curr_x = sp_state.offset_x as f32;
+                                        let lw = sp_state.lens_width as f32;
+                                        if local_x >= curr_x && local_x <= curr_x + lw {
+                                            sp_state.drag_grab_offset = local_x - curr_x;
+                                        } else {
+                                            sp_state.drag_grab_offset = lw * 0.5;
+                                            let next_x = local_x - sp_state.drag_grab_offset;
+                                            this.set_spoiler_offset(next_x, window, cx);
+                                        }
+                                    }),
+                                )
+                                .on_drag(DragSpoilerLens, |drag, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.new(|_| drag.clone())
+                                })
+                                .on_drag_move(cx.listener(
+                                    |this, e: &DragMoveEvent<DragSpoilerLens>, window, cx| {
+                                        let Some((left, grab)) = this
+                                            .captcha_modal
+                                            .as_ref()
+                                            .and_then(|m| m.spoiler.as_ref())
+                                            .map(|sp| {
+                                                let l: f32 = sp.stage_bounds.get().left().into();
+                                                (l, sp.drag_grab_offset)
+                                            })
+                                        else {
+                                            return;
+                                        };
+                                        let pos_x: f32 = e.event.position.x.into();
+                                        this.set_spoiler_offset(pos_x - left - grab, window, cx);
+                                    },
+                                ))
+                                .child(
+                                    img(modal.prompt_image.clone())
+                                        .w(px(stage_w))
+                                        .h(px(stage_h)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(offset_x))
+                                        .w(px(lens_w))
+                                        .h(px(lens_h))
+                                        .child(
+                                            img(sp.lens_image.clone())
+                                                .w(px(lens_w))
+                                                .h(px(lens_h)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .rounded(px(8.))
+                                                .border_2()
+                                                .border_color(rgba(0xffffffdc)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .bottom(px(4.))
+                                                .right(px(5.))
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(rgba(0x0f121ec8))
+                                                .text_xs()
+                                                .text_color(white())
+                                                .child("👀"),
+                                        ),
+                                )
+                                .when(!dragged, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(5.))
+                                            .left(px(6.))
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(rgba(0x0f121ec8))
+                                            .text_color(rgb(0xcbd5ff))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("SPOILER"),
+                                    )
+                                })
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| bounds_cell.set(bounds),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .size_full(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(0x9ca3af))
+                                        .child("◀"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(
+                                            Slider::new(&slider)
+                                                .horizontal()
+                                                .percentage_positioning(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(0x9ca3af))
+                                        .child("▶"),
+                                ),
+                        )
+                } else {
+                    div()
+                        .ml(px(36.))
+                        .mb_3()
+                        .child(img(modal.prompt_image.clone()).w(px(240.)).h(px(104.)))
+                }
+            })
             .child(pills)
             .when_some(status_text, |el, (msg, col)| {
                 el.child(
@@ -1850,6 +2110,20 @@ fn decode_data_uri_render_image(data_uri: &str) -> Option<Arc<RenderImage>> {
 fn decode_chat_captcha(ch: CaptchaChallengeResponse) -> Option<DecodedChatCaptcha> {
     let chat = ch.chat?;
     let prompt_image = decode_data_uri_render_image(&chat.prompt_image)?;
+    let spoiler = match chat.spoiler {
+        Some(sp) => {
+            let lens_image = decode_data_uri_render_image(&sp.lens_image)?;
+            Some(DecodedSpoilerLens {
+                lens_image,
+                stage_width: sp.stage_width.max(1),
+                stage_height: sp.stage_height.max(1),
+                lens_width: sp.lens_width.max(1),
+                lens_height: sp.lens_height.max(1),
+                initial_offset_x: sp.initial_offset_x,
+            })
+        }
+        None => None,
+    };
     let mut options = Vec::with_capacity(chat.options.len());
     for opt in chat.options {
         let image = decode_data_uri_render_image(&opt.image)?;
@@ -1862,6 +2136,7 @@ fn decode_chat_captcha(ch: CaptchaChallengeResponse) -> Option<DecodedChatCaptch
         bot_name: chat.bot_name,
         prompt_text: chat.prompt_text,
         prompt_image,
+        spoiler,
         options,
     })
 }

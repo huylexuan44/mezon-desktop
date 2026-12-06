@@ -51,7 +51,7 @@ pub use auth::{
 pub use captcha::{
     CaptchaApiError, CaptchaChallengeMode, CaptchaChallengeResponse, CaptchaChatPayload,
     CaptchaPowPayload, CaptchaReactionOption, CaptchaRiskTier, CaptchaSolveResponse,
-    MezonCaptchaClient, solve_pow as solve_captcha_pow,
+    CaptchaSpoilerPayload, MezonCaptchaClient, solve_pow as solve_captcha_pow,
 };
 pub use channel_app_launch::{ChannelAppLaunchParams, build_channel_app_url, encode_url_param};
 pub use endpoint_health::{EndpointHealth, RealtimeEndpoint};
