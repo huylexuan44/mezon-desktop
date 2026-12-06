@@ -21,6 +21,7 @@ pub mod channel_users;
 pub mod clan;
 pub mod clan_load;
 pub mod clan_members;
+pub mod clan_template;
 pub mod compose;
 pub mod config;
 pub mod connection;
@@ -146,6 +147,7 @@ pub use clan_load::ClanLoadScheduler;
 pub use clan_members::{
     ClanMember, ClanMembersEvent, ClanMembersStore, User, split_members_by_status,
 };
+pub use clan_template::{ClanTemplateChannel, ClanTemplateError, ClanTemplateSection};
 pub use compose::{ComposeDraft, ComposeStore, ComposeToken, ComposeTokenKind, PendingAttachment};
 pub use config::{
     AppConfig, ProPlanConfig, sticker_display_dimensions, sticker_search_display_dimensions,

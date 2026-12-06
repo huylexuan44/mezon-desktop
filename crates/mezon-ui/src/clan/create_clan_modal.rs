@@ -1,15 +1,16 @@
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, SharedString,
-    Subscription, Task, Window, div, img, prelude::*, px, rgb,
+    AnyElement, AnyWindowHandle, App, AsyncApp, Context, Entity, EntityId, FocusHandle, Focusable,
+    PathPromptOptions, SharedString, Subscription, Task, Window, div, img, prelude::*, px, rgb,
 };
 use mezon_store::{
-    ClanImageMimeType, ClanList, ClanSaveError, MAX_CLAN_LOGO_BYTES, Settings, is_valid_clan_name,
+    ChannelList, ClanId, ClanImageMimeType, ClanList, ClanSaveError, ClanTemplateError,
+    MAX_CLAN_LOGO_BYTES, Settings, is_valid_clan_name,
 };
 
 use crate::app::shell::Shell;
-use crate::clan::templates::{TEMPLATES, TemplateId};
+use crate::clan::templates::{TEMPLATES, TemplateEntry};
 use crate::components::primitives::{
-    Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, h_flex, v_flex,
+    Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, Spinner, h_flex, v_flex,
 };
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
@@ -20,14 +21,74 @@ enum ModalStep {
     ClanDetails,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Validation {
+    Empty,
     InvalidName,
     DuplicateName,
     Validated,
 }
 
 const MODAL_WIDTH: f32 = 480.;
+const LOGO_SIZE: f32 = 81.;
+const LOGO_HOVER_GROUP: &str = "create-clan-logo";
+const BYTES_PER_MB: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogoError {
+    UnsupportedType,
+    TooLarge,
+    UploadFailed,
+}
+
+impl LogoError {
+    fn from_upload(error: &str) -> Self {
+        if error == "Unsupported image file type" {
+            Self::UnsupportedType
+        } else {
+            Self::UploadFailed
+        }
+    }
+
+    fn show(self, locale: &str, window: AnyWindowHandle, cx: &mut AsyncApp) {
+        let (title, content) = match self {
+            Self::UnsupportedType => (
+                mezon_i18n::t(locale, "common.onlyImageFiles"),
+                mezon_i18n::t(locale, "common.uploadImageTypes").to_string(),
+            ),
+            Self::TooLarge => (
+                mezon_i18n::t(locale, "common.filesTooPowerful"),
+                mezon_i18n::t(locale, "common.maxFileSize").replace(
+                    "{{sizeLimit}}",
+                    &format!("{} MB", MAX_CLAN_LOGO_BYTES / BYTES_PER_MB),
+                ),
+            ),
+            Self::UploadFailed => {
+                let message = mezon_i18n::t(locale, "clan.createClanModal.logoUploadFailed");
+                cx.update(|cx| {
+                    Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
+                });
+                return;
+            }
+        };
+        let _ = window.update(cx, |_, window, cx| {
+            Shell::global(cx).update(cx, |shell, cx| {
+                shell.show_upload_limit(title, content, window, cx);
+            });
+        });
+    }
+}
+
+fn check_logo_file(extension: &str, size: Option<u64>) -> Result<(), LogoError> {
+    if !ClanImageMimeType::is_allowed_extension(extension) {
+        return Err(LogoError::UnsupportedType);
+    }
+    match size {
+        None => Err(LogoError::UploadFailed),
+        Some(size) if size > MAX_CLAN_LOGO_BYTES => Err(LogoError::TooLarge),
+        Some(_) => Ok(()),
+    }
+}
 
 pub struct CreateClanModal {
     focus_handle: FocusHandle,
@@ -35,8 +96,9 @@ pub struct CreateClanModal {
     settings: Entity<Settings>,
     name_input: Entity<InputState>,
     step: ModalStep,
-    selected_template: Option<TemplateId>,
+    selected_template: Option<&'static TemplateEntry>,
     logo_url: Option<SharedString>,
+    logo_uploading: bool,
     validation: Validation,
     creating: bool,
     image_cache: Entity<LruImageCache>,
@@ -88,7 +150,8 @@ impl CreateClanModal {
             step: ModalStep::TemplateSelection,
             selected_template: None,
             logo_url: None,
-            validation: Validation::InvalidName,
+            logo_uploading: false,
+            validation: Validation::Empty,
             creating: false,
             image_cache: cx.new(|cx| {
                 LruImageCache::avatar_thumbnail(
@@ -107,8 +170,9 @@ impl CreateClanModal {
 
     fn revalidate(&mut self, cx: &mut Context<Self>) {
         let value = self.name_input.read(cx).value();
-        let value = value.trim();
-        self.validation = if is_valid_clan_name(value) {
+        self.validation = if value.is_empty() {
+            Validation::Empty
+        } else if is_valid_clan_name(value.trim()) {
             Validation::Validated
         } else {
             Validation::InvalidName
@@ -116,7 +180,7 @@ impl CreateClanModal {
         cx.notify();
     }
 
-    fn go_to_details(&mut self, template: Option<TemplateId>, cx: &mut Context<Self>) {
+    fn go_to_details(&mut self, template: Option<&'static TemplateEntry>, cx: &mut Context<Self>) {
         self.selected_template = template;
         self.step = ModalStep::ClanDetails;
         cx.notify();
@@ -126,13 +190,22 @@ impl CreateClanModal {
         self.step = ModalStep::TemplateSelection;
         self.selected_template = None;
         self.logo_url = None;
-        self.validation = Validation::InvalidName;
+        self.logo_uploading = false;
+        self._logo_task = None;
+        self.validation = Validation::Empty;
         self.name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
-    fn pick_logo(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn can_create(&self) -> bool {
+        self.validation == Validation::Validated && !self.creating && !self.logo_uploading
+    }
+
+    fn pick_logo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.logo_uploading || self.creating {
+            return;
+        }
         let locale = self.settings.read(cx).language.clone();
         let prompt: SharedString = mezon_i18n::t(&locale, "setting.profile.chooseAvatar")
             .to_string()
@@ -143,20 +216,23 @@ impl CreateClanModal {
             multiple: false,
             prompt: Some(prompt),
         });
+        let window = window.window_handle();
         self._logo_task.take();
         self._logo_task = Some(cx.spawn(async move |this, cx| {
-            let finish = |this: &mut CreateClanModal| {
+            let finish = |this: &mut CreateClanModal, cx: &mut Context<CreateClanModal>| {
+                this.logo_uploading = false;
                 this._logo_task = None;
+                cx.notify();
             };
 
             let Some(paths) = crate::util::file_dialog::resolve(rx, cx).await else {
-                let _ = this.update(cx, |this, _| finish(this));
+                let _ = this.update(cx, finish);
                 return;
             };
             let path = match paths.into_iter().next() {
                 Some(p) => p,
                 None => {
-                    let _ = this.update(cx, |this, _| finish(this));
+                    let _ = this.update(cx, finish);
                     return;
                 }
             };
@@ -166,42 +242,27 @@ impl CreateClanModal {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !ClanImageMimeType::is_allowed_extension(&ext) {
-                tracing::warn!("logo pick rejected: unsupported file type .{ext}");
-                let _ = this.update(cx, |this, _| finish(this));
-                return;
-            }
-
             let path_buf = path.clone();
-            let file_size = match cx
+            let file_size = cx
                 .background_spawn(async move { std::fs::metadata(&path_buf).ok().map(|m| m.len()) })
-                .await
-            {
-                Some(size) => size,
-                None => {
-                    tracing::warn!("logo pick: cannot read file metadata");
-                    let _ = this.update(cx, |this, _| finish(this));
-                    return;
-                }
-            };
-            if file_size > MAX_CLAN_LOGO_BYTES {
-                tracing::warn!(
-                    "logo pick rejected: file size {} > {} bytes",
-                    file_size,
-                    MAX_CLAN_LOGO_BYTES
-                );
-                let _ = this.update(cx, |this, _| finish(this));
+                .await;
+            if let Err(error) = check_logo_file(&ext, file_size) {
+                tracing::warn!("logo pick rejected: {error:?}, .{ext}, {file_size:?} bytes");
+                error.show(&locale, window, cx);
+                let _ = this.update(cx, finish);
                 return;
             }
 
             let task = match this.update(cx, |modal, cx| {
+                modal.logo_uploading = true;
+                cx.notify();
                 modal.clan_list.update(cx, |store, cx| {
                     store.upload_clan_image(&path, MAX_CLAN_LOGO_BYTES, cx)
                 })
             }) {
                 Ok(t) => t,
                 Err(_) => {
-                    let _ = this.update(cx, |this, _| finish(this));
+                    let _ = this.update(cx, finish);
                     return;
                 }
             };
@@ -209,24 +270,26 @@ impl CreateClanModal {
                 Ok(url) => {
                     let _ = this.update(cx, |modal, cx| {
                         modal.logo_url = Some(SharedString::from(url));
-                        finish(modal);
-                        cx.notify();
+                        finish(modal, cx);
                     });
                 }
                 Err(e) => {
                     tracing::error!("logo upload failed: {e}");
-                    let _ = this.update(cx, |this, _| finish(this));
+                    LogoError::from_upload(&e).show(&locale, window, cx);
+                    let _ = this.update(cx, finish);
                 }
             }
         }));
     }
 
     fn create_clan(&mut self, cx: &mut Context<Self>) {
-        if self.validation != Validation::Validated || self.creating {
+        if !self.can_create() {
             return;
         }
         let name = self.name_input.read(cx).value().trim().to_string();
         let logo = self.logo_url.as_deref().unwrap_or_default().to_string();
+        let template = self.selected_template;
+        let modal_id = cx.entity_id();
         self.creating = true;
         cx.notify();
 
@@ -234,10 +297,15 @@ impl CreateClanModal {
             .clan_list
             .update(cx, |store, cx| store.create_clan(name, logo, cx));
         self._create_task = Some(cx.spawn(async move |this, cx| match task.await {
-            Ok(_clan_id) => {
+            Ok(clan_id) => {
                 cx.update(|cx| {
                     crate::router::navigate(cx, crate::router::Route::Chat);
-                    Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
+                    match template {
+                        Some(template) => apply_template(clan_id, template, modal_id, cx),
+                        None => {
+                            Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
+                        }
+                    }
                 });
             }
             Err(ClanSaveError::DuplicateName) => {
@@ -318,7 +386,7 @@ impl CreateClanModal {
             .iter()
             .map(|entry| {
                 let label: SharedString = mezon_i18n::t(locale, entry.key).to_string().into();
-                let template_id = entry.id;
+                let template = Some(entry);
                 let icon = entry.icon;
                 let template_icon = Icon::new(icon)
                     .size(px(20.))
@@ -339,7 +407,7 @@ impl CreateClanModal {
                     .mb_2()
                     .hover(|s| s.border_color(theme.brand))
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.go_to_details(Some(template_id), cx)
+                        this.go_to_details(template, cx);
                     }))
                     .child(template_icon)
                     .child(
@@ -412,36 +480,68 @@ impl CreateClanModal {
                 .to_string()
                 .into();
 
-        let logo_el: AnyElement = if let Some(ref url) = self.logo_url {
-            img(url.clone())
-                .w(px(81.))
-                .h(px(81.))
-                .rounded_full()
-                .object_fit(gpui::ObjectFit::Cover)
-                .into_any_element()
-        } else {
-            div()
-                .id("logo-upload-placeholder")
-                .w(px(81.))
-                .h(px(81.))
-                .rounded_full()
-                .border_1()
-                .border_color(theme.text_muted)
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| this.pick_logo(window, cx)))
-                .child(Icon::new(IconName::Camera).size(px(24.)).selected(false))
-                .child(
+        let logo_uploading = self.logo_uploading;
+        let logo_el = div()
+            .id("create-clan-logo")
+            .debug_selector(|| "create-clan-logo".into())
+            .group(LOGO_HOVER_GROUP)
+            .relative()
+            .size(px(LOGO_SIZE))
+            .rounded_full()
+            .when(!logo_uploading && !self.creating, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_logo(window, cx)))
+            })
+            .map(|el| match &self.logo_url {
+                Some(url) => el.child(
+                    img(url.clone())
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(gpui::ObjectFit::Cover),
+                ),
+                None => el
+                    .border_1()
+                    .border_color(theme.text_muted)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(IconName::Camera).size(px(24.)).selected(false))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(theme.text_secondary)
+                            .child(upload_label),
+                    ),
+            })
+            .when(logo_uploading || self.logo_url.is_some(), |el| {
+                el.child(
                     div()
-                        .text_size(px(14.))
-                        .text_color(theme.text_secondary)
-                        .child(upload_label),
+                        .absolute()
+                        .inset_0()
+                        .rounded_full()
+                        .bg(gpui::black().opacity(0.6))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .map(|overlay| {
+                            if logo_uploading {
+                                overlay.child(Spinner::new().color(gpui::white()))
+                            } else {
+                                overlay
+                                    .invisible()
+                                    .when(!self.creating, |overlay| {
+                                        overlay.group_hover(LOGO_HOVER_GROUP, |s| s.visible())
+                                    })
+                                    .child(
+                                        Icon::new(IconName::Camera)
+                                            .size(px(24.))
+                                            .text_color(gpui::white()),
+                                    )
+                            }
+                        }),
                 )
-                .into_any_element()
-        };
+            });
 
         let show_invalid_name = self.validation == Validation::InvalidName;
         let show_duplicate = self.validation == Validation::DuplicateName;
@@ -530,11 +630,40 @@ impl CreateClanModal {
     }
 }
 
+fn apply_template(
+    clan_id: ClanId,
+    template: &'static TemplateEntry,
+    modal_id: EntityId,
+    cx: &mut App,
+) {
+    let task = ChannelList::global(cx).update(cx, |channels, cx| {
+        channels.apply_clan_template(clan_id, template.sections, cx)
+    });
+    cx.spawn(async move |cx| {
+        let outcome = task.await;
+        cx.update(|cx| {
+            let locale = Settings::try_global(cx)
+                .map(|settings| settings.read(cx).language.clone())
+                .unwrap_or_default();
+            Shell::global(cx).update(cx, |shell, cx| {
+                shell.close_modal_if_current(modal_id, cx);
+                if outcome == Err(ClanTemplateError::Incomplete) {
+                    shell.error(
+                        mezon_i18n::t(&locale, "clan.clanTemplateModal.incomplete"),
+                        cx,
+                    );
+                }
+            });
+        });
+    })
+    .detach();
+}
+
 impl Render for CreateClanModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = self.settings.read(cx).language.clone();
         let step = self.step;
-        let validation = self.validation;
+        let can_create = self.can_create();
         let creating = self.creating;
         let border = cx.theme().border;
         let brand = cx.theme().brand;
@@ -583,6 +712,7 @@ impl Render for CreateClanModal {
                         .label(back_label)
                         .ghost()
                         .text_color(gpui::Hsla::from(brand))
+                        .disabled(creating)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.go_back(window, cx);
                         })),
@@ -591,7 +721,7 @@ impl Render for CreateClanModal {
                     Button::new("create-clan")
                         .label(create_label)
                         .primary()
-                        .disabled(validation != Validation::Validated || creating)
+                        .disabled(!can_create)
                         .loading(creating)
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.create_clan(cx);
@@ -640,5 +770,174 @@ impl Render for CreateClanModal {
             )
             .child(content)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use gpui::{Empty, Modifiers, TestAppContext, VisualTestContext};
+
+    #[test]
+    fn a_logo_is_rejected_for_its_type_before_its_size() {
+        let too_large = Some(MAX_CLAN_LOGO_BYTES + 1);
+        assert_eq!(
+            check_logo_file("pdf", too_large),
+            Err(LogoError::UnsupportedType)
+        );
+        assert_eq!(
+            check_logo_file("", Some(1)),
+            Err(LogoError::UnsupportedType)
+        );
+        assert_eq!(check_logo_file("png", too_large), Err(LogoError::TooLarge));
+        assert_eq!(check_logo_file("png", None), Err(LogoError::UploadFailed));
+        assert_eq!(check_logo_file("png", Some(MAX_CLAN_LOGO_BYTES)), Ok(()));
+    }
+
+    #[test]
+    fn a_renamed_non_image_is_reported_as_a_wrong_type() {
+        let path = std::env::temp_dir().join(format!("mezon-fake-logo-{}.png", std::process::id()));
+        std::fs::write(&path, b"not an image").expect("write temp file");
+        let error = mezon_store::validate_clan_image_file(&path, MAX_CLAN_LOGO_BYTES)
+            .expect_err("non-image bytes must fail");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(LogoError::from_upload(&error), LogoError::UnsupportedType);
+        assert_eq!(
+            LogoError::from_upload("network timeout"),
+            LogoError::UploadFailed
+        );
+    }
+
+    #[gpui::test]
+    fn a_rejected_logo_shows_a_popup_and_returns_to_the_modal(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let (shell, modal_id) = cx.update(|cx| {
+            crate::router::Router::init(cx);
+            let shell = Shell::init(cx);
+            let modal = cx.new(|_| Empty);
+            let modal_id = modal.entity_id();
+            shell.update(cx, |shell, cx| shell.show_modal(modal.into(), cx));
+            (shell, modal_id)
+        });
+        for error in [LogoError::TooLarge, LogoError::UnsupportedType] {
+            error.show("en", window.into(), &mut cx.to_async());
+            shell.read_with(cx, |shell, _| {
+                assert!(shell.modal_view_id().is_some_and(|id| id != modal_id));
+            });
+            window
+                .update(cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| shell.dismiss_modal(window, cx));
+                })
+                .expect("window is open");
+            shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.modal_view_id(), Some(modal_id));
+            });
+        }
+    }
+
+    fn open_details(cx: &mut TestAppContext) -> (Entity<CreateClanModal>, &mut VisualTestContext) {
+        let (clan_list, settings) = cx.update(|cx| {
+            mezon_theme::set_theme(mezon_theme::resolve_theme("dark"), cx);
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            mezon_store::RealtimeDispatch::init(api.clone(), cx);
+            (ClanList::init(api, cx), cx.new(|_| Settings::default()))
+        });
+        let (modal, cx) = cx.add_window_view(|window, cx| {
+            let mut modal = CreateClanModal::new(clan_list, settings, window, cx);
+            modal.go_to_details(None, cx);
+            modal.logo_url = Some("https://test.example/old.png".into());
+            modal.validation = Validation::Validated;
+            modal
+        });
+        cx.run_until_parked();
+        (modal, cx)
+    }
+
+    fn click_logo(cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds("create-clan-logo")
+            .expect("logo is rendered");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    #[gpui::test]
+    fn an_uploaded_logo_can_be_picked_again_and_survives_a_cancel(cx: &mut TestAppContext) {
+        let (modal, cx) = open_details(cx);
+        click_logo(cx);
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(
+                modal.logo_url.as_deref(),
+                Some("https://test.example/old.png")
+            );
+            assert!(modal.can_create());
+        });
+        click_logo(cx);
+        assert!(cx.did_prompt_for_paths());
+    }
+
+    #[gpui::test]
+    fn a_running_upload_blocks_creating_and_picking_until_going_back(cx: &mut TestAppContext) {
+        let (modal, cx) = open_details(cx);
+        modal.update(cx, |modal, cx| {
+            modal.logo_uploading = true;
+            modal._logo_task = Some(Task::ready(()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_logo(cx);
+        assert!(!cx.did_prompt_for_paths());
+        modal.update(cx, |modal, cx| {
+            modal.create_clan(cx);
+            assert!(!modal.creating);
+        });
+        modal.update_in(cx, |modal, window, cx| modal.go_back(window, cx));
+        modal.read_with(cx, |modal, _| {
+            assert!(!modal.logo_uploading);
+            assert!(modal._logo_task.is_none());
+            assert_eq!(modal.logo_url, None);
+        });
+    }
+
+    #[gpui::test]
+    fn the_invalid_name_error_waits_for_a_typed_name(cx: &mut TestAppContext) {
+        let (modal, cx) = open_details(cx);
+        modal.update_in(cx, |modal, window, cx| {
+            modal.go_back(window, cx);
+            modal.go_to_details(None, cx);
+        });
+        cx.run_until_parked();
+        let validation = |cx: &mut VisualTestContext| {
+            modal.read_with(cx, |modal, _| {
+                assert_eq!(
+                    modal.can_create(),
+                    modal.validation == Validation::Validated
+                );
+                modal.validation
+            })
+        };
+        assert_eq!(validation(cx), Validation::Empty);
+
+        for (typed, expected) in [
+            ("-clan", Validation::InvalidName),
+            ("   ", Validation::InvalidName),
+            ("My clan", Validation::Validated),
+            ("", Validation::Empty),
+        ] {
+            modal.update_in(cx, |modal, window, cx| {
+                modal
+                    .name_input
+                    .update(cx, |input, cx| input.set_value(typed, window, cx));
+            });
+            cx.run_until_parked();
+            assert_eq!(validation(cx), expected, "{typed:?}");
+        }
     }
 }

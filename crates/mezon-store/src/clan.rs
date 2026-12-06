@@ -1389,7 +1389,7 @@ impl ClanList {
         name: String,
         logo: String,
         cx: &mut Context<Self>,
-    ) -> Task<Result<String, ClanSaveError>> {
+    ) -> Task<Result<ClanId, ClanSaveError>> {
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
             let trimmed = name.trim().to_string();
@@ -1404,13 +1404,13 @@ impl ClanList {
                 .create_clan_desc(&trimmed, &logo, "")
                 .await
                 .map_err(|e| ClanSaveError::Other(e.to_string()))?;
-            let clan_id = desc.clan_id;
+            let clan_id = ClanId(desc.clan_id);
             this.update(cx, |this, cx| {
                 apply_created_clan(&mut this.clans, desc);
-                this.select_clan(ClanId(clan_id), cx);
+                this.select_clan(clan_id, cx);
             })
             .map_err(|_| ClanSaveError::Other("store dropped".into()))?;
-            Ok(clan_id.to_string())
+            Ok(clan_id)
         })
     }
 
