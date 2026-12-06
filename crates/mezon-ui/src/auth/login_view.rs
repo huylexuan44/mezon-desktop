@@ -5,10 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use gpui::{
-    Animation, AnimationExt as _, App, Bounds, Context, DragMoveEvent, Empty, Entity, FocusHandle,
-    Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels, RenderImage, SharedString,
-    Subscription, Task, Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*,
-    px, rgb, rgba, white,
+    Animation, AnimationExt as _, App, Bounds, BoxShadow, Context, DragMoveEvent, Empty, Entity,
+    FocusHandle, Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels, RenderImage,
+    SharedString, Subscription, Task, Window, canvas, div, img, linear_color_stop, linear_gradient,
+    point, prelude::*, px, rgb, rgba, white,
 };
 use mezon_client::{
     CaptchaApiError, CaptchaChallengeMode, CaptchaChallengeResponse, MezonCaptchaClient,
@@ -652,9 +652,8 @@ impl LoginView {
                     .step(1.0)
                     .default_value(init_x as f32)
             });
-            let slider_sub = cx.subscribe(
-                &slider,
-                move |this, _slider, event: &SliderEvent, cx| {
+            let slider_sub =
+                cx.subscribe(&slider, move |this, _slider, event: &SliderEvent, cx| {
                     let SliderEvent::Change(val) = event;
                     if let Some(modal) = this.captcha_modal.as_mut()
                         && let Some(sp_state) = modal.spoiler.as_mut()
@@ -666,8 +665,7 @@ impl LoginView {
                             cx.notify();
                         }
                     }
-                },
-            );
+                });
             CaptchaSpoilerState {
                 lens_image: sp.lens_image,
                 stage_width: sp.stage_width,
@@ -944,6 +942,16 @@ impl LoginView {
         let is_vi = locale.to_lowercase().starts_with("vi");
         let verifying = modal.verifying;
 
+        let pixel_shadow = |offset: f32, hex: u32| {
+            vec![BoxShadow {
+                color: Hsla::from(rgb(hex)),
+                offset: point(px(offset), px(offset)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: false,
+            }]
+        };
+
         let entity_close = cx.entity().clone();
         let mut pills = div().flex().flex_wrap().gap_2().ml(px(36.));
         for (idx, opt) in modal.options.iter().enumerate() {
@@ -955,15 +963,15 @@ impl LoginView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(50.))
-                    .h(px(40.))
-                    .rounded(px(10.))
-                    .bg(rgb(0x2b2e3f))
-                    .border_1()
-                    .border_color(rgb(0x3a3f57))
+                    .w(px(52.))
+                    .h(px(42.))
+                    .bg(rgb(0x1f253a))
+                    .border_2()
+                    .border_color(rgb(0x455075))
+                    .shadow(pixel_shadow(2., 0x070910))
                     .when(!verifying, |el| {
                         el.cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x353950)).border_color(rgb(0x5865f2)))
+                            .hover(|s| s.bg(rgb(0x2b3454)).border_color(rgb(0x4fd1ff)))
                             .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                                 Self::handle_captcha_option_click(
                                     &entity_click,
@@ -972,7 +980,7 @@ impl LoginView {
                                 );
                             })
                     })
-                    .when(verifying, |el| el.opacity(0.6))
+                    .when(verifying, |el| el.opacity(0.55))
                     .child(img(opt.image.clone()).w(px(28.)).h(px(28.))),
             );
         }
@@ -984,25 +992,25 @@ impl LoginView {
                 } else {
                     "Verifying...".to_string()
                 },
-                rgb(0x9ca3af),
+                rgb(0x9aa7cc),
             ))
         } else {
             modal
                 .hint_error
                 .as_ref()
-                .map(|e| (e.clone(), rgb(0xf87171)))
+                .map(|e| (e.clone(), rgb(0xff5a79)))
         };
 
         let card = div()
             .flex()
             .flex_col()
-            .w(px(344.))
-            .p(px(16.))
-            .rounded(px(16.))
-            .bg(rgb(0x1e202b))
-            .border_1()
-            .border_color(rgb(0x32364a))
-            .shadow_lg()
+            .w(px(352.))
+            .p(px(14.))
+            .font_family("monospace")
+            .bg(rgb(0x141826))
+            .border_2()
+            .border_color(rgb(0x455075))
+            .shadow(pixel_shadow(4., 0x070910))
             .occlude()
             .child(
                 div()
@@ -1010,7 +1018,10 @@ impl LoginView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .pb_2()
                     .mb_2()
+                    .border_b_2()
+                    .border_color(rgb(0x2a324d))
                     .child(
                         div()
                             .flex()
@@ -1023,8 +1034,10 @@ impl LoginView {
                                     .items_center()
                                     .justify_center()
                                     .size(px(28.))
-                                    .rounded_full()
                                     .bg(rgb(0x5865f2))
+                                    .border_2()
+                                    .border_color(rgb(0x818cf8))
+                                    .shadow(pixel_shadow(2., 0x070910))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(white())
@@ -1032,18 +1045,20 @@ impl LoginView {
                             )
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(white())
-                                    .child(modal.bot_name.clone()),
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xedf1ff))
+                                    .child(modal.bot_name.to_uppercase()),
                             )
                             .child(
                                 div()
-                                    .px(px(5.))
+                                    .px(px(6.))
                                     .py(px(1.))
-                                    .rounded(px(4.))
                                     .bg(rgb(0x5865f2))
-                                    .text_xs()
+                                    .border_2()
+                                    .border_color(rgb(0x818cf8))
+                                    .shadow(pixel_shadow(2., 0x070910))
+                                    .text_size(px(9.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(white())
                                     .child("BOT"),
@@ -1052,13 +1067,20 @@ impl LoginView {
                     .child(
                         div()
                             .id("captcha-close")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.))
-                            .text_sm()
-                            .text_color(rgb(0x9ca3af))
+                            .px(px(7.))
+                            .py(px(1.))
+                            .bg(rgb(0x1f253a))
+                            .border_2()
+                            .border_color(rgb(0x455075))
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x9aa7cc))
                             .cursor_pointer()
-                            .hover(|s| s.text_color(white()).bg(rgb(0x2b2e3f)))
+                            .hover(|s| {
+                                s.text_color(white())
+                                    .bg(rgb(0x2b3454))
+                                    .border_color(rgb(0xff5a79))
+                            })
                             .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                                 entity_close.update(cx, |this, cx| {
                                     this.captcha_modal = None;
@@ -1074,7 +1096,7 @@ impl LoginView {
                     .ml(px(36.))
                     .mb_2()
                     .text_xs()
-                    .text_color(rgb(0xd1d5db))
+                    .text_color(rgb(0xa7b4d8))
                     .child(modal.prompt_text.clone()),
             )
             .child({
@@ -1091,126 +1113,145 @@ impl LoginView {
                     div()
                         .ml(px(36.))
                         .mb_3()
-                        .w(px(stage_w))
+                        .w(px(stage_w + 4.))
                         .flex()
                         .flex_col()
                         .gap_2()
                         .child(
                             div()
-                                .id("captcha-spoiler-stage")
-                                .relative()
-                                .w(px(stage_w))
-                                .h(px(stage_h))
-                                .rounded(px(12.))
-                                .overflow_hidden()
-                                .cursor_col_resize()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                                        let Some(sp_state) = this
-                                            .captcha_modal
-                                            .as_mut()
-                                            .and_then(|m| m.spoiler.as_mut())
-                                        else {
-                                            return;
-                                        };
-                                        let left: f32 = sp_state.stage_bounds.get().left().into();
-                                        let pos_x: f32 = e.position.x.into();
-                                        let local_x = pos_x - left;
-                                        let curr_x = sp_state.offset_x as f32;
-                                        let lw = sp_state.lens_width as f32;
-                                        if local_x >= curr_x && local_x <= curr_x + lw {
-                                            sp_state.drag_grab_offset = local_x - curr_x;
-                                        } else {
-                                            sp_state.drag_grab_offset = lw * 0.5;
-                                            let next_x = local_x - sp_state.drag_grab_offset;
-                                            this.set_spoiler_offset(next_x, window, cx);
-                                        }
-                                    }),
-                                )
-                                .on_drag(DragSpoilerLens, |drag, _, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.new(|_| drag.clone())
-                                })
-                                .on_drag_move(cx.listener(
-                                    |this, e: &DragMoveEvent<DragSpoilerLens>, window, cx| {
-                                        let Some((left, grab)) = this
-                                            .captcha_modal
-                                            .as_ref()
-                                            .and_then(|m| m.spoiler.as_ref())
-                                            .map(|sp| {
-                                                let l: f32 = sp.stage_bounds.get().left().into();
-                                                (l, sp.drag_grab_offset)
-                                            })
-                                        else {
-                                            return;
-                                        };
-                                        let pos_x: f32 = e.event.position.x.into();
-                                        this.set_spoiler_offset(pos_x - left - grab, window, cx);
-                                    },
-                                ))
-                                .child(
-                                    img(modal.prompt_image.clone())
-                                        .w(px(stage_w))
-                                        .h(px(stage_h)),
-                                )
+                                .border_2()
+                                .border_color(rgb(0x596794))
+                                .shadow(pixel_shadow(3., 0x070910))
                                 .child(
                                     div()
-                                        .absolute()
-                                        .top_0()
-                                        .left(px(offset_x))
-                                        .w(px(lens_w))
-                                        .h(px(lens_h))
+                                        .id("captcha-spoiler-stage")
+                                        .relative()
+                                        .w(px(stage_w))
+                                        .h(px(stage_h))
+                                        .overflow_hidden()
+                                        .cursor_col_resize()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, e: &MouseDownEvent, window, cx| {
+                                                    let Some(sp_state) = this
+                                                        .captcha_modal
+                                                        .as_mut()
+                                                        .and_then(|m| m.spoiler.as_mut())
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let left: f32 =
+                                                        sp_state.stage_bounds.get().left().into();
+                                                    let pos_x: f32 = e.position.x.into();
+                                                    let local_x = pos_x - left;
+                                                    let curr_x = sp_state.offset_x as f32;
+                                                    let lw = sp_state.lens_width as f32;
+                                                    if local_x >= curr_x && local_x <= curr_x + lw {
+                                                        sp_state.drag_grab_offset =
+                                                            local_x - curr_x;
+                                                    } else {
+                                                        sp_state.drag_grab_offset = lw * 0.5;
+                                                        let next_x =
+                                                            local_x - sp_state.drag_grab_offset;
+                                                        this.set_spoiler_offset(next_x, window, cx);
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                        .on_drag(DragSpoilerLens, |drag, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.new(|_| drag.clone())
+                                        })
+                                        .on_drag_move(cx.listener(
+                                            |this,
+                                             e: &DragMoveEvent<DragSpoilerLens>,
+                                             window,
+                                             cx| {
+                                                let Some((left, grab)) = this
+                                                    .captcha_modal
+                                                    .as_ref()
+                                                    .and_then(|m| m.spoiler.as_ref())
+                                                    .map(|sp| {
+                                                        let l: f32 =
+                                                            sp.stage_bounds.get().left().into();
+                                                        (l, sp.drag_grab_offset)
+                                                    })
+                                                else {
+                                                    return;
+                                                };
+                                                let pos_x: f32 = e.event.position.x.into();
+                                                this.set_spoiler_offset(
+                                                    pos_x - left - grab,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
                                         .child(
-                                            img(sp.lens_image.clone())
+                                            img(modal.prompt_image.clone())
+                                                .w(px(stage_w))
+                                                .h(px(stage_h)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left(px(offset_x))
                                                 .w(px(lens_w))
-                                                .h(px(lens_h)),
+                                                .h(px(lens_h))
+                                                .child(
+                                                    img(sp.lens_image.clone())
+                                                        .w(px(lens_w))
+                                                        .h(px(lens_h)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .border_2()
+                                                        .border_color(rgb(0x4fd1ff)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom(px(4.))
+                                                        .right(px(4.))
+                                                        .px(px(4.))
+                                                        .py(px(1.))
+                                                        .bg(rgb(0x0c0f1b))
+                                                        .border_2()
+                                                        .border_color(rgb(0x4fd1ff))
+                                                        .text_size(px(10.))
+                                                        .text_color(white())
+                                                        .child("👀"),
+                                                ),
                                         )
+                                        .when(!dragged, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(4.))
+                                                    .left(px(4.))
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .bg(rgb(0x0c0f1b))
+                                                    .border_2()
+                                                    .border_color(rgb(0x596794))
+                                                    .text_color(rgb(0x4fd1ff))
+                                                    .text_size(px(9.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child("SPOILER"),
+                                            )
+                                        })
                                         .child(
-                                            div()
-                                                .absolute()
-                                                .inset_0()
-                                                .rounded(px(8.))
-                                                .border_2()
-                                                .border_color(rgba(0xffffffdc)),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom(px(4.))
-                                                .right(px(5.))
-                                                .px(px(4.))
-                                                .py(px(1.))
-                                                .rounded(px(5.))
-                                                .bg(rgba(0x0f121ec8))
-                                                .text_xs()
-                                                .text_color(white())
-                                                .child("👀"),
-                                        ),
-                                )
-                                .when(!dragged, |el| {
-                                    el.child(
-                                        div()
+                                            canvas(
+                                                move |bounds, _, _| bounds_cell.set(bounds),
+                                                |_, _, _, _| {},
+                                            )
                                             .absolute()
-                                            .top(px(5.))
-                                            .left(px(6.))
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(rgba(0x0f121ec8))
-                                            .text_color(rgb(0xcbd5ff))
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("SPOILER"),
-                                    )
-                                })
-                                .child(
-                                    canvas(
-                                        move |bounds, _, _| bounds_cell.set(bounds),
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .size_full(),
+                                            .size_full(),
+                                        ),
                                 ),
                         )
                         .child(
@@ -1221,23 +1262,19 @@ impl LoginView {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(0x9ca3af))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x9aa7cc))
                                         .child("◀"),
                                 )
+                                .child(div().flex_1().child(
+                                    Slider::new(&slider).horizontal().percentage_positioning(),
+                                ))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .child(
-                                            Slider::new(&slider)
-                                                .horizontal()
-                                                .percentage_positioning(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(0x9ca3af))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x9aa7cc))
                                         .child("▶"),
                                 ),
                         )
@@ -1245,6 +1282,10 @@ impl LoginView {
                     div()
                         .ml(px(36.))
                         .mb_3()
+                        .w(px(244.))
+                        .border_2()
+                        .border_color(rgb(0x596794))
+                        .shadow(pixel_shadow(3., 0x070910))
                         .child(img(modal.prompt_image.clone()).w(px(240.)).h(px(104.)))
                 }
             })
@@ -1255,6 +1296,7 @@ impl LoginView {
                         .ml(px(36.))
                         .mt_2()
                         .text_xs()
+                        .font_weight(FontWeight::BOLD)
                         .text_color(col)
                         .child(msg),
                 )
