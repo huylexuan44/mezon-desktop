@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "Paragraph",
   "canvas.editor.placeholder": "Start typing...",
   "canvas.editor.uploadingImage": "Uploading image...",
+  "canvas.error.saveFailed": "Failed to save canvas",
   "canvas.error.title": "Error",
   "canvas.title.placeholder": "Your canvas title",
   "canvas.toolbar.addLink": "Add link",

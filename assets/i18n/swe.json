@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "Stycke",
   "canvas.editor.placeholder": "Börja skriva...",
   "canvas.editor.uploadingImage": "Laddar upp bild...",
+  "canvas.error.saveFailed": "Kunde inte spara canvas",
   "canvas.error.title": "Fel",
   "canvas.title.placeholder": "Din canvas titel",
   "canvas.toolbar.addLink": "Lägg till länk",

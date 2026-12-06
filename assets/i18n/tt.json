@@ -418,6 +418,7 @@
   "canvas.blocks.paragraph": "Параграф",
   "canvas.editor.placeholder": "Яза башлагыз...",
   "canvas.editor.uploadingImage": "Рәсем йөкләү...",
+  "canvas.error.saveFailed": "Картинаны саклап булмады",
   "canvas.error.title": "Хата",
   "canvas.title.placeholder": "Канвас исеме",
   "canvas.toolbar.addLink": "Сылтама өстәү",

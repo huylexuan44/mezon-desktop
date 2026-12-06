@@ -416,6 +416,7 @@
   "canvas.blocks.paragraph": "Абзац",
   "canvas.editor.placeholder": "Почніть вводити...",
   "canvas.editor.uploadingImage": "Завантаження зображення...",
+  "canvas.error.saveFailed": "Не вдалося зберегти канвас",
   "canvas.error.title": "Помилка",
   "canvas.title.placeholder": "Заголовок вашого канвасу",
   "canvas.toolbar.addLink": "Додати посилання",
