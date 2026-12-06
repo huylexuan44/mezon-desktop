@@ -19,6 +19,7 @@ use ui::{ScrollAxes, Scrollbars, WithScrollbar};
 
 use crate::app::shell::Shell;
 use crate::chat::friends_page::dm_open_failure_message;
+use crate::chat::profile_badges::subscribe_decorations;
 use crate::components::primitives::{Input, InputEvent, InputState};
 use crate::image_cache::{
     AVATAR_ENTRY_MAX_BYTES, AVATAR_IMAGE_CACHE_BYTES, AVATAR_IMAGE_CACHE_CAPACITY, LruImageCache,
@@ -33,7 +34,8 @@ use groups::{
 };
 use items::{
     PaletteItem, PaletteItemKind, PaletteRowActions, ROW_PX, build_palette_items,
-    build_palette_items_from_ctrlk, ensure_palette_sources_loaded, render_palette_row,
+    build_palette_items_from_ctrlk, ensure_palette_sources_loaded, palette_item_user_id,
+    render_palette_row,
 };
 
 pub(crate) const FILTER_DEBOUNCE_MS: u64 = 300;
@@ -55,6 +57,20 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", PaletteMoveDown, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", ::menu::Cancel, Some(KEY_CONTEXT)),
     ]);
+}
+
+fn palette_display_rows_contain_user(
+    items: &[PaletteItem],
+    display_rows: &[PaletteDisplayRow],
+    matches: impl Fn(UserId) -> bool,
+) -> bool {
+    display_rows.iter().any(|row| match row {
+        PaletteDisplayRow::SectionHeader(_) => false,
+        PaletteDisplayRow::Item { item_index } => items
+            .get(*item_index)
+            .and_then(palette_item_user_id)
+            .is_some_and(&matches),
+    })
 }
 
 pub struct CommandPaletteModal {
@@ -80,6 +96,7 @@ pub struct CommandPaletteModal {
     _router_observe: Subscription,
     _ctrlk_observe: Subscription,
     _account_observe: Subscription,
+    _decor_sub: Option<Subscription>,
 }
 
 impl Focusable for CommandPaletteModal {
@@ -135,6 +152,9 @@ impl CommandPaletteModal {
                 palette_browse_context(cx),
                 &section_labels(&locale),
             ));
+            let decor_sub = subscribe_decorations(cx, |this, matches| {
+                palette_display_rows_contain_user(&this.items, &this.display_rows, matches)
+            });
             Self {
                 focus_handle: cx.focus_handle(),
                 locale,
@@ -166,6 +186,7 @@ impl CommandPaletteModal {
                 _router_observe: Subscription::new(|| ()),
                 _ctrlk_observe: Subscription::new(|| ()),
                 _account_observe: Subscription::new(|| ()),
+                _decor_sub: decor_sub,
             }
         });
 
@@ -615,6 +636,7 @@ impl Render for CommandPaletteModal {
             let items = self.items.clone();
             let display_rows = self.display_rows.clone();
             let search_query = search_query.clone();
+            let locale = self.locale.clone();
             let selected_visible = self.selected_visible;
             let entity = cx.weak_entity();
             let list_h = (count as f32 * ROW_PX).min(250.);
@@ -635,6 +657,7 @@ impl Render for CommandPaletteModal {
                         "command-palette-list-inner",
                         count,
                         move |range, _window, cx| {
+                            let avatar_cache = crate::image_cache::shared_small_avatar_cache(cx);
                             let theme = cx.theme();
                             let items = items.clone();
                             let display_rows = display_rows.clone();
@@ -650,6 +673,9 @@ impl Render for CommandPaletteModal {
                                         &search_query,
                                         selected_visible,
                                         entity.clone(),
+                                        &locale,
+                                        &avatar_cache,
+                                        cx,
                                     )
                                 })
                                 .collect::<Vec<_>>()
@@ -713,6 +739,7 @@ impl Render for CommandPaletteModal {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_display_row(
     theme: &crate::theme::Theme,
     visible_ix: usize,
@@ -721,6 +748,9 @@ fn render_display_row(
     search_query: &str,
     selected_visible: usize,
     entity: WeakEntity<CommandPaletteModal>,
+    locale: &str,
+    avatar_cache: &Entity<LruImageCache>,
+    cx: &App,
 ) -> gpui::AnyElement {
     let Some(row) = display_rows.get(visible_ix) else {
         return div().h(px(ROW_PX)).into_any_element();
@@ -745,7 +775,18 @@ fn render_display_row(
             };
             items
                 .get(*item_index)
-                .map(|item| render_palette_row(theme, item, search_query, selected, Some(actions)))
+                .map(|item| {
+                    render_palette_row(
+                        theme,
+                        item,
+                        search_query,
+                        selected,
+                        Some(actions),
+                        locale,
+                        avatar_cache,
+                        cx,
+                    )
+                })
                 .unwrap_or_else(|| div().h(px(ROW_PX)).into_any_element())
         }
     }

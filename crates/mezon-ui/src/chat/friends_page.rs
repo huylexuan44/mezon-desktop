@@ -19,6 +19,9 @@ use crate::app::shell::{FriendRemovalKind, Shell};
 use crate::app::window_controls::APP_HEADER_HEIGHT;
 use crate::chat::call_actions::{CallTarget, call_user};
 use crate::chat::message::{ShareContactModal, share_contact_subject};
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
+};
 use crate::components::primitives::{
     Avatar, ContextMenu, Icon, IconName, Input, InputEvent, InputState, Radio, ToastKind,
     context_menu_at,
@@ -403,11 +406,24 @@ struct FriendRow {
 enum ActivityRow {
     Header(SharedString),
     Item {
+        user_id: UserId,
         label: SharedString,
         description: SharedString,
         avatar_src: SharedString,
         avatar_raw: SharedString,
     },
+}
+
+fn friends_page_contains_user(
+    rows: &[FriendRow],
+    activity_rows: &[ActivityRow],
+    matches: impl Fn(UserId) -> bool,
+) -> bool {
+    rows.iter().any(|row| matches(row.id))
+        || activity_rows.iter().any(|row| match row {
+            ActivityRow::Item { user_id, .. } => matches(*user_id),
+            ActivityRow::Header(_) => false,
+        })
 }
 
 /// The activity groups, in render order, each with its `activity_type` and i18n heading key —
@@ -568,6 +584,9 @@ impl FriendsPage {
                 this.rebuild(cx);
                 cx.notify();
             }
+        }));
+        subs.extend(subscribe_user_decor(cx, |this, matches| {
+            friends_page_contains_user(&this.rows, &this.activity_rows, matches)
         }));
 
         FriendStore::global(cx).update(cx, |store, cx| store.ensure_loaded(cx));
@@ -1014,6 +1033,7 @@ fn build_activity_rows(
         for (a, user) in group {
             let description = activity_row_subtitle(a, locale);
             rows.push(ActivityRow::Item {
+                user_id: a.user_id,
                 label: SharedString::from(user.label.to_string()),
                 description: SharedString::from(description),
                 avatar_src: SharedString::from(imgproxy::avatar_url(cx, user.avatar_url)),
@@ -1202,7 +1222,7 @@ impl Render for FriendsPage {
                     .min_h_0()
                     .w_full()
                     .child(self.render_main(&theme, &locale, cx))
-                    .child(self.render_activity(&theme, cx)),
+                    .child(self.render_activity(&theme, &locale, cx)),
             )
             .when_some(self.open_menu, |el, (user_id, pos)| {
                 el.child(context_menu_at(
@@ -1510,7 +1530,7 @@ impl FriendsPage {
                 }
                 Some(ListEntry::Row(row_ix)) => match rows.get(row_ix) {
                     Some(row) => {
-                        render_friend_row(&theme, row, &avatar_cache, entity.clone(), &locale)
+                        render_friend_row(&theme, row, &avatar_cache, entity.clone(), &locale, cx)
                     }
                     None => div().into_any_element(),
                 },
@@ -1523,17 +1543,25 @@ impl FriendsPage {
         container.child(list)
     }
 
-    fn render_activity(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_activity(
+        &self,
+        theme: &Theme,
+        locale: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let entity = cx.entity();
         let avatar_cache = self.avatar_cache.clone();
         let count = self.activity_rows.len();
         let bg = theme.surfaces.active_friend_list.ramp();
         let row_theme = cx.theme().clone();
+        let locale = SharedString::from(locale.to_string());
         let list = uniform_list("friends-activity-list", count, move |range, _window, cx| {
             let rows = &entity.read(cx).activity_rows;
             range
                 .map(|ix| match rows.get(ix) {
-                    Some(row) => render_activity_row(&row_theme, row, &avatar_cache),
+                    Some(row) => {
+                        render_activity_row(&row_theme, row, ix, &avatar_cache, &locale, cx)
+                    }
                     None => div().into_any_element(),
                 })
                 .collect::<Vec<_>>()
@@ -1768,9 +1796,11 @@ fn render_friend_row(
     avatar_cache: &Entity<LruImageCache>,
     entity: Entity<FriendsPage>,
     locale: &str,
+    cx: &App,
 ) -> gpui::AnyElement {
     let id = row.id;
     let state = row.state;
+    let decor = resolve_user_decor(id, cx);
 
     let mut avatar = Avatar::new()
         .size_px(px(AVATAR_SIZE))
@@ -1783,6 +1813,7 @@ fn render_friend_row(
     } else if !row.avatar_raw.is_empty() {
         avatar = avatar.src(row.avatar_raw.clone());
     }
+    let avatar = decorate_avatar(avatar, px(AVATAR_SIZE), decor.frame, avatar_cache.clone());
 
     let presence_badge: Option<AnyElement> = match row.presence {
         DmAvatarPresence::None => None,
@@ -1827,13 +1858,24 @@ fn render_friend_row(
         .children(presence_badge);
 
     let group_name = row.group_name.clone();
+    let pro_badge = name_pro_badge(("friend-row-pro", id.get() as usize), decor.pro, locale, cx);
     let mut name_line = div()
         .flex()
         .items_center()
         .gap_1()
         .text_size(px(16.))
         .text_color(theme.tokens.text_theme_primary)
-        .child(div().truncate().child(row.label.clone()));
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .min_w_0()
+                .child(div().min_w_0().truncate().child(row.label.clone()))
+                .when_some(pro_badge, |el, badge| {
+                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
+        );
     if !row.username.is_empty() {
         name_line = name_line.child(
             div()
@@ -1909,7 +1951,10 @@ fn render_friend_row(
 fn render_activity_row(
     theme: &Theme,
     row: &ActivityRow,
+    ix: usize,
     avatar_cache: &Entity<LruImageCache>,
+    locale: &str,
+    cx: &App,
 ) -> gpui::AnyElement {
     match row {
         ActivityRow::Header(title) => div()
@@ -1925,11 +1970,13 @@ fn render_activity_row(
             .child(title.clone())
             .into_any_element(),
         ActivityRow::Item {
+            user_id,
             label,
             description,
             avatar_src,
             avatar_raw,
         } => {
+            let decor = resolve_user_decor(*user_id, cx);
             let mut avatar = Avatar::new()
                 .size_px(px(AVATAR_SIZE))
                 .image_cache(avatar_cache.clone());
@@ -1941,6 +1988,9 @@ fn render_activity_row(
             } else if !avatar_raw.is_empty() {
                 avatar = avatar.src(avatar_raw.clone());
             }
+            let avatar =
+                decorate_avatar(avatar, px(AVATAR_SIZE), decor.frame, avatar_cache.clone());
+            let pro_badge = name_pro_badge(("activity-row-pro", ix), decor.pro, locale, cx);
 
             let mut desc_color = theme.tokens.text_theme_primary;
             desc_color.a *= 0.6;
@@ -1962,11 +2012,22 @@ fn render_activity_row(
                         .flex_1()
                         .child(
                             div()
-                                .text_size(px(16.))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.tokens.text_theme_primary)
-                                .truncate()
-                                .child(label.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(16.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.tokens.text_theme_primary)
+                                        .truncate()
+                                        .child(label.clone()),
+                                )
+                                .when_some(pro_badge, |el, badge| {
+                                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                }),
                         )
                         .when(!description.is_empty(), |el| {
                             el.child(
@@ -2483,5 +2544,37 @@ mod tests {
         let users = activity_users(&[], &dms);
         assert_eq!(users.len(), 1);
         assert_eq!(users.get(&UserId(3)).map(|u| u.label), Some("peer11"));
+    }
+
+    #[test]
+    fn friends_page_contains_user_matches_friend_and_activity_rows() {
+        let rows = vec![FriendRow {
+            id: UserId(11),
+            group_name: SharedString::default(),
+            label: SharedString::default(),
+            username: SharedString::default(),
+            avatar_src: SharedString::default(),
+            avatar_raw: SharedString::default(),
+            online: false,
+            presence: DmAvatarPresence::None,
+            user_status: SharedString::default(),
+            state: FriendState::Friend,
+        }];
+        let activity_rows = vec![
+            ActivityRow::Header("WORK - 1".into()),
+            ActivityRow::Item {
+                user_id: UserId(22),
+                label: SharedString::default(),
+                description: SharedString::default(),
+                avatar_src: SharedString::default(),
+                avatar_raw: SharedString::default(),
+            },
+        ];
+        assert!(friends_page_contains_user(&rows, &activity_rows, |id| id == UserId(11)));
+        assert!(friends_page_contains_user(&rows, &activity_rows, |id| id == UserId(22)));
+        assert!(!friends_page_contains_user(&rows, &activity_rows, |id| id == UserId(33)));
+        assert!(!friends_page_contains_user(&rows, &activity_rows, |_| {
+            false
+        }));
     }
 }

@@ -10,6 +10,7 @@ use gpui::{
     Subscription, Task, WeakEntity,
 };
 use mezon_audio::{AudioPlayer, decode_audio};
+use mezon_client::image_qr::{self, IMAGE_QR_LATE_WAIT, IMAGE_QR_WAIT, ImageQrScan};
 use mezon_client::transport::{
     ApiActionRow, ApiAnimationComponent, ApiComponentPayload, ApiEmbed, ApiEmbedInputWrapper,
     ApiEmbedShapeWrapper, ApiMessage, ApiMessageComponent, ApiMessageContent, ApiMessageInput,
@@ -316,6 +317,10 @@ pub struct OutgoingAttachment {
 }
 
 impl OutgoingAttachment {
+    pub(crate) fn image_qr_source(&self) -> Option<PathBuf> {
+        image_qr::is_scan_candidate(&self.filetype, &self.path).then(|| self.path.clone())
+    }
+
     pub fn into_upload(self, channel_id: i64, stream_while_uploading: bool) -> UploadFile {
         let thumbnail = self.poster_jpeg.map(|jpeg| UploadThumbnail {
             filename: format!("{}.jpg", self.filename),
@@ -1080,6 +1085,7 @@ async fn send_share_contact_to_target(
     let flags = OutgoingMessageFlags {
         anonymous_message: false,
         message_code: SHARE_CONTACT_CODE,
+        ..Default::default()
     };
     api.send_channel_message_prebuilt(
         dest.clan_id,
@@ -6307,6 +6313,7 @@ impl MessagesStore {
         let send_flags = OutgoingMessageFlags {
             anonymous_message: anonymous,
             message_code,
+            ..Default::default()
         };
         let pending_tokens = content_tokens.clone();
         let pending_attachments = attachments.clone();
@@ -6531,6 +6538,12 @@ impl MessagesStore {
             )
             .await;
             if has_attachments {
+                let image_qr_scan = ImageQrScan::start(
+                    attachments
+                        .iter()
+                        .filter_map(OutgoingAttachment::image_qr_source)
+                        .collect(),
+                );
                 let files: Vec<UploadFile> = attachments
                     .into_iter()
                     .map(|attachment| attachment.into_upload(channel_id.get(), !anonymous))
@@ -6549,6 +6562,15 @@ impl MessagesStore {
                         });
                         return;
                     }
+                };
+                let image_qr = if anonymous {
+                    image_qr_scan.wait(IMAGE_QR_WAIT).await
+                } else {
+                    image_qr_scan.found()
+                };
+                let send_flags = OutgoingMessageFlags {
+                    image_qr,
+                    ..send_flags
                 };
                 let msg_attachments: Vec<_> =
                     presigned.iter().map(|p| p.attachment.clone()).collect();
@@ -6601,6 +6623,7 @@ impl MessagesStore {
                         Some(PresignMarkers {
                             finish: Vec::new(),
                             ingest,
+                            ..Default::default()
                         }),
                         send_flags,
                     )
@@ -6655,8 +6678,9 @@ impl MessagesStore {
                     finished: Vec::new(),
                     pending: upload_job_files(&presigned, &keys),
                     sync_failures: 0,
+                    image_qr,
                 };
-                run_upload_job(api.clone(), job, presigned, cx).await;
+                run_upload_job(api.clone(), job, presigned, image_qr_scan, cx).await;
             } else {
                 let result = if let Some(reply_ref) = reply_ref {
                     api.send_channel_message_reply(
@@ -7008,6 +7032,7 @@ impl MessagesStore {
                     OutgoingMessageFlags {
                         anonymous_message: anonymous,
                         message_code: 0,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -7420,6 +7445,7 @@ impl MessagesStore {
                 let unchanged = sent_last_seen_id > 0 && page.messages.is_empty() && have_rows;
                 if unchanged {
                     self.cache.touch(&channel_id);
+                    self.cache.mark_fetched(&channel_id);
                 } else {
                     let messages = prepare_messages(
                         page.messages,
@@ -7698,6 +7724,7 @@ impl MessagesStore {
             .map(|c| c.base_img_url.clone())
             .unwrap_or_default();
         let is_active = self.active_channel_id == Some(storage_id);
+        let viewer_id = viewer_user_id(cx);
         let preview = incoming.content.clone();
         let preview_spans = incoming.spans.clone();
         let Some(channel) = self.cache.get_mut(&storage_id) else {
@@ -7707,7 +7734,7 @@ impl MessagesStore {
             return;
         };
         let attachments_in_update = !incoming.attachments.is_empty();
-        merge_message_update(existing, &incoming);
+        merge_message_update(existing, &incoming, viewer_id);
         mark_ingest_attachments(&mut existing.attachments, &presign.ingest_keys);
         if let Some(keys) = &presign.finish_keys {
             apply_presign_gate(
@@ -8326,6 +8353,22 @@ async fn ensure_archived_thread_reactivated(
     mode: i32,
     cx: &mut AsyncApp,
 ) {
+    if mode == STREAM_MODE_THREAD {
+        let load = this
+            .update(cx, |_this, cx| {
+                ChannelList::global(cx).update(cx, |list, cx| {
+                    if !list.send_needs_thread_active_detail(clan_id, channel_id) {
+                        return None;
+                    }
+                    Some(list.load_thread_active_from_server(clan_id, channel_id, cx))
+                })
+            })
+            .ok()
+            .flatten();
+        if let Some(load) = load {
+            load.await;
+        }
+    }
     let needs = this
         .update(cx, |_this, cx| {
             ChannelList::global(cx).update(cx, |list, cx| {
@@ -8736,6 +8779,9 @@ impl MessagesStore {
         if is_send_permission_denied(err) {
             self.pending_send_payloads.remove(&temp_id);
             self.remove_local_row(channel_id, temp_id, cx);
+            if let Some(banned) = crate::BannedUsersStore::try_global(cx) {
+                banned.update(cx, |banned, cx| banned.recheck_self_ban(channel_id, cx));
+            }
             cx.emit(MessagesEvent::SendPermissionDenied);
             return;
         }
@@ -8906,6 +8952,13 @@ impl MessagesStore {
                 outcome,
                 cx,
             );
+        }
+    }
+
+    fn mark_upload_job_image_qr(&mut self, job_id: UploadJobId, cx: &mut Context<Self>) {
+        if let Some(job) = self.upload_jobs.iter_mut().find(|job| job.id() == job_id) {
+            Arc::make_mut(job).image_qr = true;
+            self.persist_upload_jobs(cx);
         }
     }
 
@@ -9097,7 +9150,8 @@ impl MessagesStore {
                     return;
                 }
             };
-            run_upload_job(api, job, presigned, cx).await;
+            let image_qr = ImageQrScan::known(job.image_qr);
+            run_upload_job(api, job, presigned, image_qr, cx).await;
         })
         .detach();
     }
@@ -9508,7 +9562,7 @@ pub(crate) fn message_from_channel_proto(
     message_from_api(api_msg, cfg, viewer_id)
 }
 
-fn merge_message_update(existing: &mut Message, incoming: &Message) {
+fn merge_message_update(existing: &mut Message, incoming: &Message, viewer_id: Option<UserId>) {
     existing.content = incoming.content.clone();
     existing.spans = incoming.spans.clone();
     existing.rich_layout = incoming.rich_layout.clone();
@@ -9555,8 +9609,15 @@ fn merge_message_update(existing: &mut Message, incoming: &Message) {
     existing.is_deleted_placeholder = incoming.is_deleted_placeholder;
     existing.topic_id = incoming.topic_id;
     existing.topic_creator_id = incoming.topic_creator_id;
-    existing.highlights_viewer_direct = incoming.highlights_viewer_direct
-        || (kept_prior_references && existing.highlights_viewer_direct);
+    let kept_reply_highlight = kept_prior_references
+        && match viewer_id {
+            Some(viewer_id) => existing
+                .references
+                .iter()
+                .any(|reference| reference.sender_id == viewer_id),
+            None => existing.highlights_viewer_direct,
+        };
+    existing.highlights_viewer_direct = incoming.highlights_viewer_direct || kept_reply_highlight;
     existing.raw_content = incoming.raw_content.clone();
     existing.mention_targets = incoming.mention_targets.clone();
     if incoming.poll.is_some() {
@@ -9902,6 +9963,7 @@ pub(crate) async fn run_upload_job(
     api: Arc<AppApi>,
     job: UploadJob,
     presigned: Vec<PresignedAttachment>,
+    image_qr: ImageQrScan,
     cx: &mut gpui::AsyncApp,
 ) {
     let id = job.id();
@@ -9917,6 +9979,19 @@ pub(crate) async fn run_upload_job(
             store.register_upload_job(registered, cx);
         });
     });
+    if !job.image_qr {
+        let scan = image_qr.clone();
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            if scan.wait(IMAGE_QR_LATE_WAIT).await {
+                cx.update(|cx| {
+                    MessagesStore::global(cx).update(cx, |store, cx| {
+                        store.mark_upload_job_image_qr(id, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
     let (on_complete, mut completions) =
         tokio::sync::mpsc::unbounded_channel::<AttachmentUploadOutcome>();
     let drain = cx.spawn(async move |cx: &mut gpui::AsyncApp| {
@@ -9945,6 +10020,7 @@ pub(crate) async fn run_upload_job(
             job.topic_id,
             is_topic,
             job.finished,
+            image_qr,
             on_complete,
         )
         .await;
@@ -15065,7 +15141,7 @@ mod tests {
         let incoming = Message::new(MessageId(9), "edited", "1", "Alice", 0)
             .with_attachments(vec![attachment]);
 
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
 
         assert!(existing.attachments[0].source_denied);
     }
@@ -15236,7 +15312,7 @@ mod tests {
 
         let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100);
         assert!(incoming.attachments.is_empty());
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
         assert!(
             existing.attachments[0].presign_pending,
             "partial update keeps the prior attachment with its stale flag"
@@ -15271,7 +15347,7 @@ mod tests {
         let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100);
         assert!(incoming.references.is_empty());
         assert!(incoming.attachments.is_empty());
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
 
         assert_eq!(
             existing.references.len(),
@@ -15294,7 +15370,7 @@ mod tests {
 
         let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100);
         assert!(!incoming.highlights_viewer_direct);
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
 
         assert!(
             existing.highlights_viewer_direct,
@@ -15318,8 +15394,31 @@ mod tests {
                 ..Default::default()
             },
         ]);
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
         assert!(!existing.highlights_viewer_direct);
+    }
+
+    #[test]
+    fn edit_that_removes_the_viewer_mention_clears_the_highlight() {
+        let mut existing =
+            Message::new(MessageId(1), "@me hi", "u1", "U1", 100).with_viewer_highlight(true);
+        let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100);
+        merge_message_update(&mut existing, &incoming, Some(UserId(42)));
+        assert!(!existing.highlights_viewer_direct);
+    }
+
+    #[test]
+    fn edit_without_references_keeps_a_reply_to_viewer_highlight() {
+        let mut existing = Message::new(MessageId(1), "hi", "u1", "U1", 100)
+            .with_references(vec![MessageReference {
+                message_ref_id: MessageId(7),
+                sender_id: UserId(42),
+                ..Default::default()
+            }])
+            .with_viewer_highlight(true);
+        let incoming = Message::new(MessageId(1), "edited", "u1", "U1", 100);
+        merge_message_update(&mut existing, &incoming, Some(UserId(42)));
+        assert!(existing.highlights_viewer_direct);
     }
 
     #[test]
@@ -15336,7 +15435,7 @@ mod tests {
                 ..Default::default()
             },
         ]);
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
         assert_eq!(existing.references[0].message_ref_id, MessageId(9));
     }
 
@@ -15383,7 +15482,7 @@ mod tests {
             .with_code(MessageCode::ChatUpdate)
             .with_spans(vec![MessageSpan::Text("```jb```".into())]);
 
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
 
         assert_eq!(existing.code, MessageCode::MessageBuzz);
         assert_eq!(existing.content, "```jb```");
@@ -17540,7 +17639,7 @@ mod tests {
         }];
         let incoming = Message::new(MessageId(1), "hi", "u1", "U1", 100)
             .with_attachments(vec![cdn_attachment(url)]);
-        merge_message_update(&mut existing, &incoming);
+        merge_message_update(&mut existing, &incoming, None);
         assert!(existing.attachments[0].presign_ingest);
         assert!(existing.attachments[0].stream_ready);
     }
@@ -18332,6 +18431,7 @@ mod tests {
                 upload,
             }],
             sync_failures: 0,
+            image_qr: false,
         }
     }
 
@@ -18822,7 +18922,7 @@ mod tests {
             let mut existing = Message::new(MessageId(1), "hi", "42", "Me", 100).with_code(code);
             let incoming = Message::new(MessageId(1), "hi", "42", "Me", 100)
                 .with_code(MessageCode::ChatUpdate);
-            merge_message_update(&mut existing, &incoming);
+            merge_message_update(&mut existing, &incoming, None);
             assert_eq!(existing.code, code);
         }
         let mut transient =
@@ -18830,6 +18930,7 @@ mod tests {
         merge_message_update(
             &mut transient,
             &Message::new(MessageId(1), "hi", "42", "Me", 100),
+            None,
         );
         assert_eq!(transient.code, MessageCode::Chat);
     }

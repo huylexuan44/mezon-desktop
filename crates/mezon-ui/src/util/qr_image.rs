@@ -1,12 +1,10 @@
-use std::io::Cursor;
 use std::sync::Arc;
 
-use gpui::{Image as ClipboardImage, ImageFormat, RenderImage};
+use gpui::RenderImage;
 use qrcode::EcLevel;
 
 pub(crate) struct QrImage {
     pub(crate) render: Arc<RenderImage>,
-    pub(crate) clipboard: ClipboardImage,
 }
 
 #[derive(Clone, Copy)]
@@ -14,7 +12,6 @@ pub(crate) struct QrImageOptions {
     pub(crate) target_size: usize,
     pub(crate) min_module_scale: usize,
     pub(crate) error_correction: EcLevel,
-    pub(crate) clipboard_border: u32,
 }
 
 pub(crate) fn build_qr_image(data: &str, options: QrImageOptions) -> Option<QrImage> {
@@ -47,25 +44,7 @@ pub(crate) fn build_qr_image(data: &str, options: QrImageOptions) -> Option<QrIm
         }
     }
 
-    let clipboard_buffer = if options.clipboard_border == 0 {
-        buffer.clone()
-    } else {
-        let border = options.clipboard_border;
-        let mut bordered = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_pixel(
-            dimension + border * 2,
-            dimension + border * 2,
-            image::Rgba([255, 255, 255, 255]),
-        );
-        image::imageops::overlay(&mut bordered, &buffer, border.into(), border.into());
-        bordered
-    };
-
-    let mut png = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(clipboard_buffer)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .ok()?;
-    let clipboard = ClipboardImage::from_bytes(ImageFormat::Png, png.into_inner());
     let render = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
 
-    Some(QrImage { render, clipboard })
+    Some(QrImage { render })
 }

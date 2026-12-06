@@ -1082,6 +1082,7 @@ fn open_main_window(
     mezon_store::BannedUsersStore::init(api.clone(), cx);
     mezon_store::ChannelRolePermissionsStore::init(api.clone(), cx);
     mezon_store::GroupMembersStore::init(api.clone(), cx);
+    mezon_store::DecorationStore::init_persistent(api.clone(), cx);
     mezon_store::UsersByUserStore::init(api.clone(), cx);
     mezon_store::MentionSearchStore::init(api.clone(), cx);
     mezon_store::RolesStore::init(api.clone(), cx);
@@ -1110,13 +1111,6 @@ fn open_main_window(
     mezon_store::PlatformStore::set_open_url_app_window(
         &platform_store,
         std::sync::Arc::new(|url: &str| mezon_native::browser::open_url_app_window(url)),
-        cx,
-    );
-    mezon_store::PlatformStore::set_open_managed_app_window(
-        &platform_store,
-        std::sync::Arc::new(|url: &str, key: &str| {
-            mezon_native::browser::open_url_managed_app_window(url, key)
-        }),
         cx,
     );
     mezon_store::PlatformStore::set_save_attachment(

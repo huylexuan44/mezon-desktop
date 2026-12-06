@@ -1,26 +1,30 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    Anchor, AnyElement, App, ClickEvent, Context, CursorStyle, DismissEvent, Div, ElementId,
-    EventEmitter, FocusHandle, Focusable, FontWeight, MouseButton, MouseDownEvent, ParentElement,
-    Render, SharedString, Stateful, StyleRefinement, Styled, Window, deferred, div, img,
-    prelude::*, px,
+    Anchor, AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, DismissEvent, Div,
+    ElementId, EventEmitter, FocusHandle, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Render, SharedString, Stateful, StyleRefinement, Styled, Window, canvas,
+    deferred, div, img, prelude::*, px,
 };
 use mezon_store::{
-    AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DirectMessageBody,
-    DirectMessageStore, FriendState, FriendStore, PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN,
-    PermissionStore, PresenceStore, ProfileBadge, ProfileContext, RoleId, RolesStore, Settings,
-    UserId, UsersByUserStore, current_user_status, resolve_profile_badges, resolve_user_profile,
+    AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DecorationEvent,
+    DecorationStore, DirectMessageBody, DirectMessageStore, FriendState, FriendStore,
+    PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN, PermissionStore, PresenceStore, ProfileBadge,
+    ProfileContext, RoleId, RolesStore, Settings, UserId, UsersByUserStore, current_user_status,
+    resolve_profile_badges, resolve_user_profile,
 };
 use ui::{Clickable, PopoverMenu, Toggleable};
 
 use crate::app::shell::{FriendRemovalKind, Shell};
+use crate::chat::avatar_frames::user_frame_id;
 use crate::chat::call_actions::{CallTarget, call_user};
 use crate::chat::friends_page::{
     dm_open_failure_message, open_created_dm_if_route_unchanged, toast_send_failed,
 };
 use crate::chat::message::{SendTokenModal, ShareContactModal, share_contact_subject};
 use crate::chat::profile_badges::{
-    ProPalette, active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow,
-    render_profile_badges,
+    active_pro_palette, avatar_decoration, pro_card_border, pro_card_glow, render_profile_badges,
 };
 use crate::components::primitives::{Avatar, Icon, IconName, Input, InputEvent, InputState};
 use crate::image_cache::LruImageCache;
@@ -31,10 +35,6 @@ const BANNER_HEIGHT: f32 = 105.;
 const AVATAR_SIZE: f32 = 90.;
 const AVATAR_BORDER: f32 = 6.;
 const COLLAPSED_ROLE_CHIPS: usize = 6;
-
-fn popover_avatar_size(is_pro: bool) -> gpui::Pixels {
-    if is_pro { px(80.) } else { px(AVATAR_SIZE) }
-}
 
 pub(crate) fn role_is_assignable(
     current_level: Option<i32>,
@@ -84,8 +84,11 @@ pub struct UserProfilePopover {
     add_role_open: bool,
     show_all_roles: bool,
     friend_menu_open: bool,
+    friend_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     sending_message: bool,
     embedded: bool,
+    avatar_frame: Option<&'static str>,
+    _decoration_sub: Option<gpui::Subscription>,
     _roles_sub: Option<gpui::Subscription>,
     _clan_members_sub: gpui::Subscription,
     _permissions_sub: Option<gpui::Subscription>,
@@ -189,6 +192,7 @@ impl UserProfilePopover {
         let clan_members_sub =
             cx.observe(&ClanMembersStore::global(cx), |this: &mut Self, _, cx| {
                 this.roles_dirty = true;
+                this.sync_avatar_frame(cx);
                 this.refresh_profile_banner(cx);
                 cx.notify();
             });
@@ -211,6 +215,7 @@ impl UserProfilePopover {
         });
         let account_sub = AccountStore::try_global(cx).map(|store| {
             cx.observe(&store, |this, _, cx| {
+                this.sync_avatar_frame(cx);
                 this.refresh_profile_banner(cx);
                 cx.notify();
             })
@@ -238,6 +243,20 @@ impl UserProfilePopover {
         } else {
             None
         };
+        let decoration_sub = DecorationStore::try_global(cx).map(|store| {
+            store.update(cx, |store, cx| store.ensure([user_id], cx));
+            cx.subscribe(&store, |this, store, event, cx| match event {
+                DecorationEvent::Changed { user_ids } => {
+                    if user_ids.contains(&this.user_id) && this.sync_avatar_frame(cx) {
+                        cx.notify();
+                    }
+                }
+                DecorationEvent::Invalidated => {
+                    let user_id = this.user_id;
+                    store.update(cx, |store, cx| store.ensure([user_id], cx));
+                }
+            })
+        });
         let mut this = Self {
             banner_url: None,
             banner_color: None,
@@ -259,8 +278,11 @@ impl UserProfilePopover {
             add_role_open: false,
             show_all_roles: false,
             friend_menu_open: false,
+            friend_menu_bounds: Rc::default(),
             sending_message: false,
             embedded,
+            avatar_frame: None,
+            _decoration_sub: decoration_sub,
             _roles_sub: roles_sub,
             _clan_members_sub: clan_members_sub,
             _permissions_sub: permissions_sub,
@@ -271,8 +293,22 @@ impl UserProfilePopover {
             _input_sub: input_sub,
             _role_search_sub: role_search_sub,
         };
+        this.sync_avatar_frame(cx);
         this.refresh_profile_banner(cx);
         this
+    }
+
+    fn sync_avatar_frame(&mut self, cx: &App) -> bool {
+        let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
+        let frame = DecorationStore::try_global(cx)
+            .and_then(|store| store.read(cx).frame(self.user_id))
+            .unwrap_or(0);
+        let avatar_frame = user_frame_id(is_pro, frame, self.user_id);
+        if self.avatar_frame == avatar_frame {
+            return false;
+        }
+        self.avatar_frame = avatar_frame;
+        true
     }
 
     fn refresh_profile_banner(&mut self, cx: &mut Context<Self>) {
@@ -828,6 +864,7 @@ impl Render for UserProfilePopover {
 
         let profile_badges = resolve_profile_badges(self.user_id, cx);
         let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let icon_motion = self.settings.read(cx).icon_motion;
 
         let avatar_proxied = if avatar_raw.is_empty() {
             SharedString::default()
@@ -835,7 +872,7 @@ impl Render for UserProfilePopover {
             SharedString::from(crate::util::imgproxy::profile_url(cx, &avatar_raw))
         };
         let mut avatar = Avatar::new()
-            .size_px(popover_avatar_size(is_pro))
+            .size_px(px(AVATAR_SIZE))
             .image_cache(self.avatar_image_cache.clone());
         if !avatar_proxied.is_empty() {
             avatar = avatar
@@ -844,6 +881,17 @@ impl Render for UserProfilePopover {
         } else if !avatar_raw.is_empty() {
             avatar = avatar.src(SharedString::from(avatar_raw.clone()));
         }
+        let avatar: AnyElement = if let Some(frame_id) = self.avatar_frame {
+            avatar_decoration(
+                avatar,
+                px(AVATAR_SIZE),
+                frame_id,
+                icon_motion && !self.embedded,
+                self.avatar_image_cache.clone(),
+            )
+        } else {
+            avatar.into_any_element()
+        };
 
         let is_clan = matches!(self.context, ProfileContext::Clan(_));
         let is_dm = matches!(self.context, ProfileContext::Direct(_));
@@ -869,7 +917,13 @@ impl Render for UserProfilePopover {
             && !self.sending_message
             && (!is_self || self.embedded);
 
-        let voice_info = (!is_dm && !is_self)
+        let left_clan = match self.context {
+            ProfileContext::Clan(clan_id) => ClanMembersStore::global(cx)
+                .read(cx)
+                .is_known_non_member(clan_id, self.user_id),
+            ProfileContext::Direct(_) => false,
+        };
+        let voice_info = (!is_dm && !is_self && !left_clan)
             .then(|| {
                 ChannelList::global(cx)
                     .read(cx)
@@ -877,7 +931,7 @@ impl Render for UserProfilePopover {
             })
             .flatten();
 
-        let banner_actions = if !is_self && !is_blocked {
+        let banner_actions = if !is_self && !is_blocked && !left_clan {
             render_banner_actions(self, friend_state, show_share_contact, locale.clone(), cx)
         } else {
             Vec::new()
@@ -902,8 +956,15 @@ impl Render for UserProfilePopover {
                 cx.emit(DismissEvent);
             }))
             .when(!self.embedded, |el| {
-                el.on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _window, cx| {
-                    cx.emit(DismissEvent);
+                el.on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    let in_friend_menu = this.friend_menu_open
+                        && this
+                            .friend_menu_bounds
+                            .get()
+                            .is_some_and(|bounds| bounds.contains(&event.position));
+                    if !in_friend_menu {
+                        cx.emit(DismissEvent);
+                    }
                 }))
             })
             .when(self.embedded, |el| {
@@ -965,8 +1026,6 @@ impl Render for UserProfilePopover {
                 } else {
                     theme.tokens.theme_setting_primary
                 },
-                is_pro,
-                pro_palette,
             ))
             .child(
                 div().px(px(16.)).child(
@@ -1305,6 +1364,7 @@ fn render_banner_actions(
                     .when(this.friend_menu_open, |el| {
                         el.child(render_friend_menu(
                             entity.clone(),
+                            this.friend_menu_bounds.clone(),
                             locale.clone(),
                             user_id,
                             remove_username.clone(),
@@ -1410,6 +1470,7 @@ fn render_banner_actions(
 
 fn render_friend_menu(
     entity: gpui::Entity<UserProfilePopover>,
+    bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
     locale: SharedString,
     user_id: UserId,
     username: String,
@@ -1435,6 +1496,14 @@ fn render_friend_menu(
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(
                 div()
                     .id("profile-remove-friend")
@@ -1473,7 +1542,8 @@ fn render_friend_menu(
 }
 
 fn render_pending_friend(user_id: UserId, username: &str, locale: &str) -> AnyElement {
-    let request_text = format!("{username} sent you a friend request.");
+    let request_text =
+        mezon_i18n::t(locale, "userProfile.sentYouFriendRequest").replace("{{username}}", username);
     let username_owned = username.to_string();
     let locale_owned = locale.to_string();
 
@@ -1576,13 +1646,11 @@ fn render_voice_button(
 }
 
 fn render_avatar_row(
-    avatar: Avatar,
+    avatar: AnyElement,
     status: Option<(mezon_store::UserPresence, gpui::Rgba)>,
     custom_status: String,
     theme: &Theme,
     avatar_ring_color: gpui::Rgba,
-    pro: bool,
-    pro_palette: ProPalette,
 ) -> AnyElement {
     div()
         .flex()
@@ -1597,21 +1665,11 @@ fn render_avatar_row(
                 .flex_shrink_0()
                 .child(
                     div()
-                        .border(px(AVATAR_BORDER))
-                        .border_color(avatar_ring_color)
+                        .size(px(AVATAR_SIZE + AVATAR_BORDER * 2.))
+                        .p(px(AVATAR_BORDER))
+                        .bg(avatar_ring_color)
                         .rounded_full()
-                        .child(if pro {
-                            pro_avatar_frame(
-                                avatar,
-                                px(3.),
-                                px(2.),
-                                avatar_ring_color,
-                                true,
-                                pro_palette,
-                            )
-                        } else {
-                            avatar.into_any_element()
-                        }),
+                        .child(avatar),
                 )
                 .when_some(status, |el, (presence, status_color)| {
                     el.child(div().absolute().bottom(px(4.)).right(px(8.)).child(
@@ -1801,21 +1859,4 @@ pub(crate) fn profile_popover_menu(
         })
         .anchor(Anchor::TopRight)
         .attach(Anchor::TopLeft)
-}
-
-#[cfg(test)]
-mod pro_avatar_tests {
-    use gpui::px;
-
-    use super::{AVATAR_SIZE, popover_avatar_size};
-
-    #[test]
-    fn popover_pro_avatar_matches_non_pro_outer_diameter() {
-        assert_eq!(popover_avatar_size(false), px(AVATAR_SIZE));
-        assert_eq!(popover_avatar_size(true), px(80.));
-        assert_eq!(
-            popover_avatar_size(true) + px(3.) * 2. + px(2.) * 2.,
-            px(AVATAR_SIZE)
-        );
-    }
 }

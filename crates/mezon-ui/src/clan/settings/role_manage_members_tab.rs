@@ -9,10 +9,12 @@ use gpui::{
 use mezon_store::{ClanMembersStore, RoleUser, RolesStore, UserId};
 
 use super::role_setting_page::RoleSettingPage;
+use crate::chat::profile_badges::{decorate_avatar, name_pro_badge, resolve_user_decor};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Checkbox, Icon, IconName, Input, InputEvent, InputState,
     Sizable, Size, h_flex, v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const MEMBER_CONTROL_HEIGHT: f32 = 34.0;
@@ -74,19 +76,35 @@ fn clan_member_display(member: &mezon_store::ClanMember) -> MemberDisplay {
     }
 }
 
-fn member_name_column(theme: &Theme, member: &MemberDisplay) -> impl IntoElement {
+fn member_name_column(
+    theme: &Theme,
+    member: &MemberDisplay,
+    pro: bool,
+    badge_id: (&'static str, usize),
+    locale: &str,
+    cx: &gpui::App,
+) -> impl IntoElement {
+    let pro_badge = name_pro_badge(badge_id, pro, locale, cx);
     v_flex()
         .flex_1()
         .min_w_0()
         .child(
-            div()
+            h_flex()
                 .min_w_0()
-                .truncate()
-                .text_sm()
-                .line_height(px(16.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_primary)
-                .child(member.name.clone()),
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .line_height(px(16.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .child(member.name.clone()),
+                )
+                .when_some(pro_badge, |el, badge| {
+                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .child(
             div()
@@ -202,6 +220,8 @@ impl RoleSettingPage {
                     ))
                     .into_any_element()
             } else {
+                let avatar_cache = shared_small_avatar_cache(cx);
+                let list_locale = SharedString::from(locale.clone());
                 uniform_list(
                     "role-member-list",
                     member_count,
@@ -216,6 +236,9 @@ impl RoleSettingPage {
                                         member.clone(),
                                         can_edit && !members_saving,
                                         entity.clone(),
+                                        &list_locale,
+                                        &avatar_cache,
+                                        cx,
                                     )
                                     .into_any_element(),
                                 None => div().h(px(MEMBER_ROW_HEIGHT)).into_any_element(),
@@ -311,6 +334,8 @@ impl RoleSettingPage {
                             ))
                             .into_any_element()
                     } else {
+                        let avatar_cache = shared_small_avatar_cache(cx);
+                        let list_locale = SharedString::from(locale.to_string());
                         uniform_list(
                             "role-add-member-candidates",
                             candidate_count,
@@ -325,6 +350,9 @@ impl RoleSettingPage {
                                                 member.clone(),
                                                 members_saving,
                                                 entity.clone(),
+                                                &list_locale,
+                                                &avatar_cache,
+                                                cx,
                                             )
                                             .into_any_element(),
                                         None => {
@@ -398,19 +426,27 @@ impl RoleSettingPage {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_role_member_row(
         &self,
         theme: &Theme,
         member: MemberDisplay,
         can_edit: bool,
         page: gpui::Entity<Self>,
+        locale: &str,
+        avatar_cache: &gpui::Entity<LruImageCache>,
+        cx: &gpui::App,
     ) -> impl IntoElement {
         let user_id = member.user_id;
         let row_group = SharedString::from(format!("role-member-row-{}", user_id.get()));
-        let mut avatar = Avatar::new().size_px(px(24.0));
+        let decor = resolve_user_decor(user_id, cx);
+        let mut avatar = Avatar::new()
+            .size_px(px(24.0))
+            .image_cache(avatar_cache.clone());
         if !member.avatar.is_empty() {
             avatar = avatar.src(member.avatar.clone());
         }
+        let avatar = decorate_avatar(avatar, px(24.0), decor.frame, avatar_cache.clone());
 
         h_flex()
             .id(("role-member-row", user_id.get() as u64))
@@ -430,7 +466,14 @@ impl RoleSettingPage {
                     .ml_2()
                     .items_center()
                     .child(avatar)
-                    .child(member_name_column(theme, &member)),
+                    .child(member_name_column(
+                        theme,
+                        &member,
+                        decor.pro,
+                        ("role-member-pro", user_id.get() as usize),
+                        locale,
+                        cx,
+                    )),
             )
             .when(can_edit, |row| {
                 row.child(
@@ -456,19 +499,27 @@ impl RoleSettingPage {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_add_member_candidate_row(
         &self,
         theme: &Theme,
         member: MemberDisplay,
         disabled: bool,
         page: gpui::Entity<Self>,
+        locale: &str,
+        avatar_cache: &gpui::Entity<LruImageCache>,
+        cx: &gpui::App,
     ) -> impl IntoElement {
         let user_id = member.user_id;
         let checked = self.add_member_selection.contains(&user_id);
-        let mut avatar = Avatar::new().size_px(px(20.0));
+        let decor = resolve_user_decor(user_id, cx);
+        let mut avatar = Avatar::new()
+            .size_px(px(20.0))
+            .image_cache(avatar_cache.clone());
         if !member.avatar.is_empty() {
             avatar = avatar.src(member.avatar.clone());
         }
+        let avatar = decorate_avatar(avatar, px(20.0), decor.frame, avatar_cache.clone());
 
         div()
             .id(("role-add-member-candidate", user_id.get() as u64))
@@ -502,7 +553,14 @@ impl RoleSettingPage {
                             .gap_2()
                             .items_center()
                             .child(avatar)
-                            .child(member_name_column(theme, &member)),
+                            .child(member_name_column(
+                                theme,
+                                &member,
+                                decor.pro,
+                                ("role-add-candidate-pro", user_id.get() as usize),
+                                locale,
+                                cx,
+                            )),
                     )
                     .child(
                         Checkbox::new(("role-add-member-check", user_id.get() as u64))

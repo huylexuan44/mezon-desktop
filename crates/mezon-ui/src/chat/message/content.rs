@@ -2309,7 +2309,7 @@ fn render_social_link_card(
     let id = ("msg-social", key);
     let selection = ctx.selection.clone();
     let card_width = poster.as_ref().map_or(SOCIAL_CARD_WIDTH, |(poster, _)| {
-        (poster.width + SOCIAL_CARD_PADDING * 2.).max(SOCIAL_CARD_WIDTH)
+        poster.width + SOCIAL_CARD_PADDING * 2.
     });
     let card = div()
         .id(id)

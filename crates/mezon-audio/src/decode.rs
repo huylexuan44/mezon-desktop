@@ -518,6 +518,12 @@ where
     let spec = *decoded.spec();
     let capacity = decoded.capacity() as u64;
     let channels = spec.channels.count().max(1);
+    if buffer
+        .as_ref()
+        .is_some_and(|buf| buf.capacity() < decoded.frames() * channels)
+    {
+        *buffer = None;
+    }
     let buf = buffer.get_or_insert_with(|| SampleBuffer::new(capacity, spec));
     buf.copy_interleaved_ref(decoded);
     let samples = buf.samples();
@@ -571,6 +577,36 @@ impl Drop for OpusDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_larger_or_wider_packet_after_the_first_gets_a_bigger_sample_buffer() {
+        use symphonia::core::audio::{AsAudioBufferRef, AudioBuffer, Channels, Signal, SignalSpec};
+        let mono = SignalSpec::new(44_100, Channels::FRONT_LEFT);
+        let stereo = SignalSpec::new(44_100, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let mut first = AudioBuffer::<f32>::new(1152, mono);
+        first.render_reserved(Some(1152));
+        let mut wider = AudioBuffer::<f32>::new(1152, stereo);
+        wider.render_reserved(Some(1152));
+        let mut longer = AudioBuffer::<f32>::new(4608, mono);
+        longer.render_reserved(Some(4608));
+        let mut buffer = None;
+        let mut emitted = Vec::new();
+        let mut emit =
+            |samples: &[f32], spec: PcmSpec| emitted.push((samples.len(), spec.channels));
+        assert_eq!(
+            emit_interleaved(first.as_audio_buffer_ref(), &mut buffer, &mut emit),
+            1152
+        );
+        assert_eq!(
+            emit_interleaved(wider.as_audio_buffer_ref(), &mut buffer, &mut emit),
+            1152
+        );
+        assert_eq!(
+            emit_interleaved(longer.as_audio_buffer_ref(), &mut buffer, &mut emit),
+            4608
+        );
+        assert_eq!(emitted, vec![(1152, 1), (2304, 2), (4608, 1)]);
+    }
 
     #[test]
     fn sniff_sound_mime_detects_wav() {

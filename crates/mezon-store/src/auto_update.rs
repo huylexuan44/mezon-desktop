@@ -130,6 +130,16 @@ fn app_busy(cx: &App) -> bool {
     if call_busy {
         return true;
     }
+    let live_busy =
+        crate::live::LiveStore::try_global(cx).is_some_and(|store| store.read(cx).is_active());
+    if live_busy {
+        return true;
+    }
+    let stream_busy = crate::stream::StreamStore::try_global(cx)
+        .is_some_and(|store| store.read(cx).session_channel_id().is_some());
+    if stream_busy {
+        return true;
+    }
     if crate::platform::downloads_in_flight() {
         return true;
     }
@@ -603,6 +613,38 @@ mod tests {
                 store.set_main_window_hidden(true, cx);
                 assert!(store.apply_task.is_none());
             });
+        });
+    }
+
+    #[gpui::test]
+    fn app_busy_is_true_while_live_store_is_active(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            assert!(!super::app_busy(cx));
+            let api = std::sync::Arc::new(mezon_client::AppApi::new(
+                std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let live = crate::live::LiveStore::init(api, cx);
+            assert!(!super::app_busy(cx));
+
+            live.update(cx, |live, cx| {
+                live.start(
+                    crate::ids::ClanId(1),
+                    crate::ids::ChannelId(2),
+                    crate::live::LiveRequest {
+                        screen: None,
+                        system_audio: false,
+                        mic: false,
+                        camera: false,
+                    },
+                    cx,
+                );
+            });
+            assert!(super::app_busy(cx));
+
+            live.update(cx, |live, cx| live.stop(cx));
+            assert!(!super::app_busy(cx));
         });
     }
 }

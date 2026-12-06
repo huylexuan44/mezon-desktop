@@ -680,6 +680,56 @@ impl AppApi {
         self.transport.update_clan_desc(request).await
     }
 
+    pub async fn list_join_pending(
+        &self,
+        clan_id: i64,
+        limit: i32,
+        cursor: String,
+    ) -> Result<mezon_proto::api::ListJoinPendingResponse> {
+        self.transport
+            .list_join_pending(clan_id, limit, cursor)
+            .await
+    }
+
+    pub async fn list_user_decorations(
+        &self,
+        user_ids: Vec<i64>,
+        clan_id: Option<i64>,
+    ) -> Result<mezon_proto::api::UserDecorationList> {
+        self.transport
+            .list_user_decorations(user_ids, clan_id)
+            .await
+    }
+
+    pub async fn update_user_decoration(
+        &self,
+        frame: i32,
+    ) -> Result<mezon_proto::api::UserDecoration> {
+        self.transport.update_user_decoration(frame).await
+    }
+
+    pub async fn review_join_pending(
+        &self,
+        clan_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewJoinPendingResponse> {
+        self.transport
+            .review_join_pending(clan_id, user_id, approve)
+            .await
+    }
+
+    pub async fn review_voice_join(
+        &self,
+        channel_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewVoiceJoinResponse> {
+        self.transport
+            .review_voice_join(channel_id, user_id, approve)
+            .await
+    }
+
     pub async fn delete_clan_desc(&self, clan_desc_id: i64) -> Result<()> {
         self.transport.delete_clan_desc(clan_desc_id).await
     }
@@ -2197,6 +2247,10 @@ impl AppApi {
         self.transport.update_dm_setting(only_friends_dm).await
     }
 
+    pub async fn redeem_pro_plan_coupon(&self, code: &str, clan_id: i64) -> Result<()> {
+        self.transport.redeem_pro_plan_coupon(code, clan_id).await
+    }
+
     /// List the current user's friends, with relationship state preserved.
     pub async fn list_friends(&self) -> Result<Vec<ApiFriend>> {
         self.transport.list_friends().await
@@ -2810,6 +2864,7 @@ impl AppApi {
         topic_id: i64,
         is_update_msg_topic: bool,
         already_finished: Vec<String>,
+        image_qr: crate::image_qr::ImageQrScan,
         on_complete: tokio::sync::mpsc::UnboundedSender<AttachmentUploadOutcome>,
     ) -> bool {
         use futures::StreamExt as _;
@@ -2841,6 +2896,8 @@ impl AppApi {
             .collect();
         let mut finished = already_finished;
         let mut synced = 0usize;
+        let mut synced_image_qr = false;
+        let image_qr_now = image_qr.found();
         if !finished.is_empty()
             && self
                 .sync_presign_finish_with_retry(
@@ -2853,6 +2910,7 @@ impl AppApi {
                     &emojis,
                     finished.clone(),
                     &ingest,
+                    image_qr_now,
                     create_time_seconds,
                     mode,
                     is_public,
@@ -2862,6 +2920,7 @@ impl AppApi {
                 .await
         {
             synced = finished.len();
+            synced_image_qr = image_qr_now;
         }
         while let Some((key, result)) = stream.next().await {
             match result {
@@ -2874,6 +2933,7 @@ impl AppApi {
                     let _ = on_complete.send(AttachmentUploadOutcome::Failed(key));
                 }
             }
+            let image_qr_now = image_qr.found();
             if finished.len() - synced >= PRESIGN_EDIT_BATCH_SIZE
                 && self
                     .sync_presign_finish_with_retry(
@@ -2886,6 +2946,7 @@ impl AppApi {
                         &emojis,
                         finished.clone(),
                         &ingest,
+                        image_qr_now,
                         create_time_seconds,
                         mode,
                         is_public,
@@ -2895,8 +2956,10 @@ impl AppApi {
                     .await
             {
                 synced = finished.len();
+                synced_image_qr = image_qr_now;
             }
         }
+        let image_qr_now = image_qr.found();
         if finished.len() > synced
             && self
                 .sync_presign_finish_with_retry(
@@ -2909,6 +2972,7 @@ impl AppApi {
                     &emojis,
                     finished.clone(),
                     &ingest,
+                    image_qr_now,
                     create_time_seconds,
                     mode,
                     is_public,
@@ -2918,6 +2982,31 @@ impl AppApi {
                 .await
         {
             synced = finished.len();
+            synced_image_qr = image_qr_now;
+        }
+        if !synced_image_qr
+            && synced > 0
+            && synced == finished.len()
+            && image_qr.wait(crate::image_qr::IMAGE_QR_LATE_WAIT).await
+        {
+            self.sync_presign_finish_with_retry(
+                clan_id,
+                channel_id,
+                message_id,
+                content,
+                &mentions,
+                &hashtags,
+                &emojis,
+                finished.clone(),
+                &ingest,
+                true,
+                create_time_seconds,
+                mode,
+                is_public,
+                topic_id,
+                is_update_msg_topic,
+            )
+            .await;
         }
         finished.len() == synced
     }
@@ -2938,6 +3027,7 @@ impl AppApi {
         emojis: &[crate::transport::OutgoingEmoji],
         finished: Vec<String>,
         ingest: &[String],
+        image_qr: bool,
         create_time_seconds: u32,
         mode: i32,
         is_public: bool,
@@ -2957,6 +3047,7 @@ impl AppApi {
                     crate::transport::PresignMarkers {
                         finish: finished.clone(),
                         ingest: ingest.to_vec(),
+                        image_qr,
                     },
                     create_time_seconds,
                     mode,

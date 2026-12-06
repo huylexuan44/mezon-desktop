@@ -54,6 +54,7 @@ impl ApiStatusError {
     pub const ALREADY_EXISTS: u32 = 6;
     pub const PERMISSION_DENIED: u32 = 7;
     pub const RESOURCE_EXHAUSTED: u32 = 8;
+    pub const FAILED_PRECONDITION: u32 = 9;
     pub const OUT_OF_RANGE: u32 = 11;
     pub const INTERNAL: u32 = 13;
     pub const UNAUTHENTICATED: u32 = 16;
@@ -72,6 +73,14 @@ impl ApiStatusError {
 
     pub fn is_permission_denied(self) -> bool {
         self.code == Self::PERMISSION_DENIED
+    }
+
+    pub fn is_failed_precondition(self) -> bool {
+        self.code == Self::FAILED_PRECONDITION
+    }
+
+    pub fn is_resource_exhausted(self) -> bool {
+        self.code == Self::RESOURCE_EXHAUSTED
     }
 
     pub fn is_create_channel_limit_exceeded(self) -> bool {
@@ -129,6 +138,7 @@ fn grpc_code_from_envelope_status(http_like_code: i32) -> u32 {
         401 => ApiStatusError::UNAUTHENTICATED,
         403 => ApiStatusError::PERMISSION_DENIED,
         404 => ApiStatusError::NOT_FOUND,
+        409 => ApiStatusError::ALREADY_EXISTS,
         429 => ApiStatusError::RESOURCE_EXHAUSTED,
         500 => ApiStatusError::INTERNAL,
         _ => 2,
@@ -153,6 +163,28 @@ pub fn is_channel_limit_api_error(err: &anyhow::Error) -> bool {
 
 fn api_status_error(code: u32) -> anyhow::Error {
     ApiStatusError { code }.into()
+}
+
+fn user_decoration_from_body(body: &[u8]) -> Result<api::UserDecoration> {
+    let saved = api::UserDecoration::decode(body)?;
+    if saved.user_id <= 0 {
+        return Err(api_status_error(ApiStatusError::NOT_FOUND));
+    }
+    Ok(saved)
+}
+
+fn list_user_decorations_body(user_ids: Vec<i64>, clan_id: Option<i64>) -> Vec<u8> {
+    let req = match clan_id.filter(|&id| id > 0) {
+        Some(clan_id) => api::ListUserDecorationsRequest {
+            user_ids: Vec::new(),
+            clan_id,
+        },
+        None => api::ListUserDecorationsRequest {
+            user_ids,
+            clan_id: 0,
+        },
+    };
+    req.encode_to_vec()
 }
 
 #[derive(Debug)]
@@ -266,7 +298,7 @@ struct LegacyVoiceInteractiveEnvelope {
 }
 
 fn is_supported_voice_interactive_event_type(event_type: i32) -> bool {
-    matches!(event_type, 1 | 2 | 10 | 11 | 12)
+    matches!(event_type, 1 | 2)
 }
 
 fn is_valid_voice_interactive_event(event: &realtime::VoiceInteractiveEvent) -> bool {
@@ -354,6 +386,8 @@ pub enum RealtimeEvent {
     VoiceReaction(realtime::VoiceReactionSend),
     VoiceInteractive(realtime::VoiceInteractiveEvent),
     SfuBreakoutRoom(realtime::SfuBreakoutRoomEvent),
+    VoiceJoinWaiting(realtime::VoiceJoinWaitingEvent),
+    VoiceJoinReviewed(realtime::VoiceJoinReviewedEvent),
     ScreenShare(realtime::ScreenShareEvent),
     AiAgentEnabled(realtime::AiAgentEnabledEvent),
     UserChannelAdded(realtime::UserChannelAdded),
@@ -366,6 +400,7 @@ pub enum RealtimeEvent {
     ClanUpdated(realtime::ClanUpdatedEvent),
     ClanProfileUpdated(realtime::ClanProfileUpdatedEvent),
     UserProfileUpdated(realtime::UserProfileUpdatedEvent),
+    UserDecorationUpdated(realtime::UserDecorationUpdatedEvent),
     ClanDeleted(realtime::ClanDeletedEvent),
     TransferOwnership(realtime::TransferOwnershipEvent),
     ClanEmoji(realtime::EventEmoji),
@@ -419,6 +454,8 @@ impl RealtimeEvent {
             Self::VoiceReaction(_) => "VoiceReaction",
             Self::VoiceInteractive(_) => "VoiceInteractive",
             Self::SfuBreakoutRoom(_) => "SfuBreakoutRoom",
+            Self::VoiceJoinWaiting(_) => "VoiceJoinWaiting",
+            Self::VoiceJoinReviewed(_) => "VoiceJoinReviewed",
             Self::ScreenShare(_) => "ScreenShare",
             Self::AiAgentEnabled(_) => "AiAgentEnabled",
             Self::UserChannelAdded(_) => "UserChannelAdded",
@@ -432,6 +469,7 @@ impl RealtimeEvent {
             Self::TransferOwnership(_) => "TransferOwnership",
             Self::ClanProfileUpdated(_) => "ClanProfileUpdated",
             Self::UserProfileUpdated(_) => "UserProfileUpdated",
+            Self::UserDecorationUpdated(_) => "UserDecorationUpdated",
             Self::ClanDeleted(_) => "ClanDeleted",
             Self::ClanEmoji(_) => "ClanEmoji",
             Self::AddFriend(_) => "AddFriend",
@@ -486,6 +524,10 @@ impl TryFrom<realtime::envelope::Message> for RealtimeEvent {
             realtime::envelope::Message::VoiceReactionSend(m) => Ok(Self::VoiceReaction(m)),
             realtime::envelope::Message::VoiceInteractiveEvent(m) => Ok(Self::VoiceInteractive(m)),
             realtime::envelope::Message::SfuBreakoutRoomEvent(m) => Ok(Self::SfuBreakoutRoom(m)),
+            realtime::envelope::Message::VoiceJoinWaitingEvent(m) => Ok(Self::VoiceJoinWaiting(m)),
+            realtime::envelope::Message::VoiceJoinReviewedEvent(m) => {
+                Ok(Self::VoiceJoinReviewed(m))
+            }
             realtime::envelope::Message::ScreenShareEvent(m) => Ok(Self::ScreenShare(m)),
             realtime::envelope::Message::AiagentEnabledEvent(m) => Ok(Self::AiAgentEnabled(m)),
             realtime::envelope::Message::UserChannelAddedEvent(m) => Ok(Self::UserChannelAdded(m)),
@@ -506,6 +548,9 @@ impl TryFrom<realtime::envelope::Message> for RealtimeEvent {
             }
             realtime::envelope::Message::UserProfileUpdatedEvent(m) => {
                 Ok(Self::UserProfileUpdated(m))
+            }
+            realtime::envelope::Message::UserDecorationUpdatedEvent(m) => {
+                Ok(Self::UserDecorationUpdated(m))
             }
             realtime::envelope::Message::ClanDeletedEvent(m) => Ok(Self::ClanDeleted(m)),
             realtime::envelope::Message::EventEmoji(m) => Ok(Self::ClanEmoji(m)),
@@ -766,6 +811,7 @@ const CHANNEL_TYPE_MEZON_VOICE: i32 = 10;
 pub struct PresignMarkers {
     pub finish: Vec<String>,
     pub ingest: Vec<String>,
+    pub image_qr: bool,
 }
 
 impl PresignMarkers {
@@ -773,6 +819,7 @@ impl PresignMarkers {
         Self {
             finish,
             ingest: Vec::new(),
+            image_qr: false,
         }
     }
 }
@@ -781,6 +828,7 @@ impl PresignMarkers {
 pub struct OutgoingMessageFlags {
     pub anonymous_message: bool,
     pub message_code: i32,
+    pub image_qr: bool,
 }
 
 fn varint_encoded_len(mut value: u64) -> usize {
@@ -1426,6 +1474,10 @@ pub struct ApiChannelApp {
     pub channel_id: i64,
 }
 
+fn default_direct_voice_access() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiClanDesc {
     pub clan_id: i64,
@@ -1450,6 +1502,12 @@ pub struct ApiClanDesc {
     pub hashtags: String,
     #[serde(default)]
     pub pro_plan: bool,
+    #[serde(default)]
+    pub join_mode: i32,
+    #[serde(default = "default_direct_voice_access")]
+    pub direct_voice_access: bool,
+    #[serde(default)]
+    pub frame: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4450,6 +4508,11 @@ fn build_presign_finish_content(
 
 fn with_presign_markers(content_json: String, presign: &PresignMarkers) -> String {
     let content_json = with_key_list(content_json, "presign_finish", &presign.finish);
+    let content_json = if presign.image_qr {
+        crate::image_qr::with_image_qr_flag(content_json)
+    } else {
+        content_json
+    };
     if presign.ingest.is_empty() {
         return content_json;
     }
@@ -5404,6 +5467,9 @@ impl MezonTransport {
             short_url: clan.short_url,
             hashtags: clan.hashtags,
             pro_plan: clan.pro_plan,
+            join_mode: clan.join_mode,
+            direct_voice_access: clan.direct_voice_access.unwrap_or(true),
+            frame: clan.frame,
         }
     }
 
@@ -5725,6 +5791,13 @@ impl MezonTransport {
             "GetOverrideEveryoneChannel" => 218,
             "GetDMSetting" => 219,
             "UpdateDMSetting" => 220,
+            "RevokeAllSession" => 221,
+            "RedeemProPlanCoupon" => 222,
+            "ListJoinPending" => 223,
+            "ReviewJoinPending" => 224,
+            "ReviewVoiceJoin" => 225,
+            "ListUserDecorations" => 226,
+            "UpdateUserDecoration" => 227,
             _ => {
                 tracing::warn!("unknown API name: {api_name}");
                 return None;
@@ -6450,6 +6523,7 @@ impl MezonTransport {
             OutgoingMessageFlags {
                 anonymous_message: false,
                 message_code,
+                ..Default::default()
             },
         )
         .await
@@ -6772,6 +6846,11 @@ impl MezonTransport {
         let content_json = match &ogp {
             Some(ogp) => with_ogp_token(content_json, ogp),
             None => content_json,
+        };
+        let content_json = if flags.image_qr {
+            crate::image_qr::with_image_qr_flag(content_json)
+        } else {
+            content_json
         };
         let proto_mentions: Vec<api::MessageMention> = sent
             .mentions
@@ -8507,6 +8586,22 @@ impl MezonTransport {
         Ok(setting.only_friends_dm)
     }
 
+    pub async fn redeem_pro_plan_coupon(&self, code: &str, clan_id: i64) -> Result<()> {
+        let cid = self.generate_cid();
+        let body = api::RedeemProPlanCouponRequest {
+            code: code.to_string(),
+            clan_id,
+        }
+        .encode_to_vec();
+        let (status, _) = self
+            .send_api_request(cid, "RedeemProPlanCoupon", body)
+            .await?;
+        if status != 0 {
+            return Err(api_status_error(status));
+        }
+        Ok(())
+    }
+
     /// Delete a channel or thread.
     pub async fn delete_channel(&self, clan_id: i64, channel_id: i64) -> Result<()> {
         let cid = self.generate_cid();
@@ -8837,6 +8932,101 @@ impl MezonTransport {
             return Err(api_status_error(code));
         }
         Ok(())
+    }
+
+    /// List pending join requests for a clan (clan owner only).
+    pub async fn list_join_pending(
+        &self,
+        clan_id: i64,
+        limit: i32,
+        cursor: String,
+    ) -> Result<api::ListJoinPendingResponse> {
+        let cid = self.generate_cid();
+        let body = api::ListJoinPendingRequest {
+            clan_id,
+            limit,
+            cursor,
+        }
+        .encode_to_vec();
+        let (code, response) = self.send_api_request(cid, "ListJoinPending", body).await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        Ok(api::ListJoinPendingResponse::decode(response.as_slice())?)
+    }
+
+    pub async fn list_user_decorations(
+        &self,
+        user_ids: Vec<i64>,
+        clan_id: Option<i64>,
+    ) -> Result<api::UserDecorationList> {
+        let cid = self.generate_cid();
+        let body = list_user_decorations_body(user_ids, clan_id);
+        let (code, response) = self
+            .send_api_request(cid, "ListUserDecorations", body)
+            .await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        Ok(api::UserDecorationList::decode(response.as_slice())?)
+    }
+
+    pub async fn update_user_decoration(&self, frame: i32) -> Result<api::UserDecoration> {
+        let cid = self.generate_cid();
+        let body = api::UpdateUserDecorationRequest { frame }.encode_to_vec();
+        let (code, response) = self
+            .send_api_request(cid, "UpdateUserDecoration", body)
+            .await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        user_decoration_from_body(&response)
+    }
+
+    /// Approve or reject a pending clan join request (clan owner only).
+    pub async fn review_join_pending(
+        &self,
+        clan_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<api::ReviewJoinPendingResponse> {
+        let cid = self.generate_cid();
+        let body = api::ReviewJoinPendingRequest {
+            clan_id,
+            user_id,
+            approve,
+        }
+        .encode_to_vec();
+        let (code, response) = self
+            .send_api_request(cid, "ReviewJoinPending", body)
+            .await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        Ok(api::ReviewJoinPendingResponse::decode(response.as_slice())?)
+    }
+
+    /// Admit or decline a waiting user in a voice channel.
+    pub async fn review_voice_join(
+        &self,
+        channel_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<api::ReviewVoiceJoinResponse> {
+        let cid = self.generate_cid();
+        let body = api::ReviewVoiceJoinRequest {
+            channel_id,
+            user_id,
+            approve,
+        }
+        .encode_to_vec();
+        let (code, response) = self
+            .send_api_request_with_http_fallback(cid, "ReviewVoiceJoin", body)
+            .await?;
+        if code != 0 {
+            return Err(api_status_error(code));
+        }
+        Ok(api::ReviewVoiceJoinResponse::decode(response.as_slice())?)
     }
 
     /// Delete clan.
@@ -11689,13 +11879,12 @@ fn meet_token_from_raw_body(code: u32, body: &[u8]) -> Result<api::GenerateMeetT
         return Err(api_status_error(code))
             .context(format!("GenerateMeetToken failed (code={code})"));
     }
-    let Some(&first_byte) = body.first() else {
-        anyhow::bail!("GenerateMeetToken failed: empty body (code=0)");
-    };
-    let response = if first_byte == MEET_TOKEN_PROTOBUF_TAG {
-        api::GenerateMeetTokenResponse::decode(body)
-            .ok()
-            .filter(|response| !response.token.is_empty())
+    if body.is_empty() {
+        return Ok(api::GenerateMeetTokenResponse::default());
+    }
+    let first_byte = body[0];
+    let response = if first_byte == MEET_TOKEN_PROTOBUF_TAG || first_byte == 0x12 {
+        api::GenerateMeetTokenResponse::decode(body).ok()
     } else {
         bare_jwt(body).map(|token| api::GenerateMeetTokenResponse {
             token,
@@ -11827,6 +12016,17 @@ mod tests {
     }
 
     #[test]
+    fn clan_desc_frame_maps_from_proto() {
+        let clan = super::api::ClanDesc {
+            clan_id: 42,
+            frame: 5,
+            ..Default::default()
+        };
+        let mapped = super::MezonTransport::clan_desc_from_proto(clan);
+        assert_eq!(mapped.frame, 5);
+    }
+
+    #[test]
     fn account_cover_decode_rejects_missing_identity() {
         assert!(super::MezonTransport::account_from_proto(super::api::Account::default()).is_err());
     }
@@ -11887,27 +12087,25 @@ mod tests {
     }
 
     #[test]
-    fn legacy_voice_interactive_accepts_supported_app_types() {
-        for event_type in [2, 10, 11, 12] {
-            let payload = LegacyVoiceInteractiveEnvelope {
-                cid: 0,
-                voice_interactive_event: Some(LegacyVoiceInteractiveEvent {
-                    clan_id: 10,
-                    voice_channel_id: 20,
-                    user_id: 30,
-                    event_type,
-                    params: "event-data".to_string(),
-                }),
-            }
-            .encode_to_vec();
-            let envelope = decode_realtime_envelope(&payload).expect("legacy envelope");
-            let Some(realtime::envelope::Message::VoiceInteractiveEvent(event)) = envelope.message
-            else {
-                panic!("voice interactive event");
-            };
-            assert_eq!(event.event_type, event_type);
-            assert_eq!(event.params, "event-data");
+    fn legacy_voice_interactive_accepts_recording_event_type() {
+        let payload = LegacyVoiceInteractiveEnvelope {
+            cid: 0,
+            voice_interactive_event: Some(LegacyVoiceInteractiveEvent {
+                clan_id: 10,
+                voice_channel_id: 20,
+                user_id: 30,
+                event_type: 2,
+                params: "event-data".to_string(),
+            }),
         }
+        .encode_to_vec();
+        let envelope = decode_realtime_envelope(&payload).expect("legacy envelope");
+        let Some(realtime::envelope::Message::VoiceInteractiveEvent(event)) = envelope.message
+        else {
+            panic!("voice interactive event");
+        };
+        assert_eq!(event.event_type, 2);
+        assert_eq!(event.params, "event-data");
     }
 
     #[test]
@@ -11917,7 +12115,7 @@ mod tests {
             voice_channel_id: 20,
             sender_id: 30,
             receiver_id: 30,
-            event_type: 10,
+            event_type: 2,
             params: "signed-data".to_string(),
         };
         let decoded = decode_voice_interactive_response(&expected.encode_to_vec())
@@ -14517,7 +14715,35 @@ mod tests {
         assert_eq!(t.get_api_index("GetOverrideEveryoneChannel"), Some(218));
         assert_eq!(t.get_api_index("GetDMSetting"), Some(219));
         assert_eq!(t.get_api_index("UpdateDMSetting"), Some(220));
+        assert_eq!(t.get_api_index("RevokeAllSession"), Some(221));
+        assert_eq!(t.get_api_index("RedeemProPlanCoupon"), Some(222));
+        assert_eq!(t.get_api_index("ListJoinPending"), Some(223));
+        assert_eq!(t.get_api_index("ReviewJoinPending"), Some(224));
+        assert_eq!(t.get_api_index("ReviewVoiceJoin"), Some(225));
+        assert_eq!(t.get_api_index("ListUserDecorations"), Some(226));
+        assert_eq!(t.get_api_index("UpdateUserDecoration"), Some(227));
         assert_eq!(t.get_api_index("DefinitelyNotAnApi"), None);
+    }
+
+    #[test]
+    fn realtime_event_decodes_user_decoration_updated() {
+        let msg = realtime::envelope::Message::UserDecorationUpdatedEvent(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
+                pro_plan: true,
+            },
+        );
+        let event = RealtimeEvent::try_from(msg).unwrap();
+        assert_eq!(event.kind_name(), "UserDecorationUpdated");
+        assert!(matches!(
+            event,
+            RealtimeEvent::UserDecorationUpdated(realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
+                pro_plan: true,
+            })
+        ));
     }
 
     #[test]
@@ -14904,6 +15130,7 @@ mod tests {
         let marked = content(&PresignMarkers {
             finish: vec!["a".into()],
             ingest: vec!["a".into(), "b".into()],
+            image_qr: false,
         });
         assert_eq!(marked["presign_finish"], serde_json::json!(["a"]));
         assert_eq!(marked["presign_ingest"], serde_json::json!(["a", "b"]));
@@ -14998,17 +15225,25 @@ mod tests {
     }
 
     #[test]
+    fn a_protobuf_body_with_empty_token_and_url_is_accepted_for_waiting() {
+        let encoded = api::GenerateMeetTokenResponse {
+            token: String::new(),
+            url: "wss://sfu.mezon.vn/ws".to_string(),
+        }
+        .encode_to_vec();
+        let response = meet_token_from_raw_body(0, &encoded).unwrap();
+        assert!(response.token.is_empty());
+        assert_eq!(response.url, "wss://sfu.mezon.vn/ws");
+
+        let empty_body = meet_token_from_raw_body(0, &[]).unwrap();
+        assert!(empty_body.token.is_empty());
+    }
+
+    #[test]
     fn a_malformed_protobuf_body_is_rejected() {
         let truncated = meet_token_from_raw_body(0, &[MEET_TOKEN_PROTOBUF_TAG, 0x05, b'e']);
         assert!(
             truncated
-                .unwrap_err()
-                .to_string()
-                .contains("response is not a JWT")
-        );
-        let empty_token = meet_token_from_raw_body(0, &[MEET_TOKEN_PROTOBUF_TAG, 0x00]);
-        assert!(
-            empty_token
                 .unwrap_err()
                 .to_string()
                 .contains("response is not a JWT")
@@ -15039,6 +15274,42 @@ mod tests {
     fn meet_token_empty_success_body_is_rejected() {
         let err = meet_token_from_raw_body(0, &[]).unwrap_err();
         assert!(err.to_string().contains("empty body"));
+    }
+
+    #[test]
+    fn user_decoration_empty_success_body_reads_as_not_found() {
+        let err = user_decoration_from_body(&[]).unwrap_err();
+        assert!(
+            err.downcast_ref::<ApiStatusError>()
+                .is_some_and(|status| status.code == ApiStatusError::NOT_FOUND)
+        );
+        let body = api::UserDecoration {
+            user_id: 7,
+            frame: -1,
+            pro_plan: true,
+        }
+        .encode_to_vec();
+        let saved = user_decoration_from_body(&body).unwrap();
+        assert_eq!((saved.user_id, saved.frame, saved.pro_plan), (7, -1, true));
+    }
+
+    #[test]
+    fn list_user_decorations_encodes_id_and_clan_modes() {
+        let id_body = list_user_decorations_body(vec![10, 20], None);
+        let id_req = api::ListUserDecorationsRequest::decode(id_body.as_slice()).unwrap();
+        assert_eq!(id_req.user_ids, vec![10, 20]);
+        assert_eq!(id_req.clan_id, 0);
+
+        let zero_clan_body = list_user_decorations_body(vec![10, 20], Some(0));
+        let zero_clan_req =
+            api::ListUserDecorationsRequest::decode(zero_clan_body.as_slice()).unwrap();
+        assert_eq!(zero_clan_req.user_ids, vec![10, 20]);
+        assert_eq!(zero_clan_req.clan_id, 0);
+
+        let clan_body = list_user_decorations_body(vec![10, 20], Some(99));
+        let clan_req = api::ListUserDecorationsRequest::decode(clan_body.as_slice()).unwrap();
+        assert!(clan_req.user_ids.is_empty());
+        assert_eq!(clan_req.clan_id, 99);
     }
 
     #[test]
@@ -15103,6 +15374,10 @@ mod tests {
         assert_eq!(error.code, 403);
         assert_eq!(error.message, "Permission denied.");
         assert_eq!(grpc_code_from_envelope_status(error.code), 7);
+        assert_eq!(
+            grpc_code_from_envelope_status(409),
+            ApiStatusError::ALREADY_EXISTS
+        );
     }
 
     #[test]
@@ -15327,6 +15602,7 @@ mod tests {
                 OutgoingMessageFlags {
                     anonymous_message: true,
                     message_code: 0,
+                    ..Default::default()
                 },
             )
             .await
@@ -15347,6 +15623,7 @@ mod tests {
             OutgoingMessageFlags {
                 anonymous_message: false,
                 message_code: 0,
+                ..Default::default()
             },
         )
         .await

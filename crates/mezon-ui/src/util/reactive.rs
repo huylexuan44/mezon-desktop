@@ -33,6 +33,26 @@ impl<T: PartialEq> Derived<T> {
     }
 }
 
+impl<T> Derived<T> {
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+
+    #[cfg(test)]
+    pub fn mutate<V: 'static>(
+        &mut self,
+        cx: &mut Context<V>,
+        f: impl FnOnce(&mut T) -> bool,
+    ) -> bool {
+        if f(&mut self.value) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl<T: Default> Default for Derived<T> {
     fn default() -> Self {
         Self {

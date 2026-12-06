@@ -12,8 +12,8 @@ use mezon_store::{
     AppConfig, AudioStore, Channel, ChannelId, ClanId, DeviceKind, DeviceMenuKind, DisplayedFlower,
     DisplayedReaction, MediaDevice, MeetingChatStatus, NoiseSuppressionStatus,
     PERMISSION_MANAGE_CHANNEL, PermissionStore, RecordingState, ScreenShareMode, Settings, SfuRole,
-    UserId, VoiceCallStatus, VoiceConnection, VoiceInteractiveApp, VoiceMember, VoiceParticipant,
-    VoiceRenderFrame, VoiceStore, WalletStore, flower_menu_blocked,
+    UserId, VoiceCallStatus, VoiceConnection, VoiceMember, VoiceParticipant, VoiceRenderFrame,
+    VoiceStore, WalletStore, flower_menu_blocked,
 };
 
 use crate::ChatLayout;
@@ -26,12 +26,15 @@ use crate::chat::live_comments::{
 use crate::chat::media_permission_prompt::{
     media_access_missing, media_access_needed_label, media_permission_badge,
 };
+use crate::chat::profile_badges::{
+    UserDecor, decorated_avatar_shared_cache, name_pro_badge, resolve_user_decor,
+};
 use crate::chat::screen_annotation::{desktop_annotation_supported, toggle_desktop_annotation};
 use crate::chat::screen_draw::{render_draw_toolbox, render_screen_draw_overlay};
 use crate::components::compositions::channel_row::channel_type_icon;
 use crate::components::primitives::{
     Avatar, ContextMenu, Icon, IconName, InputState, Sizable, Size, Slider, SliderEvent,
-    SliderState, Spinner, context_menu_at, h_flex, v_flex,
+    SliderState, Spinner, TriggerBounds, context_menu_at, h_flex, v_flex,
 };
 use crate::theme::{ActiveTheme, Theme};
 use ui::{
@@ -343,7 +346,7 @@ pub(crate) fn render_external_meeting<H: CallLayoutHost>(
     )
 }
 
-fn local_voice_identity(cx: &App) -> (String, String, String) {
+fn local_voice_identity(cx: &App) -> (Option<UserId>, String, String, String) {
     let fallback = mezon_store::AccountStore::try_global(cx)
         .and_then(|account| {
             account.read(cx).account.as_ref().map(|me| {
@@ -359,8 +362,12 @@ fn local_voice_identity(cx: &App) -> (String, String, String) {
         .read(cx)
         .current_user_id(cx)
     {
-        Some(uid) => resolve_voice_identity(cx, ClanId(0), &[], &uid.to_string(), &fallback),
-        None => (fallback, String::new(), String::new()),
+        Some(uid) => {
+            let (name, avatar_url, avatar_raw) =
+                resolve_voice_identity(cx, ClanId(0), &[], &uid.to_string(), &fallback);
+            (Some(uid), name, avatar_url, avatar_raw)
+        }
+        None => (None, fallback, String::new(), String::new()),
     }
 }
 
@@ -377,7 +384,18 @@ fn render_meeting_pre_join(
     error: Option<String>,
     cx: &App,
 ) -> AnyElement {
-    let (name, avatar_url, avatar_raw) = local_voice_identity(cx);
+    let (local_uid, name, avatar_url, avatar_raw) = local_voice_identity(cx);
+    let decor = local_uid
+        .map(|uid| resolve_user_decor(uid, cx))
+        .unwrap_or_default();
+    let pro_badge = local_uid.and_then(|uid| {
+        name_pro_badge(
+            ("meeting-prejoin-pro", uid.0 as usize),
+            decor.pro,
+            locale,
+            cx,
+        )
+    });
     let mut avatar = Avatar::new().size_px(px(80.));
     if !avatar_url.is_empty() {
         avatar = avatar.src(avatar_url);
@@ -385,6 +403,7 @@ fn render_meeting_pre_join(
     if !avatar_raw.is_empty() {
         avatar = avatar.fallback_src(avatar_raw);
     }
+    let avatar = decorated_avatar_shared_cache(avatar, px(80.), decor.frame);
 
     let join_role = voice.read(cx).join_role_for(code, 0);
     let join_action = {
@@ -422,7 +441,17 @@ fn render_meeting_pre_join(
                 .items_center()
                 .gap_2()
                 .child(avatar)
-                .child(div().text_color(theme.text_secondary).text_sm().child(name)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(div().text_color(theme.text_secondary).text_sm().child(name))
+                        .when_some(pro_badge, |row, badge| {
+                            row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                        }),
+                ),
         )
         .child(
             div()
@@ -1276,6 +1305,7 @@ fn render_pre_join(
             .gap_2()
             .children(members.iter().take(max_members).map(|m| {
                 let (_, avatar_url, avatar_raw) = resolve_voice_member(cx, channel.clan_id, m);
+                let decor = resolve_user_decor(m.user_id, cx);
                 let mut avatar = Avatar::new().size_px(px(56.));
                 if !avatar_url.is_empty() {
                     avatar = avatar.src(avatar_url);
@@ -1283,7 +1313,7 @@ fn render_pre_join(
                 if !avatar_raw.is_empty() {
                     avatar = avatar.fallback_src(avatar_raw);
                 }
-                avatar
+                decorated_avatar_shared_cache(avatar, px(56.), decor.frame)
             }))
             .when(remaining > 0, |this| {
                 this.child(
@@ -1336,17 +1366,70 @@ fn render_pre_join(
     };
 
     let room_id = channel.id.to_string();
+    let is_waiting = voice.read(cx).is_waiting_for(&room_id);
     let participant_count = members.iter().filter(|m| m.user_id.0 > 0).count();
     let join_role = voice.read(cx).join_role_for(&room_id, participant_count);
-    let join = join_role_button(
-        theme,
-        locale,
-        voice,
-        &room_id,
-        join_role,
-        make_join_action(join_role),
-        cx,
-    );
+    let join_control = if is_waiting {
+        let cancel_voice = voice.clone();
+        v_flex()
+            .items_center()
+            .gap_3()
+            .max_w(px(360.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Spinner::new()
+                            .with_size(Size::Small)
+                            .color(theme.brand.into()),
+                    )
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(mezon_i18n::t(locale, "channelVoice.waiting.title").to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(theme.text_secondary)
+                    .child(mezon_i18n::t(locale, "channelVoice.waiting.subtitle").to_string()),
+            )
+            .child(
+                div()
+                    .id("voice-waiting-cancel-btn")
+                    .px_6()
+                    .py_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_secondary))
+                    .child(mezon_i18n::t(locale, "channelVoice.waiting.cancel").to_string())
+                    .on_click(move |_, _, cx| {
+                        cancel_voice.update(cx, |store, cx| store.cancel_waiting_join(cx));
+                    }),
+            )
+            .into_any_element()
+    } else {
+        join_role_button(
+            theme,
+            locale,
+            voice,
+            &room_id,
+            join_role,
+            make_join_action(join_role),
+            cx,
+        )
+        .into_any_element()
+    };
 
     let body = div()
         .flex()
@@ -1384,12 +1467,14 @@ fn render_pre_join(
                 .font_weight(FontWeight::BOLD)
                 .child(channel.name.clone()),
         )
-        .child(
-            div()
-                .text_color(theme.text_primary)
-                .text_center()
-                .child(subtitle.to_string()),
-        )
+        .when(!is_waiting, |this| {
+            this.child(
+                div()
+                    .text_color(theme.text_primary)
+                    .text_center()
+                    .child(subtitle.to_string()),
+            )
+        })
         .when_some(error, |this, message| {
             this.child(
                 div()
@@ -1401,7 +1486,7 @@ fn render_pre_join(
                     .child(message),
             )
         })
-        .child(join);
+        .child(join_control);
 
     div()
         .flex()
@@ -1473,6 +1558,7 @@ fn join_role_button(
             })
     };
 
+    let trigger_bounds = TriggerBounds::new();
     let menu = menu_open.then(|| {
         deferred(
             div()
@@ -1491,9 +1577,9 @@ fn join_role_button(
                 .occlude()
                 .on_mouse_down_out({
                     let voice = voice.clone();
-                    move |_, _, cx| {
+                    trigger_bounds.dismiss_outside(move |_, _, cx| {
                         voice.update(cx, |store, cx| store.close_join_role_menu(cx));
-                    }
+                    })
                 })
                 .child(role_row("voice-join-role-speaker", SfuRole::Speaker))
                 .child(role_row("voice-join-role-audience", SfuRole::Audience)),
@@ -1529,6 +1615,7 @@ fn join_role_button(
                 .child(
                     div()
                         .id("voice-join-role-toggle")
+                        .relative()
                         .w(px(40.))
                         .h_full()
                         .flex()
@@ -1546,6 +1633,7 @@ fn join_role_button(
                                 .size(px(16.))
                                 .text_color(gpui::rgb(0xffffff)),
                         )
+                        .when(menu_open, |toggle| toggle.child(trigger_bounds.tracker()))
                         .on_click({
                             let voice = voice.clone();
                             move |_, _, cx| {
@@ -1561,6 +1649,7 @@ struct VideoCell {
     id: String,
     session_id: String,
     identity: String,
+    user_id: Option<UserId>,
     name: String,
     avatar_url: String,
     avatar_raw: String,
@@ -1578,6 +1667,9 @@ impl VideoCell {
             id: mezon_store::camera_tile_id(&p.session_id),
             session_id: p.session_id.clone(),
             identity: p.identity.clone(),
+            user_id: (!p.is_agent)
+                .then(|| p.identity.parse::<UserId>().ok())
+                .flatten(),
             name,
             avatar_url,
             avatar_raw,
@@ -1595,6 +1687,9 @@ impl VideoCell {
             id: mezon_store::screen_tile_id(&p.session_id),
             session_id: p.session_id.clone(),
             identity: p.identity.clone(),
+            user_id: (!p.is_agent)
+                .then(|| p.identity.parse::<UserId>().ok())
+                .flatten(),
             name,
             avatar_url,
             avatar_raw,
@@ -1608,10 +1703,12 @@ impl VideoCell {
     }
 
     fn placeholder(identity: String, name: String, avatar_url: String, avatar_raw: String) -> Self {
+        let user_id = identity.parse::<UserId>().ok();
         Self {
             id: mezon_store::camera_tile_id(&identity),
             session_id: identity.clone(),
             identity,
+            user_id,
             name,
             avatar_url,
             avatar_raw,
@@ -1889,6 +1986,7 @@ fn recording_indicator(
 
 fn raised_hands_overlay(
     cx: &App,
+    locale: &str,
     clan_id: ClanId,
     voice_members: &[VoiceMember],
     store: &VoiceStore,
@@ -1912,6 +2010,11 @@ fn raised_hands_overlay(
                 let (name, avatar_url, avatar_raw) =
                     resolve_voice_identity(cx, clan_id, voice_members, user_id, "");
                 let name = SharedString::from(name);
+                let uid = user_id.parse::<UserId>().ok();
+                let decor = uid.map(|id| resolve_user_decor(id, cx)).unwrap_or_default();
+                let pro_badge = uid.and_then(|id| {
+                    name_pro_badge(("raised-hand-pro", id.0 as usize), decor.pro, locale, cx)
+                });
                 let mut avatar = Avatar::new().size_px(px(32.));
                 if !avatar_url.is_empty() {
                     avatar = avatar.src(avatar_url);
@@ -1919,6 +2022,7 @@ fn raised_hands_overlay(
                 if !avatar_raw.is_empty() {
                     avatar = avatar.fallback_src(avatar_raw);
                 }
+                let avatar = decorated_avatar_shared_cache(avatar, px(32.), decor.frame);
                 div()
                     .flex()
                     .flex_row()
@@ -1933,11 +2037,22 @@ fn raised_hands_overlay(
                     .child(
                         div()
                             .flex_1()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui::rgb(0x000000))
-                            .truncate()
-                            .child(name),
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(0x000000))
+                                    .child(name),
+                            )
+                            .when_some(pro_badge, |row, badge| {
+                                row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                            }),
                     )
                     .child(
                         Icon::new(IconName::HandRaise)
@@ -2361,6 +2476,162 @@ fn render_in_call<H: CallLayoutHost>(
                 ))
         });
 
+    let waiting_banner = (!room.external)
+        .then(|| {
+            let store = voice.read(cx);
+            let waiting = store.waiting_users();
+            if waiting.is_empty() {
+                return None;
+            }
+            let busy_user = store.waiting_reviewing_user();
+            let wants_label = mezon_i18n::t(locale, "channelVoice.waiting.wantsToJoin").to_string();
+            let admit_label = mezon_i18n::t(locale, "channelVoice.waiting.admit").to_string();
+            let decline_label = mezon_i18n::t(locale, "channelVoice.waiting.decline").to_string();
+            let cards: Vec<AnyElement> = waiting
+                .iter()
+                .map(|u| {
+                    let uid = u.user_id;
+                    let decor = resolve_user_decor(UserId(uid), cx);
+                    let pro_badge =
+                        name_pro_badge(("voice-wait-pro", uid as usize), decor.pro, locale, cx);
+                    let label = if !u.display_name.trim().is_empty() {
+                        u.display_name.clone()
+                    } else if !u.username.trim().is_empty() {
+                        u.username.clone()
+                    } else {
+                        uid.to_string()
+                    };
+                    let avatar_url = guest_avatar_url(cx, &u.avatar, 80);
+                    let mut avatar = Avatar::new().size_px(px(32.));
+                    if !avatar_url.is_empty() {
+                        avatar = avatar.src(avatar_url);
+                    }
+                    if !u.avatar.is_empty() {
+                        avatar = avatar.fallback_src(u.avatar.clone());
+                    }
+                    let avatar = decorated_avatar_shared_cache(avatar, px(32.), decor.frame);
+                    let is_disabled = busy_user.is_some();
+                    let admit_voice = voice.clone();
+                    let decline_voice = voice.clone();
+                    h_flex()
+                        .w(px(380.))
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .bg(theme.bg_floating)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(avatar)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text_primary)
+                                                        .child(label),
+                                                )
+                                                .when_some(pro_badge, |row, badge| {
+                                                    row.child(
+                                                        div()
+                                                            .ml(px(4.))
+                                                            .flex_shrink_0()
+                                                            .child(badge),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.text_secondary)
+                                                .child(wants_label.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(("voice-wait-decline", uid as u64))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(theme.danger_text)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.danger_text)
+                                        .when(!is_disabled, |el| {
+                                            el.cursor_pointer().on_click(move |_, _, cx| {
+                                                decline_voice.update(cx, |store, cx| {
+                                                    store.review_waiting_user(uid, false, cx);
+                                                });
+                                            })
+                                        })
+                                        .when(is_disabled, |el| el.opacity(0.5))
+                                        .child(decline_label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("voice-wait-admit", uid as u64))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(theme.status_online)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(gpui::rgb(0xffffff))
+                                        .when(!is_disabled, |el| {
+                                            el.cursor_pointer().on_click(move |_, _, cx| {
+                                                admit_voice.update(cx, |store, cx| {
+                                                    store.review_waiting_user(uid, true, cx);
+                                                });
+                                            })
+                                        })
+                                        .when(is_disabled, |el| el.opacity(0.5))
+                                        .child(admit_label.clone()),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            Some(
+                div()
+                    .absolute()
+                    .top(px(76.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .children(cards)
+                    .into_any_element(),
+            )
+        })
+        .flatten();
+
     div()
         .relative()
         .flex()
@@ -2396,6 +2667,7 @@ fn render_in_call<H: CallLayoutHost>(
             ))
         })
         .children(connection_toast)
+        .children(waiting_banner)
         .children(recording_indicator(
             cx,
             theme,
@@ -2409,6 +2681,7 @@ fn render_in_call<H: CallLayoutHost>(
         .children(flowers)
         .children(raised_hands_overlay(
             cx,
+            locale,
             room.clan_id,
             room.voice_members,
             voice.read(cx),
@@ -2771,6 +3044,7 @@ fn render_grid<H: CallLayoutHost>(
                     voice,
                     &cells[index],
                     avatar_size,
+                    cx,
                 ));
             }
             row = row.child(cell_el);
@@ -3130,7 +3404,7 @@ fn render_focus_layout<H: CallLayoutHost>(
             strip_cells[start..end]
                 .iter()
                 .copied()
-                .map(|c| strip_tile(theme, locale, store, voice, c, tile_w, avatar_size))
+                .map(|c| strip_tile(theme, locale, store, voice, c, tile_w, avatar_size, cx))
                 .collect::<Vec<_>>()
         };
 
@@ -3396,6 +3670,15 @@ fn build_participant_menu(
     )
 }
 
+fn cell_decor(cell: &VideoCell, cx: &App) -> UserDecor {
+    if cell.is_screen {
+        return UserDecor::default();
+    }
+    cell.user_id
+        .map(|uid| resolve_user_decor(uid, cx))
+        .unwrap_or_default()
+}
+
 fn focus_main_tile(
     theme: &Theme,
     locale: &str,
@@ -3405,7 +3688,8 @@ fn focus_main_tile(
     cx: &App,
 ) -> AnyElement {
     let voice_click = voice.clone();
-    let inner = tile_inner(theme, store, cell, px(80.));
+    let decor = cell_decor(cell, cx);
+    let inner = tile_inner(theme, store, cell, px(80.), decor.frame);
 
     let frame_dims = if cell.is_screen {
         cell.key
@@ -3438,7 +3722,7 @@ fn focus_main_tile(
         .children(
             (cell.is_screen && screen_draw_active).then(|| render_draw_toolbox(voice, theme, cx)),
         )
-        .child(tile_metadata(locale, cell))
+        .child(tile_metadata(locale, cell, "focus-main-pro", decor.pro, cx))
         .children(tile_audience_badge(locale, cell))
         .children(tile_sound_overlay(store, cell))
         .on_mouse_down(
@@ -3453,6 +3737,7 @@ fn focus_main_tile(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strip_tile(
     theme: &Theme,
     locale: &str,
@@ -3461,10 +3746,12 @@ fn strip_tile(
     cell: &VideoCell,
     tile_width: f32,
     avatar_size: Pixels,
+    cx: &App,
 ) -> AnyElement {
     let voice = voice.clone();
     let id = cell.id.clone();
-    let inner = tile_inner(theme, store, cell, avatar_size);
+    let decor = cell_decor(cell, cx);
+    let inner = tile_inner(theme, store, cell, avatar_size, decor.frame);
     let border_color = speaking_border_color(cell);
 
     div()
@@ -3483,7 +3770,7 @@ fn strip_tile(
         .border(px(SPEAKING_BORDER_WIDTH))
         .border_color(border_color)
         .child(inner)
-        .child(tile_metadata(locale, cell))
+        .child(tile_metadata(locale, cell, "strip-pro", decor.pro, cx))
         .children(tile_audience_badge(locale, cell))
         .children(tile_sound_overlay(store, cell))
         .on_mouse_down(
@@ -3503,10 +3790,12 @@ fn video_tile(
     voice: &Entity<VoiceStore>,
     cell: &VideoCell,
     avatar_size: Pixels,
+    cx: &App,
 ) -> AnyElement {
     let voice = voice.clone();
     let id = cell.id.clone();
-    let inner = tile_inner(theme, store, cell, avatar_size);
+    let decor = cell_decor(cell, cx);
+    let inner = tile_inner(theme, store, cell, avatar_size, decor.frame);
     let border_color = speaking_border_color(cell);
 
     div()
@@ -3523,7 +3812,7 @@ fn video_tile(
         .border(px(SPEAKING_BORDER_WIDTH))
         .border_color(border_color)
         .child(inner)
-        .child(tile_metadata(locale, cell))
+        .child(tile_metadata(locale, cell, "tile-pro", decor.pro, cx))
         .children(tile_audience_badge(locale, cell))
         .children(tile_sound_overlay(store, cell))
         .on_mouse_down(
@@ -3541,6 +3830,7 @@ fn tile_inner(
     store: &VoiceStore,
     cell: &VideoCell,
     avatar_size: Pixels,
+    frame: Option<&'static str>,
 ) -> AnyElement {
     if let Some(key) = cell.key
         && let Some(frame) = store.render_frame(key)
@@ -3567,7 +3857,7 @@ fn tile_inner(
     if !cell.avatar_raw.is_empty() {
         avatar = avatar.fallback_src(cell.avatar_raw.clone());
     }
-    avatar.into_any_element()
+    decorated_avatar_shared_cache(avatar, avatar_size, frame)
 }
 
 fn render_voice_frame(frame: VoiceRenderFrame, fit: ObjectFit) -> AnyElement {
@@ -3581,12 +3871,30 @@ fn render_voice_frame(frame: VoiceRenderFrame, fit: ObjectFit) -> AnyElement {
     }
 }
 
-fn tile_metadata(locale: &str, cell: &VideoCell) -> AnyElement {
+fn tile_metadata(
+    locale: &str,
+    cell: &VideoCell,
+    badge_prefix: &'static str,
+    pro: bool,
+    cx: &App,
+) -> AnyElement {
     let label = if cell.is_screen {
         mezon_i18n::t(locale, "channelVoice.usernameScreen").replace("{{username}}", &cell.name)
     } else {
         cell.name.clone()
     };
+    let pro_badge = (!cell.is_screen)
+        .then(|| {
+            cell.user_id.and_then(|uid| {
+                name_pro_badge(
+                    (SharedString::new_static(badge_prefix), uid.0 as usize),
+                    pro,
+                    locale,
+                    cx,
+                )
+            })
+        })
+        .flatten();
 
     div()
         .absolute()
@@ -3641,7 +3949,10 @@ fn tile_metadata(locale: &str, cell: &VideoCell) -> AnyElement {
                                 .truncate()
                                 .child(label),
                         ),
-                ),
+                )
+                .when_some(pro_badge, |this, badge| {
+                    this.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                }),
         )
         .into_any_element()
 }
@@ -3720,8 +4031,6 @@ fn control_bar(
     let ptt_active = store.push_to_talk_active();
     let network_weak = matches!(store.call_status(), VoiceCallStatus::WeakNetwork);
     let show_network_warning = network_weak && !store.network_warning_dismissed();
-    let has_active_interactive_apps =
-        store.has_active_interactive_apps() || store.has_opened_interactive_apps();
     let channel_tools = chat.is_some();
     let show_comment_toggle = comment.is_some() && store.connection().connected_channel().is_some();
     let comment_has_hidden =
@@ -3956,9 +4265,7 @@ fn control_bar(
         .connected_channel()
         .and_then(|(channel_id, _)| store.hosted_breakout(channel_id))
         .is_some();
-    let more_active = has_active_interactive_apps
-        || hosted_breakout
-        || (show_comment_toggle && store.live_comments_hidden());
+    let more_active = hosted_breakout || (show_comment_toggle && store.live_comments_hidden());
     let more_button = chat.map(|chat| {
         let button = VoiceMoreTrigger::new(
             neutral_bg.into(),
@@ -4725,8 +5032,6 @@ impl Render for VoiceMorePanel {
         let panel_bg = cx.theme().tokens.theme_setting_primary;
         let hover_bg = cx.theme().tokens.bg_item_hover;
         let text_color = cx.theme().tokens.text_theme_message;
-        let text_muted = cx.theme().tokens.text_secondary;
-        let status_online = cx.theme().status_online;
         let (can_record, recording, hosted_breakout, can_breakout, comments_hidden, connected) = {
             let store = self.voice.read(cx);
             let hosted = store
@@ -4776,160 +5081,23 @@ impl Render for VoiceMorePanel {
                 .child(label)
         };
         let chat = self.chat.clone();
-        menu = menu
-            .child(
-                action_row(
-                    "voice-more-soundboard",
-                    IconName::Soundboard,
-                    mezon_i18n::t(&self.locale, "channelVoice.soundboard"),
-                    text_color.into(),
-                )
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    cx.emit(DismissEvent);
-                    let chat = chat.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = chat.update(cx, |layout, cx| {
-                            layout.toggle_voice_sound_picker(window, cx);
-                        });
-                    });
-                })),
+        menu = menu.child(
+            action_row(
+                "voice-more-soundboard",
+                IconName::Soundboard,
+                mezon_i18n::t(&self.locale, "channelVoice.soundboard"),
+                text_color.into(),
             )
-            .child(divider())
-            .child(
-                div()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .text_xs()
-                    .text_color(text_muted)
-                    .child(mezon_i18n::t(&self.locale, "channelVoice.activities")),
-            );
-        for (key, app) in [
-            (
-                "channelVoice.interactiveApp.quiz",
-                VoiceInteractiveApp::Quiz,
-            ),
-            (
-                "channelVoice.interactiveApp.blackboard",
-                VoiceInteractiveApp::Blackboard,
-            ),
-            (
-                "channelVoice.interactiveApp.interactive",
-                VoiceInteractiveApp::Interactive,
-            ),
-        ] {
-            let store = self.voice.read(cx);
-            let active = store.is_interactive_app_active(app);
-            let opened = store.is_interactive_app_opened(app);
-            let voice = self.voice.clone();
-            let row = div()
-                .id(key)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(4.))
-                .border_1()
-                .text_sm();
-            if opened {
-                let green = status_online;
-                menu = menu.child(
-                    row.border_color(green)
-                        .bg(with_alpha(green, 0.08))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_color(green)
-                                .child(Icon::new(IconName::Gamepad).size(px(16.)).text_color(green))
-                                .child(mezon_i18n::t(&self.locale, key).to_string()),
-                        )
-                        .child(
-                            div().text_color(text_color).child(
-                                mezon_i18n::t(&self.locale, "channelVoice.interactiveApp.opened")
-                                    .to_string(),
-                            ),
-                        ),
-                );
-            } else if active {
-                let green = status_online;
-                menu = menu.child(
-                    row.border_color(green)
-                        .bg(with_alpha(green, 0.08))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_color(green)
-                                .child(Icon::new(IconName::Gamepad).size(px(16.)).text_color(green))
-                                .child(mezon_i18n::t(&self.locale, key).to_string()),
-                        )
-                        .child(
-                            div().flex().items_center().gap_2().child(
-                                div()
-                                    .id(("join-interactive-app", app as u32))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(with_alpha(green, 0.25))
-                                    .text_color(green)
-                                    .cursor_pointer()
-                                    .hover(move |style| style.bg(with_alpha(green, 0.35)))
-                                    .child(
-                                        mezon_i18n::t(
-                                            &self.locale,
-                                            "channelVoice.interactiveApp.join",
-                                        )
-                                        .to_string(),
-                                    )
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        voice.update(cx, |store, cx| {
-                                            store.join_interactive_app(app, cx)
-                                        });
-                                        cx.emit(DismissEvent);
-                                    })),
-                            ),
-                        ),
-                );
-            } else {
-                let group = SharedString::from(format!("launch-interactive-app-{}", app as u32));
-                menu = menu.child(
-                    row.border_color(gpui::transparent_black())
-                        .group(group.clone())
-                        .text_color(text_color)
-                        .hover(move |style| style.bg(hover_bg))
-                        .child(mezon_i18n::t(&self.locale, key).to_string())
-                        .child(
-                            div()
-                                .id(("launch-interactive-app", app as u32))
-                                .px_2()
-                                .py_1()
-                                .rounded_full()
-                                .bg(darken(hover_bg, 0.05))
-                                .text_color(text_color)
-                                .opacity(0.)
-                                .group_hover(group, |style| style.opacity(1.))
-                                .cursor_pointer()
-                                .child(
-                                    mezon_i18n::t(
-                                        &self.locale,
-                                        "channelVoice.interactiveApp.launch",
-                                    )
-                                    .to_string(),
-                                )
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    voice.update(cx, |store, cx| {
-                                        store.request_interactive_app(app, cx)
-                                    });
-                                    cx.emit(DismissEvent);
-                                })),
-                        ),
-                );
-            }
-        }
+            .on_click(cx.listener(move |_, _, window, cx| {
+                cx.emit(DismissEvent);
+                let chat = chat.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = chat.update(cx, |layout, cx| {
+                        layout.toggle_voice_sound_picker(window, cx);
+                    });
+                });
+            })),
+        );
         if can_record || can_breakout {
             menu = menu.child(divider());
             if can_record {
@@ -6256,5 +6424,24 @@ mod visual_order_tests {
             target_visual_order(&cells, &|_| usize::MAX, &|_| 0),
             expected
         );
+    }
+
+    #[test]
+    fn video_cell_parses_numeric_user_id_and_skips_agents_and_guests() {
+        let mut human = device("s1", false, None);
+        human.identity = "101".into();
+        let human_cell = VideoCell::camera(&human, "Alice".into(), String::new(), String::new());
+        assert_eq!(human_cell.user_id, Some(mezon_store::UserId(101)));
+
+        let mut agent = device("s2", false, None);
+        agent.identity = "101".into();
+        agent.is_agent = true;
+        let agent_cell = VideoCell::camera(&agent, "Agent".into(), String::new(), String::new());
+        assert_eq!(agent_cell.user_id, None);
+
+        let mut guest = device("s3", false, None);
+        guest.identity = "guest-abc".into();
+        let guest_cell = VideoCell::camera(&guest, "Guest".into(), String::new(), String::new());
+        assert_eq!(guest_cell.user_id, None);
     }
 }

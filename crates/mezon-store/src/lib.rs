@@ -25,6 +25,7 @@ pub mod compose;
 pub mod config;
 pub mod connection;
 pub mod ctrlk_search;
+pub mod decoration;
 pub mod desktop_draw;
 pub mod dialog;
 pub mod direct;
@@ -155,6 +156,7 @@ pub use ctrlk_search::{
     SEARCH_CTRL_K_MAX_TEXT_BYTES, SEARCH_CTRL_K_MIN_CHARS, SearchCancel,
     ctrlk_search_text_accepted,
 };
+pub use decoration::{DecorationEvent, DecorationStore};
 pub use desktop_draw::DesktopDraw;
 pub use direct::{
     DirectChannel, DirectEvent, DirectKind, DirectMessageBody, DirectMessageStore,
@@ -184,11 +186,10 @@ pub use gallery::{
 pub use gif::{Gif, GifCategory, GifEvent, GifStore};
 pub use gifts::{
     FLOWER_DEDUP_WINDOW, FLOWER_GIFT_TYPE, FLOWER_PRICE, FLOWER_RATE_LIMIT, FLOWER_SCENE_TTL,
-    FlowerInteractiveParams, GiftParams, GiveFlowerDeny, VoiceInteractiveApp,
-    VoiceInteractiveEventType, app_reaction_token, build_flower_transfer, can_afford,
-    can_give_flower, classify_gift_params, flower_effect_key, flower_event_from_payload,
-    flower_menu_blocked, flower_pair_key, flower_price, flower_reaction_token,
-    format_flower_amount, is_uncertain_transfer_error, parse_app_reaction_token,
+    FlowerInteractiveParams, GiftParams, GiveFlowerDeny, VoiceInteractiveEventType,
+    build_flower_transfer, can_afford, can_give_flower, classify_gift_params, flower_effect_key,
+    flower_event_from_payload, flower_menu_blocked, flower_pair_key, flower_price,
+    flower_reaction_token, format_flower_amount, is_uncertain_transfer_error,
     parse_flower_interactive_params, parse_flower_reaction_token,
     serialize_flower_interactive_params,
 };
@@ -259,14 +260,14 @@ pub use platform::{
     CliInstallHooks, CliInstallStateFn, CliInstallToggleFn, CliInstallVisibleFn,
     DesktopNotification, DownloadEvent, GrowingPlaylist, HlsSnapshot, McpServerHooks,
     McpServerStatus, McpSetPortFn, McpStartFn, McpStatusFn, McpStopFn, NotificationTopicReply,
-    NotifyFn, OpenManagedAppWindowFn, OpenUrlFn, PlatformStore, copy_image_url_to_clipboard,
-    copy_media_url_to_clipboard, download_url_with_dialog, growing_playlist, may_be_transcoded,
-    may_have_hls_stream, open_media_url_external, playable_hls_stream,
+    NotifyFn, OpenUrlFn, PlatformStore, copy_image_url_to_clipboard, copy_media_url_to_clipboard,
+    download_url_with_dialog, growing_playlist, may_be_transcoded, may_have_hls_stream,
+    open_media_url_external, playable_hls_stream,
 };
 pub use presence::*;
 pub use pro_plan::{
-    ProPlanUnlockTarget, purchase_amount as pro_plan_purchase_amount,
-    purchase_ready as pro_plan_purchase_ready,
+    ProPlanUnlockTarget, apply_pro_plan_unlock_locally,
+    purchase_amount as pro_plan_purchase_amount, purchase_ready as pro_plan_purchase_ready,
 };
 pub use quick_menu::{
     QUICK_MENU_ACTION_MSG_MAX_BYTES, QUICK_MENU_NAME_MAX_RUNES, QUICK_MENU_TYPE_FLASH,
@@ -317,10 +318,11 @@ pub use voice::{
     RecordingState, RecordingToast, RemovalCause, SOUND_ALLOWED_EXTENSIONS, ScreenShareKind,
     ScreenShareListError, ScreenShareMode, ScreenShareOption, ScreenSharePreview, SfuRole,
     VideoFrameData, VideoFrameStore, VoiceCallStatus, VoiceConnection, VoiceModerationError,
-    VoiceParticipant, VoiceRenderFrame, VoiceStore, VoiceStoreEvent, camera_tile_id,
-    capture_screen_share_preview, list_screen_share_options, peek_screen_share_options,
-    request_screen_capture_access, screen_capture_permitted, screen_tile_id,
-    system_screen_share_pick, upload_sound_bytes, upload_sound_file, validate_sound_file,
+    VoiceParticipant, VoiceRenderFrame, VoiceStore, VoiceStoreEvent, VoiceWaitingUser,
+    camera_tile_id, capture_screen_share_preview, list_screen_share_options,
+    peek_screen_share_options, request_screen_capture_access, screen_capture_permitted,
+    screen_tile_id, system_screen_share_pick, upload_sound_bytes, upload_sound_file,
+    validate_sound_file,
 };
 pub use wallet::{
     SendTokenRequest, TransactionCursor, WalletDetail, WalletEvent, WalletStore, WalletTransaction,
@@ -628,6 +630,8 @@ pub struct Settings {
     pub voice_user_volumes: HashMap<String, u16>,
     #[serde(default)]
     pub last_download_dir: Option<std::path::PathBuf>,
+    #[serde(default = "quick_reaction_enabled_default")]
+    pub quick_reaction_enabled: bool,
     #[serde(default)]
     pub quick_reaction_emoji_id: Option<String>,
 }
@@ -671,12 +675,17 @@ impl Default for Settings {
             stream_default_quality: StreamQuality::default(),
             voice_user_volumes: HashMap::new(),
             last_download_dir: None,
+            quick_reaction_enabled: true,
             quick_reaction_emoji_id: None,
         }
     }
 }
 
 fn icon_motion_default() -> bool {
+    true
+}
+
+fn quick_reaction_enabled_default() -> bool {
     true
 }
 
@@ -927,6 +936,21 @@ mod settings_tests {
         let restored: super::Settings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert!(!restored.icon_motion);
+    }
+
+    #[test]
+    fn quick_reaction_is_on_for_older_settings_and_keeps_being_turned_off() {
+        let older: super::Settings =
+            serde_json::from_str(r#"{"quick_reaction_emoji_id":"42"}"#).unwrap();
+        assert!(older.quick_reaction_enabled);
+        let disabled = super::Settings {
+            quick_reaction_enabled: false,
+            ..older
+        };
+        let restored: super::Settings =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.quick_reaction_enabled);
+        assert_eq!(restored.quick_reaction_emoji_id.as_deref(), Some("42"));
     }
 
     use super::{ActivityStripDismissal, Settings};

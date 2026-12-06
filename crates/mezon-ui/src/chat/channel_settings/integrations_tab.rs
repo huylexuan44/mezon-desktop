@@ -13,7 +13,7 @@ use crate::chat::message::format_i18n_full_date_from_seconds;
 use crate::clan::settings::{random_webhook_avatar, random_webhook_name, upload_webhook_avatar};
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, Modal, Sizable,
-    Size, Spinner, h_flex, v_flex,
+    Size, Spinner, TriggerBounds, h_flex, v_flex,
 };
 use crate::image_cache::shared_avatar_cache;
 use crate::theme::{ActiveTheme, Theme};
@@ -901,7 +901,8 @@ impl IntegrationsTab {
                     ),
             )
             .when(open, |el| {
-                el.child(deferred(
+                let trigger_bounds = TriggerBounds::new();
+                el.child(trigger_bounds.tracker()).child(deferred(
                     div()
                         .absolute()
                         .top_full()
@@ -916,10 +917,12 @@ impl IntegrationsTab {
                         .bg(theme.bg_floating)
                         .shadow_lg()
                         .occlude()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.channel_menu_open = false;
-                            cx.notify();
-                        }))
+                        .on_mouse_down_out(trigger_bounds.dismiss_outside(cx.listener(
+                            |this, _, _, cx| {
+                                this.channel_menu_open = false;
+                                cx.notify();
+                            },
+                        )))
                         .child(
                             div()
                                 .id("channel-integrations-channel-menu")

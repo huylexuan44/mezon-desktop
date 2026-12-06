@@ -15,6 +15,7 @@ use crate::GoBack;
 use crate::GoForward;
 use crate::app::shell::Shell;
 use crate::app::window_controls;
+use crate::chat::profile_badges::subscribe_user_decor;
 use crate::components::primitives::MentionLabels;
 use crate::components::primitives::{ContextMenu, Icon, IconName, Tooltip, context_menu_at};
 use crate::router::{Route, Router};
@@ -91,6 +92,7 @@ pub struct ClanSidebar {
     discover_title: SharedString,
     create_clan_title: SharedString,
     image_cache: Entity<crate::image_cache::LruImageCache>,
+    frame_image_cache: Entity<crate::image_cache::LruImageCache>,
     dm_icon_menu_position: Option<Point<Pixels>>,
     clan_menu: Option<ClanPanelMenu>,
     _clan_sub: Subscription,
@@ -101,6 +103,7 @@ pub struct ClanSidebar {
     _account_sub: Subscription,
     _friend_sub: Subscription,
     _notification_sub: Subscription,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl ClanSidebar {
@@ -188,6 +191,9 @@ impl ClanSidebar {
         );
         let initial_can_go_back = router_view.can_go_back();
         let initial_can_go_forward = router_view.can_go_forward();
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            this.direct_unread.contains_user(matches)
+        });
         let mut this = Self {
             clan_list,
             settings,
@@ -223,6 +229,7 @@ impl ClanSidebar {
                     cx,
                 )
             }),
+            frame_image_cache: crate::image_cache::shared_avatar_cache(cx),
             dm_icon_menu_position: None,
             clan_menu: None,
             _clan_sub: clan_sub,
@@ -233,6 +240,7 @@ impl ClanSidebar {
             _account_sub: account_sub,
             _friend_sub: friend_sub,
             _notification_sub: notification_sub,
+            _decor_subs: decor_subs,
         };
         let clan_list_handle = this.clan_list.clone();
         this.sync_rows(clan_list_handle.read(cx), cx);
@@ -349,6 +357,7 @@ impl ClanSidebar {
                     has_unread: clan.has_unread,
                     muted: clan.muted,
                     active: clan_list_view.is_active_clan(clan.id),
+                    frame_id: crate::chat::avatar_frames::clan_frame_id(clan.pro_plan, clan.frame),
                 }
             })
             .collect();
@@ -447,6 +456,7 @@ impl Render for ClanSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.flush_clan_reveal(window, cx);
         let avatar_cache = self.image_cache.clone();
+        let frame_image_cache = self.frame_image_cache.clone();
         let theme = cx.theme();
         let dm_active = self.dm_active;
         let pill_color = theme.tokens.text_theme_primary;
@@ -475,6 +485,7 @@ impl Render for ClanSidebar {
                     clan_list_handle.clone(),
                     suppress_hover,
                     sidebar_for_rows.clone(),
+                    frame_image_cache.clone(),
                 )
             } else {
                 render_clan_footer(
@@ -489,7 +500,9 @@ impl Render for ClanSidebar {
         })
         .size_full();
 
-        let unread_list = self.direct_unread.render();
+        let unread_list = self
+            .direct_unread
+            .render(self.frame_image_cache.clone(), cx);
         let mention_targets = self.current_mention_targets();
 
         let sidebar_for_menu = sidebar.clone();

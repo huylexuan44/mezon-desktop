@@ -1,4 +1,5 @@
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::subscribe_decorations;
 use crate::components::compositions::{
     FRIEND_PICK_ROW_HEIGHT, FriendPickRow, render_friend_pick_row,
 };
@@ -10,9 +11,7 @@ use gpui::{
     FontWeight, MouseDownEvent, SharedString, Subscription, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
-use mezon_store::{
-    DirectMessageStore, FriendEvent, FriendState, FriendStore, MAX_GROUP_MEMBERS, UserId,
-};
+use mezon_store::{DirectMessageStore, FriendEvent, FriendStore, MAX_GROUP_MEMBERS, UserId};
 use ui::PopoverMenuHandle;
 
 pub struct CreateMessageGroupModal {
@@ -29,6 +28,7 @@ pub struct CreateMessageGroupModal {
     scroll: UniformListScrollHandle,
     _input_sub: Subscription,
     _friend_sub: Subscription,
+    _decor_sub: Option<Subscription>,
 }
 
 impl Focusable for CreateMessageGroupModal {
@@ -113,6 +113,12 @@ impl CreateMessageGroupModal {
                 }
             },
         );
+        let decor_sub = subscribe_decorations(cx, |this, matches| {
+            this.visible
+                .iter()
+                .filter_map(|&ix| this.all_rows.get(ix))
+                .any(|row| matches(row.user_id))
+        });
         search_input.update(cx, |input, cx| input.focus(window, cx));
 
         let mut modal = Self {
@@ -129,6 +135,7 @@ impl CreateMessageGroupModal {
             scroll: UniformListScrollHandle::new(),
             _input_sub: input_sub,
             _friend_sub: friend_sub,
+            _decor_sub: decor_sub,
         };
         modal.rebuild_rows(cx);
         modal
@@ -138,9 +145,7 @@ impl CreateMessageGroupModal {
         let friends = FriendStore::global(cx);
         let friends = friends.read(cx);
         self.all_rows = friends
-            .friends()
-            .iter()
-            .filter(|friend| friend.state != FriendState::Blocked)
+            .accepted_friends()
             .filter(|friend| Some(friend.id) != self.required_user)
             .map(|friend| FriendPickRow::from_friend(friend, cx))
             .collect();
@@ -235,7 +240,6 @@ impl CreateMessageGroupModal {
         self.creating = true;
         cx.notify();
 
-        let single_dm = members.len() == 1;
         let locale = self.locale.clone();
         let task = if members.len() == 1 {
             let (id, label, avatar, username) = members.remove(0);
@@ -274,15 +278,12 @@ impl CreateMessageGroupModal {
             }
             Err(err) => {
                 tracing::warn!("create dm/group failed: {err}");
-                if single_dm {
-                    cx.update(|cx| {
-                        let fallback =
-                            mezon_i18n::t(&locale, "common.somethingWentWrong").to_string();
-                        let message =
-                            crate::chat::friends_page::dm_open_failure_message(&err, fallback, cx);
-                        Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
-                    });
-                }
+                cx.update(|cx| {
+                    let fallback = mezon_i18n::t(&locale, "common.somethingWentWrong").to_string();
+                    let message =
+                        crate::chat::friends_page::dm_open_failure_message(&err, fallback, cx);
+                    Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
+                });
                 let _ = this.update(cx, |this, cx| {
                     this.creating = false;
                     cx.notify();

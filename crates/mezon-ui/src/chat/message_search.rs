@@ -12,7 +12,7 @@ use gpui::{
 use mezon_store::{
     ChannelId, ChannelList, ChannelType, ClanId, MentionSearchStore, MessageId, MessageSearchStore,
     MessageSpan, MessagesStore, RichClick, RichLayout, RichRunKind, SearchDropdownMode, SearchHit,
-    SearchPageToken, autocomplete_needle, build_rich_layout, has_filter_options,
+    SearchPageToken, UserId, autocomplete_needle, build_rich_layout, has_filter_options,
     resolve_search_hit_ogp, search_content_highlight_terms, search_dropdown_mode,
     search_page_count, search_page_numbers, should_show_search_dropdown,
 };
@@ -33,6 +33,9 @@ use crate::chat::message::{
     RichRunPalette, code_block_copy_overlay, format_message_time, hidden_hashtag_label,
     inline_code_chip, interactive_link_text, open_message_link, render_ogp_preview,
     render_poll_card_readonly, rich_run_highlight_with_link_underline,
+};
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
 };
 use crate::chat::role_style::message_sender_color;
 use crate::components::primitives::{Icon, IconName, Input, InputState, Sizable, Size, Spinner};
@@ -315,6 +318,7 @@ pub struct MessageSearchPanel {
     _subs: [Subscription; 1],
     _members_sub: Option<Subscription>,
     _cdn_access_sub: Option<Subscription>,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl Focusable for MessageSearchPanel {
@@ -358,6 +362,9 @@ impl MessageSearchPanel {
                     },
                 )
             });
+        let _decor_subs = subscribe_user_decor(cx, |this, matches| {
+            search_rows_contain_user(&this.cached_rows, matches)
+        });
         Self {
             focus_handle: cx.focus_handle(),
             layout,
@@ -394,6 +401,7 @@ impl MessageSearchPanel {
             _subs: subs,
             _members_sub: members_sub,
             _cdn_access_sub: crate::chat::message::parts::observe_cdn_access(cx),
+            _decor_subs,
         }
     }
 
@@ -880,6 +888,11 @@ fn group_hits_by_channel(hits: &[SearchHit]) -> Vec<(Option<SharedString>, Vec<S
     order.into_iter().filter_map(|id| map.remove(&id)).collect()
 }
 
+fn search_rows_contain_user(rows: &[SearchListRow], matches: impl Fn(UserId) -> bool) -> bool {
+    rows.iter()
+        .any(|row| row.hit.sender_id.is_some_and(&matches))
+}
+
 fn render_search_row(
     theme: &Theme,
     hit: &SearchHit,
@@ -941,7 +954,19 @@ fn render_search_row(
     let sender_color = resolve_search_sender_color(hit, is_direct, cx);
     let resolved_channel_label = resolve_search_channel_label(hit, channel_label, cx);
     let (sender_name, avatar_proxied) = resolve_search_sender_identity(hit, clan_id, is_direct, cx);
-    let leading = if avatar_proxied.is_empty() {
+    let decor = hit
+        .sender_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let pro_badge = hit.sender_id.and_then(|_| {
+        name_pro_badge(
+            ("search-hit-pro", hit.message_id.get() as usize),
+            decor.pro,
+            locale,
+            cx,
+        )
+    });
+    let leading_inner = if avatar_proxied.is_empty() {
         div()
             .size(px(40.))
             .rounded_full()
@@ -950,7 +975,7 @@ fn render_search_row(
             .into_any_element()
     } else {
         div()
-            .image_cache(avatar_image_cache)
+            .image_cache(avatar_image_cache.clone())
             .child(
                 img(avatar_proxied)
                     .size(px(40.))
@@ -959,6 +984,7 @@ fn render_search_row(
             )
             .into_any_element()
     };
+    let leading = decorate_avatar(leading_inner, px(40.), decor.frame, avatar_image_cache);
 
     let image_preview = hit.image_attachment.as_ref().and_then(|image| {
         if image.proxied_src.is_empty() {
@@ -1077,6 +1103,7 @@ fn render_search_row(
                                         &sender_name,
                                         &time_label,
                                         sender_color,
+                                        pro_badge,
                                     ),
                                 ))
                                 .when(has_text, |el| {
@@ -2681,12 +2708,27 @@ mod header_search_bar_tests {
         }
     }
 
-    struct LinkHost(Box<dyn Fn() -> gpui::AnyElement>);
+    struct LinkHost {
+        width: gpui::Pixels,
+        content: Box<dyn Fn() -> gpui::AnyElement>,
+    }
 
     impl Render for LinkHost {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            (self.0)()
+            div().w(self.width).child((self.content)())
         }
+    }
+
+    fn show_link_content(
+        host: &gpui::Entity<LinkHost>,
+        content: impl Fn() -> gpui::AnyElement + 'static,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        host.update(cx, |host, cx| {
+            host.content = Box::new(content);
+            cx.notify();
+        });
+        cx.run_until_parked();
     }
 
     #[gpui::test]
@@ -2704,8 +2746,10 @@ mod header_search_bar_tests {
                 cx,
             );
         });
-        let cx = cx.add_empty_window();
-        let host = cx.update(|_, cx| cx.new(|_| LinkHost(Box::new(|| div().into_any_element()))));
+        let (host, cx) = cx.add_window_view(|_, _| LinkHost {
+            width: px(300.),
+            content: Box::new(|| div().into_any_element()),
+        });
         for (label, url) in [
             ("Tài liệu 📎", "https://example.com/first"),
             ("Tài liệu 📎", "https://example.com/second"),
@@ -2720,35 +2764,26 @@ mod header_search_bar_tests {
                 .into(),
                 content_tokens: None,
             };
-            cx.update(|_, cx| {
-                host.update(cx, |host, cx| {
-                    host.0 = Box::new(move || {
-                        super::render_rich_search_content(
-                            &layout,
-                            &["Tài".to_string()],
-                            &Theme::dark(),
-                        )
-                    });
-                    cx.notify();
-                });
-            });
-            cx.draw(point(px(0.), px(0.)), size(px(300.), px(80.)), |_, _| {
-                host.clone().into_any_element()
-            });
+            show_link_content(
+                &host,
+                move || {
+                    super::render_rich_search_content(&layout, &["Tài".to_string()], &Theme::dark())
+                },
+                cx,
+            );
             cx.simulate_click(point(px(5.), px(8.)), Modifiers::none());
         }
-        cx.draw(point(px(0.), px(0.)), size(px(300.), px(80.)), |_, cx| {
-            cx.new(|_| {
-                LinkHost(Box::new(|| {
-                    super::render_search_styled_plain(
-                        "https://example.com/plain",
-                        &["example".to_string()],
-                        &Theme::dark(),
-                    )
-                }))
-            })
-            .into_any_element()
-        });
+        show_link_content(
+            &host,
+            || {
+                super::render_search_styled_plain(
+                    "https://example.com/plain",
+                    &["example".to_string()],
+                    &Theme::dark(),
+                )
+            },
+            cx,
+        );
         cx.simulate_click(point(px(5.), px(8.)), Modifiers::none());
         assert_eq!(
             *opened.lock().unwrap(),
@@ -2758,14 +2793,11 @@ mod header_search_bar_tests {
                 "https://example.com/plain"
             ]
         );
-        cx.draw(point(px(0.), px(0.)), size(px(300.), px(80.)), |_, cx| {
-            cx.new(|_| {
-                LinkHost(Box::new(|| {
-                    super::render_search_styled_plain("Văn bản thường", &[], &Theme::dark())
-                }))
-            })
-            .into_any_element()
-        });
+        show_link_content(
+            &host,
+            || super::render_search_styled_plain("Văn bản thường", &[], &Theme::dark()),
+            cx,
+        );
         cx.simulate_click(point(px(5.), px(8.)), Modifiers::none());
         assert_eq!(opened.lock().unwrap().len(), 3);
     }
@@ -3229,5 +3261,44 @@ mod search_suggestion_source_tests {
         );
         assert_eq!(items.len(), 3);
         assert!(!member_ids(&items).contains(&"99"));
+    }
+
+    #[test]
+    fn search_rows_contain_user_matches_hit_sender_ids() {
+        let row = super::SearchListRow {
+            channel_label: None,
+            show_group_header: false,
+            hit: mezon_store::SearchHit {
+                message_id: mezon_store::MessageId(1),
+                can_jump: true,
+                channel_id: mezon_store::ChannelId(2),
+                clan_id: mezon_store::ClanId(3),
+                channel_type: 1,
+                sender_id: Some(mezon_store::UserId(77)),
+                sender_name: gpui::SharedString::default(),
+                sender_username: gpui::SharedString::default(),
+                avatar_url: gpui::SharedString::default(),
+                avatar_proxied: gpui::SharedString::default(),
+                content_preview: gpui::SharedString::default(),
+                spans: std::sync::Arc::from([]),
+                rich_layout: None,
+                ogp: None,
+                embeds: std::sync::Arc::from([]),
+                poll: None,
+                channel_label: gpui::SharedString::default(),
+                create_time_seconds: 0,
+                time_hhmm: gpui::SharedString::default(),
+                local_date: None,
+                image_attachment: None,
+            },
+        };
+        let rows = [row];
+        assert!(super::search_rows_contain_user(&rows, |id| {
+            id == mezon_store::UserId(77)
+        }));
+        assert!(!super::search_rows_contain_user(&rows, |id| {
+            id == mezon_store::UserId(88)
+        }));
+        assert!(!super::search_rows_contain_user(&rows, |_| false));
     }
 }

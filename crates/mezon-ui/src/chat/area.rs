@@ -30,6 +30,10 @@ use crate::chat::mention_input::{MentionInput, MentionInputEvent};
 use crate::chat::message::{ChannelMessages, ChannelMessagesEvent};
 use crate::chat::message_search::{MESSAGE_SEARCH_PANEL_WIDTH, MessageSearchPanel};
 use crate::chat::pinned_popover::{PinnedPopoverPanel, resolve_pin_avatar_urls};
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, parse_positive_user_id, resolve_user_decor,
+    subscribe_user_decor,
+};
 use crate::chat::user_profile_popover::UserProfilePopover;
 use crate::components::compositions::channel_row::ChannelIcon;
 use crate::components::primitives::{
@@ -77,7 +81,7 @@ const SEND_PERMISSION_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Replaces the composer while the signed-in user is banned from the channel. `remaining` is
 /// `None` when the server gave no expiry, i.e. the ban does not lift on its own.
-fn banned_notice(locale: &str, remaining: Option<i64>, cx: &App) -> gpui::AnyElement {
+pub(crate) fn banned_notice(locale: &str, remaining: Option<i64>, cx: &App) -> gpui::AnyElement {
     let theme = cx.theme();
     div()
         .flex()
@@ -129,6 +133,25 @@ fn banned_notice(locale: &str, remaining: Option<i64>, cx: &App) -> gpui::AnyEle
                 .text_color(theme.tokens.text_secondary)
                 .child(crate::util::time_ago::remaining(locale, left))
         }))
+        .into_any_element()
+}
+
+pub(crate) fn no_permission_notice(label: SharedString, cx: &App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    div()
+        .flex_shrink_0()
+        .h(px(44.))
+        .ml(px(16.))
+        .mr(px(14.))
+        .mb(px(16.))
+        .py(px(8.))
+        .pl(px(8.))
+        .rounded(px(4.))
+        .opacity(0.8)
+        .bg(theme.tokens.bg_tertiary)
+        .text_color(theme.tokens.text_theme_primary)
+        .overflow_hidden()
+        .child(label)
         .into_any_element()
 }
 
@@ -512,6 +535,53 @@ mod activity_strip_generation_tests {
             None
         );
     }
+
+    #[gpui::test]
+    fn activity_strip_pin_sender_id_skips_anonymous_and_zero(cx: &mut gpui::TestAppContext) {
+        fn pin_with_sender(sender_id: &str) -> mezon_store::PinnedMessage {
+            mezon_store::PinnedMessage {
+                id: "1".into(),
+                message_id: "2".into(),
+                sender_id: sender_id.into(),
+                sender_name: String::new(),
+                avatar_url: String::new(),
+                avatar_proxied: SharedString::default(),
+                avatar_from_source: false,
+                content: String::new(),
+                raw_content: String::new(),
+                spans: std::sync::Arc::from([]),
+                rich_layout: None,
+                ogp: None,
+                embeds: std::sync::Arc::from([]),
+                attachments: Vec::new(),
+                attachments_from_source: false,
+                poll: None,
+                create_time: 0,
+            }
+        }
+        cx.update(|cx| {
+            mezon_store::AppConfig::init_global(
+                std::sync::Arc::new(mezon_store::AppConfig {
+                    anonymous_user_id: "9876".into(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert_eq!(
+                activity_strip_pin_sender_id(&pin_with_sender("42"), cx),
+                Some(UserId(42))
+            );
+            assert_eq!(
+                activity_strip_pin_sender_id(&pin_with_sender("9876"), cx),
+                None
+            );
+            assert_eq!(
+                activity_strip_pin_sender_id(&pin_with_sender("0"), cx),
+                None
+            );
+            assert_eq!(activity_strip_pin_sender_id(&pin_with_sender(""), cx), None);
+        });
+    }
 }
 
 fn active_activity_strip_context(cx: &App) -> Option<ActivityStripContext> {
@@ -572,7 +642,12 @@ fn activity_strip_generation(
     ))
 }
 
+fn activity_strip_pin_sender_id(pin: &mezon_store::PinnedMessage, cx: &App) -> Option<UserId> {
+    parse_positive_user_id(&pin.sender_id).filter(|id| !mezon_store::is_anonymous_user_id(*id, cx))
+}
+
 /// Compact activity rail owned by the message column (never the member/topic sidebars).
+#[allow(clippy::too_many_arguments)]
 fn latest_activity_strip(
     locale: &str,
     latest_topic: Option<TopicDiscussion>,
@@ -580,6 +655,7 @@ fn latest_activity_strip(
     generation: ActivityStripGeneration,
     topic_unread: bool,
     strip: WeakEntity<LatestActivityStripView>,
+    avatar_image_cache: Entity<LruImageCache>,
     cx: &mut App,
 ) -> gpui::AnyElement {
     let messages_store = MessagesStore::global(cx);
@@ -1067,8 +1143,24 @@ fn latest_activity_strip(
             )
             .into_any_element()
     });
+    let pin_sender_user_id = latest_pin
+        .as_ref()
+        .and_then(|pin| activity_strip_pin_sender_id(pin, cx));
+    let pin_decor = pin_sender_user_id
+        .map(|id| resolve_user_decor(id, cx))
+        .unwrap_or_default();
+    let pin_pro_badge = pin_sender_user_id.and_then(|id| {
+        name_pro_badge(
+            ("activity-strip-pin-pro", id.0 as usize),
+            pin_decor.pro,
+            locale,
+            cx,
+        )
+    });
     let pin_avatar = latest_pin.as_ref().map(|pin| {
-        let mut avatar = Avatar::new().size_px(px(26.));
+        let mut avatar = Avatar::new()
+            .size_px(px(26.))
+            .image_cache(avatar_image_cache.clone());
         let (avatar_src, avatar_fallback) =
             resolve_pin_avatar_urls(pin, active_clan_id, Some(context.channel_id), cx);
         let is_anonymous =
@@ -1080,7 +1172,7 @@ fn latest_activity_strip(
             avatar = avatar.fallback_src(fallback);
         }
         avatar = avatar.anonymous(is_anonymous);
-        avatar.into_any_element()
+        decorate_avatar(avatar, px(26.), pin_decor.frame, avatar_image_cache.clone())
     });
     let has_pin_time = !pin_time.is_empty();
     let pin_cell = div()
@@ -1122,17 +1214,29 @@ fn latest_activity_strip(
                         .overflow_hidden()
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
                                 .min_w_0()
-                                .truncate()
-                                .whitespace_nowrap()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(pin_title)
-                                .when(pin_message_id.is_some(), |title| {
-                                    title.flex_none().max_w(px(180.))
-                                })
-                                .when(pin_message_id.is_none(), |title| title.flex_1()),
+                                .when(pin_message_id.is_some(), |title| title.flex_none())
+                                .when(pin_message_id.is_none(), |title| title.flex_1())
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .whitespace_nowrap()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child(pin_title)
+                                        .when(pin_message_id.is_some(), |title| {
+                                            title.flex_none().max_w(px(180.))
+                                        })
+                                        .when(pin_message_id.is_none(), |title| title.flex_1()),
+                                )
+                                .when_some(pin_pro_badge, |row, badge| {
+                                    row.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                }),
                         )
                         .when(has_pin_time, |header| {
                             header.child(
@@ -1249,6 +1353,7 @@ struct ActivityStripSnapshot {
     context: ActivityStripContext,
     generation: ActivityStripGeneration,
     latest_topic: Option<TopicDiscussion>,
+    latest_pin_sender_id: Option<UserId>,
     topic_unread: bool,
     visible: bool,
 }
@@ -1256,6 +1361,7 @@ struct ActivityStripSnapshot {
 struct LatestActivityStripView {
     settings: Entity<Settings>,
     snapshot: Option<ActivityStripSnapshot>,
+    avatar_image_cache: Entity<LruImageCache>,
     _topics_sub: Subscription,
     _pinned_sub: Subscription,
     _messages_sub: Subscription,
@@ -1263,6 +1369,7 @@ struct LatestActivityStripView {
     _badge_sub: Option<Subscription>,
     _channel_sub: Subscription,
     _topic_badge_sub: Subscription,
+    _decor_subs: Vec<Subscription>,
 }
 
 impl LatestActivityStripView {
@@ -1316,9 +1423,17 @@ impl LatestActivityStripView {
                 this.refresh_snapshot(cx);
             }
         });
+        let decor_subs = subscribe_user_decor(cx, |this, matches| {
+            this.snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.visible)
+                .and_then(|snapshot| snapshot.latest_pin_sender_id)
+                .is_some_and(matches)
+        });
         let mut view = Self {
             settings,
             snapshot: None,
+            avatar_image_cache: crate::image_cache::shared_small_avatar_cache(cx),
             _topics_sub: topics_sub,
             _pinned_sub: pinned_sub,
             _messages_sub: messages_sub,
@@ -1326,6 +1441,7 @@ impl LatestActivityStripView {
             _badge_sub: badge_sub,
             _channel_sub: channel_sub,
             _topic_badge_sub: topic_badge_sub,
+            _decor_subs: decor_subs,
         };
         view.refresh_snapshot(cx);
         view
@@ -1361,10 +1477,19 @@ impl LatestActivityStripView {
             Some(_) => false,
             None => true,
         };
+        let latest_pin_sender_id = {
+            let pinned = PinnedMessagesStore::global(cx).read(cx);
+            (pinned.clan_id() == Some(context.clan_id)
+                && pinned.channel_id() == Some(context.channel_id))
+            .then(|| pinned.pinned().iter().max_by_key(|pin| pin.create_time))
+            .flatten()
+            .and_then(|pin| activity_strip_pin_sender_id(pin, cx))
+        };
         let next = Some(ActivityStripSnapshot {
             context,
             generation,
             latest_topic,
+            latest_pin_sender_id,
             topic_unread,
             visible,
         });
@@ -1436,6 +1561,7 @@ impl Render for LatestActivityStripView {
             snapshot.generation,
             snapshot.topic_unread,
             cx.weak_entity(),
+            self.avatar_image_cache.clone(),
             cx,
         )
     }
@@ -2393,22 +2519,7 @@ impl ChatArea {
                     label
                 }
             };
-            let theme = cx.theme();
-            div()
-                .flex_shrink_0()
-                .h(px(44.))
-                .ml(px(16.))
-                .mr(px(14.))
-                .mb(px(16.))
-                .py(px(8.))
-                .pl(px(8.))
-                .rounded(px(4.))
-                .opacity(0.8)
-                .bg(theme.tokens.bg_tertiary)
-                .text_color(theme.tokens.text_theme_primary)
-                .overflow_hidden()
-                .child(label)
-                .into_any_element()
+            no_permission_notice(label, cx)
         } else {
             div().into_any_element()
         };
@@ -2428,7 +2539,9 @@ impl ChatArea {
             let store = BannedUsersStore::global(cx);
             store.update(cx, |store, cx| store.ensure_self_ban(channel_id, cx));
             let remaining = store.read(cx).self_ban_remaining(channel_id);
-            remaining.map(|left| banned_notice(locale, left, cx))
+            remaining
+                .filter(|left| left.is_some() || self.can_send_message == Some(true))
+                .map(|left| banned_notice(locale, left, cx))
         } else {
             None
         };

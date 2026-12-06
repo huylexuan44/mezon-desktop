@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::app::shell::Shell;
+use crate::chat::profile_badges::subscribe_decorations;
 use crate::components::compositions::{
     FRIEND_PICK_ROW_HEIGHT, FriendPickRow, render_friend_pick_row,
 };
@@ -11,7 +12,7 @@ use gpui::{
     Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use mezon_store::{
-    AddGroupMembersError, ChannelId, FriendEvent, FriendState, FriendStore, GroupMembersEvent,
+    AddGroupMembersError, ChannelId, FriendEvent, FriendStore, GroupMembersEvent,
     GroupMembersStore, MAX_GROUP_MEMBERS, UserId,
 };
 
@@ -31,6 +32,7 @@ pub struct AddMembersToGroupModal {
     _input_sub: Subscription,
     _friend_sub: Subscription,
     _group_sub: Subscription,
+    _decor_sub: Option<Subscription>,
 }
 
 impl Focusable for AddMembersToGroupModal {
@@ -99,6 +101,12 @@ impl AddMembersToGroupModal {
                 }
             },
         );
+        let decor_sub = subscribe_decorations(cx, |this, matches| {
+            this.visible
+                .iter()
+                .filter_map(|&ix| this.all_rows.get(ix))
+                .any(|row| matches(row.user_id))
+        });
         let title = mezon_i18n::t(&locale, "common.addMembers")
             .to_string()
             .into();
@@ -122,6 +130,7 @@ impl AddMembersToGroupModal {
             _input_sub: input_sub,
             _friend_sub: friend_sub,
             _group_sub: group_sub,
+            _decor_sub: decor_sub,
         };
         modal.rebuild_rows(cx);
         modal
@@ -133,9 +142,7 @@ impl AddMembersToGroupModal {
         let friends = FriendStore::global(cx);
         let friends = friends.read(cx);
         self.all_rows = friends
-            .friends()
-            .iter()
-            .filter(|friend| friend.state != FriendState::Blocked)
+            .accepted_friends()
             .filter(|friend| !current.contains(&friend.id))
             .map(|friend| FriendPickRow::from_friend(friend, cx))
             .collect();

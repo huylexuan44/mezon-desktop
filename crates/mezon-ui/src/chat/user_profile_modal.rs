@@ -1,7 +1,8 @@
 use crate::app::shell::{FriendRemovalKind, Shell};
+use crate::chat::avatar_frames::user_frame_id;
 use crate::chat::message::{SendTokenModal, ShareContactModal, share_contact_subject};
 use crate::chat::profile_badges::{
-    active_pro_palette, pro_avatar_frame, pro_card_border, pro_card_glow, render_profile_badges,
+    active_pro_palette, avatar_decoration, pro_card_border, pro_card_glow, render_profile_badges,
 };
 use crate::chat::user_profile_popover::{
     accept_friend_icon, add_person_icon, banner_icon_shell, format_member_since, friend_icon,
@@ -19,14 +20,15 @@ use gpui::{
     MouseDownEvent, Render, Rgba, Subscription, Task, Window, deferred, div, img, prelude::*, px,
 };
 use mezon_store::{
-    AccountStore, BadgeService, ChannelId, ClanId, ClanMembersStore, DirectChannel,
-    DirectMessageStore, FriendState, FriendStore, PresenceStore, ProfileBadge, ProfileContext,
-    Settings, UserId, UsersByUserStore, resolve_profile_badges,
+    AccountStore, BadgeService, ChannelId, ClanId, ClanMembersStore, DecorationEvent,
+    DecorationStore, DirectChannel, DirectMessageStore, FriendState, FriendStore, PresenceStore,
+    ProfileBadge, ProfileContext, Settings, UserId, UsersByUserStore, resolve_profile_badges,
 };
 
 pub struct UserProfileModal {
     focus_handle: FocusHandle,
     user_id: UserId,
+    avatar_frame: Option<&'static str>,
     clan_id: ClanId,
     direct_id: Option<ChannelId>,
     settings: Entity<Settings>,
@@ -49,6 +51,7 @@ pub struct UserProfileModal {
     _account_sub: Subscription,
     _users_sub: Subscription,
     _direct_sub: Option<Subscription>,
+    _decoration_sub: Option<Subscription>,
 }
 
 impl UserProfileModal {
@@ -117,7 +120,7 @@ impl UserProfileModal {
         let members_sub = cx.observe(&ClanMembersStore::global(cx), |this, _, cx| {
             this.sync_identity(cx);
             this.refresh_banner_source(cx);
-            this.pro_plan = mezon_store::user_profile::is_pro_user(this.user_id, cx);
+            this.sync_pro_plan(cx);
             cx.notify();
         });
         let presence_sub = cx.observe(&PresenceStore::global(cx), |this, _, cx| {
@@ -149,9 +152,27 @@ impl UserProfileModal {
                 })
             });
 
+        let decoration_sub = DecorationStore::try_global(cx).map(|store| {
+            store.update(cx, |store, cx| store.ensure([user_id], cx));
+            cx.subscribe(&store, |this, store, event, cx| match event {
+                DecorationEvent::Changed { user_ids } => {
+                    if user_ids.contains(&this.user_id) && this.sync_pro_plan(cx) {
+                        cx.notify();
+                    }
+                }
+                DecorationEvent::Invalidated => {
+                    let user_id = this.user_id;
+                    store.update(cx, |store, cx| store.ensure([user_id], cx));
+                }
+            })
+        });
+
+        let pro_plan = mezon_store::user_profile::is_pro_user(user_id, cx);
+        let avatar_frame = Self::resolve_avatar_frame(user_id, pro_plan, cx);
         let mut modal = Self {
             focus_handle: cx.focus_handle(),
             user_id,
+            avatar_frame,
             clan_id,
             direct_id,
             settings,
@@ -163,7 +184,7 @@ impl UserProfileModal {
             is_self,
             edit_options_open: false,
             friend_menu_open: false,
-            pro_plan: mezon_store::user_profile::is_pro_user(user_id, cx),
+            pro_plan,
             live_status,
             live_custom_status,
             custom_status_bubble: cx.new(|_| CustomStatusBubble::new()),
@@ -174,6 +195,7 @@ impl UserProfileModal {
             _account_sub: account_sub,
             _users_sub: users_sub,
             _direct_sub: direct_sub,
+            _decoration_sub: decoration_sub,
         };
         modal.refresh_banner_source(cx);
         modal
@@ -325,12 +347,21 @@ impl UserProfileModal {
         );
     }
 
+    fn resolve_avatar_frame(user_id: UserId, pro_plan: bool, cx: &App) -> Option<&'static str> {
+        let frame = mezon_store::DecorationStore::try_global(cx)
+            .and_then(|store| store.read(cx).frame(user_id))
+            .unwrap_or(0);
+        user_frame_id(pro_plan, frame, user_id)
+    }
+
     fn sync_pro_plan(&mut self, cx: &App) -> bool {
         let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
-        if self.pro_plan == is_pro {
+        let avatar_frame = Self::resolve_avatar_frame(self.user_id, is_pro, cx);
+        if self.pro_plan == is_pro && self.avatar_frame == avatar_frame {
             return false;
         }
         self.pro_plan = is_pro;
+        self.avatar_frame = avatar_frame;
         true
     }
 
@@ -349,6 +380,7 @@ impl Render for UserProfileModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
+        let icon_motion = self.settings.read(cx).icon_motion;
         let (display_name, username, raw_avatar, about_me, created_at) = self.identity(cx);
         let avatar = crate::util::imgproxy::profile_url(cx, &raw_avatar);
         let is_self = self.is_self;
@@ -379,7 +411,7 @@ impl Render for UserProfileModal {
 
         let member_since = format_member_since(created_at);
         let mut avatar_view = Avatar::new()
-            .size_px(if is_pro { px(82.) } else { px(96.) })
+            .size_px(px(96.))
             .image_cache(self.avatar_image_cache.clone());
         if !avatar.is_empty() {
             avatar_view = avatar_view.src(avatar.clone());
@@ -566,14 +598,13 @@ impl Render for UserProfileModal {
                             .rounded_full()
                             .bg(theme.bg_floating)
                             .p(px(6.))
-                            .child(if is_pro {
-                                pro_avatar_frame(
+                            .child(if let Some(frame_id) = self.avatar_frame {
+                                avatar_decoration(
                                     avatar_view,
-                                    px(4.),
-                                    px(3.),
-                                    theme.bg_floating,
-                                    true,
-                                    pro_palette,
+                                    px(96.),
+                                    frame_id,
+                                    icon_motion,
+                                    self.avatar_image_cache.clone(),
                                 )
                             } else {
                                 avatar_view.into_any_element()
@@ -1087,5 +1118,91 @@ mod pro_observer_tests {
         cx.run_until_parked();
         assert_eq!(notifications.load(Ordering::SeqCst), 2);
         cx.update(|cx| assert!(!modal.read(cx).pro_plan));
+    }
+
+    #[gpui::test]
+    fn profile_modal_updates_frame_only_for_shown_user(cx: &mut TestAppContext) {
+        use mezon_store::{DecorationEvent, DecorationStore};
+
+        let (modal, notifications, _sub) = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let auth = cx.new(|_| AuthState::NotAuthenticated);
+            BadgeService::init(auth, cx);
+            ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            let account_store = AccountStore::init(api.clone(), cx);
+            ClanMembersStore::init(api.clone(), cx);
+            PresenceStore::init(api.clone(), cx);
+            FriendStore::init(api.clone(), cx);
+            UsersByUserStore::init(api.clone(), cx);
+            DecorationStore::init(api, cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id: 1,
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    pro_plan: true,
+                    ..Default::default()
+                });
+            });
+            let settings = cx.new(|_| Settings::default());
+            let cache = crate::image_cache::shared_avatar_cache(cx);
+            let modal =
+                cx.new(|cx| UserProfileModal::new(UserId(1), ClanId(10), settings, cache, cx));
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let sink = notifications.clone();
+            let sub = cx.observe(&modal, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            (modal, notifications, sub)
+        });
+        cx.run_until_parked();
+        notifications.store(0, Ordering::SeqCst);
+
+        cx.update(|cx| {
+            assert_eq!(
+                modal.read(cx).avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(1)
+                ))
+            );
+            DecorationStore::global(cx).update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(99)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+
+        modal.update(cx, |this, _| {
+            this.avatar_frame = Some("edu_1");
+        });
+        cx.update(|cx| {
+            DecorationStore::global(cx).update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(1)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        cx.update(|cx| {
+            assert_eq!(
+                modal.read(cx).avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(1)
+                ))
+            );
+            DecorationStore::global(cx).update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Invalidated);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
     }
 }

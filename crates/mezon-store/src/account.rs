@@ -316,6 +316,23 @@ impl AccountStore {
             .detach();
     }
 
+    pub fn redeem_pro_plan_coupon(
+        &self,
+        code: String,
+        clan_id: i64,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), u32>> {
+        let api = Arc::clone(&self.api);
+        cx.spawn(
+            async move |_this, _cx| match api.redeem_pro_plan_coupon(&code, clan_id).await {
+                Ok(()) => Ok(()),
+                Err(err) => Err(api_status_from_error(&err)
+                    .map(|status| status.code)
+                    .unwrap_or(2)),
+            },
+        )
+    }
+
     pub fn set_pro_plan_enabled(&mut self, cx: &mut Context<Self>) {
         let Some(account) = self.account.as_mut() else {
             return;

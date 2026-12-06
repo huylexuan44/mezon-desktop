@@ -15,12 +15,16 @@ use mezon_store::{
 use super::add_mem_role_modal::{AddMemRoleEvent, AddMemRoleModal};
 use super::channel_acl::{self, member_matches, parse_search};
 use super::permission_overrides::PermissionOverrides;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::chat::role_style::role_fallback_color;
 use crate::components::primitives::{
     Avatar, Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState,
     PaginationButton, Tooltip, h_flex, pagination_button, pagination_items, pagination_slot_count,
     v_flex,
 };
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::{ActiveTheme, Theme};
 
 const TOGGLE_TRACK_WIDTH: f32 = 32.0;
@@ -132,12 +136,27 @@ fn member_row_from_profile(user_id: UserId, profile: &ChannelUserProfile) -> Mem
     }
 }
 
-pub(super) fn member_avatar(row: &MemberRow, size: gpui::Pixels) -> Avatar {
-    let mut avatar = Avatar::new().size_px(size);
+pub(super) fn member_avatar(
+    row: &MemberRow,
+    size: gpui::Pixels,
+    frame: Option<&'static str>,
+    avatar_cache: Entity<LruImageCache>,
+) -> gpui::AnyElement {
+    let mut avatar = Avatar::new()
+        .size_px(size)
+        .image_cache(avatar_cache.clone());
     if !row.avatar.is_empty() {
         avatar = avatar.src(row.avatar.clone());
     }
-    avatar
+    decorate_avatar(avatar, size, frame, avatar_cache)
+}
+
+fn permissions_tab_contains_user(
+    member_ids: &[UserId],
+    everyone_user_ids: &[UserId],
+    matches: impl Fn(UserId) -> bool,
+) -> bool {
+    member_ids.iter().any(|&id| matches(id)) || everyone_user_ids.iter().any(|&id| matches(id))
 }
 
 pub(super) fn role_glyph(row: &RoleRow, cx: &mut App) -> gpui::AnyElement {
@@ -228,6 +247,7 @@ pub struct PermissionsTab {
     everyone_saving: bool,
     everyone_modal_sub: Option<Subscription>,
     channel_fingerprint_seen: Option<(bool, UserId, ChannelType)>,
+    avatar_cache: Entity<LruImageCache>,
     _subs: Vec<Subscription>,
 }
 
@@ -258,7 +278,7 @@ impl PermissionsTab {
             store.ensure_loaded(clan_id, cx);
         });
 
-        let subs = vec![
+        let mut subs = vec![
             cx.observe(&settings, |_, _, cx| cx.notify()),
             cx.observe(&ChannelList::global(cx), |this, _, cx| {
                 let fingerprint = this.channel_fingerprint(cx);
@@ -303,6 +323,12 @@ impl PermissionsTab {
                 },
             ),
         ];
+        if let Some(sub) = subscribe_decorations(cx, |this, matches| {
+            permissions_tab_contains_user(&this.member_ids, &this.everyone_user_ids, matches)
+        }) {
+            subs.push(sub);
+        }
+        let avatar_cache = shared_small_avatar_cache(cx);
 
         let mut this = Self {
             clan_id,
@@ -338,6 +364,7 @@ impl PermissionsTab {
             everyone_saving: false,
             everyone_modal_sub: None,
             channel_fingerprint_seen: None,
+            avatar_cache,
             _subs: subs,
         };
         this.channel_fingerprint_seen = this.channel_fingerprint(cx);
@@ -1627,6 +1654,9 @@ impl PermissionsTab {
                             locale,
                             on_remove,
                             "channel-permission-member-remove",
+                            "channel-perm-member-pro",
+                            self.avatar_cache.clone(),
+                            cx,
                         )
                     }),
             )
@@ -1917,6 +1947,7 @@ impl PermissionsTab {
         );
         let count = rows.len();
         let height = px((count.min(MEMBER_PAGE_SIZE) as f32) * MEMBER_ROW_HEIGHT);
+        let avatar_cache = self.avatar_cache.clone();
         uniform_list(
             "channel-everyone-members",
             count,
@@ -1939,6 +1970,9 @@ impl PermissionsTab {
                                     });
                                 })),
                                 "channel-everyone-member-remove",
+                                "channel-everyone-member-pro",
+                                avatar_cache.clone(),
+                                cx,
                             )
                             .into_any_element()
                         }
@@ -2020,6 +2054,7 @@ fn render_acl_role_row(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_acl_member_row(
     row: &MemberRow,
     is_creator: bool,
@@ -2028,10 +2063,15 @@ fn render_acl_member_row(
     locale: &str,
     on_remove: Option<Rc<dyn Fn(&mut App)>>,
     remove_id: &'static str,
+    pro_id: &'static str,
+    avatar_cache: Entity<LruImageCache>,
+    cx: &App,
 ) -> impl IntoElement + use<> {
     let user_id = row.user_id;
     let group_name = SharedString::from(format!("{remove_id}-{}", user_id.get()));
     let remove_label = mezon_i18n::t(locale, "channelSetting.channelPermission.removeMember");
+    let decor = resolve_user_decor(user_id, cx);
+    let pro_badge = name_pro_badge((pro_id, user_id.get() as usize), decor.pro, locale, cx);
     h_flex()
         .group(group_name.clone())
         .h(px(MEMBER_ROW_HEIGHT))
@@ -2047,17 +2087,26 @@ fn render_acl_member_row(
                 .min_w_0()
                 .gap_x_2()
                 .items_center()
-                .child(member_avatar(row, px(32.0)))
+                .child(member_avatar(row, px(32.0), decor.frame, avatar_cache))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
                         .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(row.name.clone()),
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(row.name.clone()),
+                                )
+                                .when_some(pro_badge, |el, badge| {
+                                    el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                }),
                         )
                         .when(!row.username.is_empty() && row.username != row.name, |el| {
                             el.child(
@@ -2304,5 +2353,31 @@ mod tests {
         assert_eq!(role_tint(""), role_fallback_color());
         assert_eq!(role_tint("not-a-color"), role_fallback_color());
         assert_eq!(role_tint("#gggggg"), role_fallback_color());
+    }
+
+    #[test]
+    fn permissions_tab_contains_user_matches_acl_and_everyone_lists() {
+        let member_ids = vec![UserId(10)];
+        let everyone_ids = vec![UserId(20)];
+        assert!(permissions_tab_contains_user(
+            &member_ids,
+            &everyone_ids,
+            |id| id == UserId(10)
+        ));
+        assert!(permissions_tab_contains_user(
+            &member_ids,
+            &everyone_ids,
+            |id| id == UserId(20)
+        ));
+        assert!(!permissions_tab_contains_user(
+            &member_ids,
+            &everyone_ids,
+            |id| id == UserId(30)
+        ));
+        assert!(!permissions_tab_contains_user(
+            &member_ids,
+            &everyone_ids,
+            |_| false
+        ));
     }
 }

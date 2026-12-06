@@ -1,5 +1,6 @@
 use crate::ids::{ChannelId, ClanId, MessageId, RoleId, UserId};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -42,6 +43,7 @@ const CATEGORY_EVENT_UPDATED: i32 = 2;
 const CATEGORY_EVENT_DELETED: i32 = 3;
 
 const PREVIOUS_CHANNELS_PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
+pub const RECENT_CHANNEL_LIMIT: usize = 20;
 const BADGE_SEED_MAX_ATTEMPTS: u32 = 3;
 const BADGE_SEED_RETRY_BACKOFF: Duration = Duration::from_millis(400);
 const CLAN_JOIN_MAX_ATTEMPTS: u32 = 3;
@@ -630,6 +632,49 @@ fn channel_order_path() -> std::path::PathBuf {
         .join("channel_order.json")
 }
 
+fn recent_channels_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("mezon")
+        .join("recent_channels.json")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentChannel {
+    pub channel_id: ChannelId,
+    pub clan_id: ClanId,
+    pub channel_type: i32,
+    pub label: String,
+    pub private: bool,
+    pub parent_id: i64,
+}
+
+fn remember_recent(list: &mut Vec<RecentChannel>, entry: RecentChannel) {
+    list.retain(|existing| existing.channel_id != entry.channel_id);
+    list.insert(0, entry);
+    list.truncate(RECENT_CHANNEL_LIMIT);
+}
+
+fn merge_recent(stored: &mut Vec<RecentChannel>, loaded: Vec<RecentChannel>) {
+    if stored.is_empty() {
+        *stored = loaded;
+        stored.truncate(RECENT_CHANNEL_LIMIT);
+        return;
+    }
+    for entry in loaded {
+        if stored.len() >= RECENT_CHANNEL_LIMIT {
+            break;
+        }
+        if stored
+            .iter()
+            .any(|existing| existing.channel_id == entry.channel_id)
+        {
+            continue;
+        }
+        stored.push(entry);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TopicParentBadge {
     clan_id: ClanId,
@@ -713,6 +758,7 @@ pub struct ChannelList {
     pub active_channel_id: Option<ChannelId>,
     remembered_channels: HashMap<ClanId, ChannelId>,
     previous_channels: HashMap<ClanId, Vec<ChannelId>>,
+    recent_channels_by_user: HashMap<i64, Vec<RecentChannel>>,
     api: Arc<AppApi>,
     collapsed: HashSet<(String, String)>,
     /// The order each sidebar list was dragged into, for the lists that were, split the way
@@ -742,11 +788,15 @@ pub struct ChannelList {
     ctrlk_focus: Option<CtrlKFocusChannel>,
     channel_details_for_settings: HashSet<ChannelId>,
     archived_threads_to_open: HashSet<ChannelId>,
+    thread_active_confirmed: HashSet<ChannelId>,
+    thread_active_detail_failed: HashSet<ChannelId>,
+    thread_active_loads: HashMap<ChannelId, Shared<Task<()>>>,
     detached_channel_details: HashMap<(ClanId, ChannelId), Channel>,
     linked_channels: HashMap<ChannelId, Channel>,
     linked_channel_loading: HashMap<ChannelId, Shared<Task<Option<ClanId>>>>,
     linked_channel_failed: HashSet<ChannelId>,
     _previous_channels_persist: Task<()>,
+    _recent_channels_persist: Task<()>,
     _clan_sub: Subscription,
     _conn_watch: Task<()>,
 }
@@ -909,6 +959,8 @@ impl ChannelList {
         self.remembered_channels.clear();
         self.previous_channels.clear();
         self.persist_previous_channels(cx);
+        self.recent_channels_by_user.clear();
+        self.persist_recent_channels(cx);
         self.invalidate_channel_index_all();
         self.reactivating.clear();
         self.archiving.clear();
@@ -923,6 +975,9 @@ impl ChannelList {
         self.ctrlk_focus = None;
         self.channel_details_for_settings.clear();
         self.archived_threads_to_open.clear();
+        self.thread_active_confirmed.clear();
+        self.thread_active_detail_failed.clear();
+        self.thread_active_loads.clear();
         self.detached_channel_details.clear();
         self.linked_channels.clear();
         self.linked_channel_loading.clear();
@@ -963,16 +1018,17 @@ impl ChannelList {
         let conn_watch = Self::spawn_connection_watch(api.clone(), cx);
 
         cx.spawn(async move |this, cx| {
-            let (collapsed, previous_channels, (category_order, thread_order)) = cx
-                .background_executor()
-                .spawn(async {
-                    (
-                        load_collapse_state(),
-                        load_previous_channels(),
-                        load_channel_order(),
-                    )
-                })
-                .await;
+            let (collapsed, previous_channels, (category_order, thread_order), recent_channels) =
+                cx.background_executor()
+                    .spawn(async {
+                        (
+                            load_collapse_state(),
+                            load_previous_channels(),
+                            load_channel_order(),
+                            load_recent_channels(),
+                        )
+                    })
+                    .await;
             let _ = this.update(cx, |this, cx| {
                 let mut changed = false;
                 if !collapsed.is_empty() {
@@ -982,6 +1038,13 @@ impl ChannelList {
                 if !previous_channels.is_empty() {
                     this.previous_channels = previous_channels;
                     changed = true;
+                }
+                for (user_id, entries) in recent_channels {
+                    let stored = this.recent_channels_by_user.entry(user_id).or_default();
+                    merge_recent(stored, entries);
+                    if !stored.is_empty() {
+                        changed = true;
+                    }
                 }
                 if !category_order.is_empty() || !thread_order.is_empty() {
                     this.category_order = category_order;
@@ -1025,6 +1088,7 @@ impl ChannelList {
             active_channel_id: None,
             remembered_channels: HashMap::new(),
             previous_channels: HashMap::new(),
+            recent_channels_by_user: HashMap::new(),
             api,
             collapsed: HashSet::new(),
             category_order: HashMap::new(),
@@ -1047,11 +1111,15 @@ impl ChannelList {
             ctrlk_focus: None,
             channel_details_for_settings: HashSet::new(),
             archived_threads_to_open: HashSet::new(),
+            thread_active_confirmed: HashSet::new(),
+            thread_active_detail_failed: HashSet::new(),
+            thread_active_loads: HashMap::new(),
             detached_channel_details: HashMap::new(),
             linked_channels: HashMap::new(),
             linked_channel_loading: HashMap::new(),
             linked_channel_failed: HashSet::new(),
             _previous_channels_persist: Task::ready(()),
+            _recent_channels_persist: Task::ready(()),
             _clan_sub: clan_sub,
             _conn_watch: conn_watch,
         }
@@ -1114,6 +1182,7 @@ impl ChannelList {
         if self.previous_channels.remove(&clan_id).is_some() {
             self.persist_previous_channels(cx);
         }
+        self.drop_recent_where(|entry| entry.clan_id == clan_id, cx);
 
         for channel_id in &channel_ids {
             self.user_channels.remove(channel_id);
@@ -2276,42 +2345,95 @@ impl ChannelList {
         self.archived_threads_to_open.insert(channel_id);
     }
 
-    pub fn refresh_thread_active_from_server(
+    pub fn mark_thread_active_confirmed(&mut self, channel_id: ChannelId) {
+        self.thread_active_detail_failed.remove(&channel_id);
+        self.thread_active_confirmed.insert(channel_id);
+    }
+
+    pub fn open_thread_active_from_server(
         &mut self,
         clan_id: ClanId,
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) {
-        if self.is_locally_removed(channel_id) || !self.channel_detail_pending.insert(channel_id) {
+        self.thread_active_detail_failed.remove(&channel_id);
+        if self.thread_active_confirmed.contains(&channel_id)
+            && (self.channel(clan_id, channel_id).is_some() || self.is_locally_archived(channel_id))
+        {
             return;
+        }
+        self.thread_active_confirmed.remove(&channel_id);
+        drop(self.load_thread_active_from_server(clan_id, channel_id, cx));
+    }
+
+    pub fn send_needs_thread_active_detail(&self, clan_id: ClanId, channel_id: ChannelId) -> bool {
+        if self.thread_active_confirmed.contains(&channel_id)
+            || self.thread_active_detail_failed.contains(&channel_id)
+            || self.is_locally_removed(channel_id)
+        {
+            return false;
+        }
+        match self.channel(clan_id, channel_id) {
+            Some(channel) => channel.last_sent_timestamp <= 0 && !channel.is_archived(),
+            None => true,
+        }
+    }
+
+    pub fn load_thread_active_from_server(
+        &mut self,
+        clan_id: ClanId,
+        channel_id: ChannelId,
+        cx: &mut Context<Self>,
+    ) -> Shared<Task<()>> {
+        if self.thread_active_confirmed.contains(&channel_id)
+            || self.thread_active_detail_failed.contains(&channel_id)
+            || self.is_locally_deleted(channel_id)
+        {
+            return Task::ready(()).shared();
+        }
+        if let Some(task) = self.thread_active_loads.get(&channel_id) {
+            return task.clone();
         }
         let api = self.api.clone();
         let generation = self.reset_generation;
-        cx.spawn(async move |this, cx| {
-            let desc = match api.list_channel_detail(channel_id.get()).await {
-                Ok(desc) => Some(desc),
-                Err(e) => {
-                    tracing::warn!(
-                        "list_channel_detail for thread active {channel_id} failed: {e}"
-                    );
-                    None
-                }
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.channel_detail_pending.remove(&channel_id);
-                if this.reset_generation != generation {
-                    return;
-                }
-                let Some(desc) = desc else {
-                    return;
+        self.channel_detail_pending.insert(channel_id);
+        let task = cx
+            .spawn(async move |this, cx| {
+                let desc = match api.list_channel_detail(channel_id.get()).await {
+                    Ok(desc) => Some(desc),
+                    Err(e) => {
+                        tracing::warn!(
+                            "list_channel_detail for thread active {channel_id} failed: {e}"
+                        );
+                        None
+                    }
                 };
-                if desc.channel_id != channel_id.get() {
-                    return;
-                }
-                this.apply_thread_active_from_detail(clan_id, desc, cx);
-            });
-        })
-        .detach();
+                this.update(cx, |this, cx| {
+                    this.thread_active_loads.remove(&channel_id);
+                    this.channel_detail_pending.remove(&channel_id);
+                    if this.reset_generation != generation {
+                        return;
+                    }
+                    let Some(desc) = desc else {
+                        this.thread_active_detail_failed.insert(channel_id);
+                        return;
+                    };
+                    if desc.channel_id != channel_id.get() {
+                        this.thread_active_detail_failed.insert(channel_id);
+                        return;
+                    }
+                    this.apply_thread_active_from_detail(clan_id, desc, cx);
+                    if !this.thread_active_confirmed.contains(&channel_id) {
+                        this.thread_active_detail_failed.insert(channel_id);
+                    }
+                })
+                .ok();
+            })
+            .shared();
+        self.thread_active_loads.insert(channel_id, task.clone());
+        let drive = task.clone();
+        cx.spawn(async move |_, _| drive.await).detach();
+        task
     }
 
     fn apply_thread_active_from_detail(
@@ -2332,11 +2454,15 @@ impl ChannelList {
                     existing.last_sent_message_id = MessageId(desc.last_sent_message_id);
                 }
             }
+            self.mark_thread_active_confirmed(channel_id);
             cx.notify();
             return;
         }
         self.allow_archived_thread(channel_id);
         self.apply_channel_detail(clan_id, desc, cx);
+        if self.channel(clan_id, channel_id).is_some() {
+            self.mark_thread_active_confirmed(channel_id);
+        }
     }
 
     fn apply_channel_detail(
@@ -4918,11 +5044,179 @@ impl ChannelList {
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) {
-        let entry = self.previous_channels.entry(clan_id).or_default();
-        entry.retain(|id| *id != channel_id);
-        entry.insert(0, channel_id);
-        entry.truncate(5);
-        self.schedule_persist_previous_channels(cx);
+        let already_head = self
+            .previous_channels
+            .get(&clan_id)
+            .and_then(|ids| ids.first().copied())
+            == Some(channel_id);
+        if !already_head {
+            let entry = self.previous_channels.entry(clan_id).or_default();
+            entry.retain(|id| *id != channel_id);
+            entry.insert(0, channel_id);
+            entry.truncate(5);
+            self.schedule_persist_previous_channels(cx);
+        }
+        self.record_recent_channel(clan_id, channel_id, cx);
+    }
+
+    pub fn recent_channels(&self, user_id: UserId) -> &[RecentChannel] {
+        self.recent_channels_by_user
+            .get(&user_id.get())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn clan_channels_loaded(&self, clan_id: ClanId) -> bool {
+        self.cache.contains(&clan_id)
+    }
+
+    pub fn recent_entry_is_stale(&self, entry: &RecentChannel) -> bool {
+        if !entry.clan_id.is_real_clan() {
+            return false;
+        }
+        if self.forgotten_clans.contains(&entry.clan_id)
+            || self.is_locally_removed(entry.channel_id)
+            || (entry.parent_id != 0 && self.is_locally_removed(ChannelId(entry.parent_id)))
+        {
+            return true;
+        }
+        if entry.channel_type == i32::try_from(ChannelType::Thread.as_raw()).unwrap_or(0) {
+            return false;
+        }
+        self.clan_channels_loaded(entry.clan_id)
+            && self.channel(entry.clan_id, entry.channel_id).is_none()
+            && self.user_channel(entry.channel_id).is_none()
+    }
+
+    pub fn prune_stale_recents(&mut self, cx: &mut Context<Self>) {
+        let snapshot: Vec<(i64, RecentChannel)> = self
+            .recent_channels_by_user
+            .iter()
+            .flat_map(|(user_id, entries)| entries.iter().map(|entry| (*user_id, entry.clone())))
+            .collect();
+        let stale: Vec<(i64, ChannelId)> = snapshot
+            .iter()
+            .filter(|(_, entry)| self.recent_entry_is_stale(entry))
+            .map(|(user_id, entry)| (*user_id, entry.channel_id))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for (user_id, channel_id) in stale {
+            if let Some(entries) = self.recent_channels_by_user.get_mut(&user_id) {
+                entries.retain(|entry| entry.channel_id != channel_id);
+            }
+        }
+        self.persist_recent_channels(cx);
+    }
+
+    pub fn record_recent_channel(
+        &mut self,
+        clan_id: ClanId,
+        channel_id: ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.recent_channel_entry(clan_id, channel_id, cx) else {
+            return;
+        };
+        let Some(user_id) =
+            BadgeService::try_global(cx).and_then(|badge| badge.read(cx).current_user_id(cx))
+        else {
+            return;
+        };
+        let list = self
+            .recent_channels_by_user
+            .entry(user_id.get())
+            .or_default();
+        if list.first() == Some(&entry) {
+            return;
+        }
+        remember_recent(list, entry);
+        self.schedule_persist_recent_channels(cx);
+    }
+
+    fn drop_recent_where(
+        &mut self,
+        drop_entry: impl Fn(&RecentChannel) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for entries in self.recent_channels_by_user.values_mut() {
+            let before = entries.len();
+            entries.retain(|entry| !drop_entry(entry));
+            changed |= entries.len() != before;
+        }
+        if changed {
+            self.schedule_persist_recent_channels(cx);
+        }
+    }
+
+    fn recent_channel_entry(
+        &self,
+        clan_id: ClanId,
+        channel_id: ChannelId,
+        cx: &App,
+    ) -> Option<RecentChannel> {
+        if channel_id.is_zero() {
+            return None;
+        }
+        if !clan_id.is_real_clan() {
+            let channel_type = crate::direct::DirectMessageStore::try_global(cx)
+                .and_then(|store| {
+                    store
+                        .read(cx)
+                        .find(channel_id)
+                        .map(|dm| dm.kind.channel_type())
+                })
+                .unwrap_or_else(|| crate::direct::DirectKind::Dm.channel_type());
+            return Some(RecentChannel {
+                channel_id,
+                clan_id: ClanId(0),
+                channel_type,
+                label: String::new(),
+                private: true,
+                parent_id: 0,
+            });
+        }
+        let channel = self.channel(clan_id, channel_id)?;
+        if !matches!(
+            channel.channel_type,
+            ChannelType::Text | ChannelType::Thread
+        ) {
+            return None;
+        }
+        Some(RecentChannel {
+            channel_id,
+            clan_id,
+            channel_type: i32::try_from(channel.channel_type.as_raw()).unwrap_or(0),
+            label: channel.name.clone(),
+            private: channel.private,
+            parent_id: channel.parent_id.map(|id| id.get()).unwrap_or(0),
+        })
+    }
+
+    fn persist_recent_channels(&mut self, cx: &mut Context<Self>) {
+        self._recent_channels_persist = Task::ready(());
+        let snapshot = self.recent_channels_by_user.clone();
+        cx.background_executor()
+            .spawn(async move { save_recent_channels(snapshot) })
+            .detach();
+    }
+
+    fn schedule_persist_recent_channels(&mut self, cx: &mut Context<Self>) {
+        self._recent_channels_persist = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(PREVIOUS_CHANNELS_PERSIST_DEBOUNCE)
+                .await;
+            let snapshot = this
+                .update(cx, |this, _cx| this.recent_channels_by_user.clone())
+                .ok();
+            if let Some(snapshot) = snapshot {
+                cx.background_executor()
+                    .spawn(async move { save_recent_channels(snapshot) })
+                    .await;
+            }
+        });
     }
 
     fn schedule_persist_previous_channels(&mut self, cx: &mut Context<Self>) {
@@ -5320,6 +5614,7 @@ impl ChannelList {
 
         self.resort_thread_block_for(clan_id, channel_id);
         self.reactivating.remove(&channel_id);
+        self.mark_thread_active_confirmed(channel_id);
         self.archived_channel_ids.remove(&channel_id);
         self.archived_channel_parents.remove(&channel_id);
         self.upsert_user_channel_from_cache(clan_id, channel_id, cx);
@@ -5451,6 +5746,10 @@ impl ChannelList {
         if changed {
             cx.notify();
         }
+        self.drop_recent_where(
+            |entry| entry.channel_id == channel_id || entry.parent_id == channel_id.get(),
+            cx,
+        );
     }
 
     pub fn apply_local_archive(
@@ -5519,6 +5818,10 @@ impl ChannelList {
             self.remove_child_threads_of_channel(clan_id, channel_id, cx);
             self.remove_favorite_locally(channel_id, clan_id, cx);
         }
+        self.drop_recent_where(
+            |entry| entry.channel_id == channel_id || entry.parent_id == channel_id.get(),
+            cx,
+        );
     }
 
     fn remove_child_threads_of_channel(
@@ -5765,6 +6068,10 @@ impl ChannelList {
             }
         }
         notify_in_voice_change(removed, in_voice_changed, cx);
+        self.drop_recent_where(
+            |entry| entry.channel_id == channel_id || entry.parent_id == channel_id.get(),
+            cx,
+        );
         removed
     }
 
@@ -5782,6 +6089,7 @@ impl ChannelList {
         let is_archive = e.active == CHANNEL_ACTIVE_ARCHIVED;
 
         if is_archive {
+            self.thread_active_confirmed.remove(&channel_id);
             let was_viewing = self.active_channel_id == Some(channel_id);
             let is_thread = !parent_id.is_zero();
             let archived_by_other = crate::badge::BadgeService::try_global(cx)
@@ -5827,6 +6135,7 @@ impl ChannelList {
                 }
             }
             self.resort_thread_block_for(clan_id, channel_id);
+            self.mark_thread_active_confirmed(channel_id);
         } else if let Some(ch) = self.channel_mut(clan_id, channel_id) {
             ch.active = CHANNEL_ACTIVE_JOINED;
             if !label.is_empty() {
@@ -7731,6 +8040,29 @@ fn save_previous_channels(channels: HashMap<ClanId, Vec<ChannelId>>) {
     }
 }
 
+fn load_recent_channels() -> HashMap<i64, Vec<RecentChannel>> {
+    let path = recent_channels_path();
+    let Ok(data) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&data).unwrap_or_default()
+}
+
+fn save_recent_channels(channels: HashMap<i64, Vec<RecentChannel>>) {
+    let path = recent_channels_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match serde_json::to_string(&channels) {
+        Ok(data) => {
+            if let Err(e) = std::fs::write(&path, data) {
+                tracing::warn!("Failed to save recent channels: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("Failed to serialize recent channels: {e}"),
+    }
+}
+
 fn channel_name_exists_in_categories(
     categories: &[Category],
     category_id: &str,
@@ -7824,6 +8156,75 @@ mod tests {
         assert!(restored.contains(&("clan1".into(), "cat1".into())));
         assert!(restored.contains(&("clan1".into(), "cat2".into())));
         assert!(!restored.contains(&("clan2".into(), "cat1".into())));
+    }
+
+    #[test]
+    fn remember_recent_keeps_the_newest_visit_first_and_caps_the_list() {
+        let mut list = Vec::new();
+        for id in 1..=RECENT_CHANNEL_LIMIT as i64 {
+            remember_recent(&mut list, recent_channel(id));
+        }
+        assert_eq!(list.len(), RECENT_CHANNEL_LIMIT);
+        assert_eq!(list[0].channel_id, ChannelId(RECENT_CHANNEL_LIMIT as i64));
+        assert_eq!(
+            list.last().map(|entry| entry.channel_id),
+            Some(ChannelId(1))
+        );
+
+        remember_recent(&mut list, recent_channel(1));
+        assert_eq!(list.len(), RECENT_CHANNEL_LIMIT);
+        assert_eq!(list[0].channel_id, ChannelId(1));
+        assert_eq!(
+            list.iter()
+                .filter(|entry| entry.channel_id == ChannelId(1))
+                .count(),
+            1
+        );
+
+        remember_recent(&mut list, recent_channel(RECENT_CHANNEL_LIMIT as i64 + 1));
+        assert_eq!(list.len(), RECENT_CHANNEL_LIMIT);
+        assert_eq!(
+            list[0].channel_id,
+            ChannelId(RECENT_CHANNEL_LIMIT as i64 + 1)
+        );
+        assert!(list.iter().all(|entry| entry.channel_id != ChannelId(2)));
+    }
+
+    #[test]
+    fn merge_recent_keeps_a_visit_from_this_session_ahead_of_the_saved_list() {
+        let mut stored = vec![recent_channel(9)];
+        merge_recent(
+            &mut stored,
+            vec![recent_channel(1), recent_channel(9), recent_channel(2)],
+        );
+        assert_eq!(
+            stored
+                .iter()
+                .map(|entry| entry.channel_id.get())
+                .collect::<Vec<_>>(),
+            vec![9, 1, 2]
+        );
+
+        let mut empty = Vec::new();
+        merge_recent(&mut empty, vec![recent_channel(4), recent_channel(5)]);
+        assert_eq!(
+            empty
+                .iter()
+                .map(|entry| entry.channel_id.get())
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+    }
+
+    fn recent_channel(id: i64) -> RecentChannel {
+        RecentChannel {
+            channel_id: ChannelId(id),
+            clan_id: ClanId(1),
+            channel_type: 1,
+            label: "general".into(),
+            private: false,
+            parent_id: 0,
+        }
     }
 
     #[test]
@@ -9961,6 +10362,9 @@ mod tests {
             short_url: String::new(),
             hashtags: Vec::new(),
             pro_plan: false,
+            join_mode: 0,
+            direct_voice_access: true,
+            frame: 0,
         }
     }
 
@@ -10260,6 +10664,9 @@ mod tests {
             short_url: String::new(),
             hashtags: Vec::new(),
             pro_plan: false,
+            join_mode: 0,
+            direct_voice_access: true,
+            frame: 0,
         }
     }
 
@@ -16067,12 +16474,44 @@ mod tests {
                 assert!(ch.is_archived());
                 assert_eq!(ch.last_sent_timestamp, 1_700_000_000);
                 assert_eq!(ch.last_sent_message_id, MessageId(42));
+                assert!(channels.thread_active_confirmed.contains(&ChannelId(9)));
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                let again = channels.load_thread_active_from_server(ClanId(1), ChannelId(9), cx);
+                assert!(channels.thread_active_loads.is_empty());
+                drop(again);
                 assert!(channels.begin_reactivate_for_send(
                     ChannelId(9),
                     ClanId(1),
                     STREAM_MODE_THREAD,
                     cx
                 ));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn send_skips_thread_active_detail_when_last_sent_or_archived(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let channels = init_channel_list_with_threads(cx);
+            channels.update(cx, |channels, cx| {
+                channels.apply_clan_structure(ClanId(1), structure_with_a_thread(), None, cx);
+                assert!(channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                channels
+                    .channel_mut(ClanId(1), ChannelId(9))
+                    .expect("thread")
+                    .last_sent_timestamp = 50;
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                {
+                    let thread = channels
+                        .channel_mut(ClanId(1), ChannelId(9))
+                        .expect("thread");
+                    thread.last_sent_timestamp = 0;
+                    thread.active = CHANNEL_ACTIVE_ARCHIVED;
+                }
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(9)));
+                channels.archived_channel_ids.insert(ChannelId(11));
+                assert!(!channels.send_needs_thread_active_detail(ClanId(1), ChannelId(11)));
+                assert!(channels.send_needs_thread_active_detail(ClanId(1), ChannelId(12)));
             });
         });
     }

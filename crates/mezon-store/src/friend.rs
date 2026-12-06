@@ -154,6 +154,10 @@ fn apply_add_friend(list: &mut Vec<Friend>, e: &realtime::AddFriend) -> bool {
     true
 }
 
+fn accepted_friends(list: &[Friend]) -> impl Iterator<Item = &Friend> {
+    list.iter().filter(|f| f.state == FriendState::Friend)
+}
+
 fn refresh_profile(friend: &mut Friend, username: &str, display_name: &str, avatar: &str) -> bool {
     let mut changed = false;
     for (field, value) in [
@@ -366,6 +370,10 @@ impl FriendStore {
 
     pub fn friends(&self) -> &[Friend] {
         &self.friends
+    }
+
+    pub fn accepted_friends(&self) -> impl Iterator<Item = &Friend> {
+        accepted_friends(&self.friends)
     }
 
     pub fn recently_added(&self) -> &[UserId] {
@@ -1262,5 +1270,62 @@ mod tests {
         let mut missing = Vec::new();
         record_sent_invite(&mut missing, invite("Carol"));
         assert_eq!(missing, vec![invite("Carol")]);
+    }
+
+    fn relationship(id: i64, state: FriendState) -> Friend {
+        Friend {
+            id: UserId(id),
+            username: format!("user{id}"),
+            display_name: String::new(),
+            avatar_url: String::new(),
+            state,
+            source_id: UserId(1),
+        }
+    }
+
+    fn accepted_ids(list: &[Friend]) -> Vec<UserId> {
+        accepted_friends(list).map(|f| f.id).collect()
+    }
+
+    #[test]
+    fn accepted_friends_exclude_pending_requests_and_blocks() {
+        let list = vec![
+            relationship(10, FriendState::Friend),
+            relationship(11, FriendState::InviteSent),
+            relationship(12, FriendState::InviteReceived),
+            relationship(13, FriendState::Blocked),
+            relationship(14, FriendState::Friend),
+        ];
+        assert_eq!(accepted_ids(&list), vec![UserId(10), UserId(14)]);
+        assert!(accepted_ids(&[]).is_empty());
+    }
+
+    #[test]
+    fn accepted_friends_follow_realtime_relationship_changes() {
+        let add = |user_id: i64, accepted: bool| realtime::AddFriend {
+            user_id,
+            username: format!("user{user_id}"),
+            display_name: String::new(),
+            avatar: String::new(),
+            accepted,
+        };
+        let mut list = vec![relationship(42, FriendState::InviteSent)];
+        assert!(accepted_ids(&list).is_empty());
+
+        assert!(apply_add_friend(&mut list, &add(43, false)));
+        assert!(accepted_ids(&list).is_empty());
+
+        assert!(apply_add_friend(&mut list, &add(42, true)));
+        assert_eq!(accepted_ids(&list), vec![UserId(42)]);
+
+        let blocked = realtime::FriendStateUpdated {
+            user_id: 42,
+            username: "user42".into(),
+            display_name: String::new(),
+            avatar: String::new(),
+            state: 3,
+        };
+        assert!(apply_friend_state_updated(&mut list, &blocked, UserId(1)));
+        assert!(accepted_ids(&list).is_empty());
     }
 }

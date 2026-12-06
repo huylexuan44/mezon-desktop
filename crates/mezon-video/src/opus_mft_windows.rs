@@ -16,7 +16,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_MAJOR_TYPE, MF_MT_MPEG4_SAMPLE_DESCRIPTION, MF_MT_SUBTYPE, MF_MT_USER_DATA,
     MFAudioFormat_Float, MFAudioFormat_Opus, MFAudioFormat_PCM, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMPEG4Format_Base, MFMediaType_Audio,
     MFSampleExtension_Discontinuity, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_INPUT_STATUS_ACCEPT_DATA, MFT_INPUT_STREAM_INFO, MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER,
@@ -33,6 +33,10 @@ use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result, implement, w};
 
 pub(crate) const OPUS_FOURCC_SUBTYPE: GUID =
     GUID::from_u128(0x7375704f_0000_0010_8000_00aa00389b71);
+const OPUS_MP4_ENTRY_SUBTYPE: GUID = GUID {
+    data1: u32::from_be_bytes(*b"Opus"),
+    ..MFMPEG4Format_Base
+};
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_FRAMES_PER_PACKET: usize = 5_760;
 const HNS_PER_SECOND: i64 = 10_000_000;
@@ -44,10 +48,17 @@ pub(crate) fn register_opus_decoder() {
     ONCE.call_once(|| {
         let force = std::env::var(FORCE_ENV).is_ok_and(|value| value == "in-app");
         if force {
-            register_logged(&[OPUS_FOURCC_SUBTYPE, MFAudioFormat_Opus], true);
+            register_logged(
+                &[
+                    OPUS_FOURCC_SUBTYPE,
+                    OPUS_MP4_ENTRY_SUBTYPE,
+                    MFAudioFormat_Opus,
+                ],
+                true,
+            );
             return;
         }
-        register_logged(&[OPUS_FOURCC_SUBTYPE], false);
+        register_logged(&[OPUS_FOURCC_SUBTYPE, OPUS_MP4_ENTRY_SUBTYPE], false);
         let spawned = std::thread::Builder::new()
             .name("mezon-opus-mft".into())
             .spawn(|| {
@@ -90,10 +101,12 @@ pub(crate) fn register_opus_decoder() {
 
 fn register_logged(subtypes: &[GUID], force: bool) {
     let standard_opus = subtypes.contains(&MFAudioFormat_Opus);
+    let mp4_entry = subtypes.contains(&OPUS_MP4_ENTRY_SUBTYPE);
     match register_for(subtypes) {
         Ok(()) => tracing::info!(
             target: "mezon_video",
             standard_opus,
+            mp4_entry,
             force,
             "registered in-app opus decoder"
         ),
@@ -101,6 +114,7 @@ fn register_logged(subtypes: &[GUID], force: bool) {
             target: "mezon_video",
             ?error,
             standard_opus,
+            mp4_entry,
             "failed to register in-app opus decoder"
         ),
     }
@@ -282,7 +296,10 @@ impl OpusHandle {
 fn concealment_frames(duration: Option<i64>, last_frames: usize) -> usize {
     let frames = duration
         .filter(|duration| *duration > 0)
-        .map(|duration| (duration * SAMPLE_RATE as i64 / HNS_PER_SECOND) as usize)
+        .map(|duration| {
+            (i128::from(duration) * i128::from(SAMPLE_RATE) / i128::from(HNS_PER_SECOND))
+                .min(MAX_FRAMES_PER_PACKET as i128) as usize
+        })
         .unwrap_or(last_frames);
     ((frames + CONCEAL_STEP / 2) / CONCEAL_STEP * CONCEAL_STEP).min(MAX_FRAMES_PER_PACKET)
 }
@@ -381,7 +398,9 @@ impl OpusDecoder {
 }
 
 fn is_opus_subtype(subtype: GUID) -> bool {
-    subtype == MFAudioFormat_Opus || subtype == OPUS_FOURCC_SUBTYPE
+    subtype == MFAudioFormat_Opus
+        || subtype == OPUS_FOURCC_SUBTYPE
+        || subtype == OPUS_MP4_ENTRY_SUBTYPE
 }
 
 fn check_stream(stream: u32) -> Result<()> {
@@ -601,6 +620,7 @@ impl IMFTransform_Impl for OpusDecoder_Impl {
         match index {
             0 => partial_input_type(MFAudioFormat_Opus),
             1 => partial_input_type(OPUS_FOURCC_SUBTYPE),
+            2 => partial_input_type(OPUS_MP4_ENTRY_SUBTYPE),
             _ => Err(MF_E_NO_MORE_TYPES.into()),
         }
     }
@@ -650,7 +670,7 @@ impl IMFTransform_Impl for OpusDecoder_Impl {
         state.input_type = Some(media_type.clone());
         tracing::info!(
             target: "mezon_video",
-            standard_subtype = subtype == MFAudioFormat_Opus,
+            ?subtype,
             channels,
             "in-app opus decoder accepted an audio stream"
         );
@@ -769,7 +789,7 @@ impl IMFTransform_Impl for OpusDecoder_Impl {
         }
         let bytes = format.encode(&state.pcm[..frames * state.channels as usize]);
         let duration = frames as i64 * HNS_PER_SECOND / SAMPLE_RATE as i64;
-        state.next_time = Some(time + duration);
+        state.next_time = Some(time.saturating_add(duration));
         state.pending = Some(DecodedChunk {
             bytes,
             time,
@@ -813,6 +833,20 @@ impl IMFTransform_Impl for OpusDecoder_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_the_mp4_source_label_for_an_unparsed_opus_entry() {
+        let label = GUID::from_u128(0x4f707573_767a_494d_b478_f29d25dc9037);
+        assert_eq!(OPUS_MP4_ENTRY_SUBTYPE, label);
+        assert!(is_opus_subtype(label));
+        assert!(is_opus_subtype(MFAudioFormat_Opus));
+        assert!(!is_opus_subtype(MFAudioFormat_Float));
+    }
+
+    #[test]
+    fn concealment_never_exceeds_one_packet_for_huge_durations() {
+        assert_eq!(concealment_frames(Some(i64::MAX), 0), MAX_FRAMES_PER_PACKET);
+    }
 
     #[test]
     fn reads_channels_from_mp4_dops_box() {

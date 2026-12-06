@@ -14,6 +14,7 @@ pub enum DownloadEvent {
         asked: bool,
     },
     Failed,
+    FileInUse,
     DialogFailed,
 }
 
@@ -156,7 +157,11 @@ pub fn download_url_with_dialog(
             },
             Err(error) => {
                 tracing::error!("attachment download failed: {error}");
-                DownloadEvent::Failed
+                if mezon_client::transport_runtime::is_file_in_use(&error) {
+                    DownloadEvent::FileInUse
+                } else {
+                    DownloadEvent::Failed
+                }
             }
         };
         cx.update(|cx| on_event(event, cx));
@@ -266,7 +271,6 @@ pub fn copy_media_url_to_clipboard(url: String, cx: &mut App) {
 }
 
 pub type OpenUrlFn = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
-pub type OpenManagedAppWindowFn = Arc<dyn Fn(&str, &str) -> anyhow::Result<()> + Send + Sync>;
 /// Download `url` and save it locally under the given suggested filename.
 pub type SaveAttachmentFn = Arc<dyn Fn(&str, &str) -> anyhow::Result<()> + Send + Sync>;
 pub type NotifyFn = Arc<dyn Fn(DesktopNotification) + Send + Sync>;
@@ -352,7 +356,6 @@ pub type CloseAllNotificationsFn = Arc<dyn Fn() + Send + Sync>;
 pub struct PlatformStore {
     open_url: Option<OpenUrlFn>,
     open_url_app_window: Option<OpenUrlFn>,
-    open_managed_app_window: Option<OpenManagedAppWindowFn>,
     save_attachment: Option<SaveAttachmentFn>,
     notifier: Option<NotifyFn>,
     dismiss_channel_notification: Option<DismissChannelNotificationFn>,
@@ -367,7 +370,6 @@ impl PlatformStore {
         let entity = cx.new(|_| Self {
             open_url: None,
             open_url_app_window: None,
-            open_managed_app_window: None,
             save_attachment: None,
             notifier: None,
             dismiss_channel_notification: None,
@@ -406,18 +408,6 @@ impl PlatformStore {
         entity.update(cx, |store, _| {
             store.open_url_app_window = Some(f);
         });
-    }
-
-    pub fn set_open_managed_app_window(
-        entity: &Entity<Self>,
-        f: OpenManagedAppWindowFn,
-        cx: &mut App,
-    ) {
-        entity.update(cx, |store, _| store.open_managed_app_window = Some(f));
-    }
-
-    pub fn managed_app_window_opener(&self) -> Option<OpenManagedAppWindowFn> {
-        self.open_managed_app_window.clone()
     }
 
     /// Hand back the toolbar-less-window opener, falling back to the normal-tab
@@ -659,6 +649,7 @@ mod tests {
                 DownloadEvent::Finished { asked: true, .. } => "finished-asked",
                 DownloadEvent::Finished { asked: false, .. } => "finished-unasked",
                 DownloadEvent::Failed => "failed",
+                DownloadEvent::FileInUse => "file-in-use",
                 DownloadEvent::DialogFailed => "dialog-failed",
             })
         }

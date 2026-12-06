@@ -504,7 +504,9 @@ pub async fn download_to(
     runtime()
         .spawn(async move {
             let outcome = stream_to_file(&url, &dest, on_progress).await;
-            if outcome.is_err() {
+            if let Err(error) = &outcome
+                && !is_file_in_use(error)
+            {
                 let _ = tokio::fs::remove_file(&dest).await;
             }
             outcome
@@ -522,6 +524,44 @@ async fn send_get(url: &str) -> Result<http::Response<AsyncBody>> {
         http_client().send(request).await
     })
     .await
+}
+
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_LOCK_VIOLATION: i32 = 33;
+const CREATE_FILE_MAX_ATTEMPTS: usize = 6;
+const CREATE_FILE_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn is_sharing_violation(error: &std::io::Error) -> bool {
+    cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
+}
+
+pub fn is_file_in_use(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(is_sharing_violation)
+}
+
+async fn create_download_file(dest: &std::path::Path) -> std::io::Result<tokio::fs::File> {
+    let mut delay = CREATE_FILE_INITIAL_BACKOFF;
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::File::create(dest).await {
+            Ok(file) => return Ok(file),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= CREATE_FILE_MAX_ATTEMPTS || !is_sharing_violation(&error) {
+                    return Err(error);
+                }
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+        }
+    }
 }
 
 async fn stream_to_file(
@@ -554,7 +594,7 @@ async fn stream_to_file(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|len| *len > 0);
-    let mut file = tokio::fs::File::create(dest).await?;
+    let mut file = create_download_file(dest).await?;
     let body = response.body_mut();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut written: u64 = 0;
@@ -610,7 +650,7 @@ async fn write_hls_parts(
 ) -> Result<()> {
     use futures::StreamExt as _;
     use tokio::io::AsyncSeekExt as _;
-    let mut file = tokio::fs::File::create(dest).await?;
+    let mut file = create_download_file(dest).await?;
     let mut index = crate::fmp4_index::Fmp4Index::default();
     let total = parts.len() as u64;
     let mut done: u64 = 0;
@@ -1681,6 +1721,76 @@ impl TransportClient {
         let transport = self.inner.clone();
         runtime()
             .spawn(async move { transport.update_clan_desc(request).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn list_join_pending(
+        &self,
+        clan_id: i64,
+        limit: i32,
+        cursor: String,
+    ) -> Result<mezon_proto::api::ListJoinPendingResponse> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move { transport.list_join_pending(clan_id, limit, cursor).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn list_user_decorations(
+        &self,
+        user_ids: Vec<i64>,
+        clan_id: Option<i64>,
+    ) -> Result<mezon_proto::api::UserDecorationList> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move { transport.list_user_decorations(user_ids, clan_id).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn update_user_decoration(
+        &self,
+        frame: i32,
+    ) -> Result<mezon_proto::api::UserDecoration> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move { transport.update_user_decoration(frame).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn review_join_pending(
+        &self,
+        clan_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewJoinPendingResponse> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move {
+                transport
+                    .review_join_pending(clan_id, user_id, approve)
+                    .await
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
+    pub async fn review_voice_join(
+        &self,
+        channel_id: i64,
+        user_id: i64,
+        approve: bool,
+    ) -> Result<mezon_proto::api::ReviewVoiceJoinResponse> {
+        let transport = self.inner.clone();
+        runtime()
+            .spawn(async move {
+                transport
+                    .review_voice_join(channel_id, user_id, approve)
+                    .await
+            })
             .await
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }
@@ -3424,6 +3534,15 @@ impl TransportClient {
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }
 
+    pub async fn redeem_pro_plan_coupon(&self, code: &str, clan_id: i64) -> Result<()> {
+        let transport = self.inner.clone();
+        let code = code.to_string();
+        runtime()
+            .spawn(async move { transport.redeem_pro_plan_coupon(&code, clan_id).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
+    }
+
     pub async fn create_link_invite_user(
         &self,
         clan_id: i64,
@@ -4664,5 +4783,142 @@ mod tests {
         let result = write_hls_parts(parts, &dest, |_, _| {}).await;
         let _ = tokio::fs::remove_file(&dest).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn download_replaces_an_existing_file() {
+        let body = b"NEW-CONTENT".to_vec();
+        let origin = fake_binary_server(vec![("/file.bin", body.clone())]).await;
+        let dest = std::env::temp_dir().join(format!(
+            "mezon-dl-replace-{}-{}.bin",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        tokio::fs::write(&dest, b"OLD").await.expect("seed dest");
+
+        download_to(&format!("{origin}/file.bin"), dest.clone(), |_, _| {})
+            .await
+            .expect("download_to");
+
+        let written = tokio::fs::read(&dest).await.expect("read dest");
+        let _ = tokio::fs::remove_file(&dest).await;
+        assert_eq!(written, body);
+    }
+
+    #[test]
+    fn only_a_windows_sharing_violation_counts_as_in_use() {
+        let not_found = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(!is_file_in_use(&not_found));
+        let access_denied = anyhow::Error::from(std::io::Error::from_raw_os_error(5));
+        assert!(!is_file_in_use(&access_denied));
+        let code_32 = anyhow::Error::from(std::io::Error::from_raw_os_error(32));
+        assert_eq!(is_file_in_use(&code_32), cfg!(windows));
+    }
+
+    #[cfg(windows)]
+    const FILE_SHARE_READ: u32 = 1;
+
+    #[cfg(windows)]
+    const FILE_SHARE_DELETE: u32 = 4;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn download_waits_for_a_file_released_shortly() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let body = b"UPDATED-CONTENT".to_vec();
+        let origin = fake_binary_server(vec![("/file.bin", body.clone())]).await;
+        let dest = std::env::temp_dir().join(format!(
+            "mezon-dl-win-retry-{}-{}.bin",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        tokio::fs::write(&dest, b"OLD").await.expect("seed dest");
+
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&dest)
+            .expect("hold dest");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(holder);
+        });
+
+        let result = download_to(&format!("{origin}/file.bin"), dest.clone(), |_, _| {}).await;
+        let _ = releaser.join();
+        result.expect("download_to after release");
+
+        let written = tokio::fs::read(&dest).await.expect("read dest");
+        let _ = tokio::fs::remove_file(&dest).await;
+        assert_eq!(written, body);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn download_over_a_file_held_open_reports_in_use() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let origin = fake_binary_server(vec![("/file.bin", b"NEW-CONTENT".to_vec())]).await;
+        let dest = std::env::temp_dir().join(format!(
+            "mezon-dl-win-held-{}-{}.bin",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        tokio::fs::write(&dest, b"OLD").await.expect("seed dest");
+
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&dest)
+            .expect("hold dest");
+
+        let err = download_to(&format!("{origin}/file.bin"), dest.clone(), |_, _| {})
+            .await
+            .expect_err("download over held file must fail");
+
+        drop(holder);
+
+        assert!(
+            is_file_in_use(&err),
+            "expected sharing violation error, got: {err:#}"
+        );
+        let kept = tokio::fs::read(&dest).await.expect("read dest");
+        let _ = tokio::fs::remove_file(&dest).await;
+        assert_eq!(kept, b"OLD");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn download_into_a_file_in_use_never_deletes_it() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let origin = fake_binary_server(vec![("/file.bin", b"NEW-CONTENT".to_vec())]).await;
+        let dest = std::env::temp_dir().join(format!(
+            "mezon-dl-win-held-delete-{}-{}.bin",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        tokio::fs::write(&dest, b"OLD").await.expect("seed dest");
+
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&dest)
+            .expect("hold dest");
+
+        let err = download_to(&format!("{origin}/file.bin"), dest.clone(), |_, _| {})
+            .await
+            .expect_err("download over held file must fail");
+
+        drop(holder);
+
+        assert!(
+            is_file_in_use(&err),
+            "expected sharing violation error, got: {err:#}"
+        );
+        let kept = tokio::fs::read(&dest).await.expect("dest survives");
+        let _ = tokio::fs::remove_file(&dest).await;
+        assert_eq!(kept, b"OLD");
     }
 }

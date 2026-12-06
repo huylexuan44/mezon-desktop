@@ -51,6 +51,7 @@ const LEVEL_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const MIC_OPEN_DEADLINE: Duration = Duration::from_secs(6);
 
 type InputFmt = Arc<Mutex<(u32, u32)>>;
+type RemoteAudio = Arc<Mutex<Option<(RtcAudioTrack, tokio::task::JoinHandle<()>)>>>;
 
 pub struct CallConfig {
     pub ice_servers: Vec<IceServerConfig>,
@@ -190,7 +191,8 @@ async fn run_engine(
     .context("audio io start failed")?;
     audio_io.set_input_active(true);
     let mixer = audio_io.mixer.clone();
-    let out_fmt = audio_io.output_format;
+    let out_fmt = Arc::new(Mutex::new(audio_io.output_format));
+    let mut output_format_rx = Some(audio_io.output_format_rx.clone());
     let mic_rx = audio_io.mic_rx.clone();
     let input_format_rx = audio_io.input_format_rx.clone();
 
@@ -231,10 +233,13 @@ async fn run_engine(
     })));
 
     let pump_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let remote_audio: RemoteAudio = Arc::new(Mutex::new(None));
     let track_mixer = mixer.clone();
     let track_frame_store = frame_store.clone();
     let track_handle = handle.clone();
     let track_pump_tasks = pump_tasks.clone();
+    let track_remote_audio = remote_audio.clone();
+    let track_out_fmt = out_fmt.clone();
     pc.on_track(Some(Box::new(move |event| match event.track {
         MediaStreamTrack::Video(video_track) => {
             tracing::info!("call: remote track added (video)");
@@ -245,8 +250,14 @@ async fn run_engine(
         MediaStreamTrack::Audio(audio_track) => {
             tracing::info!("call: remote track added (audio)");
             let mixer = track_mixer.clone();
-            let task = track_handle.spawn(pump_audio(audio_track, mixer, out_fmt));
-            track_pump_tasks.lock().push(task);
+            let fmt = track_out_fmt.lock();
+            let mut slot = track_remote_audio.lock();
+            if let Some((_, prev)) = slot.take() {
+                prev.abort();
+                mixer.remove(REMOTE_AUDIO_KEY);
+            }
+            let task = track_handle.spawn(pump_audio(audio_track.clone(), mixer, *fmt));
+            *slot = Some((audio_track, task));
         }
     })));
 
@@ -389,6 +400,44 @@ async fn run_engine(
                     None => input_format_rx = None,
                 }
             }
+            format = next_output_format(&output_format_rx) => {
+                match format {
+                    Some(format) => {
+                        let prev = {
+                            let mut current = out_fmt.lock();
+                            if *current == format {
+                                None
+                            } else {
+                                tracing::info!(
+                                    "call: output format {}Hz/{}ch -> {}Hz/{}ch",
+                                    current.sample_rate,
+                                    current.channels,
+                                    format.sample_rate,
+                                    format.channels,
+                                );
+                                *current = format;
+                                remote_audio.lock().take()
+                            }
+                        };
+                        if let Some((track, prev_task)) = prev {
+                            prev_task.abort();
+                            let _ = prev_task.await;
+                            let current = out_fmt.lock();
+                            let mut slot = remote_audio.lock();
+                            if slot.is_none() {
+                                mixer.remove(REMOTE_AUDIO_KEY);
+                                let task = handle.spawn(pump_audio(
+                                    track.clone(),
+                                    mixer.clone(),
+                                    *current,
+                                ));
+                                *slot = Some((track, task));
+                            }
+                        }
+                    }
+                    None => output_format_rx = None,
+                }
+            }
             cmd = cmd_rx.recv_async() => {
                 let Ok(cmd) = cmd else { break };
                 match cmd {
@@ -451,6 +500,9 @@ async fn run_engine(
     mic_task.abort();
     let _ = mic_task.await;
     for task in pump_tasks.lock().drain(..) {
+        task.abort();
+    }
+    if let Some((_, task)) = remote_audio.lock().take() {
         task.abort();
     }
     if let Some(controller) = camera.take() {
@@ -663,6 +715,13 @@ async fn add_ice(pc: &PeerConnection, ice: &IcePayload) {
 }
 
 async fn next_input_format(rx: &Option<Receiver<AudioFormat>>) -> Option<AudioFormat> {
+    match rx {
+        Some(rx) => rx.recv_async().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_output_format(rx: &Option<Receiver<AudioFormat>>) -> Option<AudioFormat> {
     match rx {
         Some(rx) => rx.recv_async().await.ok(),
         None => std::future::pending().await,

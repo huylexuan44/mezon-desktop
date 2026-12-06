@@ -11,11 +11,15 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::app::shell::Shell;
+use crate::chat::avatar_frames::clan_frame_for_id;
 use crate::chat::media_channel::media_image::render_media_image_rounded_top;
+use crate::chat::profile_badges::{
+    decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_decorations,
+};
 use crate::clan::invite_people_modal::open_external_event_invite_modal;
-use crate::components::primitives::{Avatar, Button, ButtonVariants, Icon, IconName};
+use crate::components::primitives::{Avatar, Button, ButtonVariants, Icon, IconName, TextArea};
 use crate::components::primitives::{ContextMenu, context_menu_at};
-use crate::image_cache::LruImageCache;
+use crate::image_cache::{LruImageCache, shared_small_avatar_cache};
 use crate::theme::ActiveTheme;
 
 const EVENT_IMAGE_CACHE_CAPACITY: usize = 8;
@@ -37,6 +41,17 @@ pub struct ClanEventsModal {
     copied_external_event_id: Option<i64>,
     copy_reset_task: Option<Task<()>>,
     image_cache: Entity<LruImageCache>,
+    avatar_cache: Entity<LruImageCache>,
+    clan_frame: Option<&'static str>,
+    shown_user_ids: HashSet<UserId>,
+    _decor_sub: Option<Subscription>,
+    _clan_sub: Option<Subscription>,
+    detail_title_input: Entity<TextArea>,
+    detail_description_input: Entity<TextArea>,
+}
+
+fn events_modal_contains_user(shown: &HashSet<UserId>, matches: impl Fn(UserId) -> bool) -> bool {
+    shown.iter().any(|&id| matches(id))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +91,49 @@ impl ClanEventsModal {
                 cx,
             )
         });
+        let title_color = cx.theme().text_primary;
+        let description_color = cx.theme().text_secondary;
+        let detail_title_input = cx.new(|cx| {
+            TextArea::new(window, cx)
+                .read_only(true)
+                .bg(gpui::transparent_black())
+                .text_color(title_color)
+                .text_size(px(18.))
+                .font_weight(FontWeight::BOLD)
+                .padding_x(px(0.))
+                .padding_y(px(0.))
+                .radius(px(0.))
+                .min_height(px(24.))
+                .max_visible_lines(8)
+        });
+        let detail_description_input = cx.new(|cx| {
+            TextArea::new(window, cx)
+                .read_only(true)
+                .bg(gpui::transparent_black())
+                .text_color(description_color)
+                .text_size(px(14.))
+                .padding_x(px(0.))
+                .padding_y(px(0.))
+                .radius(px(0.))
+                .min_height(px(20.))
+                .max_visible_lines(40)
+        });
+        let avatar_cache = shared_small_avatar_cache(cx);
+        let decor_sub = subscribe_decorations(cx, |this, matches| {
+            events_modal_contains_user(&this.shown_user_ids, matches)
+        });
+        let clan_frame = clan_frame_for_id(clan_id, cx);
+        let clan_sub = ClanList::try_global(cx).map(|store| {
+            cx.observe(&store, |this, _, cx| {
+                let next = clan_frame_for_id(this.clan_id, cx);
+                if this.clan_frame != next {
+                    this.clan_frame = next;
+                    if this.selected_event_id.is_some() {
+                        cx.notify();
+                    }
+                }
+            })
+        });
         Self {
             clan_id,
             settings,
@@ -91,7 +149,48 @@ impl ClanEventsModal {
             copied_external_event_id: None,
             copy_reset_task: None,
             image_cache,
+            avatar_cache,
+            clan_frame,
+            shown_user_ids: HashSet::new(),
+            _decor_sub: decor_sub,
+            _clan_sub: clan_sub,
+            detail_title_input,
+            detail_description_input,
         }
+    }
+
+    fn sync_detail_title(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.detail_title_input.update(cx, |input, cx| {
+            if input.value() != title {
+                input.set_display_value(title.to_string(), cx);
+            }
+        });
+    }
+
+    fn sync_detail_description(&mut self, description: &str, cx: &mut Context<Self>) {
+        self.detail_description_input.update(cx, |input, cx| {
+            if input.value() != description {
+                input.set_display_value(description.to_string(), cx);
+            }
+        });
+    }
+
+    fn focus_modal(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn detail_field_focused(&self, window: &Window, cx: &App) -> bool {
+        let title_focused = self
+            .detail_title_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let description_focused = self
+            .detail_description_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        title_focused || description_focused
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -173,6 +272,16 @@ impl ClanEventsModal {
             .as_ref()
             .map(|member| member.avatar().to_string())
             .unwrap_or_default();
+        let creator_decor = resolve_user_decor(event.creator_id, cx);
+        let creator_avatar_el = decorate_avatar(
+            Avatar::new()
+                .src(creator_avatar)
+                .size_px(px(28.))
+                .image_cache(self.avatar_cache.clone()),
+            px(28.),
+            creator_decor.frame,
+            self.avatar_cache.clone(),
+        );
         let interested = event.user_ids.iter().filter(|id| id.0 != 0).count();
         let current_user = BadgeService::global(cx).read(cx).current_user_id(cx);
         let user_is_interested =
@@ -273,7 +382,7 @@ impl ClanEventsModal {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(Avatar::new().src(creator_avatar).size_px(px(28.)))
+                    .child(creator_avatar_el)
                     .child(
                         div()
                             .flex()
@@ -890,6 +999,7 @@ impl ClanEventsModal {
             .as_ref()
             .and_then(|clan| clan.avatar_url.as_deref())
             .unwrap_or_default();
+        let clan_frame = self.clan_frame;
         let channels = ChannelList::global(cx);
         let channels = channels.read(cx);
         let voice_name = event
@@ -924,7 +1034,10 @@ impl ClanEventsModal {
                 .when(selected, |tab| {
                     tab.border_b_1().border_color(theme.text_primary)
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if target != EventDetailTab::Info {
+                        this.focus_modal(window, cx);
+                    }
                     this.detail_tab = target;
                     cx.notify();
                 }))
@@ -948,17 +1061,24 @@ impl ClanEventsModal {
                 )
                 .child(
                     div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.text_primary)
-                        .child(event.title.clone()),
+                        .w_full()
+                        .min_w_0()
+                        .child(self.detail_title_input.clone()),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(Avatar::new().src(clan_avatar.to_string()).size_px(px(22.)))
+                        .child(decorate_avatar(
+                            Avatar::new()
+                                .src(clan_avatar.to_string())
+                                .size_px(px(22.))
+                                .image_cache(self.avatar_cache.clone()),
+                            px(22.),
+                            clan_frame,
+                            self.avatar_cache.clone(),
+                        ))
                         .child(clan_name.to_string()),
                 )
                 .child(
@@ -993,21 +1113,27 @@ impl ClanEventsModal {
                                 .replace("{{count}}", &interested_count.to_string())
                         }),
                 )
-                .child(
+                .child({
+                    let creator_decor = resolve_user_decor(event.creator_id, cx);
+                    let creator_avatar_el = decorate_avatar(
+                        Avatar::new()
+                            .src(creator_avatar.to_string())
+                            .size_px(px(22.))
+                            .image_cache(self.avatar_cache.clone()),
+                        px(22.),
+                        creator_decor.frame,
+                        self.avatar_cache.clone(),
+                    );
                     div()
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(
-                            Avatar::new()
-                                .src(creator_avatar.to_string())
-                                .size_px(px(22.)),
-                        )
+                        .child(creator_avatar_el)
                         .child(
                             tr("eventCreator.eventDetail.createdBy")
                                 .replace("{{username}}", creator_name),
-                        ),
-                )
+                        )
+                })
                 .when_some(event.co_host, |body, co_host| {
                     let host = ClanMembersStore::global(cx)
                         .read(cx)
@@ -1021,12 +1147,22 @@ impl ClanEventsModal {
                         .as_ref()
                         .map(|member| member.avatar())
                         .unwrap_or_default();
+                    let host_decor = resolve_user_decor(co_host, cx);
+                    let host_avatar_el = decorate_avatar(
+                        Avatar::new()
+                            .src(host_avatar.to_string())
+                            .size_px(px(22.))
+                            .image_cache(self.avatar_cache.clone()),
+                        px(22.),
+                        host_decor.frame,
+                        self.avatar_cache.clone(),
+                    );
                     body.child(
                         div()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(Avatar::new().src(host_avatar.to_string()).size_px(px(22.)))
+                            .child(host_avatar_el)
                             .child(
                                 tr("eventCreator.eventDetail.coHost")
                                     .replace("{{username}}", host_name),
@@ -1034,7 +1170,12 @@ impl ClanEventsModal {
                     )
                 })
                 .when(!event.description.is_empty(), |body| {
-                    body.child(div().whitespace_normal().child(event.description.clone()))
+                    body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .child(self.detail_description_input.clone()),
+                    )
                 })
                 .into_any_element()
         } else {
@@ -1043,6 +1184,22 @@ impl ClanEventsModal {
             let mut list = div().p_4().flex().flex_col().gap_1();
             for user_id in &interested_ids {
                 if let Some(member) = members.member(self.clan_id, *user_id) {
+                    let decor = resolve_user_decor(*user_id, cx);
+                    let avatar = decorate_avatar(
+                        Avatar::new()
+                            .src(member.avatar().to_string())
+                            .size_px(px(28.))
+                            .image_cache(self.avatar_cache.clone()),
+                        px(28.),
+                        decor.frame,
+                        self.avatar_cache.clone(),
+                    );
+                    let pro_badge = name_pro_badge(
+                        ("event-interested-pro", user_id.get() as usize),
+                        decor.pro,
+                        &locale,
+                        cx,
+                    );
                     list = list.child(
                         div()
                             .flex()
@@ -1051,16 +1208,25 @@ impl ClanEventsModal {
                             .p_2()
                             .rounded_md()
                             .bg(theme.surfaces.secondary)
-                            .child(
-                                Avatar::new()
-                                    .src(member.avatar().to_string())
-                                    .size_px(px(28.)),
-                            )
+                            .child(avatar)
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(member.name().to_string()),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(member.name().to_string()),
+                                    )
+                                    .when_some(pro_badge, |el, badge| {
+                                        el.child(div().ml(px(4.)).flex_shrink_0().child(badge))
+                                    }),
                             ),
                     );
                 }
@@ -1136,8 +1302,9 @@ impl ClanEventsModal {
                             .id("close-event-detail")
                             .pb_4()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.selected_event_id = None;
+                                this.focus_modal(window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -1159,7 +1326,7 @@ impl ClanEventsModal {
 }
 
 impl Render for ClanEventsModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let locale = self.settings.read(cx).language.clone();
         let tr = |key| mezon_i18n::t(&locale, key);
@@ -1168,11 +1335,26 @@ impl Render for ClanEventsModal {
             EventsStore::global(cx)
                 .read(cx)
                 .visible_events(self.clan_id, current_user, cx);
-        if let Some(event) = self
-            .selected_event_id
-            .and_then(|event_id| events.iter().find(|event| event.id == event_id).cloned())
+        self.shown_user_ids.clear();
+        if let Some(event_id) = self.selected_event_id
+            && let Some(event) = events.iter().find(|event| event.id == event_id).cloned()
         {
+            self.shown_user_ids.insert(event.creator_id);
+            if let Some(co_host) = event.co_host {
+                self.shown_user_ids.insert(co_host);
+            }
+            if self.detail_tab == EventDetailTab::Interested {
+                self.shown_user_ids
+                    .extend(event.user_ids.iter().copied().filter(|id| id.0 != 0));
+            }
+            self.sync_detail_title(&event.title, cx);
+            self.sync_detail_description(&event.description, cx);
             return self.event_detail(&event, cx);
+        }
+        let release_detail_focus =
+            self.selected_event_id.is_some() && self.detail_field_focused(window, cx);
+        for event in &events {
+            self.shown_user_ids.insert(event.creator_id);
         }
         let mut list = div().w_full().flex().flex_col().gap_4();
         for event in &events {
@@ -1288,7 +1470,7 @@ impl Render for ClanEventsModal {
             tr("eventCreator.actions.event_other").replace("{{count}}", &events.len().to_string())
         };
 
-        div()
+        let list_view = div()
             .relative()
             .image_cache(self.image_cache.clone())
             .track_focus(&self.focus_handle)
@@ -1367,7 +1549,11 @@ impl Render for ClanEventsModal {
                     .child(list),
             )
             .children(open_context_menu)
-            .into_any_element()
+            .into_any_element();
+        if release_detail_focus {
+            self.focus_modal(window, cx);
+        }
+        list_view
     }
 }
 
@@ -1672,4 +1858,21 @@ pub fn open_clan_events_modal(
 ) {
     let modal = cx.new(|cx| ClanEventsModal::new(clan_id, settings, window, cx));
     Shell::global(cx).update(cx, |shell, cx| shell.show_modal(modal.into(), cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use mezon_store::UserId;
+
+    use super::events_modal_contains_user;
+
+    #[test]
+    fn events_modal_contains_user_matches_shown_ids_only() {
+        let shown: HashSet<UserId> = [UserId(1), UserId(2)].into_iter().collect();
+        assert!(events_modal_contains_user(&shown, |id| id == UserId(2)));
+        assert!(!events_modal_contains_user(&shown, |id| id == UserId(3)));
+        assert!(!events_modal_contains_user(&shown, |_| false));
+    }
 }

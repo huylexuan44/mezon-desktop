@@ -11,18 +11,20 @@ use mezon_store::{
     BAN_FOR_15_MINUTES_SEC, BAN_FOR_24_HOURS_SEC, BAN_FOREVER, BadgeService, BannedUsersEvent,
     BannedUsersStore, ChannelEvent, ChannelId, ChannelList, ChannelMembersEvent,
     ChannelMembersStore, ChannelType, ChannelUserProfile, ChannelUsersEvent, ChannelUsersStore,
-    ClanId, ClanList, ClanMember, ClanMembersStore, DirectEvent, DirectKind, DirectMessageStore,
-    DmAvatarPresence, FriendState, FriendStore, GroupMember, GroupMembersEvent, GroupMembersStore,
-    InVoiceInfo, PERMISSION_ADMINISTRATOR, PERMISSION_CLAN_OWNER, PermissionStore, PresenceEvent,
-    PresenceStore, ProfileContext, RolesEvent, RolesStore, Settings, UserId, current_user_presence,
-    current_user_status, split_members_by_status,
+    ClanId, ClanList, ClanMember, ClanMembersStore, DecorationEvent, DecorationStore, DirectEvent,
+    DirectKind, DirectMessageStore, DmAvatarPresence, FriendState, FriendStore, GroupMember,
+    GroupMembersEvent, GroupMembersStore, InVoiceInfo, PERMISSION_ADMINISTRATOR,
+    PERMISSION_CLAN_OWNER, PermissionStore, PresenceEvent, PresenceStore, ProfileContext,
+    RolesEvent, RolesStore, Settings, UserId, current_user_presence, current_user_status,
+    split_members_by_status,
 };
 
 use crate::app::shell::{FriendRemovalKind, Shell};
+use crate::chat::avatar_frames::user_frame_id;
 use crate::chat::friends_page::open_dm_with_user;
 use crate::chat::member_row_element::{MemberRowElement, RowDot};
 use crate::chat::message::{ShareContactModal, share_contact_subject};
-use crate::chat::profile_badges::{ProPalette, active_pro_palette, pro_avatar_frame};
+use crate::chat::profile_badges::{avatar_decoration, name_pro_badge};
 use crate::chat::role_style::{role_color_in, role_fallback_color};
 use crate::chat::user_profile_modal::UserProfileModal;
 use crate::chat::user_profile_popover::UserProfilePopover;
@@ -69,6 +71,7 @@ struct MemberRow {
     avatar_src: SharedString,
     avatar_raw: SharedString,
     pro: bool,
+    avatar_frame: Option<&'static str>,
     online: bool,
     presence: DmAvatarPresence,
     user_status: SharedString,
@@ -83,6 +86,7 @@ struct RawMember {
     name: String,
     avatar_raw: String,
     pro: bool,
+    frame: i32,
     online: bool,
     presence: DmAvatarPresence,
     user_status: String,
@@ -115,6 +119,7 @@ pub struct MemberListPanel {
     small_avatar_image_cache: Entity<LruImageCache>,
     active_context: Option<ProfileContext>,
     route_key: RouteKey,
+    decorations_route_pending: bool,
     open_menu: Option<MemberMenuState>,
     open_profile: Option<ProfilePopoverState>,
     rebuild_pending: bool,
@@ -279,6 +284,7 @@ impl MemberListPanel {
             let key = route_key(this.source, cx);
             if key != this.route_key {
                 this.route_key = key;
+                this.decorations_route_pending = true;
                 if this.open_menu.take().is_some() {
                     cx.notify();
                 }
@@ -384,6 +390,18 @@ impl MemberListPanel {
                 );
             }
         }
+        if let Some(decorations) = DecorationStore::try_global(cx) {
+            subs.push(
+                cx.subscribe(&decorations, |this, store, event, cx| match event {
+                    DecorationEvent::Changed { user_ids } => {
+                        this.patch_decoration_frames(user_ids, &store, cx);
+                    }
+                    DecorationEvent::Invalidated => {
+                        this.ensure_decorations_in(&store, cx);
+                    }
+                }),
+            );
+        }
 
         cx.set_global(ActiveMemberList(cx.entity().downgrade()));
 
@@ -404,6 +422,7 @@ impl MemberListPanel {
             avatar_image_cache,
             active_context: None,
             route_key: route_key(source, cx),
+            decorations_route_pending: true,
             open_menu: None,
             open_profile: None,
             rebuild_pending: false,
@@ -458,6 +477,75 @@ impl MemberListPanel {
         };
         let rows = compute_rows(self.source, cx);
         self.rows.set(rows, cx);
+        if self.decorations_route_pending && self.ensure_route_decorations(cx) {
+            self.decorations_route_pending = false;
+        }
+    }
+
+    fn ensure_route_decorations(&self, cx: &mut Context<Self>) -> bool {
+        let Some(decorations) = DecorationStore::try_global(cx) else {
+            return true;
+        };
+        self.ensure_decorations_in(&decorations, cx)
+    }
+
+    fn ensure_decorations_in(
+        &self,
+        decorations: &Entity<DecorationStore>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.source {
+            MemberSource::Channel => {
+                let Some(ProfileContext::Clan(clan_id)) = self.active_context else {
+                    return true;
+                };
+                if !clan_id.is_real_clan() {
+                    return true;
+                }
+                let (has_roster, fallback_ids) = {
+                    let clan_members = ClanMembersStore::global(cx);
+                    let clan_members = clan_members.read(cx);
+                    let has_roster = clan_members.count(clan_id) > 0;
+                    let fallback_ids = if has_roster {
+                        self.rows
+                            .get()
+                            .iter()
+                            .filter_map(|row| match row {
+                                Row::Member(member)
+                                    if member.pro
+                                        && clan_members
+                                            .member(clan_id, member.user_id)
+                                            .is_none() =>
+                                {
+                                    Some(member.user_id)
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (has_roster, fallback_ids)
+                };
+                if !has_roster {
+                    return false;
+                }
+                decorations.update(cx, |store, cx| {
+                    store.ensure_clan(clan_id, cx);
+                    if !fallback_ids.is_empty() {
+                        store.ensure(fallback_ids, cx);
+                    }
+                });
+                true
+            }
+            MemberSource::Group => {
+                let ids = self.decoration_ensure_ids();
+                if !ids.is_empty() {
+                    decorations.update(cx, |store, cx| store.ensure(ids, cx));
+                }
+                true
+            }
+        }
     }
 
     fn arm_skeleton_timer(&mut self, channel_id: ChannelId, cx: &mut Context<Self>) {
@@ -474,6 +562,72 @@ impl MemberListPanel {
             .ok();
         }));
     }
+
+    fn patch_decoration_frames(
+        &mut self,
+        user_ids: &[UserId],
+        store: &Entity<DecorationStore>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if user_ids.is_empty() {
+            return false;
+        }
+        let changed = {
+            let decorations = store.read(cx);
+            patch_rows_avatar_frames(self.rows.get_mut(), user_ids, |id| decorations.frame(id))
+        };
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    fn decoration_ensure_ids(&self) -> Vec<UserId> {
+        let include_all = matches!(self.source, MemberSource::Group);
+        self.rows
+            .get()
+            .iter()
+            .filter_map(|row| match row {
+                Row::Member(member) if include_all || member.pro => Some(member.user_id),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn patch_rows_avatar_frames(
+    rows: &mut [Row],
+    user_ids: &[UserId],
+    frame_for: impl Fn(UserId) -> Option<i32>,
+) -> bool {
+    if user_ids.is_empty() {
+        return false;
+    }
+    let id_set: Option<HashSet<UserId>> =
+        (user_ids.len() > 8).then(|| user_ids.iter().copied().collect());
+    let mut changed = false;
+    for row in rows {
+        let Row::Member(member) = row else {
+            continue;
+        };
+        let matches = match &id_set {
+            Some(set) => set.contains(&member.user_id),
+            None => user_ids.contains(&member.user_id),
+        };
+        if !matches {
+            continue;
+        }
+        let next = if member.pro {
+            user_frame_id(true, frame_for(member.user_id).unwrap_or(0), member.user_id)
+        } else {
+            None
+        };
+        if member.avatar_frame != next {
+            member.avatar_frame = next;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn pending_filter_channel(cx: &App) -> Option<ChannelId> {
@@ -749,6 +903,8 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
     let channels = channel_list.read(cx);
     let roles = RolesStore::try_global(cx);
     let roles = roles.as_ref().map(|roles| roles.read(cx));
+    let decorations = DecorationStore::try_global(cx);
+    let decorations = decorations.as_ref().map(|store| store.read(cx));
     let pool: Vec<&ClanMember> = match &ctx.filter_ids {
         Some(ids) => ids
             .iter()
@@ -771,27 +927,32 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
         online,
         own.as_ref().map(|(id, status)| (*id, status.online)),
     );
-    let raw_for =
-        |user_id: UserId, name: String, avatar_raw: String, is_online: bool, pro: bool| {
-            let own_status = own
-                .as_ref()
-                .filter(|(id, _)| *id == user_id)
-                .map(|(_, status)| status);
-            RawMember {
-                user_id,
-                name,
-                avatar_raw,
-                online: is_online,
-                presence: presence.member_presence(user_id, own_presence),
-                user_status: own_status.map_or_else(
-                    || presence.user_status(user_id).unwrap_or("").to_string(),
-                    |status| status.custom_status.clone(),
-                ),
-                voice_badge: member_voice_badge(is_online, channels.in_voice_status(user_id)),
-                role_color: Some(role_color_in(roles, ctx.clan_id, user_id)),
-                pro,
-            }
-        };
+    let raw_for = |user_id: UserId,
+                   name: String,
+                   avatar_raw: String,
+                   is_online: bool,
+                   pro: bool,
+                   frame: i32| {
+        let own_status = own
+            .as_ref()
+            .filter(|(id, _)| *id == user_id)
+            .map(|(_, status)| status);
+        RawMember {
+            user_id,
+            name,
+            avatar_raw,
+            online: is_online,
+            presence: presence.member_presence(user_id, own_presence),
+            user_status: own_status.map_or_else(
+                || presence.user_status(user_id).unwrap_or("").to_string(),
+                |status| status.custom_status.clone(),
+            ),
+            voice_badge: member_voice_badge(is_online, channels.in_voice_status(user_id)),
+            role_color: Some(role_color_in(roles, ctx.clan_id, user_id)),
+            pro,
+            frame,
+        }
+    };
     let to_raw = |ids: &[UserId], is_online: bool| -> Vec<RawMember> {
         ids.iter()
             .filter_map(|id| store.member(ctx.clan_id, *id))
@@ -802,6 +963,9 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     member.avatar().to_string(),
                     is_online,
                     clan_row_pro(member, own_account_pro),
+                    decorations
+                        .and_then(|store| store.frame(member.id()))
+                        .unwrap_or(0),
                 )
             })
             .collect()
@@ -832,6 +996,9 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     fallback.avatar_raw,
                     is_online,
                     mezon_store::user_profile::is_pro_user(fallback.user_id, cx),
+                    decorations
+                        .and_then(|store| store.frame(fallback.user_id))
+                        .unwrap_or(0),
                 );
                 if is_online {
                     online_raw.push(row);
@@ -1007,6 +1174,8 @@ fn group_raw_members(cx: &App, direct_id: ChannelId) -> Vec<RawMember> {
     members.sort_by_cached_key(|m| m.name().to_lowercase());
     let own = current_user_status(cx);
     let own_presence = current_user_presence(cx);
+    let decorations = DecorationStore::try_global(cx);
+    let decorations = decorations.as_ref().map(|store| store.read(cx));
     members
         .into_iter()
         .map(|member| {
@@ -1023,6 +1192,9 @@ fn group_raw_members(cx: &App, direct_id: ChannelId) -> Vec<RawMember> {
                 name: member.name().to_string(),
                 avatar_raw: member.avatar().to_string(),
                 pro: mezon_store::user_profile::is_pro_user(member.id(), cx),
+                frame: decorations
+                    .and_then(|store| store.frame(member.id()))
+                    .unwrap_or(0),
                 online,
                 presence: if online {
                     presence.member_presence(member.id(), own_presence)
@@ -1267,6 +1439,7 @@ fn make_member_row(cx: &App, raw: RawMember, owner_id: Option<UserId>) -> Row {
         avatar_src,
         avatar_raw: raw.avatar_raw.into(),
         pro: raw.pro,
+        avatar_frame: user_frame_id(raw.pro, raw.frame, UserId(id)),
         online: raw.online,
         presence: raw.presence,
         user_status: single_line(raw.user_status).into(),
@@ -1325,7 +1498,7 @@ fn render_member_skeleton(theme: &Theme, ix: usize) -> AnyElement {
 
 fn render_member(
     theme: &Theme,
-    pro_palette: ProPalette,
+    locale: &str,
     member: &MemberRow,
     in_voice_label: &SharedString,
     share_screen_label: &SharedString,
@@ -1334,24 +1507,23 @@ fn render_member(
     context: Option<ProfileContext>,
     settings: &Entity<Settings>,
     panel: WeakEntity<MemberListPanel>,
+    cx: &App,
 ) -> AnyElement {
-    let avatar_size = if member.pro { px(26.) } else { px(32.) };
     let mut avatar = Avatar::new()
-        .size_px(avatar_size)
+        .size_px(px(32.))
         .image_cache(small_avatar_image_cache.clone());
     if !member.avatar_src.is_empty() {
         avatar = avatar
             .src(member.avatar_src.clone())
             .fallback_src(member.avatar_raw.clone());
     }
-    let avatar: AnyElement = if member.pro {
-        pro_avatar_frame(
+    let avatar: AnyElement = if let Some(frame_id) = member.avatar_frame {
+        avatar_decoration(
             avatar,
-            px(2.),
-            px(1.),
-            theme.tokens.bg_theme_direct_message,
+            px(32.),
+            frame_id,
             false,
-            pro_palette,
+            small_avatar_image_cache.clone(),
         )
     } else {
         avatar.into_any_element()
@@ -1404,8 +1576,22 @@ fn render_member(
 
     let user_id = member.user_id;
     let display_name = member.name.clone();
+    let pro_badge = name_pro_badge(
+        ("member-pro", member.user_id.0 as usize),
+        member.pro,
+        locale,
+        cx,
+    )
+    .map(|badge| {
+        if member.online {
+            badge
+        } else {
+            div().opacity(0.5).child(badge).into_any_element()
+        }
+    });
 
     let mut row = MemberRowElement::new(member.rcm_id.clone(), member.name.clone(), avatar)
+        .pro_badge(pro_badge)
         .name_color(name_color)
         .dot(dot)
         .owner_icon(owner_icon)
@@ -1505,7 +1691,6 @@ impl Render for MemberListPanel {
             mezon_i18n::t(&locale, "memberPage.shareScreen").into();
         let list = uniform_list("member-list", count, move |range, _window, cx| {
             let theme = cx.theme().clone();
-            let pro_palette = active_pro_palette(cx);
             let locale = locale.clone();
             let rows = entity.read(cx).rows.get();
             range
@@ -1515,7 +1700,7 @@ impl Render for MemberListPanel {
                     }
                     Some(Row::Member(member)) => render_member(
                         &theme,
-                        pro_palette,
+                        &locale,
                         member,
                         &in_voice_label,
                         &share_screen_label,
@@ -1524,6 +1709,7 @@ impl Render for MemberListPanel {
                         context,
                         &settings,
                         panel_weak.clone(),
+                        cx,
                     ),
                     Some(Row::Skeleton) => render_member_skeleton(&theme, ix),
                     None => div().into_any_element(),
@@ -2465,6 +2651,7 @@ mod pro_row_tests {
             name: format!("User {id}"),
             avatar_raw: String::new(),
             pro,
+            frame: 0,
             online: true,
             presence: DmAvatarPresence::Online,
             user_status: String::new(),
@@ -2485,7 +2672,14 @@ mod pro_row_tests {
                 panic!("expected member row");
             };
             assert!(pro_row.pro);
+            assert_eq!(
+                pro_row.avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(101)
+                ))
+            );
             assert!(!free_row.pro);
+            assert!(free_row.avatar_frame.is_none());
         });
     }
 
@@ -2505,5 +2699,241 @@ mod pro_row_tests {
         assert!(clan_row_pro(&member(2, true), Some((UserId(1), false))));
         assert!(!clan_row_pro(&member(2, false), Some((UserId(1), true))));
         assert!(clan_row_pro(&member(2, true), None));
+    }
+
+    #[gpui::test]
+    fn make_member_row_resolves_explicit_and_hidden_user_frame(cx: &mut TestAppContext) {
+        let mut explicit = raw_member(101, true);
+        explicit.frame = 1;
+        let mut hidden = raw_member(101, true);
+        hidden.frame = -1;
+        let mut free_with_frame = raw_member(101, false);
+        free_with_frame.frame = 1;
+
+        cx.update(|cx| {
+            let Row::Member(explicit_row) = make_member_row(cx, explicit, None) else {
+                panic!("expected member row");
+            };
+            let Row::Member(hidden_row) = make_member_row(cx, hidden, None) else {
+                panic!("expected member row");
+            };
+            let Row::Member(free_row) = make_member_row(cx, free_with_frame, None) else {
+                panic!("expected member row");
+            };
+            assert_eq!(explicit_row.avatar_frame, Some("edu_1"));
+            assert_eq!(hidden_row.avatar_frame, None);
+            assert_eq!(free_row.avatar_frame, None);
+        });
+    }
+
+    #[gpui::test]
+    fn decoration_changed_patches_matching_member_row_and_ignores_other_ids(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use gpui::AppContext;
+        use mezon_store::{
+            AccountStore, AuthState, BadgeService, BannedUsersStore, ChannelList,
+            ChannelMembersStore, ChannelUsersStore, ClanId, ClanList, ClanMembersStore,
+            DecorationEvent, DecorationStore, PresenceStore, RealtimeDispatch, RolesStore,
+            Settings, UserAccount,
+        };
+
+        use super::{MemberListPanel, MemberSource, patch_rows_avatar_frames};
+        use crate::router::{Route, Router};
+
+        let (panel, notifications, _obs) = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let auth = cx.new(|_| AuthState::NotAuthenticated);
+            BadgeService::init(auth, cx);
+            Router::init(cx);
+            Router::global(cx).update(cx, |router, _| {
+                router.navigate(Route::Channel {
+                    clan_id: ClanId(10),
+                    channel_id: mezon_store::ChannelId(20),
+                });
+            });
+            let clan_list = ClanList::init(api.clone(), cx);
+            clan_list.update(cx, |list, _| {
+                list.active_clan_id = Some(ClanId(10));
+            });
+            ChannelList::init(api.clone(), cx);
+            let account_store = AccountStore::init(api.clone(), cx);
+            account_store.update(cx, |store, _| {
+                store.account = Some(UserAccount {
+                    user_id: 101,
+                    pro_plan: true,
+                    ..Default::default()
+                });
+            });
+            ClanMembersStore::init(api.clone(), cx);
+            ChannelMembersStore::init(api.clone(), cx);
+            ChannelUsersStore::init(api.clone(), cx);
+            RolesStore::init(api.clone(), cx);
+            PresenceStore::init(api.clone(), cx);
+            BannedUsersStore::init(api.clone(), cx);
+            DecorationStore::init(api, cx);
+
+            let settings = cx.new(|_| Settings::default());
+            let cache = crate::image_cache::shared_avatar_cache(cx);
+            let panel =
+                cx.new(|cx| MemberListPanel::new(MemberSource::Channel, settings, cache, cx));
+            panel.update(cx, |this, cx| {
+                this.rows.set(
+                    vec![
+                        make_member_row(cx, raw_member(101, true), None),
+                        make_member_row(cx, raw_member(102, true), None),
+                        make_member_row(cx, raw_member(103, false), None),
+                    ],
+                    cx,
+                );
+            });
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let sink = notifications.clone();
+            let obs = cx.observe(&panel, move |_, _| {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+            (panel, notifications, obs)
+        });
+        cx.run_until_parked();
+        notifications.store(0, Ordering::SeqCst);
+
+        cx.update(|cx| {
+            let rows = panel.read(cx).rows.get();
+            assert_eq!(rows.len(), 3);
+            let Row::Member(ref r101) = rows[0] else {
+                panic!("expected member row");
+            };
+            let Row::Member(ref r102) = rows[1] else {
+                panic!("expected member row");
+            };
+            let Row::Member(ref r103) = rows[2] else {
+                panic!("expected member row");
+            };
+            assert_eq!(
+                r101.avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(101)
+                ))
+            );
+            assert_eq!(
+                r102.avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(102)
+                ))
+            );
+            assert_eq!(r103.avatar_frame, None);
+            assert_eq!(
+                panel.read(cx).decoration_ensure_ids(),
+                vec![UserId(101), UserId(102)]
+            );
+        });
+
+        cx.update(|cx| {
+            DecorationStore::global(cx).update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(999)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+
+        cx.update(|cx| {
+            DecorationStore::global(cx).update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(103)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+
+        panel.update(cx, |this, cx| {
+            assert!(this.rows.mutate(cx, |rows| {
+                patch_rows_avatar_frames(rows, &[UserId(101)], |_| Some(1))
+            }));
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        cx.update(|cx| {
+            let rows = panel.read(cx).rows.get();
+            let Row::Member(ref r101) = rows[0] else {
+                panic!("expected member row");
+            };
+            let Row::Member(ref r102) = rows[1] else {
+                panic!("expected member row");
+            };
+            let Row::Member(ref r103) = rows[2] else {
+                panic!("expected member row");
+            };
+            assert_eq!(r101.avatar_frame, Some("edu_1"));
+            assert_eq!(
+                r102.avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(102)
+                ))
+            );
+            assert_eq!(r103.avatar_frame, None);
+        });
+
+        cx.update(|cx| {
+            DecorationStore::global(cx).update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Changed {
+                    user_ids: vec![UserId(101)],
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        cx.update(|cx| {
+            let rows = panel.read(cx).rows.get();
+            let Row::Member(ref r101) = rows[0] else {
+                panic!("expected member row");
+            };
+            assert_eq!(
+                r101.avatar_frame,
+                Some(crate::chat::avatar_frames::default_frame_for_user(
+                    mezon_store::UserId(101)
+                ))
+            );
+        });
+
+        panel.update(cx, |this, cx| {
+            assert!(this.rows.mutate(cx, |rows| {
+                patch_rows_avatar_frames(rows, &[UserId(101), UserId(103)], |_| Some(-1))
+            }));
+            assert!(!this.rows.mutate(cx, |rows| {
+                patch_rows_avatar_frames(rows, &[UserId(101), UserId(103)], |_| Some(-1))
+            }));
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 3);
+        cx.update(|cx| {
+            let rows = panel.read(cx).rows.get();
+            let Row::Member(ref r101) = rows[0] else {
+                panic!("expected member row");
+            };
+            let Row::Member(ref r103) = rows[2] else {
+                panic!("expected member row");
+            };
+            assert_eq!(r101.avatar_frame, None);
+            assert_eq!(r103.avatar_frame, None);
+        });
+
+        cx.update(|cx| {
+            DecorationStore::global(cx).update(cx, |_, cx| {
+                cx.emit(DecorationEvent::Invalidated);
+            });
+        });
+        cx.run_until_parked();
     }
 }

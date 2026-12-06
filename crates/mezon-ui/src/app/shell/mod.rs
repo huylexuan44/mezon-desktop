@@ -354,6 +354,10 @@ impl Shell {
         self.modal_backdrop_dismissible = dismissible;
     }
 
+    pub fn modal_backdrop_dismissible(&self) -> bool {
+        self.modal_backdrop_dismissible
+    }
+
     pub fn modal_view_id(&self) -> Option<gpui::EntityId> {
         self.modal.as_ref().map(|modal| modal.entity_id())
     }
@@ -1136,6 +1140,7 @@ impl Shell {
             avatar_cache,
             acknowledged: false,
             pending: false,
+            _decor_sub: TransferOwnerModal::subscribe_decor(cx),
         });
         let focus_handle = view.read(cx).focus_handle.clone();
         window.focus(&focus_handle, cx);
@@ -1376,7 +1381,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| UpgradeProPlanModal::new(target, locale.to_string(), cx));
+        let view = cx.new(|cx| UpgradeProPlanModal::new(target, locale.to_string(), window, cx));
         let focus_handle = view.read(cx).focus_handle.clone();
         window.focus(&focus_handle, cx);
         self.show_fullscreen_modal(view.into(), cx);

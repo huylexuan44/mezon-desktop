@@ -105,6 +105,7 @@ struct ClanBucket {
     by_id: HashMap<UserId, ClanMember>,
     ids: Vec<UserId>,
     cut_by_server: bool,
+    pro_plan_unknown: HashSet<UserId>,
 }
 
 impl ClanBucket {
@@ -120,6 +121,7 @@ impl ClanBucket {
     }
 
     fn remove(&mut self, user_id: UserId) {
+        self.pro_plan_unknown.remove(&user_id);
         if self.by_id.remove(&user_id).is_some() {
             self.ids.retain(|id| *id != user_id);
         }
@@ -230,6 +232,18 @@ impl ClanMembersStore {
         self.cache.get(&clan_id)?.by_id.get(&user_id)
     }
 
+    pub fn has_member(&self, clan_id: ClanId, user_id: UserId) -> bool {
+        self.cache
+            .get(&clan_id)
+            .is_some_and(|bucket| bucket.by_id.contains_key(&user_id))
+    }
+
+    pub fn member_ids(&self, clan_id: ClanId) -> &[UserId] {
+        self.cache
+            .get(&clan_id)
+            .map_or(&[], |bucket| bucket.ids.as_slice())
+    }
+
     pub fn is_known_non_member(&self, clan_id: ClanId, user_id: UserId) -> bool {
         self.cache
             .get(&clan_id)
@@ -244,6 +258,10 @@ impl ClanMembersStore {
                 .map(|member| &member.user)
                 .filter(|user| !user.username.is_empty())
         })
+    }
+
+    pub fn is_known_non_pro(&self, user_id: UserId) -> bool {
+        is_known_non_pro(&self.cache, user_id)
     }
 
     pub fn user_has_pro_plan(&self, user_id: UserId) -> bool {
@@ -576,11 +594,29 @@ fn apply_add_member(
 ) -> bool {
     match by_clan.get_mut(&clan_id) {
         Some(bucket) => {
+            let id = member.id();
+            if !member.user.pro_plan && !bucket.by_id.contains_key(&id) {
+                bucket.pro_plan_unknown.insert(id);
+            }
             bucket.upsert(member);
             true
         }
         None => false,
     }
+}
+
+fn is_known_non_pro(by_clan: &KeyedCache<ClanId, ClanBucket>, user_id: UserId) -> bool {
+    let mut known = false;
+    for (clan_id, bucket) in by_clan.iter() {
+        let Some(member) = bucket.by_id.get(&user_id) else {
+            continue;
+        };
+        if member.user.pro_plan {
+            return false;
+        }
+        known |= !by_clan.is_invalidated(clan_id) && !bucket.pro_plan_unknown.contains(&user_id);
+    }
+    known
 }
 
 fn roster_cut_by_server(rows: usize) -> bool {
@@ -1125,6 +1161,28 @@ mod tests {
     }
 
     #[test]
+    fn known_non_pro_needs_a_fetched_non_pro_row_in_a_roster_not_invalidated() {
+        let mut pro = member(2, "b");
+        pro.user.pro_plan = true;
+        let mut by_clan = bucket_with(vec![member(1, "a"), pro]);
+        assert!(is_known_non_pro(&by_clan, UserId(1)));
+        assert!(!is_known_non_pro(&by_clan, UserId(2)));
+        assert!(!is_known_non_pro(&by_clan, UserId(9)));
+
+        assert!(apply_add_member(
+            &mut by_clan,
+            ClanId(1),
+            member(3, "joiner")
+        ));
+        assert!(apply_add_member(&mut by_clan, ClanId(1), member(1, "a")));
+        assert!(!is_known_non_pro(&by_clan, UserId(3)));
+        assert!(is_known_non_pro(&by_clan, UserId(1)));
+
+        by_clan.mark_all_stale();
+        assert!(!is_known_non_pro(&by_clan, UserId(1)));
+    }
+
+    #[test]
     fn add_member_ignored_for_unfetched_clan() {
         let mut by_clan: KeyedCache<ClanId, ClanBucket> = KeyedCache::new(None);
         assert!(!apply_add_member(&mut by_clan, ClanId(1), member(1, "a")));
@@ -1425,6 +1483,45 @@ mod tests {
                     cx,
                 );
                 assert!(!store.member(ClanId(2), UserId(9)).unwrap().user.pro_plan);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn has_member_and_member_ids_check_clan_bucket_membership(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let store = ClanMembersStore::init(api, cx);
+            store.update(cx, |store, _| {
+                let alice = ClanMember {
+                    user: User {
+                        id: UserId(7),
+                        username: "alice".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let bob = ClanMember {
+                    user: User {
+                        id: UserId(8),
+                        username: "bob".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                store.seed_members_for_test(ClanId(1), vec![alice, bob]);
+
+                assert!(store.has_member(ClanId(1), UserId(7)));
+                assert!(store.has_member(ClanId(1), UserId(8)));
+                assert!(!store.has_member(ClanId(1), UserId(9)));
+                assert!(!store.has_member(ClanId(2), UserId(7)));
+
+                assert_eq!(store.member_ids(ClanId(1)), &[UserId(7), UserId(8)]);
+                assert!(store.member_ids(ClanId(2)).is_empty());
             });
         });
     }

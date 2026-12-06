@@ -39,12 +39,15 @@ pub enum RealtimeKind {
     BanUser,
     ClanProfileUpdated,
     UserProfileUpdated,
+    UserDecorationUpdated,
     SessionRefreshed,
     VoiceJoined,
     VoiceLeaved,
     VoiceReaction,
     VoiceInteractive,
     SfuBreakoutRoom,
+    VoiceJoinWaiting,
+    VoiceJoinReviewed,
     ScreenShare,
     AiAgentEnabled,
     StreamingJoined,
@@ -107,12 +110,15 @@ impl RealtimeKind {
             RealtimeEvent::BanUser(_) => Self::BanUser,
             RealtimeEvent::ClanProfileUpdated(_) => Self::ClanProfileUpdated,
             RealtimeEvent::UserProfileUpdated(_) => Self::UserProfileUpdated,
+            RealtimeEvent::UserDecorationUpdated(_) => Self::UserDecorationUpdated,
             RealtimeEvent::SessionRefreshed(_) => Self::SessionRefreshed,
             RealtimeEvent::VoiceJoined(_) => Self::VoiceJoined,
             RealtimeEvent::VoiceLeaved(_) => Self::VoiceLeaved,
             RealtimeEvent::VoiceReaction(_) => Self::VoiceReaction,
             RealtimeEvent::VoiceInteractive(_) => Self::VoiceInteractive,
             RealtimeEvent::SfuBreakoutRoom(_) => Self::SfuBreakoutRoom,
+            RealtimeEvent::VoiceJoinWaiting(_) => Self::VoiceJoinWaiting,
+            RealtimeEvent::VoiceJoinReviewed(_) => Self::VoiceJoinReviewed,
             RealtimeEvent::ScreenShare(_) => Self::ScreenShare,
             RealtimeEvent::AiAgentEnabled(_) => Self::AiAgentEnabled,
             RealtimeEvent::StreamingJoined(_) => Self::StreamingJoined,
@@ -496,6 +502,16 @@ mod tests {
                 realtime::UnblockFriend::default()
             )),
             Some(RealtimeKind::UnblockFriend)
+        );
+    }
+
+    #[test]
+    fn kind_of_maps_user_decoration_updated() {
+        assert_eq!(
+            RealtimeKind::of(&RealtimeEvent::UserDecorationUpdated(
+                realtime::UserDecorationUpdatedEvent::default()
+            )),
+            Some(RealtimeKind::UserDecorationUpdated)
         );
     }
 }

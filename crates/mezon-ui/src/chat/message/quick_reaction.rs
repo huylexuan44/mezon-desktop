@@ -4,13 +4,14 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AvailableSpace, Bounds, Element, ElementId,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, ObjectFit, Pixels, Point, Position,
-    SharedString, Style, Window, div, img, point, prelude::*, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, AvailableSpace, Bounds, Edges, Element,
+    ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, ObjectFit, Pixels,
+    Point, Position, SharedString, Style, Window, div, img, point, prelude::*, px, relative,
 };
-use mezon_store::{EmojiStore, LinkKind, Message, MessageId, MessageSpan, MessagesStore};
+use mezon_store::{EmojiStore, LinkKind, Message, MessageId, MessageSpan, MessagesStore, Settings};
 
 use super::context::RowCtx;
+use super::holdable_emoji::HoldableEmoji;
 use super::reaction_detail::emoji_error_fallback;
 use super::selection::{
     BoundsCell, CornerKind, SelectableRegion, SharedSelection, TrailingGeometry, TrailingScope,
@@ -19,8 +20,7 @@ use super::selection::{
 const BUTTON_SIZE: f32 = 24.;
 const BUTTON_EMOJI_PX: f32 = 16.;
 const BUTTON_EMOJI_SOURCE_PX: u32 = 32;
-const TEXT_GAP: f32 = 4.;
-const BLOCK_OVERHANG: f32 = 8.;
+const CONTENT_GAP: f32 = 12.;
 
 const BURST_DURATION: Duration = Duration::from_millis(600);
 const BURST_PARTICLES: usize = 8;
@@ -59,6 +59,13 @@ pub(crate) struct QuickReactionCell {
 }
 
 impl QuickReactionCell {
+    pub(crate) fn for_messages(settings: &Settings, cx: &App) -> Option<Self> {
+        settings
+            .quick_reaction_enabled
+            .then(|| Self::resolve(settings.quick_reaction_emoji_id.as_deref(), cx))
+            .flatten()
+    }
+
     pub(crate) fn resolve(preferred_id: Option<&str>, cx: &App) -> Option<Self> {
         let store = EmojiStore::try_global(cx)?;
         let store = store.read(cx);
@@ -183,11 +190,11 @@ pub(crate) fn motion_allowed(cx: &App) -> bool {
 }
 
 pub(crate) fn quick_reaction_scope(
-    is_card: bool,
+    ends_with_block: bool,
     has_trailing_preview: bool,
     selectable_primary: Option<Option<&Range<usize>>>,
 ) -> TrailingScope {
-    if is_card {
+    if ends_with_block {
         return TrailingScope::AllContent;
     }
     let text_end = match selectable_primary {
@@ -202,6 +209,10 @@ pub(crate) fn quick_reaction_scope(
         };
     }
     text_end.map_or(TrailingScope::AllContent, TrailingScope::TextUpTo)
+}
+
+pub(crate) fn has_trailing_media(msg: &Message) -> bool {
+    !msg.attachments.is_empty() || !msg.embeds.is_empty()
 }
 
 pub(crate) fn has_trailing_preview(msg: &Message) -> bool {
@@ -221,17 +232,16 @@ fn ends_with_social_link(spans: &[MessageSpan]) -> bool {
         )
 }
 
-pub(crate) fn button_origin(geometry: TrailingGeometry) -> Point<Pixels> {
+pub(crate) fn button_origin(geometry: TrailingGeometry, row: Bounds<Pixels>) -> Point<Pixels> {
     let size = px(BUTTON_SIZE);
-    match geometry {
-        TrailingGeometry::Inline { end, line_height } => {
-            point(end.x + px(TEXT_GAP), end.y + (line_height - size) / 2.)
-        }
-        TrailingGeometry::Block(bounds) => point(
-            bounds.right() - size + px(BLOCK_OVERHANG),
-            bounds.bottom() - size + px(BLOCK_OVERHANG),
-        ),
-    }
+    let (content_right, top) = match geometry {
+        TrailingGeometry::Inline { end, line_height } => (end.x, end.y + (line_height - size) / 2.),
+        TrailingGeometry::Block(bounds) => (bounds.right(), bounds.bottom() - size),
+    };
+    point(
+        (content_right + px(CONTENT_GAP)).min(row.right() - size),
+        top,
+    )
 }
 
 pub(crate) fn pop_scale(delta: f32) -> f32 {
@@ -366,6 +376,7 @@ pub(crate) fn render_quick_reaction(
     let target = msg.message_ref();
     let burst = ctx.reaction_motion.burst(message_id, ctx.frame_instant);
     let click_host = ctx.video_host.clone();
+    let hold_host = ctx.video_host.clone();
     let hover_host = ctx.video_host.clone();
     let emoji_id = cell.id.clone();
     let shortname = cell.shortname.clone();
@@ -400,8 +411,7 @@ pub(crate) fn render_quick_reaction(
     });
 
     let button = div()
-        .id(("quick-reaction", msg.row_anchor_id.0 as usize))
-        .occlude()
+        .id("quick-reaction-button")
         .relative()
         .flex()
         .items_center()
@@ -414,22 +424,32 @@ pub(crate) fn render_quick_reaction(
         .border_color(theme.tokens.border_primary)
         .shadow_md()
         .hover(move |style| style.bg(bg_hover))
+        .child(emoji)
+        .children(particles);
+    let button = div()
+        .id(("quick-reaction", msg.row_anchor_id.0 as usize))
+        .occlude()
         .on_hover(move |hovered: &bool, _window, cx| {
             let entered = *hovered;
             let _ = hover_host.update(cx, |this, cx| {
                 this.set_overlay_hover(message_id, entered, cx)
             });
         })
-        .on_click(move |_, _, cx| {
-            let _ = click_host.update(cx, |this, cx| {
-                this.start_quick_reaction_burst(message_id, cx);
-            });
-            MessagesStore::global(cx).update(cx, |store, cx| {
-                store.add_reaction(target, emoji_id.to_string(), shortname.to_string(), cx);
-            });
-        })
-        .child(emoji)
-        .children(particles);
+        .child(HoldableEmoji::new(
+            "quick-reaction-hold",
+            button,
+            move |cx| {
+                let _ = click_host.update(cx, |this, cx| {
+                    this.start_quick_reaction_burst(message_id, cx);
+                });
+                MessagesStore::global(cx).update(cx, |store, cx| {
+                    store.add_reaction(target, emoji_id.to_string(), shortname.to_string(), cx);
+                });
+            },
+            move |cx| {
+                let _ = hold_host.update(cx, |this, cx| this.open_quick_reaction_settings(cx));
+            },
+        ));
 
     Some(
         QuickReactionAnchor {
@@ -475,6 +495,7 @@ impl Element for QuickReactionAnchor {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let style = Style {
             position: Position::Absolute,
+            inset: Edges::all(px(0.).into()),
             ..Style::default()
         };
         (window.request_layout(style, [], cx), ())
@@ -484,7 +505,7 @@ impl Element for QuickReactionAnchor {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
@@ -497,7 +518,12 @@ impl Element for QuickReactionAnchor {
         if let (Some(geometry), Some(mut button)) = (geometry, self.button.take()) {
             button.layout_as_root(AvailableSpace::min_size(), window, cx);
             let content_mask = window.content_mask();
-            window.defer_draw(button, button_origin(geometry), 0, Some(content_mask));
+            window.defer_draw(
+                button,
+                button_origin(geometry, bounds),
+                0,
+                Some(content_mask),
+            );
         }
     }
 
@@ -527,6 +553,10 @@ mod tests {
     use super::*;
     use gpui::size;
 
+    fn row() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(0.)), size(px(800.), px(400.)))
+    }
+
     fn now() -> Instant {
         Instant::now()
     }
@@ -554,22 +584,26 @@ mod tests {
                     std::rc::Rc::new(std::cell::Cell::new(self.content)),
                 )],
             );
-            div().relative().size_full().child(QuickReactionAnchor {
-                message_id,
-                scope: TrailingScope::AllContent,
-                selection,
-                button: Some(
-                    SelectableRegion::new(
-                        div()
-                            .size(px(BUTTON_SIZE))
-                            .child(div().size(px(BUTTON_EMOJI_PX)))
-                            .into_any_element(),
-                        self.button_bounds.clone(),
-                        None,
-                    )
-                    .into_any_element(),
-                ),
-            })
+            div()
+                .relative()
+                .w(row().size.width)
+                .h(row().size.height)
+                .child(QuickReactionAnchor {
+                    message_id,
+                    scope: TrailingScope::AllContent,
+                    selection,
+                    button: Some(
+                        SelectableRegion::new(
+                            div()
+                                .size(px(BUTTON_SIZE))
+                                .child(div().size(px(BUTTON_EMOJI_PX)))
+                                .into_any_element(),
+                            self.button_bounds.clone(),
+                            None,
+                        )
+                        .into_any_element(),
+                    ),
+                })
         }
     }
 
@@ -593,11 +627,117 @@ mod tests {
     ) {
         let content = Bounds::new(point(px(20.), px(30.)), size(px(200.), px(100.)));
         let drawn = draw_anchor(cx, Some(content)).expect("button was drawn");
-        assert_eq!(
-            drawn.origin,
-            button_origin(TrailingGeometry::Block(content))
-        );
+        assert_eq!(drawn.origin, point(px(232.), px(106.)));
         assert_eq!(drawn.size, size(px(BUTTON_SIZE), px(BUTTON_SIZE)));
+    }
+
+    #[gpui::test]
+    fn the_button_stays_inside_the_row_when_the_content_fills_it(cx: &mut gpui::TestAppContext) {
+        let content = Bounds::new(point(px(20.), px(30.)), size(row().size.width, px(100.)));
+        let drawn = draw_anchor(cx, Some(content)).expect("button was drawn");
+        assert_eq!(drawn.right(), row().right());
+    }
+
+    struct TextWithImageHost {
+        scope: TrailingScope,
+        text_bounds: BoundsCell,
+        image_bounds: BoundsCell,
+        button_bounds: BoundsCell,
+    }
+
+    impl gpui::Render for TextWithImageHost {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use super::super::selection::{MessageSelectionState, TextSegment};
+
+            let message_id = MessageId(1);
+            let selection = MessageSelectionState::new_shared();
+            let text = gpui::StyledText::new("hello");
+            let image_bounds = self.image_bounds.clone();
+            {
+                let mut selection = selection.borrow_mut();
+                selection.registry.insert(message_id, text.layout().clone());
+                selection.store_segment_buffer(
+                    message_id,
+                    "hello img".into(),
+                    vec![TextSegment::block(5..9, image_bounds.clone())],
+                );
+                selection.register_corner(message_id, CornerKind::Content, image_bounds.clone());
+            }
+            div()
+                .relative()
+                .w(row().size.width)
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(SelectableRegion::new(
+                    text.into_any_element(),
+                    self.text_bounds.clone(),
+                    None,
+                ))
+                .child(SelectableRegion::new(
+                    div().w(px(300.)).h(px(200.)).into_any_element(),
+                    image_bounds,
+                    None,
+                ))
+                .child(QuickReactionAnchor {
+                    message_id,
+                    scope: self.scope,
+                    selection,
+                    button: Some(
+                        SelectableRegion::new(
+                            div().size(px(BUTTON_SIZE)).into_any_element(),
+                            self.button_bounds.clone(),
+                            None,
+                        )
+                        .into_any_element(),
+                    ),
+                })
+        }
+    }
+
+    fn draw_text_with_image(
+        cx: &mut gpui::TestAppContext,
+        scope: TrailingScope,
+    ) -> [Bounds<Pixels>; 3] {
+        let cells = [(); 3].map(|_| BoundsCell::default());
+        let [text_bounds, image_bounds, button_bounds] = cells.clone();
+        let (_host, cx) = cx.add_window_view(move |_, _| TextWithImageHost {
+            scope,
+            text_bounds,
+            image_bounds,
+            button_bounds,
+        });
+        cx.run_until_parked();
+        cells.map(|cell| cell.get().expect("element was drawn"))
+    }
+
+    #[gpui::test]
+    fn text_with_an_image_puts_the_button_at_the_bottom_of_the_image(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut msg = Message::new(MessageId(1), "hello", "u1", "U1", 100);
+        assert!(!has_trailing_media(&msg));
+        msg.attachments = vec![Default::default()];
+        let scope = quick_reaction_scope(has_trailing_media(&msg), false, Some(Some(&(0..5))));
+        let [_, image, button] = draw_text_with_image(cx, scope);
+        assert_eq!(button.left(), image.right() + px(CONTENT_GAP));
+        assert_eq!(button.bottom(), image.bottom());
+    }
+
+    #[gpui::test]
+    fn plain_text_is_still_located_when_the_message_has_other_segments(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for has_preview in [false, true] {
+            let scope = quick_reaction_scope(false, has_preview, Some(Some(&(0..5))));
+            let [text, _, button] = draw_text_with_image(cx, scope);
+            assert_eq!(button.left(), text.right() + px(CONTENT_GAP));
+            assert!((button.center().y - text.center().y).abs() <= px(1.));
+        }
     }
 
     #[gpui::test]
@@ -607,24 +747,33 @@ mod tests {
 
     #[test]
     fn a_text_end_puts_the_button_after_the_last_word_centered_on_the_line() {
-        let origin = button_origin(TrailingGeometry::Inline {
-            end: point(px(100.), px(40.)),
-            line_height: px(22.),
-        });
-        assert_eq!(origin, point(px(104.), px(39.)));
+        let origin = button_origin(
+            TrailingGeometry::Inline {
+                end: point(px(100.), px(40.)),
+                line_height: px(22.),
+            },
+            row(),
+        );
+        assert_eq!(origin, point(px(112.), px(39.)));
     }
 
     #[test]
-    fn a_block_puts_the_button_over_its_bottom_right_corner() {
-        let origin = button_origin(TrailingGeometry::Block(Bounds::new(
-            point(px(10.), px(20.)),
-            size(px(300.), px(200.)),
-        )));
-        assert_eq!(origin, point(px(294.), px(204.)));
+    fn a_block_puts_the_button_beside_its_bottom_right_corner() {
+        let block = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(200.)));
+        let origin = button_origin(TrailingGeometry::Block(block), row());
+        assert_eq!(origin, point(px(322.), px(196.)));
     }
 
     #[test]
-    fn cards_anchor_to_their_whole_content() {
+    fn full_width_content_still_leaves_room_for_the_button() {
+        let content_right = row().right() - px(super::super::context::CONTENT_RIGHT_PAD);
+        let block = Bounds::from_corners(point(px(72.), px(0.)), point(content_right, px(200.)));
+        let origin = button_origin(TrailingGeometry::Block(block), row());
+        assert_eq!(origin.x, content_right + px(CONTENT_GAP));
+    }
+
+    #[test]
+    fn cards_and_media_anchor_to_their_whole_content() {
         let text = 0..12;
         for preview in [false, true] {
             assert_eq!(
@@ -639,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn text_wins_over_attachments_when_the_message_has_text() {
+    fn text_without_a_trailing_block_keeps_the_button_after_the_text() {
         let text = 0..12;
         assert_eq!(
             quick_reaction_scope(false, false, Some(Some(&text))),
