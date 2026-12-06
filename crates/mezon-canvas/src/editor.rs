@@ -671,16 +671,9 @@ impl CanvasEditorState {
             merged.push_str(new_text);
             merged.push_str(&self.lines[end_line].text[end_col..]);
             let tail_offset = start_col + inserted_len;
-            let mut kept_marks = self.lines[start_line]
-                .marks
-                .iter()
-                .filter(|m| m.range.start < start_col)
-                .map(|m| EditorMark {
-                    range: m.range.start..m.range.end.min(start_col),
-                    ..m.clone()
-                })
-                .collect::<Vec<_>>();
-            shift_marks(&mut kept_marks, start_col, start_col, inserted_len);
+            let start_line_len = self.lines[start_line].text.len();
+            let mut kept_marks = self.lines[start_line].marks.clone();
+            shift_marks(&mut kept_marks, start_col, start_line_len, inserted_len);
             kept_marks.extend(
                 self.lines[end_line]
                     .marks
@@ -692,6 +685,7 @@ impl CanvasEditorState {
                         ..m.clone()
                     }),
             );
+            coalesce_marks(&mut kept_marks);
             self.lines[start_line].text = merged;
             self.lines[start_line].marks = kept_marks;
             if end_line > start_line {
@@ -854,6 +848,7 @@ impl CanvasEditorState {
             mark.range.end += join_at;
             prev.marks.push(mark);
         }
+        coalesce_marks(&mut prev.marks);
         self.rebuild_buffer();
         self.move_to(self.line_col_to_offset(line_ix - 1, join_at), cx);
     }
@@ -1164,9 +1159,9 @@ impl CanvasEditorState {
         cx.notify();
     }
 
-    fn open_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.selected_range.is_empty() {
-            return;
+            return false;
         }
         self.block_menu_open = false;
         let href = self.link_href_for_selection().unwrap_or_default();
@@ -1176,6 +1171,7 @@ impl CanvasEditorState {
             input.focus(window, cx);
         });
         cx.notify();
+        true
     }
 
     fn apply_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1393,21 +1389,16 @@ impl CanvasEditorState {
             self.remove_line(line - 1, cx);
             return;
         }
-        if col == 0
-            && self.selected_range.is_empty()
-            && self.handle_list_backspace_at_line_start(line, cx)
-        {
+        if col == 0 && self.handle_list_backspace_at_line_start(line, cx) {
             self.caret_blink.pause_blinking(cx);
             return;
         }
-        if self.selected_range.is_empty() {
-            let prev = self.previous_boundary(self.cursor_offset());
-            if self.cursor_offset() == prev {
-                window.play_system_bell();
-                return;
-            }
-            self.select_to(prev, cx);
+        let prev = self.previous_boundary(self.cursor_offset());
+        if self.cursor_offset() == prev {
+            window.play_system_bell();
+            return;
         }
+        self.select_to(prev, cx);
         self.replace_text_in_range(self.selected_range.clone(), "", cx);
     }
 
@@ -1433,14 +1424,12 @@ impl CanvasEditorState {
             self.remove_line(line + 1, cx);
             return;
         }
-        if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
-            if self.cursor_offset() == next {
-                window.play_system_bell();
-                return;
-            }
-            self.select_to(next, cx);
+        let next = self.next_boundary(self.cursor_offset());
+        if self.cursor_offset() == next {
+            window.play_system_bell();
+            return;
         }
+        self.select_to(next, cx);
         self.replace_text_in_range(self.selected_range.clone(), "", cx);
     }
 
@@ -1722,7 +1711,9 @@ impl CanvasEditorState {
     }
 
     fn link(&mut self, _: &Link, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_link_menu(window, cx);
+        if !self.open_link_menu(window, cx) {
+            cx.propagate();
+        }
     }
 }
 
@@ -3751,8 +3742,10 @@ fn block_menu_items(
 fn shift_marks(marks: &mut Vec<EditorMark>, start: usize, end: usize, inserted: usize) {
     let shifted_end = start + inserted;
     marks.retain_mut(|mark| {
-        let continues_into_insert =
-            mark.range.start < start && mark.range.end == end && mark.kind != MarkKind::Link;
+        let continues_into_insert = start < end
+            && mark.range.start < start
+            && mark.range.end == end
+            && mark.kind != MarkKind::Link;
         let new_start = if mark.range.start < start {
             mark.range.start
         } else {
@@ -3766,6 +3759,23 @@ fn shift_marks(marks: &mut Vec<EditorMark>, start: usize, end: usize, inserted: 
         mark.range = new_start..new_end;
         new_start < new_end
     });
+}
+
+fn coalesce_marks(marks: &mut Vec<EditorMark>) {
+    marks.sort_by_key(|mark| mark.range.start);
+    let mut merged: Vec<EditorMark> = Vec::with_capacity(marks.len());
+    for mark in marks.drain(..) {
+        let touching = merged
+            .iter_mut()
+            .rev()
+            .find(|prev| prev.kind == mark.kind && prev.href == mark.href)
+            .filter(|prev| prev.range.end >= mark.range.start);
+        match touching {
+            Some(prev) => prev.range.end = prev.range.end.max(mark.range.end),
+            None => merged.push(mark),
+        }
+    }
+    *marks = merged;
 }
 
 fn toggle_mark_on_line(line: &mut EditorLine, range: Range<usize>, kind: MarkKind) {
@@ -5083,6 +5093,47 @@ mod tests {
         assert!(link_input_focused);
     }
 
+    actions!(canvas_editor_tests, [GlobalSecondaryK]);
+
+    fn press_link_shortcut(cx: &mut TestAppContext, selection: Range<usize>) -> (bool, usize) {
+        cx.update(|cx| {
+            mezon_theme::set_theme(mezon_theme::Theme::dark(), cx);
+            cx.bind_keys([KeyBinding::new("secondary-k", GlobalSecondaryK, None)]);
+            init(cx);
+        });
+        let global_hits = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let global_hits = global_hits.clone();
+            cx.on_action(move |_: &GlobalSecondaryK, _| global_hits.set(global_hits.get() + 1));
+        });
+        let (entity, cx) = cx
+            .add_window_view(|window, cx| CanvasEditorState::new(window, cx, "placeholder", "en"));
+        cx.update(|window, cx| {
+            entity.update(cx, |state, cx| {
+                state.lines = vec![paragraph("hello", Vec::new())];
+                state.rebuild_buffer();
+                state.selected_range = selection;
+                state.focus(window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("secondary-k");
+        cx.run_until_parked();
+        let link_menu_open = cx.update(|_, cx| entity.read(cx).link_menu_open);
+        (link_menu_open, global_hits.get())
+    }
+
+    #[gpui::test]
+    fn link_shortcut_without_selection_falls_through_to_global_binding(cx: &mut TestAppContext) {
+        assert_eq!(press_link_shortcut(cx, 2..2), (false, 1));
+    }
+
+    #[gpui::test]
+    fn link_shortcut_with_selection_is_handled_by_editor(cx: &mut TestAppContext) {
+        assert_eq!(press_link_shortcut(cx, 0..5), (true, 0));
+    }
+
     fn mark(range: Range<usize>, kind: MarkKind) -> EditorMark {
         EditorMark {
             range,
@@ -5243,7 +5294,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn typing_after_multi_line_delete_continues_previous_format(cx: &mut TestAppContext) {
+    fn typing_after_multi_line_delete_extends_mark_only_inside_it(cx: &mut TestAppContext) {
         let lines = edit_lines(
             cx,
             vec![
@@ -5260,12 +5311,12 @@ mod tests {
         );
         assert_eq!(
             lines,
-            vec![("bYbX".to_string(), vec![mark(0..4, MarkKind::Bold)])]
+            vec![("bYbX".to_string(), vec![mark(0..3, MarkKind::Bold)])]
         );
     }
 
     #[gpui::test]
-    fn typing_inside_or_after_mark_extends_it(cx: &mut TestAppContext) {
+    fn typing_inside_mark_extends_it_but_typing_at_its_end_does_not(cx: &mut TestAppContext) {
         let lines = edit_lines(
             cx,
             vec![paragraph(
@@ -5283,7 +5334,7 @@ mod tests {
             lines,
             vec![(
                 "boXld italY".to_string(),
-                vec![mark(0..5, MarkKind::Bold), mark(6..11, MarkKind::Italic)],
+                vec![mark(0..5, MarkKind::Bold), mark(6..10, MarkKind::Italic)],
             )]
         );
     }
@@ -5506,5 +5557,54 @@ mod tests {
         notifications.set(0);
         cx.run_until_parked();
         assert_eq!(notifications.get(), 0);
+    }
+
+    #[gpui::test]
+    fn joining_bold_lines_leaves_one_mark_that_toggles_off(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![
+                paragraph("abc", vec![mark(0..3, MarkKind::Bold)]),
+                paragraph("def", vec![mark(0..3, MarkKind::Bold)]),
+            ],
+            ((1, 0), (1, 0)),
+            |state, window, cx| {
+                state.backspace(&Backspace, window, cx);
+                assert_eq!(state.lines[0].marks, vec![mark(0..6, MarkKind::Bold)]);
+                state.selected_range = 0..6;
+                state.bold(&Bold, window, cx);
+            },
+        );
+        assert_eq!(lines, vec![("abcdef".to_string(), Vec::new())]);
+    }
+
+    #[gpui::test]
+    fn join_line_with_previous_merges_touching_marks(cx: &mut TestAppContext) {
+        let lines = edit_lines(
+            cx,
+            vec![
+                paragraph(
+                    "ab",
+                    vec![mark(0..2, MarkKind::Bold), mark(1..2, MarkKind::Link)],
+                ),
+                paragraph(
+                    "cd",
+                    vec![mark(0..2, MarkKind::Bold), mark(0..1, MarkKind::Italic)],
+                ),
+            ],
+            ((1, 0), (1, 0)),
+            |state, _, cx| state.join_line_with_previous(1, cx),
+        );
+        assert_eq!(
+            lines,
+            vec![(
+                "abcd".to_string(),
+                vec![
+                    mark(0..4, MarkKind::Bold),
+                    mark(1..2, MarkKind::Link),
+                    mark(2..3, MarkKind::Italic),
+                ],
+            )]
+        );
     }
 }
