@@ -110,6 +110,10 @@ impl EditAvatar {
         }
     }
 
+    fn can_apply(&self) -> bool {
+        !self.loading && !self.render_images.is_empty()
+    }
+
     fn close(cx: &mut App) {
         Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
     }
@@ -240,6 +244,9 @@ impl Render for EditAvatar {
                                 }),
                             )
                             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    this.drag_from = None;
+                                }
                                 if let Some(from) = this.drag_from {
                                     this.pan.x += event.position.x - from.x;
                                     this.pan.y += event.position.y - from.y;
@@ -248,6 +255,12 @@ impl Render for EditAvatar {
                                 }
                             }))
                             .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
+                                    this.drag_from = None;
+                                }),
+                            )
+                            .on_mouse_up_out(
                                 MouseButton::Left,
                                 cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
                                     this.drag_from = None;
@@ -330,6 +343,7 @@ impl Render for EditAvatar {
                                 Button::new("edit-avatar-apply")
                                     .label(mezon_i18n::t(&locale, "profileSetting.apply"))
                                     .primary()
+                                    .disabled(!self.can_apply())
                                     .on_click(move |_, window, cx| {
                                         let output = temp_png("cropped");
                                         let source = source.clone();
@@ -545,6 +559,21 @@ mod tests {
         let result = prepare_editor(path.clone());
         let _ = std::fs::remove_file(&path);
         let _ = result.expect("valid png should decode");
+    }
+
+    #[gpui::test]
+    fn apply_needs_a_loaded_image(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|cx| EditAvatar::new(|_, _, _| {}, cx));
+        view.update(cx, |view, _| {
+            assert!(!view.can_apply());
+            view.loading = false;
+            view.error = Some("decode failed".into());
+            assert!(!view.can_apply());
+            view.render_images = vec![render_image(DynamicImage::new_rgba8(1, 1))];
+            assert!(view.can_apply());
+            view.loading = true;
+            assert!(!view.can_apply());
+        });
     }
 
     #[test]
