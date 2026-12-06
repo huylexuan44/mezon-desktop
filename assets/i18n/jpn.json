@@ -2219,6 +2219,7 @@
   "common.search": "検索",
   "common.searchModal.mentions": "メンション",
   "common.searchModal.noResults": "お探しのものが見つかりませんか？",
+  "common.searchModal.openDmFailed": "会話を開けませんでした。もう一度お試しください。",
   "common.searchModal.placeholder": "どこに行きたいですか？",
   "common.searchModal.previousChannels": "以前のチャンネル",
   "common.searchModal.protip": "プロヒント:",

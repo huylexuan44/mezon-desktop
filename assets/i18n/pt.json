@@ -2219,6 +2219,7 @@
   "common.search": "Pesquisar",
   "common.searchModal.mentions": "Menções",
   "common.searchModal.noResults": "Parece que não encontramos o que você está procurando?",
+  "common.searchModal.openDmFailed": "Não foi possível abrir a conversa. Tente novamente.",
   "common.searchModal.placeholder": "Para onde você quer ir?",
   "common.searchModal.previousChannels": "Canais anteriores",
   "common.searchModal.protip": "DICA:",

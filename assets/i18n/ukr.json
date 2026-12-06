@@ -2218,6 +2218,7 @@
   "common.search": "Пошук",
   "common.searchModal.mentions": "Згадування",
   "common.searchModal.noResults": "Схоже, не знайдено те, що ви шукаєте?",
+  "common.searchModal.openDmFailed": "Не вдалося відкрити розмову. Спробуйте ще раз.",
   "common.searchModal.placeholder": "Куди ви хочете перейти?",
   "common.searchModal.previousChannels": "Попередні канали",
   "common.searchModal.protip": "ПОРАДА:",

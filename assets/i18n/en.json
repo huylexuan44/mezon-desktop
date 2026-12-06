@@ -2215,6 +2215,7 @@
   "common.search": "Search",
   "common.searchModal.mentions": "Mentions",
   "common.searchModal.noResults": "Can't seem to find what you're looking for?",
+  "common.searchModal.openDmFailed": "Couldn't open this conversation. Please try again.",
   "common.searchModal.placeholder": "Where would you like to go?",
   "common.searchModal.previousChannels": "Previous channels",
   "common.searchModal.protip": "PROTIP:",

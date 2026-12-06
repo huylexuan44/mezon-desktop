@@ -2218,6 +2218,7 @@
   "common.search": "Tìm kiếm",
   "common.searchModal.mentions": "Nhắc đến",
   "common.searchModal.noResults": "Có vẻ như không tìm thấy thứ bạn đang tìm?",
+  "common.searchModal.openDmFailed": "Không thể mở cuộc trò chuyện. Vui lòng thử lại.",
   "common.searchModal.placeholder": "Bạn muốn đi đâu?",
   "common.searchModal.previousChannels": "Kênh trước đó",
   "common.searchModal.protip": "MẸO HAY:",

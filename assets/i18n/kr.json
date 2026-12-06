@@ -2219,6 +2219,7 @@
   "common.search": "검색",
   "common.searchModal.mentions": "알림",
   "common.searchModal.noResults": "무엇을 찾고 계신가요?",
+  "common.searchModal.openDmFailed": "대화를 열 수 없습니다. 다시 시도해 주세요.",
   "common.searchModal.placeholder": "어디로 가시나요?",
   "common.searchModal.previousChannels": "이전 채널",
   "common.searchModal.protip": "팁:",

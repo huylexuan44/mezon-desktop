@@ -2457,6 +2457,7 @@
   "common.search": "Поиск",
   "common.searchModal.mentions": "Упоминания",
   "common.searchModal.noResults": "Нельзя найти то, что Вы ищете?",
+  "common.searchModal.openDmFailed": "Не удалось открыть беседу. Попробуйте ещё раз.",
   "common.searchModal.placeholder": "Куда бы Вы хотели переместиться?",
   "common.searchModal.previousChannels": "Предыдущие каналы",
   "common.searchModal.protip": "ПРОТИП:",

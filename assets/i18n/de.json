@@ -2219,6 +2219,7 @@
   "common.search": "Suche",
   "common.searchModal.mentions": "Erwähnungen",
   "common.searchModal.noResults": "Es wurden keine Ergebnisse gefunden.",
+  "common.searchModal.openDmFailed": "Die Unterhaltung konnte nicht geöffnet werden. Bitte versuche es erneut.",
   "common.searchModal.placeholder": "Wohin möchtest du?",
   "common.searchModal.previousChannels": "Vorherige Kanäle",
   "common.searchModal.protip": "PRO-TIPP:",
