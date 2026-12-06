@@ -42,6 +42,20 @@ pub fn youtube_poster_url(video_id: &str) -> String {
     )
 }
 
+pub fn is_youtube_poster_url(url: &str) -> bool {
+    let Some((video_id, quality)) = url
+        .strip_prefix(YOUTUBE_POSTER_BASE)
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    video_id.len() == YOUTUBE_ID_LEN
+        && video_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && YOUTUBE_POSTER_QUALITIES.contains(&quality)
+}
+
 pub fn youtube_poster_fallback(poster_url: &str) -> Option<String> {
     let (video_id, quality) = poster_url
         .strip_prefix(YOUTUBE_POSTER_BASE)?
@@ -122,14 +136,34 @@ pub fn is_youtube_shorts(url: &str) -> bool {
 }
 
 pub fn is_tiktok_link(url: &str) -> bool {
-    url.contains("tiktok.com/")
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let suffix = b".tiktok.com";
+    host.eq_ignore_ascii_case("tiktok.com")
+        || (host.len() > suffix.len()
+            && host.as_bytes()[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
 }
 
 fn is_tiktok_video_page(url: &str) -> bool {
-    url.split_once("tiktok.com/@")
-        .and_then(|(_, rest)| rest.split_once("/video/"))
-        .and_then(|(_, id)| id.chars().next())
-        .is_some_and(|first| first.is_ascii_digit())
+    is_tiktok_link(url)
+        && url
+            .split_once("tiktok.com/@")
+            .and_then(|(_, rest)| rest.split_once("/video/"))
+            .and_then(|(_, id)| id.chars().next())
+            .is_some_and(|first| first.is_ascii_digit())
+}
+
+fn next_tiktok_redirect(current: &str, location: &str) -> Option<String> {
+    let resolved = Url::parse(current).ok()?.join(location).ok()?;
+    let next: String = resolved.into();
+    is_tiktok_link(&next).then_some(next)
 }
 
 fn tiktok_oembed_url(video_url: &str) -> String {
@@ -146,8 +180,8 @@ fn tiktok_poster_from_oembed(body: &[u8]) -> Option<String> {
 }
 
 pub async fn fetch_tiktok_poster(url: &str) -> Result<String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        anyhow::bail!("unsupported url scheme");
+    if !is_tiktok_link(url) {
+        anyhow::bail!("not a tiktok url");
     }
     let url = url.to_string();
     runtime()
@@ -202,14 +236,15 @@ async fn resolve_tiktok_page(url: String) -> Result<String> {
         if !response.status().is_redirection() {
             break;
         }
-        let Some(location) = response
+        let Some(next) = response
             .headers()
             .get(http::header::LOCATION)
             .and_then(|value| value.to_str().ok())
+            .and_then(|location| next_tiktok_redirect(&current, location))
         else {
             break;
         };
-        current = location.to_string();
+        current = next;
     }
     if is_tiktok_video_page(&current) {
         Ok(current)
@@ -289,6 +324,77 @@ mod tests {
         ));
         assert!(!is_tiktok_video_page("https://vm.tiktok.com/ZSjnnkQeP/"));
         assert!(is_tiktok_link("https://vm.tiktok.com/ZSjnnkQeP/"));
+    }
+
+    #[test]
+    fn tiktok_link_checks_parsed_host_and_scheme() {
+        assert!(is_tiktok_link("https://vm.tiktok.com/ZSjnnkQeP/"));
+        assert!(is_tiktok_link("https://tiktok.com/@a/video/1"));
+        assert!(is_tiktok_link("https://www.tiktok.com/@a/video/1"));
+        assert!(is_tiktok_link("http://m.tiktok.com/v/123"));
+        assert!(!is_tiktok_link("https://evil.tld/tiktok.com/x"));
+        assert!(!is_tiktok_link("https://tiktok.com.evil.tld/@a/video/1"));
+        assert!(!is_tiktok_link("https://evil.tld/?u=tiktok.com/"));
+        assert!(!is_tiktok_link("https://tiktok.com@evil.tld/@a/video/1"));
+        assert!(!is_tiktok_link("ftp://www.tiktok.com/@a/video/1"));
+        assert!(!is_tiktok_link("https://.tiktok.com/@a/video/1"));
+    }
+
+    #[test]
+    fn tiktok_redirect_only_follows_tiktok_hosts() {
+        assert_eq!(
+            next_tiktok_redirect(
+                "https://vm.tiktok.com/ZSjnnkQeP/",
+                "https://www.tiktok.com/@user/video/123",
+            )
+            .as_deref(),
+            Some("https://www.tiktok.com/@user/video/123")
+        );
+        assert_eq!(
+            next_tiktok_redirect("https://www.tiktok.com/t/abc", "/@user/video/123").as_deref(),
+            Some("https://www.tiktok.com/@user/video/123")
+        );
+        assert_eq!(
+            next_tiktok_redirect(
+                "https://vm.tiktok.com/ZSjnnkQeP/",
+                "https://evil.tld/tiktok.com/@user/video/123",
+            ),
+            None
+        );
+        assert_eq!(
+            next_tiktok_redirect("https://vm.tiktok.com/ZSjnnkQeP/", "http://127.0.0.1:9/x"),
+            None
+        );
+        assert_eq!(
+            next_tiktok_redirect("https://vm.tiktok.com/ZSjnnkQeP/", "//evil.tld/x"),
+            None
+        );
+    }
+
+    #[test]
+    fn youtube_poster_url_helper_matches_generated_urls() {
+        assert!(is_youtube_poster_url(&youtube_poster_url("lHW3fsJQ1sg")));
+        assert!(is_youtube_poster_url(
+            "https://i.ytimg.com/vi/lHW3fsJQ1sg/mqdefault.jpg"
+        ));
+        assert!(!is_youtube_poster_url(
+            "https://i.ytimg.com/vi/short/maxresdefault.jpg"
+        ));
+        assert!(!is_youtube_poster_url(
+            "https://i.ytimg.com/vi/lHW3fsJQ1sg/other.jpg"
+        ));
+        assert!(!is_youtube_poster_url(
+            "https://evil.tld/https://i.ytimg.com/vi/lHW3fsJQ1sg/maxresdefault.jpg"
+        ));
+        assert!(!is_youtube_poster_url("http://127.0.0.1:9/x.jpg"));
+    }
+
+    #[test]
+    fn fetch_tiktok_poster_rejects_non_tiktok_urls() {
+        assert!(
+            futures::executor::block_on(fetch_tiktok_poster("https://evil.tld/tiktok.com/x"))
+                .is_err()
+        );
     }
 
     #[test]

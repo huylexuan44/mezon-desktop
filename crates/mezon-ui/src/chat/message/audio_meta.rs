@@ -66,14 +66,17 @@ impl AudioMetaCache {
         if urls.is_empty() {
             return;
         }
-        let missing = match Self::try_global(cx) {
-            Some(cache) => urls
-                .into_iter()
-                .filter(|url| !cache.read(cx).settled(url))
-                .map(SharedString::from)
-                .collect::<Vec<_>>(),
-            None => urls.into_iter().map(SharedString::from).collect(),
-        };
+        let cache = Self::try_global(cx);
+        let missing: Vec<SharedString> = urls
+            .into_iter()
+            .filter(|url| is_probeable_origin(url, cx))
+            .filter(|url| {
+                cache
+                    .as_ref()
+                    .is_none_or(|cache| !cache.read(cx).settled(url))
+            })
+            .map(SharedString::from)
+            .collect();
         if missing.is_empty() {
             return;
         }
@@ -213,14 +216,20 @@ pub(crate) fn attachment_needs_audio_probe(att: &MessageAttachment) -> bool {
         && (att.duration <= 0 || att.size == 0)
 }
 
+fn is_probeable_origin(url: &str, cx: &App) -> bool {
+    mezon_store::config::AppConfig::try_global(cx)
+        .is_some_and(|config| config.is_own_media_origin(url))
+}
+
 pub(crate) fn urls_needing_probe(attachments: &[MessageAttachment], cx: &App) -> Vec<String> {
     let tracked =
         |url: &str| AudioMetaCache::try_global(cx).is_some_and(|cache| cache.read(cx).settled(url));
     attachments
         .iter()
         .filter(|att| attachment_needs_audio_probe(att))
+        .filter(|att| is_probeable_origin(&att.url, cx))
+        .filter(|att| !tracked(&att.url))
         .map(|att| att.url.clone())
-        .filter(|url| !tracked(url))
         .collect()
 }
 
@@ -362,8 +371,10 @@ fn range_total(headers: &gpui::http_client::http::HeaderMap) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::attachment_needs_audio_probe;
+    use super::{AudioMetaCache, attachment_needs_audio_probe, urls_needing_probe};
     use mezon_store::MessageAttachment;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn audio(url: &str, duration: i32, size: u64) -> MessageAttachment {
         MessageAttachment {
@@ -393,5 +404,66 @@ mod tests {
             4096
         )));
         assert!(!attachment_needs_audio_probe(&audio("", 0, 0)));
+    }
+
+    #[gpui::test]
+    fn audio_probe_skips_non_cdn_urls_and_requests_own_cdn(cx: &mut gpui::TestAppContext) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        cx.update(|cx| {
+            mezon_store::config::AppConfig::init_global(
+                Arc::new(mezon_store::config::AppConfig::dev_defaults()),
+                cx,
+            );
+            cx.set_http_client(gpui::http_client::FakeHttpClient::create(move |_| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(gpui::http_client::Response::builder()
+                        .status(404)
+                        .body(gpui::http_client::AsyncBody::empty())
+                        .unwrap())
+                }
+            }));
+
+            let external = [audio("http://127.0.0.1:9/x.mp3", 0, 0)];
+            assert!(urls_needing_probe(&external, cx).is_empty());
+            AudioMetaCache::ensure_urls(vec!["http://127.0.0.1:9/x.mp3".into()], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        cx.update(|cx| {
+            let own = [audio("https://cdn.mezon.ai/x.mp3", 0, 0)];
+            let urls = urls_needing_probe(&own, cx);
+            assert_eq!(urls, vec!["https://cdn.mezon.ai/x.mp3".to_string()]);
+            AudioMetaCache::ensure_urls(urls, cx);
+        });
+        cx.run_until_parked();
+        assert!(requests.load(Ordering::SeqCst) > 0);
+    }
+
+    #[gpui::test]
+    fn audio_probe_skips_everything_without_app_config(cx: &mut gpui::TestAppContext) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        cx.update(|cx| {
+            cx.set_http_client(gpui::http_client::FakeHttpClient::create(move |_| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(gpui::http_client::Response::builder()
+                        .status(404)
+                        .body(gpui::http_client::AsyncBody::empty())
+                        .unwrap())
+                }
+            }));
+
+            let own = [audio("https://cdn.mezon.ai/x.mp3", 0, 0)];
+            assert!(urls_needing_probe(&own, cx).is_empty());
+            AudioMetaCache::ensure_urls(vec!["https://cdn.mezon.ai/x.mp3".into()], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
     }
 }

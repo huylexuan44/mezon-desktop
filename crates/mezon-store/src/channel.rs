@@ -17,7 +17,7 @@ use mezon_client::transport::{
 };
 use mezon_client::{
     ApiChannelApp, AppApi, ChannelAppLaunchParams, ConnectionStatus, RealtimeEvent,
-    build_channel_app_url,
+    build_channel_app_url, is_launchable_app_url,
 };
 
 use crate::KeyedCache;
@@ -909,6 +909,10 @@ impl ChannelList {
         clan_name: String,
         cx: &mut Context<Self>,
     ) -> Task<Option<String>> {
+        if !is_launchable_app_url(&app_url) {
+            tracing::warn!(app_id, "channel app url rejected: non-http(s) or invalid");
+            return Task::ready(None);
+        }
         let api = self.api.clone();
         cx.spawn(async move |_this, _cx| {
             let hash = match api.generate_hash_channel_apps(app_id).await {
@@ -922,14 +926,14 @@ impl ChannelList {
                 tracing::warn!("generate_hash_channel_apps returned empty web_app_data");
                 return None;
             }
-            Some(build_channel_app_url(
+            build_channel_app_url(
                 &app_url,
                 ChannelAppLaunchParams {
                     web_app_data: &hash.web_app_data,
                     clan_id: &clan_id.0.to_string(),
                     clan_name: Some(&clan_name),
                 },
-            ))
+            )
         })
     }
 
@@ -11325,6 +11329,29 @@ mod tests {
                     cx,
                 );
                 assert_eq!(channels.app_channels_for_clan(ClanId(1)), &[app(2)]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn fetch_channel_app_url_rejects_non_http_without_spawning(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let channels = init_channel_list_with_threads(cx);
+            channels.update(cx, |channels, cx| {
+                for bad_url in [
+                    "javascript:alert(1)",
+                    "mailto:user@example.com",
+                    "not-a-url",
+                ] {
+                    let task = channels.fetch_channel_app_url(
+                        1,
+                        bad_url.to_string(),
+                        ClanId(1),
+                        "Clan".to_string(),
+                        cx,
+                    );
+                    assert_eq!(task.now_or_never(), Some(None));
+                }
             });
         });
     }
