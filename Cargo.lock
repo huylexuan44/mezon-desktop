@@ -5330,6 +5330,7 @@ dependencies = [
  "reqwest_client",
  "serde",
  "serde_json",
+ "sha2",
  "system-configuration",
  "thiserror 2.0.18",
  "tokio",

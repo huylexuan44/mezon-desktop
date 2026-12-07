@@ -5,6 +5,7 @@ pub mod abridged_tcp_adapter;
 pub mod app_api;
 pub mod attachment_download;
 pub mod auth;
+pub mod captcha;
 pub mod cdn_signature;
 pub mod channel_app_launch;
 pub mod data_image;
@@ -46,6 +47,11 @@ pub use auth::{DEFAULT_API_HOST, DEFAULT_API_PORT, DEFAULT_API_SECURE, DEFAULT_S
 pub use auth::{
     HealthyEndpointStatusError, MeetLinkRejected, MezonClient, ProtoHttpStatusError,
     is_meeting_code, meeting_room_id,
+};
+pub use captcha::{
+    CaptchaApiError, CaptchaChallengeMode, CaptchaChallengeResponse, CaptchaChatPayload,
+    CaptchaPowPayload, CaptchaReactionOption, CaptchaRiskTier, CaptchaSolveResponse,
+    CaptchaSpoilerPayload, MezonCaptchaClient, solve_pow as solve_captcha_pow,
 };
 pub use channel_app_launch::{
     ChannelAppLaunchParams, build_channel_app_url, encode_url_param, is_launchable_app_url,
