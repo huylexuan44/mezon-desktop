@@ -6819,8 +6819,6 @@ pub(crate) fn render_pip_pin_layout(
         pinned_cell,
         f32::from(content_width),
         f32::from(main_h),
-        true,
-        true,
         on_pin.clone(),
         cx,
     );
@@ -6844,7 +6842,6 @@ pub(crate) fn render_pip_pin_layout(
             tile_w,
             aside_h,
             avatar_size,
-            false,
             on_pin.clone(),
             cx,
         ));
@@ -6880,14 +6877,13 @@ fn render_pip_strip_card(
     width: f32,
     height: f32,
     avatar_size: Pixels,
-    is_pinned: bool,
     on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
     cx: &App,
 ) -> AnyElement {
     let decor = cell_decor(cell, cx);
     let inner = pip_tile_inner(store, cell, avatar_size, decor.frame);
     render_pip_card_frame(
-        locale, store, cell, width, height, false, decor.pro, is_pinned, on_pin, inner, cx,
+        locale, store, cell, width, height, false, decor.pro, false, on_pin, inner, cx,
     )
 }
 
@@ -6898,8 +6894,6 @@ fn render_pip_card(
     cell: &VideoCell,
     width: f32,
     height: f32,
-    expanded: bool,
-    is_pinned: bool,
     on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
     cx: &App,
 ) -> AnyElement {
@@ -6907,7 +6901,7 @@ fn render_pip_card(
     let avatar = px((height * 0.38).clamp(32.0, 56.0));
     let inner = pip_tile_inner(store, cell, avatar, decor.frame);
     render_pip_card_frame(
-        locale, store, cell, width, height, expanded, decor.pro, is_pinned, on_pin, inner, cx,
+        locale, store, cell, width, height, true, decor.pro, true, on_pin, inner, cx,
     )
 }
 
@@ -6930,7 +6924,6 @@ fn render_pip_card_frame(
     let pin_target = cell.id.clone();
 
     let on_pin_click = on_pin.clone();
-    let pin_click_target = pin_target.clone();
     let mut pin_control = div()
         .id(SharedString::from(format!("pip-pin-{}", cell.id)))
         .absolute()
@@ -6940,7 +6933,7 @@ fn render_pip_card_frame(
         .rounded_md()
         .bg(gpui::hsla(0., 0., 0., 0.55))
         .cursor_pointer()
-        .on_click(move |_, _, cx| on_pin_click(pin_click_target.clone(), cx))
+        .on_click(move |_, _, cx| on_pin_click(pin_target.clone(), cx))
         .child(
             Icon::new(if is_pinned {
                 IconName::Pin
