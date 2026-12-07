@@ -432,6 +432,7 @@ fn selected_text_for_messages(
             parts.push(cleaned);
             if !message.spans.is_empty()
                 && !message.is_deleted_placeholder
+                && super::translation_card::active_in_place_translation(message, cx).is_none()
                 && message.call_log.is_none()
                 && message.poll.is_none()
                 && message.token_transaction.is_none()
@@ -1967,13 +1968,6 @@ impl ChannelMessages {
                     this.embed_select_seeded.retain(|(id, _)| id != message_id);
                     this.embed_field_specs.retain(|(id, _), _| id != message_id);
                     this.embed_input_fingerprint = None;
-                    let removed_id = *message_id;
-                    cx.defer(move |cx| {
-                        if let Some(translate_store) = TranslateStore::try_global(cx) {
-                            translate_store
-                                .update(cx, |store, cx| store.clear_message(removed_id, cx));
-                        }
-                    });
                     let at = usize::from(this.header_shown) + *index;
                     if at < this.list_state.item_count() {
                         this.list_state.splice(at..at + 1, 0);
@@ -2638,20 +2632,20 @@ impl ChannelMessages {
     }
 
     fn on_translation_changed(&mut self, target: MessageRef, cx: &mut Context<Self>) {
-        if self
-            .selection
-            .try_borrow()
-            .is_ok_and(|state| state.includes_message(target.id))
-            && let Ok(mut state) = self.selection.try_borrow_mut()
-        {
-            state.clear();
-        }
         if self.is_topic_box {
             if let Some(ix) = self
                 .topic_messages
                 .iter()
                 .position(|m| m.message_ref() == target)
             {
+                if self
+                    .selection
+                    .try_borrow()
+                    .is_ok_and(|state| state.includes_message(target.id))
+                    && let Ok(mut state) = self.selection.try_borrow_mut()
+                {
+                    state.clear();
+                }
                 self.remeasure_topic_rows(ix..ix + 1);
                 cx.notify();
             }
@@ -2665,6 +2659,14 @@ impl ChannelMessages {
             store.viewport_position(target.id)
         };
         if let Some(vp_index) = vp_index {
+            if self
+                .selection
+                .try_borrow()
+                .is_ok_and(|state| state.includes_message(target.id))
+                && let Ok(mut state) = self.selection.try_borrow_mut()
+            {
+                state.clear();
+            }
             let at = usize::from(self.header_shown) + vp_index;
             if at < self.list_state.item_count() {
                 self.list_state.remeasure_items(at..at + 1);
@@ -2708,15 +2710,6 @@ impl ChannelMessages {
             MessagesEvent::Updated {
                 message_id: Some(id),
             } => self.topic_row_ids.iter().position(|row| row == id),
-            MessagesEvent::RemovedAt { message_id, .. } => {
-                let removed_id = *message_id;
-                cx.defer(move |cx| {
-                    if let Some(translate_store) = TranslateStore::try_global(cx) {
-                        translate_store.update(cx, |store, cx| store.clear_message(removed_id, cx));
-                    }
-                });
-                None
-            }
             _ => None,
         };
 

@@ -5,7 +5,7 @@ use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString,
 use mezon_client::translate::{DEFAULT_TRANSLATE_API_URL, TranslateResponse, translate_text};
 
 use crate::config::AppConfig;
-use crate::ids::{MessageId, MessageRef};
+use crate::ids::MessageRef;
 
 pub const MAX_TRANSLATION_ENTRIES: usize = 200;
 
@@ -65,6 +65,30 @@ pub const TRANSLATE_LANGUAGES: &[TranslateLanguage] = &[
         label: "Русский",
     },
     TranslateLanguage {
+        code: "Ukrainian",
+        label: "Українська",
+    },
+    TranslateLanguage {
+        code: "Polish",
+        label: "Polski",
+    },
+    TranslateLanguage {
+        code: "Dutch",
+        label: "Nederlands",
+    },
+    TranslateLanguage {
+        code: "Swedish",
+        label: "Svenska",
+    },
+    TranslateLanguage {
+        code: "Belarusian",
+        label: "Беларуская",
+    },
+    TranslateLanguage {
+        code: "Tatar",
+        label: "Татарча",
+    },
+    TranslateLanguage {
         code: "th",
         label: "ไทย",
     },
@@ -88,21 +112,10 @@ pub const TRANSLATE_LANGUAGES: &[TranslateLanguage] = &[
 
 pub fn translate_language_label(code: &str) -> &str {
     let trimmed = code.trim();
-    if let Some(lang) = TRANSLATE_LANGUAGES
+    TRANSLATE_LANGUAGES
         .iter()
         .find(|lang| lang.code.eq_ignore_ascii_case(trimmed))
-    {
-        return lang.label;
-    }
-    match trimmed {
-        "Ukrainian" => "Українська",
-        "Swedish" => "Svenska",
-        "Belarusian" => "Беларуская",
-        "Polish" => "Polski",
-        "Dutch" => "Nederlands",
-        "Tatar" => "Татарча",
-        _ => trimmed,
-    }
+        .map_or(trimmed, |lang| lang.label)
 }
 
 pub fn map_app_locale_to_translate_lang(locale: &str) -> &'static str {
@@ -370,16 +383,12 @@ impl TranslateStore {
         }
     }
 
-    pub fn clear_message(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
-        let matching: Vec<MessageRef> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|key| key.id == message_id)
-            .collect();
-        for target in matching {
-            self.clear(target, cx);
-        }
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.entries.clear();
+        self.tasks.clear();
+        self.next_request_id = 0;
+        self.access_seq = 0;
+        cx.notify();
     }
 
     pub fn visible_for(
@@ -430,7 +439,7 @@ impl TranslateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::ChannelId;
+    use crate::ids::{ChannelId, MessageId};
 
     fn sample_ref(id: i64) -> MessageRef {
         MessageRef::new(ChannelId(10), MessageId(id))
@@ -470,10 +479,13 @@ mod tests {
             ("", "en"),
         ];
         for (locale, expected) in cases {
-            assert_eq!(
-                map_app_locale_to_translate_lang(locale),
-                expected,
-                "locale {locale:?}"
+            let mapped = map_app_locale_to_translate_lang(locale);
+            assert_eq!(mapped, expected, "locale {locale:?}");
+            assert!(
+                TRANSLATE_LANGUAGES
+                    .iter()
+                    .any(|lang| lang.code.eq_ignore_ascii_case(mapped)),
+                "mapped language {mapped:?} for locale {locale:?} must be in TRANSLATE_LANGUAGES"
             );
         }
     }
@@ -673,6 +685,68 @@ mod tests {
                     store.active_translation_for(target, "Hello"),
                     Some("Xin chào".into())
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn clear_only_removes_matching_channel_and_message_ref(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = cx.new(|_| TranslateStore::with_api_url("http://127.0.0.1:9".into()));
+            let chan_a = MessageRef::new(ChannelId(10), MessageId(42));
+            let chan_b = MessageRef::new(ChannelId(20), MessageId(42));
+
+            store.update(cx, |store, cx| {
+                let req_a = store
+                    .begin_translate(chan_a, "Hello".into(), "vi".into(), false, cx)
+                    .unwrap();
+                store.apply_result(chan_a, req_a, "Hello", "vi", ok_response("A", "vi"), cx);
+
+                let req_b = store
+                    .begin_translate(chan_b, "Hello".into(), "vi".into(), false, cx)
+                    .unwrap();
+                store.apply_result(chan_b, req_b, "Hello", "vi", ok_response("B", "vi"), cx);
+
+                store.clear(chan_a, cx);
+
+                assert!(store.visible_for(chan_a, "Hello").is_none());
+                assert_eq!(
+                    store.active_translation_for(chan_b, "Hello"),
+                    Some("B".into())
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn reset_all_user_stores_clears_translate_store(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = TranslateStore::init(cx);
+            let target = sample_ref(99);
+
+            store.update(cx, |store, cx| {
+                let req = store
+                    .begin_translate(target, "Secret message".into(), "vi".into(), false, cx)
+                    .unwrap();
+                store.apply_result(
+                    target,
+                    req,
+                    "Secret message",
+                    "vi",
+                    ok_response("Tin nhắn bí mật", "vi"),
+                    cx,
+                );
+                assert!(store.visible_for(target, "Secret message").is_some());
+            });
+
+            crate::login::LoginStore::reset_all_user_stores(cx);
+
+            store.read_with(cx, |store, _| {
+                assert!(store.entries.is_empty());
+                assert!(store.tasks.is_empty());
+                assert_eq!(store.next_request_id, 0);
+                assert_eq!(store.access_seq, 0);
+                assert!(store.visible_for(target, "Secret message").is_none());
             });
         });
     }
