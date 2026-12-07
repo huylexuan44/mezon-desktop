@@ -3,7 +3,6 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use futures::AsyncReadExt;
 use http_client::{AsyncBody, HttpClient, http};
-use reqwest_client::ReqwestClient;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -69,7 +68,7 @@ pub struct CaptchaChallengeResponse {
     pub chat: Option<CaptchaChatPayload>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CaptchaSolveResponse {
     pub pass_token: String,
     pub expires_in: u64,
@@ -85,6 +84,19 @@ pub enum CaptchaApiError {
         retryable: bool,
         retry_after: Option<u64>,
     },
+    #[error("CAPTCHA network error on POST {url}: {message}")]
+    Network { url: String, message: String },
+}
+
+impl CaptchaApiError {
+    /// True when the CAPTCHA service is unreachable or failing server-side (network/transport
+    /// failure or HTTP 5xx), so callers can fail open and send OTP without a token.
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Network { .. } => true,
+            Self::Api { status, .. } => (500..600).contains(status),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -117,7 +129,7 @@ struct ErrorBody {
 /// Client for the standalone `mezon-captcha` service (adaptive invisible PoW + chat-style reactions).
 #[derive(Clone)]
 pub struct MezonCaptchaClient {
-    http: Arc<ReqwestClient>,
+    http: Arc<dyn HttpClient>,
     base_url: String,
     site_key: String,
 }
@@ -125,7 +137,7 @@ pub struct MezonCaptchaClient {
 impl MezonCaptchaClient {
     pub fn new(base_url: &str, site_key: &str) -> Self {
         Self {
-            http: crate::transport_runtime::new_http_client(),
+            http: crate::transport_runtime::http_client_arc(),
             base_url: base_url.trim().trim_end_matches('/').to_string(),
             site_key: site_key.trim().to_string(),
         }
@@ -181,11 +193,14 @@ impl MezonCaptchaClient {
             .body(AsyncBody::from(body_bytes))
             .with_context(|| format!("Failed to build request for POST {url}"))?;
 
-        let mut response = self
-            .http
-            .send(request)
-            .await
-            .with_context(|| format!("Network error on POST {url}"))?;
+        let mut response =
+            self.http
+                .send(request)
+                .await
+                .map_err(|err| CaptchaApiError::Network {
+                    url: url.clone(),
+                    message: format!("{err:#}"),
+                })?;
 
         let status = response.status();
         let mut resp_bytes = Vec::new();
@@ -194,7 +209,10 @@ impl MezonCaptchaClient {
             .take(MAX_CAPTCHA_RESPONSE_BYTES + 1)
             .read_to_end(&mut resp_bytes)
             .await
-            .with_context(|| format!("Failed to read response from POST {url}"))?;
+            .map_err(|err| CaptchaApiError::Network {
+                url: url.clone(),
+                message: err.to_string(),
+            })?;
 
         if !status.is_success() {
             let parsed = serde_json::from_slice::<ErrorBody>(&resp_bytes).ok();
@@ -259,5 +277,34 @@ mod tests {
         let salt = "8c3f10a291bb04018c3f10a291bb0401";
         let nonce = solve_pow(salt, 10);
         assert!(verify_pow(salt, nonce, 10));
+    }
+
+    #[test]
+    fn unavailable_errors_cover_network_and_5xx_only() {
+        let net = CaptchaApiError::Network {
+            url: "https://captcha.mezon.ai/v1/challenge".into(),
+            message: "dns error: NXDOMAIN".into(),
+        };
+        assert!(net.is_unavailable());
+
+        for status in [500, 502, 503, 504] {
+            let err = CaptchaApiError::Api {
+                status,
+                code: format!("http_{status}"),
+                retryable: false,
+                retry_after: None,
+            };
+            assert!(err.is_unavailable(), "HTTP {status} should fail open");
+        }
+
+        for status in [400, 401, 403, 404, 422, 429] {
+            let err = CaptchaApiError::Api {
+                status,
+                code: "rejected".into(),
+                retryable: status == 400,
+                retry_after: None,
+            };
+            assert!(!err.is_unavailable(), "HTTP {status} must not fail open");
+        }
     }
 }

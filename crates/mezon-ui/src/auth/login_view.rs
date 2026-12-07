@@ -252,6 +252,9 @@ impl LoginView {
         self.otp_step = 0;
         self.otp_req_id.clear();
         self.countdown = 0;
+        self.loading = false;
+        self.show_loading = false;
+        self._loading_task = None;
         self._countdown_task = None;
         self._captcha_task = None;
         self.captcha_modal = None;
@@ -575,6 +578,20 @@ impl LoginView {
                                 );
                             });
                         }
+                        Err(err) if captcha_should_fail_open(&err) => {
+                            tracing::warn!(
+                                "CAPTCHA solve unavailable ({err}); sending OTP without token"
+                            );
+                            cx.update(|cx| {
+                                Self::dispatch_otp_request(
+                                    &entity_clone,
+                                    kind,
+                                    target_clone,
+                                    None,
+                                    cx,
+                                );
+                            });
+                        }
                         Err(err) => {
                             entity_clone.update(cx, |this, cx| {
                                 this.end_loading(cx);
@@ -600,6 +617,14 @@ impl LoginView {
                             }
                         }
                         cx.notify();
+                    });
+                }
+                Err(err) if captcha_should_fail_open(&err) => {
+                    tracing::warn!(
+                        "CAPTCHA challenge unavailable ({err}); sending OTP without token"
+                    );
+                    cx.update(|cx| {
+                        Self::dispatch_otp_request(&entity_clone, kind, target_clone, None, cx);
                     });
                 }
                 Err(err) => {
@@ -762,15 +787,23 @@ impl LoginView {
             match solve_res {
                 Ok(solved) => {
                     cx.update(|cx| {
-                        entity_clone.update(cx, |this, cx| {
-                            this.captcha_modal = None;
-                            cx.notify();
-                        });
-                        Self::dispatch_otp_request(
+                        Self::finish_captcha_modal_and_dispatch_otp(
                             &entity_clone,
                             kind,
                             target,
                             Some(solved.pass_token),
+                            cx,
+                        );
+                    });
+                }
+                Err(err) if captcha_should_fail_open(&err) => {
+                    tracing::warn!("CAPTCHA solve unavailable ({err}); sending OTP without token");
+                    cx.update(|cx| {
+                        Self::finish_captcha_modal_and_dispatch_otp(
+                            &entity_clone,
+                            kind,
+                            target,
+                            None,
                             cx,
                         );
                     });
@@ -819,25 +852,54 @@ impl LoginView {
                                     .background_executor()
                                     .spawn(async move { solve_captcha_pow(&s, d) })
                                     .await;
-                                if let Ok(solved) = captcha_client
+                                match captcha_client
                                     .solve_challenge(&next_ch.challenge_id, n, None)
                                     .await
                                 {
-                                    cx.update(|cx| {
-                                        entity_clone.update(cx, |this, cx| {
-                                            this.captcha_modal = None;
-                                            cx.notify();
+                                    Ok(solved) => {
+                                        cx.update(|cx| {
+                                            Self::finish_captcha_modal_and_dispatch_otp(
+                                                &entity_clone,
+                                                kind,
+                                                target,
+                                                Some(solved.pass_token),
+                                                cx,
+                                            );
                                         });
-                                        Self::dispatch_otp_request(
-                                            &entity_clone,
-                                            kind,
-                                            target,
-                                            Some(solved.pass_token),
-                                            cx,
+                                        return;
+                                    }
+                                    Err(solve_err) if captcha_should_fail_open(&solve_err) => {
+                                        tracing::warn!(
+                                            "CAPTCHA retry solve unavailable ({solve_err}); sending OTP without token"
                                         );
-                                    });
-                                    return;
+                                        cx.update(|cx| {
+                                            Self::finish_captcha_modal_and_dispatch_otp(
+                                                &entity_clone,
+                                                kind,
+                                                target,
+                                                None,
+                                                cx,
+                                            );
+                                        });
+                                        return;
+                                    }
+                                    Err(_) => {}
                                 }
+                            }
+                            Err(next_err) if captcha_should_fail_open(&next_err) => {
+                                tracing::warn!(
+                                    "CAPTCHA retry challenge unavailable ({next_err}); sending OTP without token"
+                                );
+                                cx.update(|cx| {
+                                    Self::finish_captcha_modal_and_dispatch_otp(
+                                        &entity_clone,
+                                        kind,
+                                        target,
+                                        None,
+                                        cx,
+                                    );
+                                });
+                                return;
                             }
                             Err(_) => {}
                         }
@@ -855,6 +917,20 @@ impl LoginView {
         entity.update(cx, |this, _| {
             this._captcha_task = Some(task);
         });
+    }
+
+    fn finish_captcha_modal_and_dispatch_otp(
+        entity: &Entity<LoginView>,
+        kind: OtpKind,
+        target: String,
+        captcha_token: Option<String>,
+        cx: &mut App,
+    ) {
+        entity.update(cx, |this, cx| {
+            this.captcha_modal = None;
+            cx.notify();
+        });
+        Self::dispatch_otp_request(entity, kind, target, captcha_token, cx);
     }
 
     fn dispatch_otp_request(
@@ -2191,6 +2267,11 @@ fn captcha_generic_message(locale: &str) -> String {
     }
 }
 
+fn captcha_should_fail_open(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<CaptchaApiError>()
+        .is_some_and(CaptchaApiError::is_unavailable)
+}
+
 fn captcha_error_message(locale: &str, err: &anyhow::Error) -> String {
     if let Some(CaptchaApiError::Api { status: 429, .. }) = err.downcast_ref::<CaptchaApiError>() {
         return if locale.to_lowercase().starts_with("vi") {
@@ -2643,5 +2724,45 @@ mod tests {
         assert!(!is_rate_limited(&bad));
         let net = anyhow::anyhow!("boom").context("Network error on POST https://x");
         assert!(!is_rate_limited(&net));
+    }
+
+    #[test]
+    fn captcha_fail_open_allows_network_and_5xx_only() {
+        let net: anyhow::Error = CaptchaApiError::Network {
+            url: "https://captcha.mezon.ai/v1/challenge".into(),
+            message: "failed to lookup address information".into(),
+        }
+        .into();
+        assert!(captcha_should_fail_open(&net));
+
+        let server_err: anyhow::Error = CaptchaApiError::Api {
+            status: 503,
+            code: "http_503".into(),
+            retryable: false,
+            retry_after: None,
+        }
+        .into();
+        assert!(captcha_should_fail_open(&server_err));
+
+        let rate_limited: anyhow::Error = CaptchaApiError::Api {
+            status: 429,
+            code: "rate_limited".into(),
+            retryable: false,
+            retry_after: Some(60),
+        }
+        .into();
+        assert!(!captcha_should_fail_open(&rate_limited));
+
+        let bad_request: anyhow::Error = CaptchaApiError::Api {
+            status: 400,
+            code: "wrong_answer".into(),
+            retryable: true,
+            retry_after: None,
+        }
+        .into();
+        assert!(!captcha_should_fail_open(&bad_request));
+
+        let other = anyhow::anyhow!("Failed to parse JSON response");
+        assert!(!captcha_should_fail_open(&other));
     }
 }
