@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::transport_runtime::{http_client, runtime};
 
-pub const DEFAULT_TRANSLATE_API_URL: &str = "https://ai.mezon.vn/api/translate";
+pub const DEFAULT_TRANSLATE_API_URL: &str = "https://talk.mezon.vn/api/translate";
 pub const MAX_TRANSLATE_TEXT_LENGTH: usize = 12_000;
 pub const MAX_BATCH_ITEMS: usize = 32;
 pub const MAX_BATCH_TOTAL_CHARS: usize = 24_000;
@@ -298,54 +298,54 @@ mod tests {
     #[test]
     fn normalizes_single_and_batch_translate_urls() {
         assert_eq!(
-            normalize_translate_url("https://ai.mezon.vn"),
-            "https://ai.mezon.vn/api/translate"
+            normalize_translate_url("https://talk.mezon.vn"),
+            "https://talk.mezon.vn/api/translate"
         );
         assert_eq!(
-            normalize_translate_url("https://ai.mezon.vn/"),
-            "https://ai.mezon.vn/api/translate"
+            normalize_translate_url("https://talk.mezon.vn/"),
+            "https://talk.mezon.vn/api/translate"
         );
         assert_eq!(
-            normalize_translate_url("https://ai.mezon.vn/api/translate"),
-            "https://ai.mezon.vn/api/translate"
+            normalize_translate_url("https://talk.mezon.vn/api/translate"),
+            "https://talk.mezon.vn/api/translate"
         );
         assert_eq!(
-            normalize_translate_url("https://ai.mezon.vn/api/translate/"),
-            "https://ai.mezon.vn/api/translate"
+            normalize_translate_url("https://talk.mezon.vn/api/translate/"),
+            "https://talk.mezon.vn/api/translate"
         );
         assert_eq!(
-            normalize_translate_url("https://ai.mezon.vn/v1/translate"),
-            "https://ai.mezon.vn/v1/translate"
+            normalize_translate_url("https://talk.mezon.vn/v1/translate"),
+            "https://talk.mezon.vn/v1/translate"
         );
         assert_eq!(
-            normalize_translate_url("https://ai.mezon.vn/api/translate/batch"),
-            "https://ai.mezon.vn/api/translate"
+            normalize_translate_url("https://talk.mezon.vn/api/translate/batch"),
+            "https://talk.mezon.vn/api/translate"
         );
         assert_eq!(normalize_translate_url("   "), DEFAULT_TRANSLATE_API_URL);
 
         assert_eq!(
-            normalize_translate_batch_url("https://ai.mezon.vn"),
-            "https://ai.mezon.vn/api/translate/batch"
+            normalize_translate_batch_url("https://talk.mezon.vn"),
+            "https://talk.mezon.vn/api/translate/batch"
         );
         assert_eq!(
-            normalize_translate_batch_url("https://ai.mezon.vn/api/translate"),
-            "https://ai.mezon.vn/api/translate/batch"
+            normalize_translate_batch_url("https://talk.mezon.vn/api/translate"),
+            "https://talk.mezon.vn/api/translate/batch"
         );
         assert_eq!(
-            normalize_translate_batch_url("https://ai.mezon.vn/api/translate/"),
-            "https://ai.mezon.vn/api/translate/batch"
+            normalize_translate_batch_url("https://talk.mezon.vn/api/translate/"),
+            "https://talk.mezon.vn/api/translate/batch"
         );
         assert_eq!(
-            normalize_translate_batch_url("https://ai.mezon.vn/v1/translate"),
-            "https://ai.mezon.vn/v1/translate/batch"
+            normalize_translate_batch_url("https://talk.mezon.vn/v1/translate"),
+            "https://talk.mezon.vn/v1/translate/batch"
         );
         assert_eq!(
-            normalize_translate_batch_url("https://ai.mezon.vn/translate"),
-            "https://ai.mezon.vn/api/translate/batch"
+            normalize_translate_batch_url("https://talk.mezon.vn/translate"),
+            "https://talk.mezon.vn/api/translate/batch"
         );
         assert_eq!(
-            normalize_translate_batch_url("https://ai.mezon.vn/api/translate/batch/"),
-            "https://ai.mezon.vn/api/translate/batch"
+            normalize_translate_batch_url("https://talk.mezon.vn/api/translate/batch/"),
+            "https://talk.mezon.vn/api/translate/batch"
         );
     }
 

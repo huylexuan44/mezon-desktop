@@ -70,7 +70,7 @@ env:
   NX_PRO_PLAN_RECIPIENT_WALLET: "DkHT6NZe5orVEhEoc1XiuAxKx84KFn6AvNmMng1agBjQ"
   NX_PRO_PLAN_USER_PRICE: "500000"
   NX_PRO_PLAN_CLAN_PRICE: "2000000"
-  NX_CHAT_APP_TRANSLATE_API_URL: ${{ secrets.NX_CHAT_APP_TRANSLATE_API_URL || 'https://ai.mezon.vn/api/translate' }}
+  NX_CHAT_APP_TRANSLATE_API_URL: ${{ secrets.NX_CHAT_APP_TRANSLATE_API_URL || 'https://talk.mezon.vn/api/translate' }}
 
 jobs:
   linux:

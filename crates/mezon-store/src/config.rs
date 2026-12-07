@@ -201,7 +201,7 @@ impl AppConfig {
             anonymous_user_id: "1767478432163172999".into(),
             max_length_name_allowed: 64,
             update_url: "https://cdn.komu.vn/desktop/release/latest/".into(),
-            translate_api_url: "https://ai.mezon.vn/api/translate".into(),
+            translate_api_url: "https://talk.mezon.vn/api/translate".into(),
 
             pro_plan: ProPlanConfig {
                 recipient_wallet: String::new(),
