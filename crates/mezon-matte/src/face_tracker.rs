@@ -140,7 +140,10 @@ pub struct FaceTracker {
     masks: FaceRegionMasks,
 }
 
-unsafe impl Send for FaceTracker {}
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<FaceTracker>();
+};
 
 impl FaceTracker {
     fn build_session_builder(num_threads: usize) -> Result<SessionBuilder, MatteError> {
@@ -285,6 +288,7 @@ impl FaceTracker {
         } else {
             self.tracked = false;
             self.has_smoothed = false;
+            self.detect_cooldown = 7;
             self.masks.valid = false;
         }
 

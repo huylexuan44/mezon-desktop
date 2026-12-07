@@ -182,7 +182,10 @@ pub struct MatteEngine {
     last_stats: EngineStats,
 }
 
-unsafe impl Send for MatteEngine {}
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<MatteEngine>();
+};
 
 impl MatteEngine {
     pub fn new<P: AsRef<Path>>(model_path: P, config: MatteConfig) -> Result<Self, MatteError> {
@@ -894,74 +897,8 @@ impl MatteEngine {
             });
         }
 
-        let beauty_active = opts.beauty.is_active();
         if opts.mode == EffectMode::None {
-            if !beauty_active {
-                out_pixels.copy_from_slice(in_pixels);
-                return Ok(());
-            }
-            // Beauty-only mode without virtual background/blur: skip matting ONNX completely!
-            let t_total = Instant::now();
-            let mut cur_slice: &[u8] = in_pixels;
-
-            if opts.beauty.benefits_from_face_tracker() {
-                self.ensure_face_tracker();
-                if let Some(ft) = self.face_tracker.as_mut()
-                    && let Err(err) = ft.update(in_pixels, width, height, format)
-                {
-                    tracing::warn!("MezonMatte FaceTracker error: {err}");
-                }
-            }
-
-            if opts.beauty.has_portrait_pass() {
-                if self.beauty_buf.len() < expected_len {
-                    self.beauty_buf.resize(expected_len, 0);
-                }
-                let fm_opt = self.face_tracker.as_ref().map(|ft| ft.masks());
-                self.beauty.apply_portrait(
-                    cur_slice,
-                    width,
-                    height,
-                    format,
-                    &opts.beauty,
-                    None,
-                    fm_opt,
-                    &mut self.beauty_buf[..expected_len],
-                );
-                cur_slice = &self.beauty_buf[..expected_len];
-            }
-
-            if opts.beauty.has_sculpt_pass() {
-                let sculpt = self
-                    .face_tracker
-                    .as_ref()
-                    .map(|ft| FaceSculptField::build(ft.masks(), &opts.beauty, width, height))
-                    .unwrap_or_default();
-                if sculpt.active {
-                    sculpt.warp_rgba(cur_slice, width, height, out_pixels);
-                } else {
-                    out_pixels.copy_from_slice(cur_slice);
-                }
-            } else {
-                out_pixels.copy_from_slice(cur_slice);
-            }
-
-            if opts.beauty.has_finish_pass() {
-                self.beauty
-                    .apply_finish(out_pixels, width, height, format, &opts.beauty);
-            }
-
-            let fx_ms = t_total.elapsed().as_secs_f32() * 1000.0;
-            self.last_stats = EngineStats {
-                inference_ms: 0.0,
-                composite_ms: fx_ms,
-                total_ms: fx_ms,
-                model_width: self.model_width,
-                model_height: self.model_height,
-                lr_width: self.lr_width,
-                lr_height: self.lr_height,
-                backend: self.backend,
-            };
+            out_pixels.copy_from_slice(in_pixels);
             return Ok(());
         }
 
@@ -1036,7 +973,17 @@ impl MatteEngine {
                 ])?
             };
 
-            let (_, pha_slice) = outputs["pha"].try_extract_tensor::<f32>()?;
+            let pha_val = outputs
+                .get("pha")
+                .ok_or_else(|| MatteError::InvalidModel("missing 'pha' output".into()))?;
+            let (_, pha_slice) = pha_val.try_extract_tensor::<f32>()?;
+            if pha_slice.len() != self.raw_alpha.len() {
+                return Err(MatteError::InvalidModel(format!(
+                    "'pha' output length mismatch: expected {}, got {}",
+                    self.raw_alpha.len(),
+                    pha_slice.len()
+                )));
+            }
             self.raw_alpha.copy_from_slice(pha_slice);
 
             if let Some(fgr_val) = outputs.get("fgr") {
@@ -1059,7 +1006,17 @@ impl MatteEngine {
                 }
             }
 
-            let (_, next_slice) = outputs["next_mask"].try_extract_tensor::<f32>()?;
+            let next_val = outputs
+                .get("next_mask")
+                .ok_or_else(|| MatteError::InvalidModel("missing 'next_mask' output".into()))?;
+            let (_, next_slice) = next_val.try_extract_tensor::<f32>()?;
+            if next_slice.len() != self.prev_mask.len() {
+                return Err(MatteError::InvalidModel(format!(
+                    "'next_mask' output length mismatch: expected {}, got {}",
+                    self.prev_mask.len(),
+                    next_slice.len()
+                )));
+            }
             if opts.enable_bg_memory {
                 self.bg_model.update_from_mask_in_rect(
                     &self.cur_lr_r,
@@ -2203,27 +2160,7 @@ mod tests {
         }
         let mut out = vec![0u8; w * h * 4];
 
-        // 1. Beauty-only fast path (EffectMode::None) skips matting ONNX completely
-        let opts_beauty_only = EffectOptions {
-            mode: EffectMode::None,
-            beauty: BeautyOptions::from_preset(BeautyPreset::GlassSkin),
-            ..Default::default()
-        };
-        engine
-            .process_frame(
-                &input,
-                w,
-                h,
-                PixelFormat::Rgba,
-                &opts_beauty_only,
-                None,
-                &mut out,
-            )
-            .expect("Beauty-only fast path failed");
-        assert_eq!(engine.stats().inference_ms, 0.0);
-        assert_ne!(out, input);
-
-        // 2. Smooth Virtual Background + GlassSkin Beauty combined
+        // Smooth Virtual Background + GlassSkin Beauty combined
         let opts_vbg_beauty = EffectOptions {
             mode: EffectMode::VirtualBackground,
             edge_smoothness: 0.55,

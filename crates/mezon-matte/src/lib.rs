@@ -22,4 +22,4 @@ pub use compositor::{
 pub use engine::{EngineStats, HardwareBackend, MatteConfig, MatteEngine, MatteError};
 pub use face_tracker::{FaceRegionMasks, FaceTracker};
 pub use gpui_adapter::{CameraFrame, FrameSubmitter, GpuiMattingPipeline, ProcessedFrame};
-pub use lut3d::{FastLut17, Lut3D, LutError};
+pub use lut3d::{FastLut17, Lut3D};

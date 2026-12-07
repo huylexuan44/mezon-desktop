@@ -1,19 +1,4 @@
-//! Industry-standard Adobe `.cube` 3D LUT engine with true **Tetrahedral Interpolation**.
-//!
-//! Compatible with `.cube` LUT files exported from DaVinci Resolve, Adobe Lightroom/Premiere,
-//! Apple Final Cut Pro, Sony Catalyst, and Fujifilm film-simulation packs (`17³`, `33³`, `65³`).
-
-use std::fs;
-use std::path::Path;
-use thiserror::Error;
-
-#[derive(Error, Debug)]
-pub enum LutError {
-    #[error("Failed to read .cube LUT file: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("Invalid .cube LUT format: {0}")]
-    Parse(String),
-}
+//! 3D LUT engine with **Tetrahedral Interpolation** and an L2-resident `17³` `FastLut17` evaluator.
 
 /// 3D RGB Color Lookup Table using tetrahedral interpolation (DaVinci Resolve / OCIO standard).
 #[derive(Debug, Clone, PartialEq)]
@@ -22,125 +7,11 @@ pub struct Lut3D {
     pub size: usize,
     pub domain_min: [f32; 3],
     pub domain_max: [f32; 3],
-    /// Flattened RGB entries indexed as `(b * size * size + g * size + r)` (Adobe `.cube` R-fastest order).
+    /// Flattened RGB entries indexed as `(b * size * size + g * size + r)` (R-fastest order).
     data: Vec<[f32; 3]>,
 }
 
 impl Lut3D {
-    /// Loads a standard Adobe `.cube` 3D LUT file from disk.
-    pub fn from_cube_file<P: AsRef<Path>>(path: P) -> Result<Self, LutError> {
-        let text = fs::read_to_string(path)?;
-        Self::from_cube_str(&text)
-    }
-
-    /// Parses a standard Adobe `.cube` 3D LUT string (`LUT_3D_SIZE N`, optional `TITLE`, `DOMAIN_MIN`, `DOMAIN_MAX`).
-    pub fn from_cube_str(text: &str) -> Result<Self, LutError> {
-        let mut title = String::from("Custom LUT");
-        let mut size: Option<usize> = None;
-        let mut domain_min = [0.0f32, 0.0, 0.0];
-        let mut domain_max = [1.0f32, 1.0, 1.0];
-        let mut data: Vec<[f32; 3]> = Vec::new();
-
-        for raw_line in text.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            let Some(first) = parts.next() else {
-                continue;
-            };
-            match first {
-                "TITLE" => {
-                    let rest = line["TITLE".len()..].trim().trim_matches('"');
-                    if !rest.is_empty() {
-                        title = rest.to_string();
-                    }
-                }
-                "LUT_3D_SIZE" => {
-                    let n_str = parts
-                        .next()
-                        .ok_or_else(|| LutError::Parse("Missing LUT_3D_SIZE value".into()))?;
-                    let n: usize = n_str
-                        .parse()
-                        .map_err(|_| LutError::Parse(format!("Invalid LUT_3D_SIZE: {n_str}")))?;
-                    if !(2..=129).contains(&n) {
-                        return Err(LutError::Parse(format!(
-                            "Unsupported LUT_3D_SIZE {n} (expected 2..=129)"
-                        )));
-                    }
-                    size = Some(n);
-                    data.reserve(n * n * n);
-                }
-                "LUT_1D_SIZE" => {
-                    return Err(LutError::Parse(
-                        "1D .cube LUTs are not supported; expected LUT_3D_SIZE".into(),
-                    ));
-                }
-                "DOMAIN_MIN" => {
-                    domain_min = Self::parse_triple(parts, "DOMAIN_MIN")?;
-                }
-                "DOMAIN_MAX" => {
-                    domain_max = Self::parse_triple(parts, "DOMAIN_MAX")?;
-                }
-                _ => {
-                    let r: f32 = first
-                        .parse()
-                        .map_err(|_| LutError::Parse(format!("Unexpected token: {first}")))?;
-                    let g: f32 = parts
-                        .next()
-                        .ok_or_else(|| LutError::Parse("Incomplete RGB triplet".into()))?
-                        .parse()
-                        .map_err(|_| LutError::Parse("Invalid green float in LUT".into()))?;
-                    let b: f32 = parts
-                        .next()
-                        .ok_or_else(|| LutError::Parse("Incomplete RGB triplet".into()))?
-                        .parse()
-                        .map_err(|_| LutError::Parse("Invalid blue float in LUT".into()))?;
-                    data.push([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
-                }
-            }
-        }
-
-        let n = size.ok_or_else(|| LutError::Parse("Missing LUT_3D_SIZE header".into()))?;
-        let expected = n * n * n;
-        if data.len() != expected {
-            return Err(LutError::Parse(format!(
-                "Expected {expected} RGB entries for {n}x{n}x{n} LUT, got {}",
-                data.len()
-            )));
-        }
-        for c in 0..3 {
-            if (domain_max[c] - domain_min[c]).abs() < 1e-6 {
-                return Err(LutError::Parse("Zero-width LUT domain".into()));
-            }
-        }
-
-        Ok(Self {
-            title,
-            size: n,
-            domain_min,
-            domain_max,
-            data,
-        })
-    }
-
-    fn parse_triple<'a>(
-        mut parts: impl Iterator<Item = &'a str>,
-        label: &str,
-    ) -> Result<[f32; 3], LutError> {
-        let mut vals = [0.0f32; 3];
-        for v in &mut vals {
-            let s = parts
-                .next()
-                .ok_or_else(|| LutError::Parse(format!("Incomplete {label}")))?;
-            *v = s
-                .parse()
-                .map_err(|_| LutError::Parse(format!("Invalid float in {label}: {s}")))?;
-        }
-        Ok(vals)
-    }
-
     /// Procedurally builds a `size³` 3D LUT by evaluating `transform(r, g, b)` on the regular RGB cube.
     pub fn from_fn<F>(title: impl Into<String>, size: usize, mut transform: F) -> Self
     where
@@ -149,7 +20,7 @@ impl Lut3D {
         let n = size.clamp(2, 65);
         let denom = (n - 1) as f32;
         let mut data = Vec::with_capacity(n * n * n);
-        // Adobe .cube standard order: R changes fastest, then G, then B
+        // R changes fastest, then G, then B
         for bi in 0..n {
             let b = bi as f32 / denom;
             for gi in 0..n {
@@ -168,25 +39,6 @@ impl Lut3D {
             domain_max: [1.0, 1.0, 1.0],
             data,
         }
-    }
-
-    /// Exports this LUT to standard Adobe `.cube` text format.
-    pub fn to_cube_string(&self) -> String {
-        let mut out = String::with_capacity(self.data.len() * 26 + 128);
-        out.push_str(&format!("TITLE \"{}\"\n", self.title));
-        out.push_str(&format!("LUT_3D_SIZE {}\n", self.size));
-        out.push_str(&format!(
-            "DOMAIN_MIN {:.6} {:.6} {:.6}\n",
-            self.domain_min[0], self.domain_min[1], self.domain_min[2]
-        ));
-        out.push_str(&format!(
-            "DOMAIN_MAX {:.6} {:.6} {:.6}\n",
-            self.domain_max[0], self.domain_max[1], self.domain_max[2]
-        ));
-        for &[r, g, b] in &self.data {
-            out.push_str(&format!("{r:.6} {g:.6} {b:.6}\n"));
-        }
-        out
     }
 
     #[inline(always)]
@@ -418,12 +270,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_lut3d_identity_roundtrip_and_tetrahedral_accuracy() {
+    fn test_lut3d_identity_tetrahedral_accuracy() {
         let id = Lut3D::from_fn("Identity", 17, |r, g, b| (r, g, b));
-        let cube_txt = id.to_cube_string();
-        let parsed = Lut3D::from_cube_str(&cube_txt).expect("parse .cube");
-        assert_eq!(parsed.size, 17);
-        assert_eq!(parsed.title, "Identity");
+        assert_eq!(id.size, 17);
+        assert_eq!(id.title, "Identity");
 
         for &(r, g, b) in &[
             (0.0, 0.0, 0.0),
@@ -432,7 +282,7 @@ mod tests {
             (0.77, 0.41, 0.13),
             (0.51, 0.52, 0.53),
         ] {
-            let (or, og, ob) = parsed.sample(r, g, b);
+            let (or, og, ob) = id.sample(r, g, b);
             assert!((or - r).abs() < 1e-4 && (og - g).abs() < 1e-4 && (ob - b).abs() < 1e-4);
         }
     }

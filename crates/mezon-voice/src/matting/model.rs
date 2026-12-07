@@ -428,68 +428,150 @@ fn face_model_candidates(env_key: &str, filename: &str) -> Vec<PathBuf> {
     out
 }
 
-fn read_first_valid_file(candidates: &[PathBuf]) -> Option<Vec<u8>> {
+fn read_first_valid_file(candidates: &[PathBuf]) -> Option<(Vec<u8>, PathBuf)> {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path)
             && !bytes.is_empty()
         {
-            return Some(bytes);
+            return Some((bytes, path.clone()));
         }
     }
     None
 }
 
+fn validate_and_cache_face_models(
+    yunet: &[u8],
+    landmarks: &[u8],
+    dir: Option<&Path>,
+    cache_det: bool,
+    cache_lms: bool,
+) -> Result<(), String> {
+    // Validate both ONNX sessions BEFORE caching or publishing so a bad download never poisons the cache.
+    mezon_matte::FaceTracker::from_memory(yunet, landmarks, 1).map_err(|e| e.to_string())?;
+    if (cache_det || cache_lms)
+        && let Some(dir) = dir
+    {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            tracing::warn!("FaceTracker model cache dir create failed: {err}");
+        } else {
+            if cache_det && let Err(err) = write_atomically(&dir.join(FACE_DETECTOR_FILE), yunet) {
+                tracing::warn!("FaceTracker detector cache write failed: {err}");
+            }
+            if cache_lms
+                && let Err(err) = write_atomically(&dir.join(FACE_LANDMARKS_FILE), landmarks)
+            {
+                tracing::warn!("FaceTracker landmarks cache write failed: {err}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_face_models() -> Result<(Vec<u8>, Vec<u8>), String> {
-    let det_local = read_first_valid_file(&face_model_candidates(
+    let dir = cache_dir();
+    let is_in_cache = |path: &Path, filename: &str| -> bool {
+        dir.as_ref().is_some_and(|c| path == c.join(filename))
+    };
+
+    let mut det_local = read_first_valid_file(&face_model_candidates(
         "MEZON_FACE_DETECTOR_PATH",
         FACE_DETECTOR_FILE,
     ));
-    let lms_local = read_first_valid_file(&face_model_candidates(
+    let mut lms_local = read_first_valid_file(&face_model_candidates(
         "MEZON_FACE_LANDMARKS_PATH",
         FACE_LANDMARKS_FILE,
     ));
 
-    let (yunet, landmarks) = match (det_local, lms_local) {
-        (Some(d), Some(l)) => (d, l),
-        (det_opt, lms_opt) => {
-            let det_url = std::env::var("MEZON_FACE_DETECTOR_URL")
-                .ok()
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_FACE_DETECTOR_URL.to_string());
-            let lms_url = std::env::var("MEZON_FACE_LANDMARKS_URL")
-                .ok()
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_FACE_LANDMARKS_URL.to_string());
-
-            let yunet = match det_opt {
-                Some(bytes) => bytes,
-                None => {
-                    runtime::runtime()
-                        .block_on(download_model(&det_url, None))?
-                        .ok_or_else(|| "missing face detector payload".to_string())?
-                        .model
-                }
-            };
-            let landmarks = match lms_opt {
-                Some(bytes) => bytes,
-                None => {
-                    runtime::runtime()
-                        .block_on(download_model(&lms_url, None))?
-                        .ok_or_else(|| "missing face landmarks payload".to_string())?
-                        .model
-                }
-            };
-            if let Some(dir) = cache_dir() {
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = write_atomically(&dir.join(FACE_DETECTOR_FILE), &yunet);
-                let _ = write_atomically(&dir.join(FACE_LANDMARKS_FILE), &landmarks);
+    if det_local.is_some() && lms_local.is_some() {
+        let (d, d_path) = det_local.take().expect("checked is_some above");
+        let (l, l_path) = lms_local.take().expect("checked is_some above");
+        match mezon_matte::FaceTracker::from_memory(&d, &l, 1) {
+            Ok(_) => {
+                tracing::info!(
+                    yunet_bytes = d.len(),
+                    landmarks_bytes = l.len(),
+                    "478-point FaceTracker models loaded"
+                );
+                return Ok((d, l));
             }
-            (yunet, landmarks)
+            Err(err) => {
+                let d_cached = is_in_cache(&d_path, FACE_DETECTOR_FILE);
+                let l_cached = is_in_cache(&l_path, FACE_LANDMARKS_FILE);
+                if !d_cached && !l_cached {
+                    return Err(err.to_string());
+                }
+                tracing::warn!(
+                    "Cached FaceTracker models failed validation ({err}); discarding corrupt cache"
+                );
+                if d_cached {
+                    let _ = std::fs::remove_file(&d_path);
+                } else {
+                    det_local = Some((d, d_path));
+                }
+                if l_cached {
+                    let _ = std::fs::remove_file(&l_path);
+                } else {
+                    lms_local = Some((l, l_path));
+                }
+            }
+        }
+    }
+
+    let det_url = std::env::var("MEZON_FACE_DETECTOR_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_FACE_DETECTOR_URL.to_string());
+    let lms_url = std::env::var("MEZON_FACE_LANDMARKS_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_FACE_LANDMARKS_URL.to_string());
+
+    let det_cached_path = det_local
+        .as_ref()
+        .filter(|(_, p)| is_in_cache(p, FACE_DETECTOR_FILE))
+        .map(|(_, p)| p.clone());
+    let lms_cached_path = lms_local
+        .as_ref()
+        .filter(|(_, p)| is_in_cache(p, FACE_LANDMARKS_FILE))
+        .map(|(_, p)| p.clone());
+
+    let downloaded_det = det_local.is_none();
+    let yunet = match det_local {
+        Some((bytes, _)) => bytes,
+        None => {
+            runtime::runtime()
+                .block_on(download_model(&det_url, None))?
+                .ok_or_else(|| "missing face detector payload".to_string())?
+                .model
+        }
+    };
+    let downloaded_lms = lms_local.is_none();
+    let landmarks = match lms_local {
+        Some((bytes, _)) => bytes,
+        None => {
+            runtime::runtime()
+                .block_on(download_model(&lms_url, None))?
+                .ok_or_else(|| "missing face landmarks payload".to_string())?
+                .model
         }
     };
 
-    // Validate both ONNX sessions before publishing
-    mezon_matte::FaceTracker::from_memory(&yunet, &landmarks, 1).map_err(|e| e.to_string())?;
+    if let Err(err) = validate_and_cache_face_models(
+        &yunet,
+        &landmarks,
+        dir.as_deref(),
+        downloaded_det,
+        downloaded_lms,
+    ) {
+        if let Some(p) = det_cached_path {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = lms_cached_path {
+            let _ = std::fs::remove_file(p);
+        }
+        return Err(err);
+    }
+
     tracing::info!(
         yunet_bytes = yunet.len(),
         landmarks_bytes = landmarks.len(),
@@ -521,6 +603,26 @@ mod tests {
         // Corrupt cached bytes and ensure SHA-256 verification rejects it
         std::fs::write(dir.join(MODEL_FILE), b"corrupted").expect("corrupt model");
         assert!(read_cached_model(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_face_models_are_not_written_to_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("mezon_face_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = validate_and_cache_face_models(
+            b"<html>bad 200</html>",
+            b"<html>bad 200</html>",
+            Some(&dir),
+            true,
+            true,
+        );
+        assert!(err.is_err());
+        assert!(!dir.join(FACE_DETECTOR_FILE).exists());
+        assert!(!dir.join(FACE_LANDMARKS_FILE).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

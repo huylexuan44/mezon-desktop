@@ -238,6 +238,9 @@ impl BeautySettings {
                 opts.enabled = true;
             }
         }
+        if opts.color_filter != ColorFilter::None {
+            opts.filter_strength = (opts.filter_strength * opts.intensity).clamp(0.0, 1.0);
+        }
         opts
     }
 }
@@ -327,7 +330,8 @@ pub struct MezonMatteProcessor {
     engine_generation: u64,
     failed_generation: Option<u64>,
     engine_face_generation: u64,
-    state_dirty: bool,
+    engine_state_dirty: bool,
+    standalone_state_dirty: bool,
     cached_bg: Option<PreloadedBackgrounds>,
     cached_custom_bg: Option<CachedCustomBg>,
     failed_custom_path: Option<PathBuf>,
@@ -355,7 +359,8 @@ impl MezonMatteProcessor {
             engine_generation: 0,
             failed_generation: None,
             engine_face_generation: 0,
-            state_dirty: false,
+            engine_state_dirty: false,
+            standalone_state_dirty: false,
             cached_bg: None,
             cached_custom_bg: None,
             failed_custom_path: None,
@@ -390,7 +395,7 @@ impl MezonMatteProcessor {
                             self.engine_generation = generation;
                             self.engine_face_generation = 0;
                             self.failed_generation = None;
-                            self.state_dirty = false;
+                            self.engine_state_dirty = false;
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -412,17 +417,28 @@ impl MezonMatteProcessor {
         self.engine.as_ref().map(MatteEngine::stats)
     }
 
-    pub fn reset_states(&mut self) {
-        if self.state_dirty {
+    fn reset_engine_state(&mut self) {
+        if self.engine_state_dirty {
             if let Some(engine) = self.engine.as_mut() {
                 engine.reset();
             }
+            self.engine_state_dirty = false;
+        }
+    }
+
+    fn reset_standalone_state(&mut self) {
+        if self.standalone_state_dirty {
             self.standalone_beauty.reset();
             if let Some(ft) = self.standalone_face_tracker.as_mut() {
                 ft.reset();
             }
-            self.state_dirty = false;
+            self.standalone_state_dirty = false;
         }
+    }
+
+    pub fn reset_states(&mut self) {
+        self.reset_engine_state();
+        self.reset_standalone_state();
     }
 
     fn sync_engine_face_tracker(&mut self) {
@@ -546,7 +562,7 @@ impl MezonMatteProcessor {
                 beauty_opts,
             );
         }
-        self.state_dirty = true;
+        self.standalone_state_dirty = true;
     }
 
     pub fn fail_closed(
@@ -727,6 +743,7 @@ impl MezonMatteProcessor {
 
         // Beauty-only fast path: zero matting ONNX cost, works immediately even while VBG model downloads!
         if !mode.is_enabled() {
+            self.reset_engine_state();
             self.apply_standalone_beauty(
                 &mut bgra_pixels[..expected_len],
                 width,
@@ -735,6 +752,7 @@ impl MezonMatteProcessor {
             );
             return;
         }
+        self.reset_standalone_state();
 
         self.ensure_background_for_mode(mode, width, height);
 
@@ -793,7 +811,7 @@ impl MezonMatteProcessor {
                 } else {
                     bgra_pixels[..expected_len].copy_from_slice(&self.out_buf[..expected_len]);
                 }
-                self.state_dirty = true;
+                self.engine_state_dirty = true;
             }
             Err(e) => {
                 tracing::warn!("MezonMatte V2 inference failed: {e}");
@@ -840,6 +858,7 @@ impl MezonMatteProcessor {
         let beauty_opts = beauty.to_matte_options();
 
         if !mode.is_enabled() {
+            self.reset_engine_state();
             self.apply_standalone_beauty(
                 &mut bgra_pixels[..expected_len],
                 width,
@@ -848,6 +867,7 @@ impl MezonMatteProcessor {
             );
             return;
         }
+        self.reset_standalone_state();
 
         self.ensure_background_for_mode(mode, width, height);
 
@@ -903,7 +923,7 @@ impl MezonMatteProcessor {
         match result {
             Ok(()) => {
                 frame_slice.copy_from_slice(&self.out_buf[..expected_len]);
-                self.state_dirty = true;
+                self.engine_state_dirty = true;
             }
             Err(e) => {
                 tracing::warn!("MezonMatte V2 inference failed: {e}");
@@ -1045,5 +1065,94 @@ mod tests {
         );
         assert_ne!(frame, original);
         assert!(processor.stats().is_none());
+    }
+
+    #[test]
+    fn preset_off_with_color_filter_scales_strength_with_intensity() {
+        let low = BeautySettings {
+            preset: BeautyPresetMode::Off,
+            color_filter: Some(BeautyFilterMode::KodakPortra),
+            intensity: 0.50,
+        };
+        let mid = BeautySettings {
+            intensity: 1.00,
+            ..low.clone()
+        };
+        let high = BeautySettings {
+            intensity: 1.25,
+            ..low.clone()
+        };
+
+        let low_opts = low.to_matte_options();
+        let mid_opts = mid.to_matte_options();
+        let high_opts = high.to_matte_options();
+        assert!((low_opts.filter_strength - 0.425).abs() < 1e-5);
+        assert!((mid_opts.filter_strength - 0.85).abs() < 1e-5);
+        assert!((high_opts.filter_strength - 1.0).abs() < 1e-5);
+
+        let base = synthetic_bgra_frame(32, 24);
+        let mut frame_low = base.clone();
+        let mut frame_mid = base.clone();
+        let mut frame_high = base.clone();
+        let mut proc_low = MezonMatteProcessor::new();
+        let mut proc_mid = MezonMatteProcessor::new();
+        let mut proc_high = MezonMatteProcessor::new();
+        proc_low.process_frame_with_beauty(
+            &mut frame_low,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &low,
+        );
+        proc_mid.process_frame_with_beauty(
+            &mut frame_mid,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &mid,
+        );
+        proc_high.process_frame_with_beauty(
+            &mut frame_high,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &high,
+        );
+        assert_ne!(frame_low, base);
+        assert_ne!(frame_low, frame_mid);
+        assert_ne!(frame_mid, frame_high);
+    }
+
+    #[test]
+    fn beauty_only_mode_resets_dirty_engine_state() {
+        let beauty = BeautySettings {
+            preset: BeautyPresetMode::Natural,
+            color_filter: None,
+            intensity: 1.0,
+        };
+        let mut processor = MezonMatteProcessor::new();
+        let mut frame = synthetic_bgra_frame(32, 24);
+
+        processor.engine_state_dirty = true;
+        processor.process_frame_vec_with_beauty(
+            &mut frame,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &beauty,
+        );
+        assert!(!processor.engine_state_dirty);
+        assert!(processor.standalone_state_dirty);
+
+        processor.engine_state_dirty = true;
+        processor.process_frame_with_beauty(
+            &mut frame,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &beauty,
+        );
+        assert!(!processor.engine_state_dirty);
+        assert!(processor.standalone_state_dirty);
     }
 }
