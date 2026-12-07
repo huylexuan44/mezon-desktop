@@ -53,10 +53,10 @@ fn flush_capture(
 }
 
 const DOWNMIX_WINDOW_SECONDS: f64 = 0.25;
+const DOWNMIX_FADE_SECONDS: f64 = 0.01;
 const DOWNMIX_FLOOR_RMS: f64 = 10.0;
-const DOWNMIX_CANCELLED_RATIO: f64 = 0.25;
-const DOWNMIX_RESTORED_RATIO: f64 = 0.7;
-const DOWNMIX_LOUDER_CHANNEL_RATIO: f64 = 2.0;
+const DOWNMIX_CANCELLED_COHERENCE: f64 = 0.25;
+const DOWNMIX_RESTORED_COHERENCE: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DownmixSource {
@@ -64,24 +64,43 @@ enum DownmixSource {
     Channel(usize),
 }
 
+impl DownmixSource {
+    fn sample(self, frame: &[i16]) -> i32 {
+        match self {
+            DownmixSource::Average => {
+                let sum: i32 = frame.iter().map(|sample| *sample as i32).sum();
+                sum / frame.len() as i32
+            }
+            DownmixSource::Channel(index) => frame[index] as i32,
+        }
+    }
+}
+
 struct ChannelDownmix {
     channels: usize,
     window_frames: f64,
+    fade_frames: usize,
     channel_power: Vec<f64>,
     block_power: Vec<f64>,
     average_power: f64,
     source: DownmixSource,
+    fade_from: DownmixSource,
+    fade_remaining: usize,
 }
 
 impl ChannelDownmix {
     fn new(channels: usize, sample_rate: u32) -> Self {
+        let sample_rate = sample_rate.max(1) as f64;
         Self {
             channels,
-            window_frames: sample_rate.max(1) as f64 * DOWNMIX_WINDOW_SECONDS,
+            window_frames: sample_rate * DOWNMIX_WINDOW_SECONDS,
+            fade_frames: ((sample_rate * DOWNMIX_FADE_SECONDS) as usize).max(1),
             channel_power: vec![0.0; channels],
             block_power: vec![0.0; channels],
             average_power: 0.0,
             source: DownmixSource::Average,
+            fade_from: DownmixSource::Average,
+            fade_remaining: 0,
         }
     }
 
@@ -90,14 +109,15 @@ impl ChannelDownmix {
             self.observe(interleaved);
         }
         for frame in interleaved.chunks_exact(self.channels) {
-            let sample = match self.source {
-                DownmixSource::Average => {
-                    let sum: i32 = frame.iter().map(|sample| *sample as i32).sum();
-                    (sum / self.channels as i32) as i16
-                }
-                DownmixSource::Channel(index) => frame[index],
-            };
-            mono.push(sample);
+            let current = self.source.sample(frame);
+            if self.fade_remaining == 0 {
+                mono.push(current as i16);
+                continue;
+            }
+            let previous = self.fade_from.sample(frame);
+            let weight = self.fade_remaining as f32 / self.fade_frames as f32;
+            self.fade_remaining -= 1;
+            mono.push((previous as f32 * weight + current as f32 * (1.0 - weight)).round() as i16);
         }
     }
 
@@ -128,30 +148,18 @@ impl ChannelDownmix {
     }
 
     fn reselect(&mut self) {
-        let mean_level =
-            self.channel_power.iter().map(|power| power.sqrt()).sum::<f64>() / self.channels as f64;
-        if mean_level < DOWNMIX_FLOOR_RMS {
+        let total_power: f64 = self.channel_power.iter().sum();
+        let channels = self.channels as f64;
+        if (total_power / channels).sqrt() < DOWNMIX_FLOOR_RMS {
             return;
         }
-        let ratio = self.average_power.sqrt() / mean_level;
-        let (loudest, loudest_level) = self
-            .channel_power
-            .iter()
-            .map(|power| power.sqrt())
-            .enumerate()
-            .fold((0, 0.0), |best, (index, level)| {
-                if level > best.1 { (index, level) } else { best }
-            });
+        let coherence = channels * channels * self.average_power / total_power;
         let next = match self.source {
-            DownmixSource::Average if ratio < DOWNMIX_CANCELLED_RATIO => {
-                DownmixSource::Channel(loudest)
+            DownmixSource::Average if coherence < DOWNMIX_CANCELLED_COHERENCE => {
+                DownmixSource::Channel(self.loudest_channel())
             }
-            DownmixSource::Channel(_) if ratio > DOWNMIX_RESTORED_RATIO => DownmixSource::Average,
-            DownmixSource::Channel(current)
-                if loudest_level
-                    > self.channel_power[current].sqrt() * DOWNMIX_LOUDER_CHANNEL_RATIO =>
-            {
-                DownmixSource::Channel(loudest)
+            DownmixSource::Channel(_) if coherence > DOWNMIX_RESTORED_COHERENCE => {
+                DownmixSource::Average
             }
             source => source,
         };
@@ -160,11 +168,21 @@ impl ChannelDownmix {
                 channels = self.channels,
                 from = ?self.source,
                 to = ?next,
-                average_ratio = ratio,
+                coherence,
                 "voice mic downmix source changed",
             );
+            self.fade_from = self.source;
+            self.fade_remaining = self.fade_frames;
             self.source = next;
         }
+    }
+
+    fn loudest_channel(&self) -> usize {
+        self.channel_power
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.total_cmp(right.1))
+            .map_or(0, |(index, _)| index)
     }
 }
 
