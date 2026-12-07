@@ -1731,6 +1731,20 @@ impl ChannelMessages {
             cx.notify();
         });
 
+        if let Some(friends) = mezon_store::FriendStore::try_global(cx) {
+            subs.push(cx.observe(&friends, |this, _, cx| {
+                if this.is_topic_box || !MessagesStore::global(cx).read(cx).is_dm() {
+                    return;
+                }
+                if this.refresh_derived_state(cx) {
+                    let welcome_row = usize::from(this.header_shown);
+                    this.list_state
+                        .remeasure_items(welcome_row..welcome_row + 1);
+                    cx.notify();
+                }
+            }));
+        }
+
         let users_by_user = UsersByUserStore::global(cx);
         let users_by_user_observe = cx.observe(&users_by_user, |this, _, cx| {
             if MessagesStore::global(cx).read(cx).is_dm() {

@@ -14,6 +14,7 @@ use super::content::{
     memoized_selectable_message_layout, render_rich_layout, render_system_message_content,
 };
 use super::context::{CONTENT_INSET, OnboardingContext, RowCtx, WelcomeContext};
+use super::dm_friend_actions::{build_dm_friend_actions, render_dm_friend_actions};
 use super::time::format_message_time;
 use crate::app::shell::Shell;
 use crate::chat::profile_badges::{decorate_avatar, name_pro_badge};
@@ -994,6 +995,7 @@ pub fn render_welcome(_msg: &Message, ctx: &RowCtx) -> AnyElement {
             display_name,
             username,
             avatar,
+            friend_actions,
         } => {
             let decor = peer_user_id
                 .map(|id| ctx.user_decor(id))
@@ -1040,7 +1042,10 @@ pub fn render_welcome(_msg: &Message, ctx: &RowCtx) -> AnyElement {
                         mezon_i18n::t(ctx.locale, "chatWelcome.welcome.beginningOfDM"),
                         &[("userName", display_name.as_ref())],
                     ),
-                ));
+                ))
+                .children(friend_actions.map(|actions| {
+                    render_dm_friend_actions(&actions, &display_name, &avatar, ctx)
+                }));
         }
         WelcomeContext::Group { name, avatar } => {
             col = col
@@ -1192,6 +1197,7 @@ pub fn build_welcome_context(
                 display_name: name.clone(),
                 username: name,
                 avatar,
+                friend_actions: build_dm_friend_actions(ch, cx),
             },
         });
     }
