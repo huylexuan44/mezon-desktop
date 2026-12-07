@@ -93,6 +93,10 @@ impl ControlClient {
 
         let mut last_error = None;
         for path in control_socket_paths() {
+            if let Err(e) = verify_client_socket_path(&path) {
+                last_error = Some(e);
+                continue;
+            }
             match UnixStream::connect(&path) {
                 Ok(stream) => return Self::exchange(stream, request),
                 Err(e) => last_error = Some(e),
@@ -161,46 +165,52 @@ impl ControlServer {
 
     #[cfg(unix)]
     fn bind_unix(handler: ControlHandler) -> anyhow::Result<Self> {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::net::UnixStream;
 
         let mut last_error = None;
         for path in control_socket_paths() {
-            if let Some(parent) = path.parent() {
-                if let Err(e) = create_secure_socket_dir(parent) {
-                    last_error = Some(e);
-                    continue;
-                }
-                if let Err(e) = check_current_user_owned(parent) {
-                    last_error = Some(e);
-                    continue;
-                }
+            if let Some(parent) = path.parent()
+                && let Err(e) = create_secure_socket_dir(parent)
+            {
+                last_error = Some(e);
+                continue;
             }
-            if path.exists() {
-                if let Err(e) = check_current_user_owned(&path) {
-                    last_error = Some(e);
-                    continue;
-                }
-                match UnixStream::connect(&path) {
-                    Ok(_) => {
-                        tracing::debug!("Control socket already in use at {}", path.display());
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
                         last_error = Some(std::io::Error::new(
-                            std::io::ErrorKind::AddrInUse,
-                            format!("Control socket already in use at {}", path.display()),
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("socket path is a symlink: {}", path.display()),
                         ));
                         continue;
                     }
-                    Err(_) => {
-                        // Stale socket file — remove before rebinding.
-                        let _ = std::fs::remove_file(&path);
+                    if let Err(e) = check_metadata_owned_by_uid(&meta, current_euid(), &path) {
+                        last_error = Some(e);
+                        continue;
                     }
+                    match UnixStream::connect(&path) {
+                        Ok(_) => {
+                            tracing::debug!("Control socket already in use at {}", path.display());
+                            last_error = Some(std::io::Error::new(
+                                std::io::ErrorKind::AddrInUse,
+                                format!("Control socket already in use at {}", path.display()),
+                            ));
+                            continue;
+                        }
+                        Err(_) => {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    last_error = Some(e);
+                    continue;
                 }
             }
             match std::os::unix::net::UnixListener::bind(&path) {
                 Ok(listener) => {
-                    if let Err(e) =
-                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                    {
+                    if let Err(e) = set_socket_permissions_0600(&path) {
                         last_error = Some(e);
                         let _ = std::fs::remove_file(&path);
                         continue;
@@ -467,24 +477,146 @@ fn control_socket_paths_for(
 }
 
 #[cfg(unix)]
-fn create_secure_socket_dir(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::create_dir_all(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+pub(crate) fn current_euid() -> u32 {
+    unsafe { libc::geteuid() }
 }
 
 #[cfg(unix)]
-fn check_current_user_owned(path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn check_metadata_owned_by_uid(
+    metadata: &std::fs::Metadata,
+    expected_uid: u32,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
-    let metadata = std::fs::metadata(path)?;
-    let current_uid = unsafe { libc::geteuid() };
-    if metadata.uid() != current_uid {
+    if metadata.uid() != expected_uid {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("path is not owned by current user: {}", path.display()),
         ));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn check_current_user_owned(path: &std::path::Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("path is a symlink: {}", path.display()),
+        ));
+    }
+    check_metadata_owned_by_uid(&metadata, current_euid(), path)
+}
+
+#[cfg(unix)]
+fn verify_secure_dir_metadata(
+    metadata: &std::fs::Metadata,
+    expected_uid: u32,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("socket dir is not a real directory: {}", path.display()),
+        ));
+    }
+    check_metadata_owned_by_uid(metadata, expected_uid, path)?;
+    if (metadata.permissions().mode() & 0o077) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "socket dir has unsafe permissions ({:04o}): {}",
+                metadata.permissions().mode() & 0o777,
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn repair_and_verify_secure_dir(
+    metadata: &std::fs::Metadata,
+    expected_uid: u32,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("socket dir is not a real directory: {}", path.display()),
+        ));
+    }
+    check_metadata_owned_by_uid(metadata, expected_uid, path)?;
+    if (metadata.permissions().mode() & 0o077) != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        let refreshed = std::fs::symlink_metadata(path)?;
+        return verify_secure_dir_metadata(&refreshed, expected_uid, path);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_client_socket_metadata(
+    parent_meta: &std::fs::Metadata,
+    parent_path: &std::path::Path,
+    socket_meta: &std::fs::Metadata,
+    socket_path: &std::path::Path,
+    expected_uid: u32,
+) -> std::io::Result<()> {
+    verify_secure_dir_metadata(parent_meta, expected_uid, parent_path)?;
+    if socket_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("socket path is a symlink: {}", socket_path.display()),
+        ));
+    }
+    check_metadata_owned_by_uid(socket_meta, expected_uid, socket_path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_client_socket_path(path: &std::path::Path) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("socket path has no parent directory: {}", path.display()),
+        )
+    })?;
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    let socket_meta = std::fs::symlink_metadata(path)?;
+    verify_client_socket_metadata(&parent_meta, parent, &socket_meta, path, current_euid())
+}
+
+#[cfg(unix)]
+pub(crate) fn create_secure_socket_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => repair_and_verify_secure_dir(&metadata, current_euid(), path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+            {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => return Err(create_err),
+            }
+            let metadata = std::fs::symlink_metadata(path)?;
+            repair_and_verify_secure_dir(&metadata, current_euid(), path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn set_socket_permissions_0600(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(all(test, unix))]
@@ -555,5 +687,60 @@ mod tests {
             "ngoc",
         );
         assert!(paths.iter().all(|path| path.is_absolute()));
+    }
+
+    #[test]
+    fn client_socket_metadata_check_enforces_owner_permissions_and_non_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("ctl-dir");
+        std::fs::create_dir(&dir).expect("create dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+        let sock = dir.join("ctl.sock");
+        let _listener = UnixListener::bind(&sock).expect("bind socket");
+
+        let dir_meta = std::fs::symlink_metadata(&dir).expect("stat dir");
+        let sock_meta = std::fs::symlink_metadata(&sock).expect("stat socket");
+        let uid = super::current_euid();
+
+        super::verify_client_socket_metadata(&dir_meta, &dir, &sock_meta, &sock, uid)
+            .expect("0700 dir and owned socket must be accepted");
+
+        let wrong_uid_err = super::verify_client_socket_metadata(
+            &dir_meta,
+            &dir,
+            &sock_meta,
+            &sock,
+            uid.wrapping_add(1),
+        )
+        .expect_err("different uid must be rejected");
+        assert_eq!(wrong_uid_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        let wide_dir_meta = std::fs::symlink_metadata(&dir).expect("stat wide dir");
+        let wide_dir_err =
+            super::verify_client_socket_metadata(&wide_dir_meta, &dir, &sock_meta, &sock, uid)
+                .expect_err("0755 parent dir must be rejected");
+        assert_eq!(wide_dir_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        let link_dir = base.path().join("link-dir");
+        std::os::unix::fs::symlink(&dir, &link_dir).expect("symlink dir");
+        let link_dir_meta = std::fs::symlink_metadata(&link_dir).expect("stat symlink dir");
+        let link_dir_err =
+            super::verify_client_socket_metadata(&link_dir_meta, &link_dir, &sock_meta, &sock, uid)
+                .expect_err("symlink parent dir must be rejected");
+        assert_eq!(link_dir_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let link_sock = dir.join("link.sock");
+        std::os::unix::fs::symlink(&sock, &link_sock).expect("symlink socket");
+        let link_sock_meta = std::fs::symlink_metadata(&link_sock).expect("stat symlink socket");
+        let link_sock_err =
+            super::verify_client_socket_metadata(&dir_meta, &dir, &link_sock_meta, &link_sock, uid)
+                .expect_err("symlink socket must be rejected");
+        assert_eq!(link_sock_err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

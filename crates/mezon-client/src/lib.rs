@@ -53,7 +53,9 @@ pub use captcha::{
     CaptchaPowPayload, CaptchaReactionOption, CaptchaRiskTier, CaptchaSolveResponse,
     CaptchaSpoilerPayload, MezonCaptchaClient, solve_pow as solve_captcha_pow,
 };
-pub use channel_app_launch::{ChannelAppLaunchParams, build_channel_app_url, encode_url_param};
+pub use channel_app_launch::{
+    ChannelAppLaunchParams, build_channel_app_url, encode_url_param, is_launchable_app_url,
+};
 pub use endpoint_health::{EndpointHealth, RealtimeEndpoint};
 pub use gotify::{GotifyExtras, GotifyNotification, StreamEnd};
 pub use inbox::{

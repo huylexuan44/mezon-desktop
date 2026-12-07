@@ -124,14 +124,13 @@ impl ClanMenuDropdown {
         mut self,
         label: impl Into<SharedString>,
         icon: IconName,
-        disabled: bool,
         on_click: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         self.items.push(ClanMenuItem::Action {
             label: label.into(),
             icon: Some(icon),
             danger: false,
-            disabled,
+            disabled: false,
             promo: true,
             on_click: Rc::new(on_click),
         });
@@ -215,17 +214,12 @@ impl RenderOnce for ClanMenuDropdown {
                     };
                     let row = row
                         .when(promo, |el| {
-                            el.bg(crate::theme::update_banner_background(false)).when(
-                                !disabled,
-                                |el| {
-                                    el.hover(|s| s.bg(crate::theme::update_banner_background(true)))
-                                },
-                            )
+                            el.bg(crate::theme::update_banner_background(false))
+                                .hover(|s| s.bg(crate::theme::update_banner_background(true)))
                         })
                         .when(!promo && !disabled, |el| {
                             el.cursor_pointer().hover(|s| s.bg(hover))
                         })
-                        .when(disabled && promo, |el| el.opacity(0.5))
                         .when(!disabled, |el| el.cursor_pointer())
                         .child(label)
                         .when_some(icon, |row, icon| {
@@ -296,12 +290,8 @@ pub fn can_leave_clan(clan_id: ClanId, cx: &App) -> bool {
     })
 }
 
-fn clan_pro_menu_label_key(clan_pro_plan: bool) -> &'static str {
-    if clan_pro_plan {
-        "clanMenu.modalPanel.clanIsPro"
-    } else {
-        "common.upgradeProPlan"
-    }
+fn show_clan_pro_upgrade_item(is_clan_owner: bool, clan_pro_plan: bool) -> bool {
+    is_clan_owner && !clan_pro_plan
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -438,16 +428,11 @@ pub fn build_clan_menu(
         );
     }
 
-    if is_clan_owner {
-        let pro_label = t(clan_pro_menu_label_key(clan_pro_plan));
+    if show_clan_pro_upgrade_item(is_clan_owner, clan_pro_plan) {
+        let pro_label = t("common.upgradeProPlan");
         let pro_locale = locale_owned;
         let pro_clan_id = clan_id.0;
-        let pro_icon = if clan_pro_plan {
-            IconName::Lock
-        } else {
-            IconName::Unlock
-        };
-        menu = menu.promo_item_icon(pro_label, pro_icon, clan_pro_plan, move |window, cx| {
+        menu = menu.promo_item_icon(pro_label, IconName::Unlock, move |window, cx| {
             Shell::global(cx).update(cx, |shell, cx| {
                 shell.begin_pro_plan_purchase(
                     ProPlanUnlockTarget::Clan(pro_clan_id),
@@ -464,21 +449,13 @@ pub fn build_clan_menu(
 
 #[cfg(test)]
 mod tests {
-    use super::clan_pro_menu_label_key;
+    use super::show_clan_pro_upgrade_item;
 
     #[test]
-    fn clan_pro_menu_label_says_clan_is_pro_once_upgraded() {
-        assert_eq!(
-            clan_pro_menu_label_key(true),
-            "clanMenu.modalPanel.clanIsPro"
-        );
-        assert_eq!(clan_pro_menu_label_key(false), "common.upgradeProPlan");
-    }
-
-    #[test]
-    fn clan_is_pro_label_exists_in_english_and_vietnamese() {
-        let key = clan_pro_menu_label_key(true);
-        assert_eq!(mezon_i18n::t("en", key), "Your Clan is now Pro!");
-        assert_eq!(mezon_i18n::t("vi", key), "Clan đã được nâng cấp!");
+    fn clan_pro_upgrade_item_hidden_once_upgraded() {
+        assert!(show_clan_pro_upgrade_item(true, false));
+        assert!(!show_clan_pro_upgrade_item(true, true));
+        assert!(!show_clan_pro_upgrade_item(false, false));
+        assert!(!show_clan_pro_upgrade_item(false, true));
     }
 }

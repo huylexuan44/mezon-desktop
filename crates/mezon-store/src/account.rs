@@ -92,7 +92,6 @@ pub enum AccountEvent {
     ClanProfileLoadFailed(String),
     ClanProfileSaved,
     ClanProfileSaveFailed(ClanProfileSaveError),
-    NicknameDuplicateChecked(bool),
     StatusUpdated,
     AccountDeleted,
     AccountDeleteFailed,
@@ -131,7 +130,6 @@ pub struct AccountStore {
     pub devices_error: Option<String>,
     pub clan_profile: Option<UserClanProfile>,
     pub clan_profile_loading: bool,
-    pub nickname_duplicate: bool,
     account_freshness: Freshness,
     devices_freshness: Freshness,
     reset_generation: u64,
@@ -168,7 +166,6 @@ impl AccountStore {
             devices_error: None,
             clan_profile: None,
             clan_profile_loading: false,
-            nickname_duplicate: false,
             account_freshness: Freshness::new(),
             devices_freshness: Freshness::new(),
             reset_generation: 0,
@@ -303,7 +300,6 @@ impl AccountStore {
         self.devices_error = None;
         self.clan_profile = None;
         self.clan_profile_loading = false;
-        self.nickname_duplicate = false;
         self.account_freshness.mark_stale();
         self.devices_freshness.mark_stale();
         cx.notify();
@@ -1020,7 +1016,6 @@ impl AccountStore {
 
     pub fn fetch_clan_profile(&mut self, clan_id: ClanId, cx: &mut Context<Self>) {
         self.clan_profile_loading = true;
-        self.nickname_duplicate = false;
         cx.notify();
 
         let api = self.api.clone();
@@ -1106,26 +1101,16 @@ impl AccountStore {
         .detach();
     }
 
-    pub fn check_clan_nickname(
-        &mut self,
-        clan_id: ClanId,
-        nick_name: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn check_clan_nickname(&self, clan_id: ClanId, nick_name: String, cx: &App) -> Task<bool> {
         let api = self.api.clone();
-        let nick_name = nick_name.to_string();
-        cx.spawn(async move |this, cx| {
-            let is_dup = api
-                .check_duplicate_clan_nickname(clan_id.get(), &nick_name)
+        cx.spawn(async move |_| {
+            api.check_duplicate_clan_nickname(clan_id.get(), &nick_name)
                 .await
-                .unwrap_or(false);
-            let _ = this.update(cx, |this, cx| {
-                this.nickname_duplicate = is_dup;
-                cx.emit(AccountEvent::NicknameDuplicateChecked(is_dup));
-                cx.notify();
-            });
+                .unwrap_or_else(|err| {
+                    tracing::warn!("clan nickname duplicate check failed: {err:#}");
+                    false
+                })
         })
-        .detach();
     }
 }
 

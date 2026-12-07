@@ -83,7 +83,7 @@ impl SingleInstance {
         let mut last_bind_error = None;
         for socket_path in Self::socket_paths() {
             if let Some(parent) = socket_path.parent()
-                && let Err(e) = std::fs::create_dir_all(parent)
+                && let Err(e) = crate::control::create_secure_socket_dir(parent)
             {
                 last_bind_error = Some(e);
                 continue;
@@ -124,18 +124,32 @@ impl SingleInstance {
         }))
     }
 
-    /// Try to become the owner of `socket_path`.
     #[cfg(unix)]
     fn claim(socket_path: &std::path::Path) -> Claim {
-        // A peer that answers owns the lock; a refused connection means the
-        // file outlived the process that made it and can be cleared.
-        if socket_path.exists() {
-            match std::os::unix::net::UnixStream::connect(socket_path) {
-                Ok(stream) => return Claim::Taken(stream),
-                Err(_) => {
-                    let _ = std::fs::remove_file(socket_path);
+        match std::fs::symlink_metadata(socket_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Claim::Failed(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("socket path is a symlink: {}", socket_path.display()),
+                    ));
+                }
+                if let Err(e) = crate::control::check_metadata_owned_by_uid(
+                    &meta,
+                    crate::control::current_euid(),
+                    socket_path,
+                ) {
+                    return Claim::Failed(e);
+                }
+                match std::os::unix::net::UnixStream::connect(socket_path) {
+                    Ok(stream) => return Claim::Taken(stream),
+                    Err(_) => {
+                        let _ = std::fs::remove_file(socket_path);
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Claim::Failed(e),
         }
 
         Self::bind_or_detect(socket_path)
@@ -146,11 +160,20 @@ impl SingleInstance {
     #[cfg(unix)]
     fn bind_or_detect(socket_path: &std::path::Path) -> Claim {
         match std::os::unix::net::UnixListener::bind(socket_path) {
-            Ok(listener) => Claim::Ours(listener),
+            Ok(listener) => {
+                if let Err(e) = crate::control::set_socket_permissions_0600(socket_path) {
+                    let _ = std::fs::remove_file(socket_path);
+                    return Claim::Failed(e);
+                }
+                Claim::Ours(listener)
+            }
             // Somebody claimed the path between the probe above and this bind.
             // Ask who: a live peer means we are the second instance after all,
             // and must not wander off to bind a different candidate.
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if let Err(owner_err) = crate::control::check_current_user_owned(socket_path) {
+                    return Claim::Failed(owner_err);
+                }
                 match std::os::unix::net::UnixStream::connect(socket_path) {
                     Ok(stream) => Claim::Taken(stream),
                     Err(_) => Claim::Failed(e),
@@ -207,7 +230,10 @@ impl SingleInstance {
         // bytes before the user name. The readable path above then overruns
         // `sun_path` for anything but a short login name, so keep a
         // fixed-width per-user fallback that always fits.
-        paths.push(tmp.join(format!("mezon-{:08x}.sock", Self::user_digest(user) as u32)));
+        paths.push(
+            tmp.join(format!("mezon-{:08x}", Self::user_digest(user) as u32))
+                .join("app.sock"),
+        );
 
         paths.retain(|path| path.as_os_str().len() <= Self::MAX_SOCKET_PATH);
         paths
@@ -571,6 +597,21 @@ mod tests {
     }
 
     #[test]
+    fn claimed_socket_has_0600_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = scratch_socket();
+        assert!(matches!(SingleInstance::claim(&path), Claim::Ours(_)));
+        let mode = std::fs::symlink_metadata(&path)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
     fn detects_a_live_owner() {
         let path = scratch_socket();
         let _owner = std::os::unix::net::UnixListener::bind(&path).expect("bind owner");
@@ -631,5 +672,77 @@ mod tests {
             loggable_url("mezonapp://chat/clans/1/channels/2"),
             "mezonapp://chat/clans/1/channels/2"
         );
+    }
+
+    #[test]
+    fn secure_socket_dir_is_created_with_0700_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("mezon-desktop-test");
+        crate::control::create_secure_socket_dir(&dir).expect("create secure dir");
+
+        let mode = std::fs::symlink_metadata(&dir)
+            .expect("stat dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn pre_existing_owned_0755_dir_is_repaired_to_0700() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("mezon-desktop-upgrade");
+        std::fs::create_dir(&dir).expect("create dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+
+        crate::control::create_secure_socket_dir(&dir).expect("repair owned 0755 dir");
+        let mode = std::fs::symlink_metadata(&dir)
+            .expect("stat dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn pre_existing_regular_file_as_dir_is_rejected() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let file_path = base.path().join("not-a-dir");
+        std::fs::write(&file_path, b"occupied").expect("write file");
+
+        let err = crate::control::create_secure_socket_dir(&file_path)
+            .expect_err("non-directory must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn pre_existing_symlink_dir_is_rejected() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let target = base.path().join("target");
+        std::fs::create_dir(&target).expect("create target");
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let err = crate::control::create_secure_socket_dir(&link)
+            .expect_err("symlink dir must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn owner_predicate_rejects_different_uid() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let path = base.path().join("sock");
+        std::fs::write(&path, b"").expect("write file");
+        let meta = std::fs::symlink_metadata(&path).expect("stat file");
+
+        let uid = crate::control::current_euid();
+        assert!(crate::control::check_metadata_owned_by_uid(&meta, uid, &path).is_ok());
+        let err = crate::control::check_metadata_owned_by_uid(&meta, uid.wrapping_add(1), &path)
+            .expect_err("different uid must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

@@ -29,7 +29,7 @@ pub enum MediaFilter {
 }
 
 impl MediaFilter {
-    fn matches(self, att: &ChannelAttachment) -> bool {
+    pub fn matches(self, att: &ChannelAttachment) -> bool {
         match self {
             MediaFilter::Image => att.is_image,
             MediaFilter::Video => att.is_video,
@@ -263,7 +263,7 @@ pub async fn fetch_channel_attachments(
         .list_channel_attachments(clan_id.0, channel_id.0, "", 0, limit, before, after)
         .await?;
     let raw_count = list.len();
-    let oldest_create_time = list.last().map(|a| a.create_time_seconds);
+    let oldest_create_time = list.iter().map(|a| a.create_time_seconds).min();
     let media: Vec<ChannelAttachment> = list
         .into_iter()
         .map(|a| ChannelAttachment::from_api(a, channel_id, clan_id, &cfg))
@@ -302,7 +302,7 @@ pub fn next_page_has_more(raw_count: usize, limit: i32, new_items: usize) -> boo
     initial_page_has_more(raw_count, limit) && new_items > 0
 }
 
-fn keeps_paging_past_empty_page(added: usize, has_more_before: bool, empty_pages: u8) -> bool {
+pub fn keeps_paging_past_empty_page(added: usize, has_more_before: bool, empty_pages: u8) -> bool {
     added == 0 && has_more_before && empty_pages < GALLERY_EMPTY_PAGE_CHAIN
 }
 
@@ -602,6 +602,12 @@ impl GalleryStore {
         self.by_channel
             .get(&channel_id)
             .is_some_and(|c| c.has_more_before)
+    }
+
+    pub fn oldest_fetched(&self, channel_id: ChannelId) -> Option<u32> {
+        self.by_channel
+            .get(&channel_id)
+            .and_then(|c| c.oldest_fetched)
     }
 
     pub fn has_more_after(&self, channel_id: ChannelId) -> bool {
@@ -1117,6 +1123,33 @@ mod tests {
         ));
         assert!(!keeps_paging_past_empty_page(1, true, 1));
         assert!(!keeps_paging_past_empty_page(0, false, 1));
+    }
+
+    #[test]
+    fn oldest_fetched_is_the_scanned_cursor_until_the_channel_resets() {
+        let api = Arc::new(AppApi::new(
+            Arc::new(mezon_client::TransportClient::new(String::new())),
+            String::new(),
+        ));
+        let mut store = GalleryStore {
+            by_channel: HashMap::new(),
+            api,
+        };
+        let channel = ChannelId(1);
+        assert_eq!(store.oldest_fetched(channel), None);
+
+        store.by_channel.insert(
+            channel,
+            GalleryChannel {
+                attachments: vec![att(1, 2_000, "image/png")],
+                oldest_fetched: Some(1_500),
+                ..GalleryChannel::default()
+            },
+        );
+        assert_eq!(store.oldest_fetched(channel), Some(1_500));
+
+        store.reset_channel_attachments(channel);
+        assert_eq!(store.oldest_fetched(channel), None);
     }
 
     #[test]

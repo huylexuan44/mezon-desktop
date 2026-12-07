@@ -104,7 +104,7 @@ impl CreateCategoryModal {
             store.create_category(self.clan_id, name, cx)
         });
         self._create_task = Some(cx.spawn(async move |this, cx| match task.await {
-            Ok(()) => {
+            Ok(_) => {
                 cx.update(|cx| {
                     Shell::global(cx).update(cx, |shell, cx| shell.close_modal(cx));
                 });

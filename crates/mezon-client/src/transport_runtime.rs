@@ -2869,7 +2869,6 @@ impl TransportClient {
         is_public: bool,
         mode: i32,
         attachments: Vec<mezon_proto::api::MessageAttachment>,
-        mentions: Vec<crate::transport::OutgoingMention>,
     ) -> Result<()> {
         let transport = self.inner.clone();
         let content_raw = content_raw.to_string();
@@ -2885,7 +2884,6 @@ impl TransportClient {
                         is_public,
                         mode,
                         attachments,
-                        mentions,
                     )
                     .await
             })

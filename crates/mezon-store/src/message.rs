@@ -2486,7 +2486,8 @@ pub(crate) fn compute_show_forwarded_label(prev: Option<&Message>, msg: &Message
     if !prev.is_forwarded {
         return true;
     }
-    !same_message_sender(prev, msg) || (msg.create_time - prev.create_time).abs() > 600_000
+    !same_message_sender(prev, msg)
+        || (msg.create_time - prev.create_time).abs() >= COMBINE_TIME_WINDOW
 }
 
 pub fn message_sort_key(m: &Message) -> (u8, i64) {
@@ -3175,6 +3176,15 @@ mod tests {
         assert!(compute_show_forwarded_label(
             Some(&prev),
             &forwarded(2, "7", 110)
+        ));
+    }
+
+    #[test]
+    fn forwarded_label_returns_when_the_avatar_group_breaks() {
+        let prev = forwarded(1, "42", 100);
+        assert!(compute_show_forwarded_label(
+            Some(&prev),
+            &forwarded(2, "42", 100 + COMBINE_TIME_WINDOW)
         ));
     }
 

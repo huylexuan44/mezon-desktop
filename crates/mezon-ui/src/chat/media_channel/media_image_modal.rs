@@ -901,6 +901,9 @@ impl MediaImageModal {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.drag_from = None;
+                }
                 if let Some(from) = this.drag_from {
                     this.pan.x += ev.position.x - from.x;
                     this.pan.y += ev.position.y - from.y;
@@ -909,6 +912,12 @@ impl MediaImageModal {
                 }
             }))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
+                    this.drag_from = None;
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
                     this.drag_from = None;
