@@ -5106,5 +5106,15 @@
   "setting.profile.proFrame.group.tet": "Месяцовы Новы год",
   "setting.profile.proFrame.group.xmas": "Каляды",
   "setting.profile.proFrame.group.legend": "Легенды",
-  "setting.profile.proFrame.group.it": "Айцішнікі"
+  "setting.profile.proFrame.group.it": "Айцішнікі",
+  "contextMenu.translateMessage": "Перакласці паведамленне",
+  "contextMenu.hideTranslation": "Схаваць пераклад",
+  "chat.translation.translating": "Пераклад...",
+  "chat.translation.translatedTo": "Перакладзена на",
+  "chat.translation.hide": "Схаваць пераклад",
+  "chat.translation.retry": "Паўтарыць",
+  "chat.translation.copy": "Скапіяваць пераклад",
+  "chat.translation.failed": "Памылка перакладу",
+  "chat.translation.showOriginal": "Паказаць арыгінал",
+  "chat.translation.showTranslation": "Паказаць пераклад"
 }

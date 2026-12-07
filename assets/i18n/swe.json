@@ -5107,5 +5107,15 @@
   "setting.profile.proFrame.group.tet": "Månnyår",
   "setting.profile.proFrame.group.xmas": "Jul",
   "setting.profile.proFrame.group.legend": "Legendariskt",
-  "setting.profile.proFrame.group.it": "Techteamet"
+  "setting.profile.proFrame.group.it": "Techteamet",
+  "contextMenu.translateMessage": "Översätt meddelande",
+  "contextMenu.hideTranslation": "Dölj översättning",
+  "chat.translation.translating": "Översätter...",
+  "chat.translation.translatedTo": "Översatt till",
+  "chat.translation.hide": "Dölj översättning",
+  "chat.translation.retry": "Försök igen",
+  "chat.translation.copy": "Kopiera översättning",
+  "chat.translation.failed": "Översättningen misslyckades",
+  "chat.translation.showOriginal": "Visa original",
+  "chat.translation.showTranslation": "Visa översättning"
 }

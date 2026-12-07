@@ -254,4 +254,36 @@ mod tests {
         assert!(t("en", "proPlan.confirmDescription").contains("1 year"));
         assert!(t("vi", "proPlan.confirmDescription").contains("1 năm"));
     }
+
+    #[test]
+    fn message_translation_strings_resolved_in_every_locale() {
+        const KEYS: &[&str] = &[
+            "contextMenu.translateMessage",
+            "contextMenu.hideTranslation",
+            "chat.translation.translating",
+            "chat.translation.translatedTo",
+            "chat.translation.showOriginal",
+            "chat.translation.showTranslation",
+            "chat.translation.hide",
+            "chat.translation.retry",
+            "chat.translation.copy",
+            "chat.translation.failed",
+        ];
+        for locale in LOCALES {
+            for key in KEYS {
+                assert!(
+                    data(locale).contains_key(*key),
+                    "locale {locale} is missing {key}"
+                );
+                assert_ne!(
+                    t(locale, key),
+                    *key,
+                    "locale {locale} did not resolve {key}"
+                );
+            }
+        }
+        assert_eq!(t("en", "contextMenu.translateMessage"), "Translate Message");
+        assert_eq!(t("vi", "contextMenu.translateMessage"), "Dịch tin nhắn");
+        assert_eq!(t("jpn", "contextMenu.translateMessage"), "メッセージを翻訳");
+    }
 }

@@ -4,6 +4,7 @@ use mezon_store::{
     AppConfig, ChannelId, ChannelPermissionsStore, DirectKind, DirectMessageStore, EmojiStore,
     MentionTarget, Message, MessageCode, MessageId, MessageRef, MessagesStore,
     PERMISSION_DELETE_MESSAGE, PinnedMessagesStore, QuickMenuStore, ThreadsStore, TopicsStore,
+    TranslateStore, TranslationStatus, map_app_locale_to_translate_lang,
 };
 
 use super::channel_messages::ChannelMessages;
@@ -11,6 +12,7 @@ use super::content::{clicked_menu_link, first_link, open_message_link};
 use super::forward_modal::ForwardMessageModal;
 use super::pin_confirm_modals::ConfirmPinMessageModal;
 use super::report_modal::ReportMessageModal;
+use super::translation_card::active_in_place_translation;
 use crate::app::shell::Shell;
 use crate::chat::mention_input::{CopiedMention, clipboard_item_with_mentions};
 use crate::components::primitives::{ContextMenu, IconName};
@@ -264,6 +266,81 @@ pub(crate) fn topic_edit_blocked(msg: &Message, is_topic_box: bool, cx: &App) ->
             .is_init_topic_message(msg.id)
     } else {
         channel_delete_blocked(msg, cx)
+    }
+}
+
+pub(crate) fn message_is_translatable(msg: &Message) -> bool {
+    !msg.content.trim().is_empty()
+        && msg.code != MessageCode::Poll
+        && msg.poll.is_none()
+        && !msg.is_deleted_placeholder
+        && msg.call_log.is_none()
+        && msg.code != MessageCode::SendToken
+        && msg.code != MessageCode::Location
+        && msg.location.is_none()
+        && msg.command.is_none()
+}
+
+fn append_translate_item(menu: ContextMenu, msg: &Message, locale: &str, cx: &App) -> ContextMenu {
+    if !message_is_translatable(msg) {
+        return menu;
+    }
+    let target = msg.message_ref();
+    let visible_state = TranslateStore::try_global(cx).and_then(|store| {
+        let store_ref = store.read(cx);
+        let entry = store_ref.visible_for(target, &msg.content)?;
+        Some((
+            matches!(entry.status, TranslationStatus::Ready { .. }),
+            entry.showing_original,
+        ))
+    });
+    match visible_state {
+        Some((true, false)) => menu.item_trailing_icon(
+            mezon_i18n::t(locale, "chat.translation.showOriginal"),
+            IconName::Language,
+            move |_, cx| {
+                if let Some(store) = TranslateStore::try_global(cx) {
+                    store.update(cx, |store, cx| {
+                        store.set_showing_original(target, true, cx);
+                    });
+                }
+            },
+        ),
+        Some((true, true)) => menu.item_trailing_icon(
+            mezon_i18n::t(locale, "chat.translation.showTranslation"),
+            IconName::Language,
+            move |_, cx| {
+                if let Some(store) = TranslateStore::try_global(cx) {
+                    store.update(cx, |store, cx| {
+                        store.set_showing_original(target, false, cx);
+                    });
+                }
+            },
+        ),
+        Some((false, _)) => menu.item_trailing_icon(
+            mezon_i18n::t(locale, "contextMenu.hideTranslation"),
+            IconName::Language,
+            move |_, cx| {
+                if let Some(store) = TranslateStore::try_global(cx) {
+                    store.update(cx, |store, cx| store.hide(target, cx));
+                }
+            },
+        ),
+        None => {
+            let content = msg.content.clone();
+            let target_lang = map_app_locale_to_translate_lang(locale);
+            menu.item_trailing_icon(
+                mezon_i18n::t(locale, "contextMenu.translateMessage"),
+                IconName::Language,
+                move |_, cx| {
+                    if let Some(store) = TranslateStore::try_global(cx) {
+                        store.update(cx, |store, cx| {
+                            store.translate(target, content.clone(), target_lang, false, cx);
+                        });
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -551,14 +628,19 @@ fn build_topic_menu(
     }
 
     if !msg.content.is_empty() && !is_poll {
+        let translated = active_in_place_translation(msg, cx);
         let content = msg.content.clone();
         let targets = msg.mention_targets.clone();
         menu = menu.separator().item_trailing_icon(
             t("contextMenu.copyText"),
             IconName::Copy,
             move |_, cx| {
-                let mentions = copied_mentions_from_targets(&content, &targets);
-                cx.write_to_clipboard(clipboard_item_with_mentions(content.clone(), mentions));
+                if let Some(translated) = &translated {
+                    cx.write_to_clipboard(ClipboardItem::new_string(translated.to_string()));
+                } else {
+                    let mentions = copied_mentions_from_targets(&content, &targets);
+                    cx.write_to_clipboard(clipboard_item_with_mentions(content.clone(), mentions));
+                }
             },
         );
     }
@@ -575,6 +657,8 @@ fn build_topic_menu(
             },
         );
     }
+
+    menu = append_translate_item(menu, msg, locale, cx);
 
     {
         let target = msg.message_ref();
@@ -780,11 +864,16 @@ fn build_channel_menu(
     }
 
     if !msg.content.is_empty() && !is_poll {
+        let translated = active_in_place_translation(msg, cx);
         let content = msg.content.clone();
         let targets = msg.mention_targets.clone();
         menu = menu.item_trailing_icon(t("contextMenu.copyText"), IconName::Copy, move |_, cx| {
-            let mentions = copied_mentions_from_targets(&content, &targets);
-            cx.write_to_clipboard(clipboard_item_with_mentions(content.clone(), mentions));
+            if let Some(translated) = &translated {
+                cx.write_to_clipboard(ClipboardItem::new_string(translated.to_string()));
+            } else {
+                let mentions = copied_mentions_from_targets(&content, &targets);
+                cx.write_to_clipboard(clipboard_item_with_mentions(content.clone(), mentions));
+            }
         });
     }
 
@@ -800,6 +889,8 @@ fn build_channel_menu(
             },
         );
     }
+
+    menu = append_translate_item(menu, msg, locale, cx);
 
     if !is_pinned {
         let message_id = msg.id;
@@ -1226,5 +1317,34 @@ mod copy_text_tests {
         assert_eq!(mentions.len(), 1);
         assert_eq!(mentions[0].display, "@An");
         assert_eq!(mentions[0].at, at);
+    }
+}
+
+#[cfg(test)]
+mod translate_menu_tests {
+    use super::message_is_translatable;
+    use mezon_store::{Message, MessageCode, MessageId};
+
+    #[test]
+    fn allows_plain_non_empty_messages_and_rejects_special_types() {
+        let plain = Message::new(MessageId(1), "Hello world", "1", "Alice", 0);
+        assert!(message_is_translatable(&plain));
+
+        let blank = Message::new(MessageId(2), "   \n ", "1", "Alice", 0);
+        assert!(!message_is_translatable(&blank));
+
+        let mut deleted = plain.clone();
+        deleted.is_deleted_placeholder = true;
+        assert!(!message_is_translatable(&deleted));
+
+        for code in [
+            MessageCode::Poll,
+            MessageCode::SendToken,
+            MessageCode::Location,
+        ] {
+            let mut special = plain.clone();
+            special.code = code;
+            assert!(!message_is_translatable(&special), "{code:?}");
+        }
     }
 }

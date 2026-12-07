@@ -5106,5 +5106,15 @@
   "setting.profile.proFrame.group.tet": "Maannieuwjaar",
   "setting.profile.proFrame.group.xmas": "Kerstmis",
   "setting.profile.proFrame.group.legend": "Legendarisch",
-  "setting.profile.proFrame.group.it": "Techteam"
+  "setting.profile.proFrame.group.it": "Techteam",
+  "contextMenu.translateMessage": "Bericht vertalen",
+  "contextMenu.hideTranslation": "Vertaling verbergen",
+  "chat.translation.translating": "Vertalen...",
+  "chat.translation.translatedTo": "Vertaald naar",
+  "chat.translation.hide": "Vertaling verbergen",
+  "chat.translation.retry": "Opnieuw proberen",
+  "chat.translation.copy": "Vertaling kopiëren",
+  "chat.translation.failed": "Vertalen mislukt",
+  "chat.translation.showOriginal": "Origineel tonen",
+  "chat.translation.showTranslation": "Vertaling tonen"
 }

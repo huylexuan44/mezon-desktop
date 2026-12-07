@@ -1076,6 +1076,7 @@ fn open_main_window(
     mezon_store::EmojiStore::init(api.clone(), cx);
     mezon_store::StickerStore::init(api.clone(), cx);
     mezon_store::GifStore::init(cx);
+    mezon_store::TranslateStore::init(cx);
     mezon_store::ChannelMembersStore::init(api.clone(), cx);
     mezon_store::ChannelPermissionsStore::init(api.clone(), cx);
     mezon_store::ChannelUsersStore::init(api.clone(), cx);

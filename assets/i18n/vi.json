@@ -5106,5 +5106,15 @@
   "setting.profile.proFrame.group.tet": "Tết",
   "setting.profile.proFrame.group.xmas": "Giáng sinh",
   "setting.profile.proFrame.group.legend": "Huyền thoại",
-  "setting.profile.proFrame.group.it": "Dân IT"
+  "setting.profile.proFrame.group.it": "Dân IT",
+  "contextMenu.translateMessage": "Dịch tin nhắn",
+  "contextMenu.hideTranslation": "Ẩn bản dịch",
+  "chat.translation.translating": "Đang dịch...",
+  "chat.translation.translatedTo": "Đã dịch sang",
+  "chat.translation.hide": "Ẩn bản dịch",
+  "chat.translation.retry": "Thử lại",
+  "chat.translation.copy": "Sao chép bản dịch",
+  "chat.translation.failed": "Dịch thất bại",
+  "chat.translation.showOriginal": "Xem bản gốc",
+  "chat.translation.showTranslation": "Xem bản dịch"
 }

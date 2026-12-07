@@ -5106,5 +5106,15 @@
   "setting.profile.proFrame.group.tet": "Місячний Новий рік",
   "setting.profile.proFrame.group.xmas": "Різдво",
   "setting.profile.proFrame.group.legend": "Легендарні",
-  "setting.profile.proFrame.group.it": "Айтівці"
+  "setting.profile.proFrame.group.it": "Айтівці",
+  "contextMenu.translateMessage": "Перекласти повідомлення",
+  "contextMenu.hideTranslation": "Сховати переклад",
+  "chat.translation.translating": "Переклад...",
+  "chat.translation.translatedTo": "Перекладено на",
+  "chat.translation.hide": "Сховати переклад",
+  "chat.translation.retry": "Повторити",
+  "chat.translation.copy": "Копіювати переклад",
+  "chat.translation.failed": "Помилка перекладу",
+  "chat.translation.showOriginal": "Показати оригінал",
+  "chat.translation.showTranslation": "Показати переклад"
 }

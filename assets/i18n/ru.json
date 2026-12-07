@@ -5349,5 +5349,15 @@
   "setting.profile.proFrame.group.tet": "Лунный Новый год",
   "setting.profile.proFrame.group.xmas": "Рождество",
   "setting.profile.proFrame.group.legend": "Легендарные",
-  "setting.profile.proFrame.group.it": "Айтишники"
+  "setting.profile.proFrame.group.it": "Айтишники",
+  "contextMenu.translateMessage": "Перевести сообщение",
+  "contextMenu.hideTranslation": "Скрыть перевод",
+  "chat.translation.translating": "Перевод...",
+  "chat.translation.translatedTo": "Переведено на",
+  "chat.translation.hide": "Скрыть перевод",
+  "chat.translation.retry": "Повторить",
+  "chat.translation.copy": "Скопировать перевод",
+  "chat.translation.failed": "Не удалось перевести",
+  "chat.translation.showOriginal": "Показать оригинал",
+  "chat.translation.showTranslation": "Показать перевод"
 }

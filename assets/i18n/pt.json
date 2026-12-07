@@ -5107,5 +5107,15 @@
   "setting.profile.proFrame.group.tet": "Ano Novo Lunar",
   "setting.profile.proFrame.group.xmas": "Natal",
   "setting.profile.proFrame.group.legend": "Lendário",
-  "setting.profile.proFrame.group.it": "Equipe de TI"
+  "setting.profile.proFrame.group.it": "Equipe de TI",
+  "contextMenu.translateMessage": "Traduzir mensagem",
+  "contextMenu.hideTranslation": "Ocultar tradução",
+  "chat.translation.translating": "Traduzindo...",
+  "chat.translation.translatedTo": "Traduzido para",
+  "chat.translation.hide": "Ocultar tradução",
+  "chat.translation.retry": "Tentar novamente",
+  "chat.translation.copy": "Copiar tradução",
+  "chat.translation.failed": "Falha na tradução",
+  "chat.translation.showOriginal": "Mostrar original",
+  "chat.translation.showTranslation": "Mostrar tradução"
 }

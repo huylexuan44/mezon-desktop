@@ -5107,5 +5107,15 @@
   "setting.profile.proFrame.group.tet": "설날",
   "setting.profile.proFrame.group.xmas": "크리스마스",
   "setting.profile.proFrame.group.legend": "전설",
-  "setting.profile.proFrame.group.it": "IT 팀"
+  "setting.profile.proFrame.group.it": "IT 팀",
+  "contextMenu.translateMessage": "메시지 번역",
+  "contextMenu.hideTranslation": "번역 숨기기",
+  "chat.translation.translating": "번역 중...",
+  "chat.translation.translatedTo": "번역 언어:",
+  "chat.translation.hide": "번역 숨기기",
+  "chat.translation.retry": "다시 시도",
+  "chat.translation.copy": "번역 복사",
+  "chat.translation.failed": "번역 실패",
+  "chat.translation.showOriginal": "원본 보기",
+  "chat.translation.showTranslation": "번역 보기"
 }

@@ -74,6 +74,7 @@ pub mod text_utils;
 pub mod threads;
 pub mod topic_badges;
 pub mod topics;
+pub mod translate;
 pub mod ui_state;
 pub mod upload_jobs;
 pub mod user_profile;
@@ -302,6 +303,11 @@ pub use threads::{
 };
 pub use topic_badges::{TopicBadgeEvent, TopicBadgeStore};
 pub use topics::{TopicsEvent, TopicsStore};
+pub use translate::{
+    MAX_TRANSLATION_ENTRIES, MessageTranslationEntry, TRANSLATE_LANGUAGES, TranslateEvent,
+    TranslateLanguage, TranslateStore, TranslationStatus, map_app_locale_to_translate_lang,
+    translate_language_label,
+};
 pub use ui_state::UiState;
 pub use user_profile::{
     ProfileBadge, ProfileContext, UserProfileView, active_clan_id, cached_username,

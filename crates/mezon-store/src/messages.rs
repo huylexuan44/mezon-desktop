@@ -6140,6 +6140,7 @@ impl MessagesStore {
             return;
         };
         if let Some(index) = channel.messages.remove_id(message_id) {
+            defer_clear_translation(MessageRef::new(storage_id, message_id), cx);
             if is_active {
                 cx.emit(MessagesEvent::RemovedAt { index, message_id });
             }
@@ -7771,6 +7772,7 @@ impl MessagesStore {
             }
         }
         self.retreat_last_message(storage_id, message_id);
+        defer_clear_translation(MessageRef::new(storage_id, message_id), cx);
 
         let is_active = self.active_channel_id == Some(storage_id);
         let deleted_topic_id = self
@@ -9432,6 +9434,14 @@ fn apply_local_sources(
         }
     }
     changed
+}
+
+fn defer_clear_translation(target: MessageRef, cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some(translate) = crate::translate::TranslateStore::try_global(cx) {
+            translate.update(cx, |store, cx| store.clear(target, cx));
+        }
+    });
 }
 
 fn mark_pending_attachments_uploading(attachments: &mut [MessageAttachment]) {

@@ -102,6 +102,7 @@ pub struct AppConfig {
     pub anonymous_user_id: String,
     pub max_length_name_allowed: u32,
     pub update_url: String,
+    pub translate_api_url: String,
     pub captcha_url: String,
     pub captcha_site_key: String,
 
@@ -202,6 +203,7 @@ impl AppConfig {
             anonymous_user_id: "1767478432163172999".into(),
             max_length_name_allowed: 64,
             update_url: "https://cdn.komu.vn/desktop/release/latest/".into(),
+            translate_api_url: "https://talk.mezon.vn/api/translate".into(),
             captcha_url: String::new(),
             captcha_site_key: "mzc_pk_dev_mezon".into(),
 
@@ -395,6 +397,10 @@ impl AppConfig {
                 defaults.max_length_name_allowed,
             ),
             update_url: opt_str(baked_env::NX_UPDATE_URL, &defaults.update_url),
+            translate_api_url: opt_str(
+                baked_env::NX_CHAT_APP_TRANSLATE_API_URL,
+                &defaults.translate_api_url,
+            ),
             captcha_url: opt_str(baked_env::NX_CHAT_APP_CAPTCHA_URL, default_captcha_url),
             captcha_site_key: opt_str(
                 baked_env::NX_CHAT_APP_CAPTCHA_SITE_KEY,

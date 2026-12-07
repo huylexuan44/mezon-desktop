@@ -25,6 +25,7 @@ use super::quick_reaction::{
 use super::selection::CornerKind;
 use super::token_transaction_card::render_token_transaction_card;
 use super::topic_view_button::render_topic_view_button;
+use super::translation_card::render_translation_footer;
 use crate::chat::mention_input::MentionInput;
 
 const GROUP_MARGIN_TOP: f32 = 10.;
@@ -163,6 +164,10 @@ pub fn render_user_message(
         && msg.call_log.is_none()
         && display_location.is_none()
         && msg.code != MessageCode::SendToken;
+    if shows_text_content && let Some(translation_footer) = render_translation_footer(msg, ctx, cx)
+    {
+        body_column = body_column.child(translation_footer);
+    }
     if ephemeral && shows_text_content && command.is_none() {
         body_column = body_column.child(render_ephemeral_notice(msg, ctx));
     }
