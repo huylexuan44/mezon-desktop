@@ -9,8 +9,6 @@ use crate::transport_runtime::{http_client, runtime};
 
 pub const DEFAULT_TRANSLATE_API_URL: &str = "https://talk.mezon.vn/api/translate";
 pub const MAX_TRANSLATE_TEXT_LENGTH: usize = 12_000;
-pub const MAX_BATCH_ITEMS: usize = 32;
-pub const MAX_BATCH_TOTAL_CHARS: usize = 24_000;
 
 const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSLATE_MAX_RESPONSE_BYTES: usize = 512 * 1024;
@@ -50,40 +48,6 @@ pub struct TranslateResponse {
     pub latency_ms: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TranslateBatchRequest {
-    pub texts: Vec<String>,
-    pub target_lang: String,
-    pub source_lang: String,
-    pub tone: String,
-    pub preserve_formatting: bool,
-}
-
-impl TranslateBatchRequest {
-    pub fn new(texts: Vec<String>, target_lang: impl Into<String>) -> Self {
-        Self {
-            texts,
-            target_lang: target_lang.into(),
-            source_lang: "auto".to_string(),
-            tone: "natural".to_string(),
-            preserve_formatting: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TranslateBatchResponse {
-    pub translations: Vec<String>,
-    #[serde(default)]
-    pub source_lang: String,
-    #[serde(default)]
-    pub target_lang: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub latency_ms: f64,
-}
-
 pub fn normalize_translate_url(configured: &str) -> String {
     let trimmed = configured.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -96,23 +60,6 @@ pub fn normalize_translate_url(configured: &str) -> String {
         return trimmed.to_string();
     }
     format!("{trimmed}/api/translate")
-}
-
-pub fn normalize_translate_batch_url(configured: &str) -> String {
-    let trimmed = configured.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return format!("{DEFAULT_TRANSLATE_API_URL}/batch");
-    }
-    if trimmed.ends_with("/translate/batch") {
-        return trimmed.to_string();
-    }
-    if trimmed.ends_with("/api/translate") || trimmed.ends_with("/v1/translate") {
-        return format!("{trimmed}/batch");
-    }
-    if let Some(base) = trimmed.strip_suffix("/translate") {
-        return format!("{base}/api/translate/batch");
-    }
-    format!("{trimmed}/api/translate/batch")
 }
 
 pub fn validate_translate_text(text: &str) -> Result<()> {
@@ -135,41 +82,6 @@ pub fn validate_target_lang(target_lang: &str) -> Result<()> {
     }
     if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("detect") {
         anyhow::bail!("target_lang must be a specific language, not '{trimmed}'");
-    }
-    Ok(())
-}
-
-pub fn validate_batch_texts(texts: &[String]) -> Result<()> {
-    if texts.is_empty() {
-        anyhow::bail!("texts must not be empty");
-    }
-    if texts.len() > MAX_BATCH_ITEMS {
-        anyhow::bail!(
-            "batch exceeds maximum limit of {MAX_BATCH_ITEMS} items (got {})",
-            texts.len()
-        );
-    }
-    let mut total_chars = 0usize;
-    let mut has_non_empty = false;
-    for (idx, item) in texts.iter().enumerate() {
-        if !item.trim().is_empty() {
-            has_non_empty = true;
-        }
-        let len = item.chars().count();
-        if len > MAX_TRANSLATE_TEXT_LENGTH {
-            anyhow::bail!(
-                "texts[{idx}] exceeds maximum limit of {MAX_TRANSLATE_TEXT_LENGTH} characters (got {len})"
-            );
-        }
-        total_chars = total_chars.saturating_add(len);
-    }
-    if !has_non_empty {
-        anyhow::bail!("batch must contain at least one non-empty text");
-    }
-    if total_chars > MAX_BATCH_TOTAL_CHARS {
-        anyhow::bail!(
-            "total batch size exceeds maximum limit of {MAX_BATCH_TOTAL_CHARS} characters (got {total_chars})"
-        );
     }
     Ok(())
 }
@@ -218,25 +130,6 @@ pub async fn translate_request(
     validate_translate_text(&request.text)?;
     validate_target_lang(&request.target_lang)?;
     let endpoint = normalize_translate_url(api_url);
-    post_json(endpoint, &request).await
-}
-
-pub async fn translate_batch(
-    api_url: &str,
-    texts: Vec<String>,
-    target_lang: &str,
-) -> Result<TranslateBatchResponse> {
-    let request = TranslateBatchRequest::new(texts, target_lang);
-    translate_batch_request(api_url, request).await
-}
-
-pub async fn translate_batch_request(
-    api_url: &str,
-    request: TranslateBatchRequest,
-) -> Result<TranslateBatchResponse> {
-    validate_batch_texts(&request.texts)?;
-    validate_target_lang(&request.target_lang)?;
-    let endpoint = normalize_translate_batch_url(api_url);
     post_json(endpoint, &request).await
 }
 
@@ -296,7 +189,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_single_and_batch_translate_urls() {
+    fn normalizes_translate_urls() {
         assert_eq!(
             normalize_translate_url("https://talk.mezon.vn"),
             "https://talk.mezon.vn/api/translate"
@@ -322,31 +215,6 @@ mod tests {
             "https://talk.mezon.vn/api/translate"
         );
         assert_eq!(normalize_translate_url("   "), DEFAULT_TRANSLATE_API_URL);
-
-        assert_eq!(
-            normalize_translate_batch_url("https://talk.mezon.vn"),
-            "https://talk.mezon.vn/api/translate/batch"
-        );
-        assert_eq!(
-            normalize_translate_batch_url("https://talk.mezon.vn/api/translate"),
-            "https://talk.mezon.vn/api/translate/batch"
-        );
-        assert_eq!(
-            normalize_translate_batch_url("https://talk.mezon.vn/api/translate/"),
-            "https://talk.mezon.vn/api/translate/batch"
-        );
-        assert_eq!(
-            normalize_translate_batch_url("https://talk.mezon.vn/v1/translate"),
-            "https://talk.mezon.vn/v1/translate/batch"
-        );
-        assert_eq!(
-            normalize_translate_batch_url("https://talk.mezon.vn/translate"),
-            "https://talk.mezon.vn/api/translate/batch"
-        );
-        assert_eq!(
-            normalize_translate_batch_url("https://talk.mezon.vn/api/translate/batch/"),
-            "https://talk.mezon.vn/api/translate/batch"
-        );
     }
 
     #[test]
@@ -380,15 +248,6 @@ mod tests {
         assert_eq!(minimal_resp.translated_text, "Bonjour");
         assert!(minimal_resp.source_lang.is_empty());
         assert_eq!(minimal_resp.latency_ms, 0.0);
-
-        let batch_req = TranslateBatchRequest::new(vec!["Hi".into(), "Bye".into()], "ja");
-        let batch_json = serde_json::to_value(&batch_req).unwrap();
-        assert_eq!(batch_json["texts"], serde_json::json!(["Hi", "Bye"]));
-        assert_eq!(batch_json["target_lang"], "ja");
-
-        let batch_resp: TranslateBatchResponse =
-            serde_json::from_str(r#"{"translations": ["こんにちは", "さようなら"]}"#).unwrap();
-        assert_eq!(batch_resp.translations, vec!["こんにちは", "さようなら"]);
     }
 
     #[test]
@@ -437,11 +296,5 @@ mod tests {
         assert!(validate_target_lang("AUTO").is_err());
         assert!(validate_target_lang("vi").is_ok());
         assert!(validate_target_lang("Ukrainian").is_ok());
-
-        assert!(validate_batch_texts(&[]).is_err());
-        assert!(validate_batch_texts(&["  ".into()]).is_err());
-        assert!(validate_batch_texts(&["hello".into()]).is_ok());
-        let too_many: Vec<String> = (0..=MAX_BATCH_ITEMS).map(|_| "x".into()).collect();
-        assert!(validate_batch_texts(&too_many).is_err());
     }
 }

@@ -164,13 +164,7 @@ pub fn render_user_message(
         && msg.call_log.is_none()
         && display_location.is_none()
         && msg.code != MessageCode::SendToken;
-    if shows_text_content
-        && !msg.is_deleted_placeholder
-        && msg.code != MessageCode::Location
-        && msg.code != MessageCode::Poll
-        && msg.poll.is_none()
-        && command.is_none()
-        && let Some(translation_footer) = render_translation_footer(msg, ctx, cx)
+    if shows_text_content && let Some(translation_footer) = render_translation_footer(msg, ctx, cx)
     {
         body_column = body_column.child(translation_footer);
     }
