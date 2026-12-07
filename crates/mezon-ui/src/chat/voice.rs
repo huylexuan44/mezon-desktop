@@ -4512,7 +4512,9 @@ fn control_bar(
     let record_badge = matches!(recording, RecordingState::Recording).then(|| {
         let elapsed = store.recording_elapsed().as_secs();
         let stalled = store.recording_stalled();
+        let voice = voice.clone();
         div()
+            .id("voice-record-badge")
             .flex()
             .flex_row()
             .items_center()
@@ -4523,6 +4525,21 @@ fn control_bar(
             .bg(gpui::rgba(0xc4362b26))
             .border_1()
             .border_color(gpui::rgb(LEAVE_RED))
+            .cursor_pointer()
+            .hover(|style| style.bg(gpui::rgba(0xc4362b4d)))
+            .when(!stalled, |el| {
+                el.tooltip(Tooltip::text(mezon_i18n::t(
+                    locale,
+                    "channelVoice.stopRecording",
+                )))
+            })
+            .on_click(move |_, _, cx| {
+                voice.update(cx, |store, cx| {
+                    if let Err(error) = store.request_stop_recording(cx) {
+                        tracing::warn!("could not stop the call recording: {error}");
+                    }
+                });
+            })
             .child(div().size(px(8.)).rounded_full().bg(gpui::rgb(LEAVE_RED)))
             .child(
                 div()
