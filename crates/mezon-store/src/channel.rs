@@ -17,13 +17,14 @@ use mezon_client::transport::{
 };
 use mezon_client::{
     ApiChannelApp, AppApi, ChannelAppLaunchParams, ConnectionStatus, RealtimeEvent,
-    build_channel_app_url,
+    build_channel_app_url, is_launchable_app_url,
 };
 
 use crate::KeyedCache;
 use crate::badge::BadgeService;
 use crate::channel_settings::ChannelSettingsStore;
 use crate::clan::{ClanEvent, ClanList};
+use crate::clan_template::{ClanTemplateError, ClanTemplateSection, build_clan_template};
 use crate::compose::ComposeStore;
 use crate::event_targets_user;
 use crate::messages::MessagesStore;
@@ -590,6 +591,7 @@ pub enum UpdateChannelOverviewError {
     Other(String),
 }
 
+const CLAN_TEMPLATE_CHANNEL_INTERVAL: Duration = Duration::from_millis(400);
 pub const MAX_CHANNEL_TOPIC_CHARS: usize = 512;
 pub const MAX_STREAM_THUMBNAIL_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -907,6 +909,10 @@ impl ChannelList {
         clan_name: String,
         cx: &mut Context<Self>,
     ) -> Task<Option<String>> {
+        if !is_launchable_app_url(&app_url) {
+            tracing::warn!(app_id, "channel app url rejected: non-http(s) or invalid");
+            return Task::ready(None);
+        }
         let api = self.api.clone();
         cx.spawn(async move |_this, _cx| {
             let hash = match api.generate_hash_channel_apps(app_id).await {
@@ -920,14 +926,14 @@ impl ChannelList {
                 tracing::warn!("generate_hash_channel_apps returned empty web_app_data");
                 return None;
             }
-            Some(build_channel_app_url(
+            build_channel_app_url(
                 &app_url,
                 ChannelAppLaunchParams {
                     web_app_data: &hash.web_app_data,
                     clan_id: &clan_id.0.to_string(),
                     clan_name: Some(&clan_name),
                 },
-            ))
+            )
         })
     }
 
@@ -3795,7 +3801,7 @@ impl ChannelList {
         clan_id: ClanId,
         name: String,
         cx: &mut Context<Self>,
-    ) -> Task<Result<(), CreateCategoryError>> {
+    ) -> Task<Result<String, CreateCategoryError>> {
         let trimmed = match validate_category_name(&name) {
             Ok(trimmed) => trimmed,
             Err(err) => return Task::ready(Err(err)),
@@ -3810,12 +3816,92 @@ impl ChannelList {
                 .await
                 .map_err(|e| CreateCategoryError::Other(e.to_string()))?;
             let category = category_from_desc(desc);
+            let category_id = category.id.clone();
             this.update(cx, |this, cx| {
                 this.apply_category_upsert(clan_id, category, cx);
             })
             .map_err(|_| CreateCategoryError::Other("store dropped".into()))?;
-            Ok(())
+            Ok(category_id)
         })
+    }
+
+    pub fn apply_clan_template(
+        &mut self,
+        clan_id: ClanId,
+        sections: &'static [ClanTemplateSection],
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), ClanTemplateError>> {
+        self.load_structure_for_clan(clan_id, cx);
+        let structure_ready = self.clan_structure_ready(clan_id);
+        let generation = self.reset_generation;
+        cx.spawn(async move |this, cx| {
+            structure_ready.await;
+            let default_category_id = this
+                .read_with(cx, |this, _| this.default_category_id(clan_id))
+                .map_err(|_| ClanTemplateError::Cancelled)?;
+            let mut category_cx = cx.clone();
+            let mut channel_cx = cx.clone();
+            build_clan_template(
+                sections,
+                default_category_id,
+                async |name| {
+                    let task = this
+                        .update(&mut category_cx, |this, cx| {
+                            this.accepts_clan_template(clan_id, generation)
+                                .then(|| this.create_category(clan_id, name.to_string(), cx))
+                        })
+                        .ok()
+                        .flatten()
+                        .ok_or(ClanTemplateError::Cancelled)?;
+                    task.await.map_err(|error| {
+                        tracing::error!(
+                            "clan template: creating category {name} failed: {error:?}"
+                        );
+                        ClanTemplateError::Incomplete
+                    })
+                },
+                async |category_id, channel| {
+                    let task = this
+                        .update(&mut channel_cx, |this, cx| {
+                            this.accepts_clan_template(clan_id, generation).then(|| {
+                                this.create_channel(
+                                    clan_id,
+                                    category_id,
+                                    channel.name.to_string(),
+                                    channel.channel_type,
+                                    channel.private,
+                                    cx,
+                                )
+                            })
+                        })
+                        .ok()
+                        .flatten()
+                        .ok_or(ClanTemplateError::Cancelled)?;
+                    let created = task.await;
+                    channel_cx
+                        .background_executor()
+                        .timer(CLAN_TEMPLATE_CHANNEL_INTERVAL)
+                        .await;
+                    created.map(|_| ()).map_err(|error| {
+                        tracing::error!(
+                            "clan template: creating channel {} failed: {error:?}",
+                            channel.name
+                        );
+                        ClanTemplateError::Incomplete
+                    })
+                },
+            )
+            .await
+        })
+    }
+
+    fn accepts_clan_template(&self, clan_id: ClanId, generation: u64) -> bool {
+        self.reset_generation == generation && !self.forgotten_clans.contains(&clan_id)
+    }
+
+    fn default_category_id(&self, clan_id: ClanId) -> Option<String> {
+        let channel_id = self.default_channel_id(clan_id)?;
+        self.channel(clan_id, channel_id)?.category_id.clone()
     }
 
     pub fn channel_name_exists_in_category(
@@ -8119,6 +8205,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clan_template::ClanTemplateChannel;
 
     #[test]
     fn map_create_channel_api_error_maps_out_of_range_to_limit() {
@@ -10368,6 +10455,44 @@ mod tests {
         }
     }
 
+    const TEMPLATE_SECTIONS: &[ClanTemplateSection] = &[ClanTemplateSection::DefaultCategory(&[
+        ClanTemplateChannel {
+            name: "memes",
+            channel_type: ChannelType::Text,
+            private: false,
+        },
+    ])];
+
+    #[gpui::test]
+    async fn a_clan_template_stops_when_the_clan_is_gone(cx: &mut gpui::TestAppContext) {
+        let channels = cx.update(init_channel_list);
+        let task = channels.update(cx, |channels, cx| {
+            channels.seed_clan_channels_for_test(ClanId(1), categories());
+            assert_eq!(
+                channels.default_category_id(ClanId(1)).as_deref(),
+                Some("cat1")
+            );
+            let task = channels.apply_clan_template(ClanId(1), TEMPLATE_SECTIONS, cx);
+            channels.forget_clan(ClanId(1), cx);
+            channels.seed_clan_channels_for_test(ClanId(1), categories());
+            task
+        });
+        assert_eq!(task.await, Err(ClanTemplateError::Cancelled));
+    }
+
+    #[gpui::test]
+    async fn a_clan_template_stops_when_the_account_changes(cx: &mut gpui::TestAppContext) {
+        let channels = cx.update(init_channel_list);
+        let task = channels.update(cx, |channels, cx| {
+            channels.seed_clan_channels_for_test(ClanId(1), categories());
+            let task = channels.apply_clan_template(ClanId(1), TEMPLATE_SECTIONS, cx);
+            channels.reset(cx);
+            channels.seed_clan_channels_for_test(ClanId(1), categories());
+            task
+        });
+        assert_eq!(task.await, Err(ClanTemplateError::Cancelled));
+    }
+
     #[gpui::test]
     fn leaving_a_clan_forgets_its_channels(cx: &mut gpui::TestAppContext) {
         let channels = cx.update(|cx| {
@@ -11204,6 +11329,29 @@ mod tests {
                     cx,
                 );
                 assert_eq!(channels.app_channels_for_clan(ClanId(1)), &[app(2)]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn fetch_channel_app_url_rejects_non_http_without_spawning(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let channels = init_channel_list_with_threads(cx);
+            channels.update(cx, |channels, cx| {
+                for bad_url in [
+                    "javascript:alert(1)",
+                    "mailto:user@example.com",
+                    "not-a-url",
+                ] {
+                    let task = channels.fetch_channel_app_url(
+                        1,
+                        bad_url.to_string(),
+                        ClanId(1),
+                        "Clan".to_string(),
+                        cx,
+                    );
+                    assert_eq!(task.now_or_never(), Some(None));
+                }
             });
         });
     }

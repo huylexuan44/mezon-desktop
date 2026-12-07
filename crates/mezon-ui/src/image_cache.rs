@@ -2423,8 +2423,12 @@ fn load_social_poster(
             mezon_client::social::fetch_tiktok_poster(uri.as_ref())
                 .await
                 .with_context(|| format!("resolving a tiktok poster for {uri:?}"))?
-        } else {
+        } else if mezon_client::social::is_youtube_poster_url(uri.as_ref()) {
             uri.to_string()
+        } else {
+            return Err(ImageCacheError::Asset(
+                "unsupported social poster url".into(),
+            ));
         };
         let mut candidate = poster;
         let bytes = loop {
@@ -4063,5 +4067,35 @@ mod tests {
             }
             other => panic!("expected original BadStatus, got {other:?}"),
         }
+    }
+
+    #[gpui::test]
+    fn social_poster_loader_refuses_arbitrary_non_social_url_without_fetching(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = requests.clone();
+        cx.update(|cx| {
+            cx.http_client().as_fake().replace_handler(move |_, _| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(gpui::http_client::Response::builder()
+                        .status(200)
+                        .body(Vec::<u8>::new().into())
+                        .unwrap())
+                }
+            });
+        });
+
+        let result = cx.update(|cx| {
+            futures::executor::block_on(SocialPosterLoader::load(
+                Resource::Uri("https://evil.tld/x.jpg".into()),
+                cx,
+            ))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::beauty::BeautyOptions;
 use crate::compositor::{EffectOptions, PixelFormat};
 use crate::engine::{EngineStats, MatteConfig, MatteEngine, MatteError};
 
@@ -38,6 +39,7 @@ pub struct ProcessedFrame {
 
 enum MattingCommand {
     SetEffect(EffectOptions),
+    SetBeauty(BeautyOptions),
     SetVirtualBackground(Option<Vec<u8>>),
     ResetState,
 }
@@ -188,6 +190,7 @@ impl GpuiMattingPipeline {
                     while let Ok(cmd) = cmd_rx.try_recv() {
                         match cmd {
                             MattingCommand::SetEffect(opts) => current_effect = opts,
+                            MattingCommand::SetBeauty(beauty) => current_effect.beauty = beauty,
                             MattingCommand::SetVirtualBackground(bg) => virtual_bg = bg,
                             MattingCommand::ResetState => engine.reset(),
                         }
@@ -259,6 +262,10 @@ impl GpuiMattingPipeline {
 
     pub fn set_effect(&self, effect: EffectOptions) {
         let _ = self.cmd_tx.send(MattingCommand::SetEffect(effect));
+    }
+
+    pub fn set_beauty(&self, beauty: BeautyOptions) {
+        let _ = self.cmd_tx.send(MattingCommand::SetBeauty(beauty));
     }
 
     pub fn set_virtual_background(&self, bg_pixels: Option<Vec<u8>>) {

@@ -61,7 +61,9 @@ pub use live::{
     LIVE_PREVIEW_KEY, LiveEndpoint, LiveEndpointRefresher, LiveEvent, LiveFailure, LiveOptions,
     LiveSession, LiveSource,
 };
-pub use matting::{MezonMatteProcessor, VirtualBackgroundMode};
+pub use matting::{
+    BeautyFilterMode, BeautyPresetMode, BeautySettings, MezonMatteProcessor, VirtualBackgroundMode,
+};
 pub use mezon_record::{RecordError, RecordStats};
 pub use permission::{
     MediaDevice, MediaPermission, media_permission, media_permission_changes,
@@ -230,6 +232,7 @@ enum Command {
     ParticipantAction(String),
     SendRoomMessage(String),
     SetVirtualBackground(VirtualBackgroundMode),
+    SetBeauty(BeautySettings),
     Disconnect,
 }
 
@@ -255,6 +258,7 @@ pub struct VoiceConnectOptions {
     pub output_device_id: Option<String>,
     pub camera_device_id: Option<String>,
     pub virtual_background: VirtualBackgroundMode,
+    pub beauty: BeautySettings,
     pub ice_servers: Vec<IceServerConfig>,
     pub refresh_token: Option<TokenRefresher>,
 }
@@ -272,6 +276,7 @@ impl VoiceSession {
             output_device_id,
             camera_device_id,
             virtual_background,
+            beauty,
             ice_servers,
             refresh_token,
         } = options;
@@ -304,6 +309,7 @@ impl VoiceSession {
                 output_device_id,
                 camera_device_id,
                 virtual_background,
+                beauty,
                 cmd_rx,
                 &evt_tx,
                 store,
@@ -440,6 +446,13 @@ impl VoiceSession {
         }
         let _ = self.cmd_tx.send(Command::SetVirtualBackground(mode));
     }
+
+    pub fn set_beauty(&self, beauty: BeautySettings) {
+        if beauty.is_active() {
+            matting::prefetch_face_models();
+        }
+        let _ = self.cmd_tx.send(Command::SetBeauty(beauty));
+    }
 }
 
 impl Drop for VoiceSession {
@@ -531,6 +544,7 @@ async fn session_main(
     output_device_id: Option<String>,
     camera_device_id: Option<String>,
     virtual_background: VirtualBackgroundMode,
+    beauty: BeautySettings,
     cmd_rx: flume::Receiver<Command>,
     evt_tx: &flume::Sender<VoiceEvent>,
     frame_store: Arc<VideoFrameStore>,
@@ -588,6 +602,10 @@ async fn session_main(
     let mut wanted_virtual_background = virtual_background;
     if wanted_virtual_background.is_enabled() {
         matting::prefetch_model();
+    }
+    let mut wanted_beauty = beauty;
+    if wanted_beauty.is_active() {
+        matting::prefetch_face_models();
     }
     let mut camera_switch_pending = false;
     let mut camera_session: Option<CameraSession> = None;
@@ -818,8 +836,9 @@ async fn session_main(
                             let generation = camera_gen;
                             let device = camera_device_id.clone();
                             let bg_mode = wanted_virtual_background.clone();
+                            let beauty_cfg = wanted_beauty.clone();
                             camera_task = Some(runtime::runtime().spawn(async move {
-                                let result = start_camera_track(&factory, &identity, store, device, bg_mode).await;
+                                let result = start_camera_track(&factory, &identity, store, device, bg_mode, beauty_cfg).await;
                                 let _ = tx.send_async((generation, result)).await;
                             }));
                         }
@@ -828,6 +847,12 @@ async fn session_main(
                         wanted_virtual_background = mode.clone();
                         if let Some(session) = &camera_session {
                             session.controller.set_background(mode);
+                        }
+                    }
+                    Ok(Command::SetBeauty(beauty_cfg)) => {
+                        wanted_beauty = beauty_cfg.clone();
+                        if let Some(session) = &camera_session {
+                            session.controller.set_beauty(beauty_cfg);
                         }
                     }
                     Ok(Command::SetInputDevice(id)) => {
@@ -969,6 +994,7 @@ async fn session_main(
                         session
                             .controller
                             .set_background(wanted_virtual_background.clone());
+                        session.controller.set_beauty(wanted_beauty.clone());
                         engine.set_local_camera(Some(session.track.clone()));
                         engine.set_camera_active(true);
                         camera_session = Some(session);
@@ -1551,12 +1577,14 @@ async fn start_camera_track(
     frame_store: Arc<VideoFrameStore>,
     device_id: Option<String>,
     virtual_background: VirtualBackgroundMode,
+    beauty: BeautySettings,
 ) -> Result<CameraSession> {
     let (controller, source_rx) = camera::start_camera(
         identity.to_string(),
         frame_store,
         device_id,
         virtual_background,
+        beauty,
     );
     let source = source_rx
         .recv_async()

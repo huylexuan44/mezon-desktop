@@ -14,7 +14,7 @@ use crate::components::primitives::{
     DatePicker, DatePickerEvent, DatePickerPopupMode, Icon, IconName,
 };
 use crate::image_cache::{GALLERY_IMAGE_CACHE_BYTES, GALLERY_IMAGE_CACHE_CAPACITY, LruImageCache};
-use crate::image_viewer::{OpenViewerRequest, open_image_viewer};
+use crate::image_viewer::{GalleryScope, OpenViewerRequest, open_image_viewer};
 use crate::theme::{ActiveTheme, Theme};
 
 const TILE: f32 = 144.0;
@@ -453,6 +453,15 @@ impl GalleryModal {
         let Some(index) = playlist.iter().position(|a| a.id == attachment_id) else {
             return;
         };
+        let gallery = store.read(cx);
+        let has_more_before = gallery.has_more_before(self.channel_id);
+        let gallery_scope = GalleryScope {
+            filter: self.active_filter,
+            after: gallery
+                .date_range(self.channel_id)
+                .map_or(0, |(after, _)| after),
+            oldest_fetched: gallery.oldest_fetched(self.channel_id),
+        };
         enrich_playlist(&mut playlist, self.clan_id, self.channel_id, cx);
         open_image_viewer(
             OpenViewerRequest {
@@ -464,7 +473,8 @@ impl GalleryModal {
                 selected_index: index,
                 selected_url: None,
                 anchor_before: None,
-                paginate: true,
+                paginate: has_more_before,
+                gallery_scope: Some(gallery_scope),
             },
             window,
             cx,

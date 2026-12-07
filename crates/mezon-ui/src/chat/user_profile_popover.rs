@@ -826,11 +826,7 @@ impl Render for UserProfilePopover {
                     SharedString::from(p.username.as_str()),
                     p.avatar_url.clone(),
                     SharedString::from(p.about_me.as_str()),
-                    if matches!(self.context, ProfileContext::Direct(_)) {
-                        p.conversation_create_time_seconds
-                    } else {
-                        p.join_time_seconds
-                    },
+                    p.since_time_seconds(self.context),
                     p.online,
                 ),
                 None => (
@@ -1099,14 +1095,7 @@ impl Render for UserProfilePopover {
                         .when(member_since_time > 0, |d| {
                             d.child(section_divider(theme.tokens.theme_border_input))
                                 .child(section_label(
-                                    mezon_i18n::t(
-                                        &locale,
-                                        if is_dm {
-                                            "userProfile.labels.conversationSince"
-                                        } else {
-                                            "userProfile.labels.memberSince"
-                                        },
-                                    ),
+                                    mezon_i18n::t(&locale, since_label_key(self.context)),
                                     theme.tokens.text_theme_primary,
                                 ))
                                 .child(
@@ -1719,6 +1708,13 @@ fn section_label(text: impl Into<SharedString>, color: gpui::Rgba) -> gpui::AnyE
         .text_color(color)
         .child(text.into().to_uppercase())
         .into_any_element()
+}
+
+pub(crate) fn since_label_key(context: ProfileContext) -> &'static str {
+    match context {
+        ProfileContext::Clan(_) => "userProfile.labels.memberSince",
+        ProfileContext::Direct(_) => "userProfile.labels.conversationSince",
+    }
 }
 
 pub(crate) fn format_member_since(create_time_seconds: u32) -> String {

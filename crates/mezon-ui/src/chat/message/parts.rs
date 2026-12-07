@@ -2685,6 +2685,7 @@ pub(crate) fn open_viewer_from_message(
             selected_url: Some(url),
             anchor_before,
             paginate,
+            gallery_scope: None,
         },
         window,
         cx,

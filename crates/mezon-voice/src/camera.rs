@@ -16,7 +16,7 @@ use nokhwa::utils::{
 use nokhwa::{native_api_backend, query};
 use parking_lot::RwLock;
 
-use crate::matting::{MezonMatteProcessor, VirtualBackgroundMode};
+use crate::matting::{BeautySettings, MezonMatteProcessor, VirtualBackgroundMode};
 use crate::video::{VideoFrameStore, local_camera_key, rgb_to_i420, yuyv422_to_i420};
 
 const TARGET_WIDTH: u32 = 640;
@@ -147,10 +147,45 @@ impl SharedBackground {
     }
 }
 
+struct SharedBeauty {
+    version: AtomicU64,
+    settings: RwLock<BeautySettings>,
+}
+
+impl SharedBeauty {
+    fn new(initial: BeautySettings) -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            settings: RwLock::new(initial),
+        }
+    }
+
+    fn set(&self, settings: BeautySettings) {
+        let mut current = self.settings.write();
+        if *current != settings {
+            *current = settings;
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn get(&self) -> BeautySettings {
+        self.settings.read().clone()
+    }
+
+    fn sync(&self, seen_version: &mut u64, cached: &mut BeautySettings) {
+        let current = self.version.load(Ordering::Acquire);
+        if current != *seen_version {
+            *cached = self.settings.read().clone();
+            *seen_version = current;
+        }
+    }
+}
+
 pub struct CameraController {
     stop: Arc<AtomicBool>,
     switch_tx: flume::Sender<Option<String>>,
     background: Arc<SharedBackground>,
+    beauty: Arc<SharedBeauty>,
 }
 
 impl CameraController {
@@ -169,6 +204,17 @@ impl CameraController {
         self.background.get()
     }
 
+    pub fn set_beauty(&self, beauty: BeautySettings) {
+        if beauty.is_active() {
+            crate::matting::prefetch_face_models();
+        }
+        self.beauty.set(beauty);
+    }
+
+    pub fn beauty(&self) -> BeautySettings {
+        self.beauty.get()
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -185,6 +231,7 @@ pub fn start_camera(
     frame_store: Arc<VideoFrameStore>,
     device_id: Option<String>,
     initial_background: VirtualBackgroundMode,
+    initial_beauty: BeautySettings,
 ) -> (
     CameraController,
     flume::Receiver<Result<NativeVideoSource, String>>,
@@ -192,13 +239,18 @@ pub fn start_camera(
     if initial_background.is_enabled() {
         crate::matting::prefetch_model();
     }
+    if initial_beauty.is_active() {
+        crate::matting::prefetch_face_models();
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let background = Arc::new(SharedBackground::new(initial_background));
+    let beauty = Arc::new(SharedBeauty::new(initial_beauty));
     let (switch_tx, switch_rx) = flume::unbounded::<Option<String>>();
     let (track_tx, track_rx) = flume::bounded(1);
 
     let thread_stop = stop.clone();
     let thread_background = background.clone();
+    let thread_beauty = beauty.clone();
     let spawned = std::thread::Builder::new()
         .name("mezon-camera".into())
         .spawn(move || {
@@ -241,6 +293,7 @@ pub fn start_camera(
                 current_device,
                 &thread_stop,
                 &thread_background,
+                &thread_beauty,
                 &switch_rx,
             );
         });
@@ -253,6 +306,7 @@ pub fn start_camera(
             stop,
             switch_tx,
             background,
+            beauty,
         },
         track_rx,
     )
@@ -265,16 +319,22 @@ pub fn start_camera_into(
     source: NativeVideoSource,
     err_tx: flume::Sender<String>,
     initial_background: VirtualBackgroundMode,
+    initial_beauty: BeautySettings,
 ) -> CameraController {
     if initial_background.is_enabled() {
         crate::matting::prefetch_model();
     }
+    if initial_beauty.is_active() {
+        crate::matting::prefetch_face_models();
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let background = Arc::new(SharedBackground::new(initial_background));
+    let beauty = Arc::new(SharedBeauty::new(initial_beauty));
     let (switch_tx, switch_rx) = flume::unbounded::<Option<String>>();
 
     let thread_stop = stop.clone();
     let thread_background = background.clone();
+    let thread_beauty = beauty.clone();
     let spawned = std::thread::Builder::new()
         .name("mezon-camera".into())
         .spawn(move || {
@@ -305,6 +365,7 @@ pub fn start_camera_into(
                 current_device,
                 &thread_stop,
                 &thread_background,
+                &thread_beauty,
                 &switch_rx,
             );
         });
@@ -316,6 +377,7 @@ pub fn start_camera_into(
         stop,
         switch_tx,
         background,
+        beauty,
     }
 }
 
@@ -327,6 +389,7 @@ fn capture_loop(
     mut current_device: Option<String>,
     thread_stop: &AtomicBool,
     background: &SharedBackground,
+    beauty: &SharedBeauty,
     switch_rx: &flume::Receiver<Option<String>>,
 ) {
     let key = local_camera_key(identity);
@@ -341,6 +404,8 @@ fn capture_loop(
     let mut matte_processor = MezonMatteProcessor::new();
     let mut bg_version = background.version.load(Ordering::Acquire);
     let mut bg_mode = background.get();
+    let mut beauty_version = beauty.version.load(Ordering::Acquire);
+    let mut beauty_settings = beauty.get();
     let mut preview = Vec::new();
     let frame_interval = Duration::from_secs_f64(1.0 / TARGET_FPS as f64);
     let mut last_capture: Option<Instant> = None;
@@ -389,6 +454,7 @@ fn capture_loop(
             }
             last_capture = Some(Instant::now());
             background.sync(&mut bg_version, &mut bg_mode);
+            beauty.sync(&mut beauty_version, &mut beauty_settings);
             push_camera_frame(
                 &buffer,
                 &source,
@@ -398,6 +464,7 @@ fn capture_loop(
                 &mut preview,
                 &mut matte_processor,
                 &bg_mode,
+                &beauty_settings,
             );
         };
 
@@ -439,6 +506,7 @@ fn push_camera_frame(
     preview: &mut Vec<u8>,
     matte_processor: &mut MezonMatteProcessor,
     mode: &VirtualBackgroundMode,
+    beauty: &BeautySettings,
 ) {
     let dw = (buffer.resolution().width() & !1).max(2);
     let dh = (buffer.resolution().height() & !1).max(2);
@@ -511,8 +579,14 @@ fn push_camera_frame(
         );
     }
 
-    if mode.is_enabled() {
-        matte_processor.process_frame_vec(preview, fw as usize, fh as usize, mode);
+    if mode.is_enabled() || beauty.is_active() {
+        matte_processor.process_frame_vec_with_beauty(
+            preview,
+            fw as usize,
+            fh as usize,
+            mode,
+            beauty,
+        );
         let (sy, su, sv) = i420.strides();
         let (y, u, v) = i420.data_mut();
         let _ = crate::video::bgra_to_i420(

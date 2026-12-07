@@ -503,11 +503,10 @@ impl FooterProfilePopup {
         id: &'static str,
         icon: IconName,
         label: String,
-        enabled: bool,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let mut row = div()
+        div()
             .id(id)
             .flex()
             .flex_row()
@@ -517,6 +516,11 @@ impl FooterProfilePopup {
             .py(px(8.))
             .rounded(px(8.))
             .bg(update_banner_background(false))
+            .cursor_pointer()
+            .hover(|s| s.bg(update_banner_background(true)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                on_click(this, window, cx);
+            }))
             .child(Icon::new(icon).size(px(16.)).text_color(white()))
             .child(
                 div()
@@ -524,18 +528,7 @@ impl FooterProfilePopup {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(white())
                     .child(label),
-            );
-        if enabled {
-            row = row
-                .cursor_pointer()
-                .hover(|s| s.bg(update_banner_background(true)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    on_click(this, window, cx);
-                }));
-        } else {
-            row = row.opacity(0.5);
-        }
-        row
+            )
     }
 }
 
@@ -1025,22 +1018,11 @@ impl Render for FooterProfilePopup {
                     )
                     .child(div().text_sm().text_color(text_primary).child(copy_label))
             })
-            .child({
-                let enable_label = tk("common.upgradeProPlan");
-                let user_pro_plan = AccountStore::try_global(cx)
-                    .and_then(|a| a.read(cx).account.as_ref().map(|acct| acct.pro_plan))
-                    .unwrap_or(false);
-                let enabled = !user_pro_plan;
-                let icon = if user_pro_plan {
-                    IconName::Lock
-                } else {
-                    IconName::Unlock
-                };
-                Self::pro_plan_action_row(
+            .when(!is_pro, |el| {
+                el.child(Self::pro_plan_action_row(
                     "footer-action-enable-pro-plan",
-                    icon,
-                    enable_label,
-                    enabled,
+                    IconName::Unlock,
+                    tk("common.upgradeProPlan"),
                     |this, window, cx| {
                         let locale = this.locale.clone();
                         cx.emit(DismissEvent);
@@ -1054,7 +1036,7 @@ impl Render for FooterProfilePopup {
                         });
                     },
                     cx,
-                )
+                ))
             });
 
         div()

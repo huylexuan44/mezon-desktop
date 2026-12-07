@@ -1779,7 +1779,6 @@ impl AppApi {
         is_public: bool,
         mode: i32,
         attachments: Vec<ApiAttachment>,
-        mentions: Vec<crate::transport::OutgoingMention>,
     ) -> Result<()> {
         let proto = attachments
             .into_iter()
@@ -1803,7 +1802,6 @@ impl AppApi {
                 is_public,
                 mode,
                 proto,
-                mentions,
             )
             .await
     }

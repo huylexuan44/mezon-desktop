@@ -11,7 +11,8 @@ pub struct OtpInput {
     digit_count: usize,
     inputs: Vec<Entity<InputState>>,
     on_complete: Option<OtpCompleteHandler>,
-    _suppressing_change: bool,
+    last_values: Vec<String>,
+    pending_self_changes: Vec<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -35,74 +36,49 @@ impl OtpInput {
             .map(|(i, _)| {
                 cx.subscribe_in(&inputs[i], window, {
                     move |this: &mut OtpInput, _, event: &InputEvent, window, cx| {
-                        if let InputEvent::Change = event {
-                            if this._suppressing_change {
+                        let InputEvent::Change = event else {
+                            return;
+                        };
+                        let raw = this.inputs[i].read(cx).value().to_string();
+                        if this.pending_self_changes[i] > 0 {
+                            this.pending_self_changes[i] -= 1;
+                            if raw == this.last_values[i] {
                                 return;
                             }
-                            this._suppressing_change = true;
+                        }
 
-                            let raw = this.inputs[i].read(cx).value().to_string();
-                            let digits: String =
-                                raw.chars().filter(|c| c.is_ascii_digit()).collect();
-
-                            if digits.is_empty() {
-                                if i > 0 {
-                                    this.inputs[i - 1].update(cx, |input, cx| {
-                                        input.focus(window, cx);
-                                    });
-                                }
-                            } else if digits.len() == 1 {
-                                let next = i + 1;
-                                if next < this.digit_count {
-                                    this.inputs[next].update(cx, |input, cx| {
-                                        input.focus(window, cx);
-                                    });
-                                }
-
-                                if this.all_filled(cx)
-                                    && let Some(ref cb) = this.on_complete
-                                {
-                                    let code: String = this
-                                        .inputs
-                                        .iter()
-                                        .map(|input| input.read(cx).value().to_string())
-                                        .collect();
-                                    cb(code, window, cx);
-                                }
-                            } else {
-                                let first = digits.chars().next().unwrap();
-                                this.inputs[i].update(cx, |input, cx| {
-                                    input.set_value(first.to_string(), window, cx);
+                        if raw.is_empty() {
+                            this.set_box_value(i, String::new(), window, cx);
+                            if i > 0 {
+                                this.inputs[i - 1].update(cx, |input, cx| {
+                                    input.focus(window, cx);
                                 });
-                                let end = std::cmp::min(i + digits.len(), this.digit_count);
-                                for (offset, ch) in digits.chars().enumerate().skip(1) {
-                                    let idx = i + offset;
-                                    if idx >= this.digit_count {
-                                        break;
-                                    }
-                                    this.inputs[idx].update(cx, |input, cx| {
-                                        input.set_value(ch.to_string(), window, cx);
-                                    });
-                                }
-                                let next = end;
-                                if next < this.digit_count {
-                                    this.inputs[next].update(cx, |input, cx| {
-                                        input.focus(window, cx);
-                                    });
-                                }
-                                if (end >= this.digit_count || this.all_filled(cx))
-                                    && let Some(ref cb) = this.on_complete
-                                {
-                                    let code: String = this
-                                        .inputs
-                                        .iter()
-                                        .map(|input| input.read(cx).value().to_string())
-                                        .collect();
-                                    cb(code, window, cx);
-                                }
                             }
-
-                            this._suppressing_change = false;
+                        } else if raw.len() == 1 {
+                            this.set_box_value(i, raw, window, cx);
+                            let next = i + 1;
+                            if next < this.digit_count {
+                                this.inputs[next].update(cx, |input, cx| {
+                                    input.focus(window, cx);
+                                });
+                            }
+                            this.emit_complete_if_filled(window, cx);
+                        } else {
+                            let mut end = i;
+                            for (offset, ch) in raw.chars().enumerate() {
+                                let idx = i + offset;
+                                if idx >= this.digit_count {
+                                    break;
+                                }
+                                this.set_box_value(idx, ch.to_string(), window, cx);
+                                end = idx + 1;
+                            }
+                            if end < this.digit_count {
+                                this.inputs[end].update(cx, |input, cx| {
+                                    input.focus(window, cx);
+                                });
+                            }
+                            this.emit_complete_if_filled(window, cx);
                         }
                     }
                 })
@@ -121,8 +97,35 @@ impl OtpInput {
             digit_count,
             inputs,
             on_complete: None,
-            _suppressing_change: false,
+            last_values: vec![String::new(); digit_count],
+            pending_self_changes: vec![0; digit_count],
             _subscriptions,
+        }
+    }
+
+    fn set_box_value(
+        &mut self,
+        index: usize,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_values[index] = value.clone();
+        if self.inputs[index].read(cx).value() == value {
+            return;
+        }
+        self.pending_self_changes[index] += 1;
+        self.inputs[index].update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+        });
+    }
+
+    fn emit_complete_if_filled(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.all_filled(cx)
+            && let Some(ref cb) = self.on_complete
+        {
+            let code = self.value(cx);
+            cb(code, window, cx);
         }
     }
 
@@ -138,10 +141,8 @@ impl OtpInput {
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for input in &self.inputs {
-            input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-            });
+        for i in 0..self.digit_count {
+            self.set_box_value(i, String::new(), window, cx);
         }
         if let Some(first) = self.inputs.first().cloned() {
             window.defer(cx, move |window, cx| {
@@ -193,5 +194,176 @@ impl Render for OtpInput {
                     .child(Input::new(input))
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{EntityInputHandler, TestAppContext, VisualTestContext};
+    use std::sync::{Arc, Mutex};
+
+    fn setup_otp(
+        cx: &mut TestAppContext,
+        completed: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> (Entity<OtpInput>, &mut VisualTestContext) {
+        cx.update(|cx| crate::theme::set_theme(crate::theme::Theme::dark(), cx));
+        let (otp, cx) = cx.add_window_view(|window, cx| {
+            let mut otp = OtpInput::new(window, cx, 6);
+            if let Some(completed) = completed {
+                otp = otp.on_complete(Arc::new(move |code, _, _| {
+                    completed.lock().unwrap().push(code);
+                }));
+            }
+            otp
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        (otp, cx)
+    }
+
+    fn box_values(otp: &Entity<OtpInput>, cx: &VisualTestContext) -> Vec<String> {
+        otp.read_with(cx, |otp, cx| {
+            otp.inputs
+                .iter()
+                .map(|input| input.read(cx).value().to_string())
+                .collect()
+        })
+    }
+
+    fn type_into_focused(otp: &Entity<OtpInput>, text: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let target = otp.read(cx).inputs.iter().find_map(|input| {
+                input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                    .then(|| input.clone())
+            });
+            let target = target.unwrap_or_else(|| otp.read(cx).inputs[0].clone());
+            target.update(cx, |input, cx| {
+                input.replace_text_in_range(None, text, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn typing_digits_one_by_one_fills_sequential_boxes(cx: &mut TestAppContext) {
+        let (otp, cx) = setup_otp(cx, None);
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        type_into_focused(&otp, "2", cx);
+        type_into_focused(&otp, "3", cx);
+        type_into_focused(&otp, "7", cx);
+
+        assert_eq!(box_values(&otp, cx), vec!["2", "3", "7", "", "", ""]);
+        assert_eq!(otp.read_with(cx, |otp, cx| otp.value(cx)), "237");
+    }
+
+    #[gpui::test]
+    fn pasting_full_code_into_first_box_fills_once_and_completes_once(cx: &mut TestAppContext) {
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let (otp, cx) = setup_otp(cx, Some(completed.clone()));
+
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "123456", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(box_values(&otp, cx), vec!["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(*completed.lock().unwrap(), vec!["123456".to_string()]);
+    }
+
+    #[gpui::test]
+    fn second_digit_before_focus_moves_goes_to_next_box(cx: &mut TestAppContext) {
+        let (otp, cx) = setup_otp(cx, None);
+
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "2", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "3", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(box_values(&otp, cx), vec!["2", "3", "", "", "", ""]);
+        assert_eq!(otp.read_with(cx, |otp, cx| otp.value(cx)), "23");
+    }
+
+    #[gpui::test]
+    fn pasting_code_that_starts_with_current_digit_keeps_every_digit(cx: &mut TestAppContext) {
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let (otp, cx) = setup_otp(cx, Some(completed.clone()));
+
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        type_into_focused(&otp, "3", cx);
+
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "345678", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(box_values(&otp, cx), vec!["3", "4", "5", "6", "7", "8"]);
+        assert_eq!(*completed.lock().unwrap(), vec!["345678".to_string()]);
     }
 }

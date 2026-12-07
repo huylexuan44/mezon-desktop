@@ -330,6 +330,11 @@ impl TransactionHistoryModal {
     }
 
     fn toggle_detail(&mut self, hash: SharedString, index: usize, cx: &mut Context<Self>) {
+        let previous_index = self
+            .expanded
+            .as_ref()
+            .filter(|expanded| **expanded != hash)
+            .and_then(|expanded| self.rows.iter().position(|row| &row.hash == expanded));
         if self.expanded.as_ref() == Some(&hash) {
             self.expanded = None;
             self.detail = None;
@@ -341,6 +346,9 @@ impl TransactionHistoryModal {
             self.detail_transaction = None;
             self.detail_loading = true;
             self.fetch_detail(hash, cx);
+        }
+        if let Some(previous) = previous_index {
+            self.list_state.splice(previous..previous + 1, 1);
         }
         self.list_state.splice(index..index + 1, 1);
         cx.notify();
@@ -879,6 +887,9 @@ fn render_detail(
         ));
 
     div()
+        .id("tx-detail")
+        .cursor_default()
+        .on_click(|_: &ClickEvent, _window, cx| cx.stop_propagation())
         .p_4()
         .bg(theme.tokens.bg_active_member_channel)
         .text_color(theme.tokens.text_theme_primary)
@@ -932,6 +943,7 @@ fn detail_field(
                     el.hover(|s| s.bg(theme.tokens.bg_item_theme_hover))
                 })
                 .on_click(move |_: &ClickEvent, _window, cx| {
+                    cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_value.to_string()));
                     let message =
                         mezon_i18n::t(&locale, "token.historyTransaction.copied").to_string();

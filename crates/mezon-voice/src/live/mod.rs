@@ -1311,6 +1311,7 @@ fn spawn_camera_open(
             frame_store,
             device_id,
             crate::VirtualBackgroundMode::None,
+            crate::BeautySettings::default(),
         );
         let outcome = match rx.recv_async().await {
             Ok(Ok(source)) => Ok((controller, source)),

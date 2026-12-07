@@ -286,12 +286,29 @@ pub type McpSetPortFn = Arc<dyn Fn(u16) + Send + Sync>;
 /// Returns whether the OS permits desktop notifications (false only when explicitly denied).
 pub type NotificationPermitFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct McpServerStatus {
     pub running: bool,
     pub port: Option<u16>,
     pub read_only: bool,
     pub url: Option<String>,
+}
+
+impl std::fmt::Debug for McpServerStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerStatus")
+            .field("running", &self.running)
+            .field("port", &self.port)
+            .field("read_only", &self.read_only)
+            .field(
+                "url",
+                &self
+                    .url
+                    .as_deref()
+                    .map(|url| url.split('?').next().unwrap_or(url)),
+            )
+            .finish()
+    }
 }
 
 pub struct McpServerHooks {

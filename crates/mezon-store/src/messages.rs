@@ -803,7 +803,6 @@ struct ForwardSource {
     content_raw: String,
     text: String,
     attachments: Vec<mezon_client::transport::ApiAttachment>,
-    mentions: Vec<TransportMention>,
 }
 
 fn attachment_to_api(a: &MessageAttachment) -> mezon_client::transport::ApiAttachment {
@@ -842,10 +841,6 @@ fn inbox_content_with_attachment_preview(
     content.to_string()
 }
 
-/// Mentions carried by the source message. The server delivers them in the binary
-/// proto field, never in the content JSON, so they are read off the domain message
-/// rather than re-parsed out of `content_raw`. Only sent when the destination is the
-/// `message.channel_id === channel_id ? message.mentions : []`.
 fn forward_mentions(targets: &[MentionTarget]) -> Vec<TransportMention> {
     targets
         .iter()
@@ -866,8 +861,6 @@ fn forward_mentions(targets: &[MentionTarget]) -> Vec<TransportMention> {
         .collect()
 }
 
-/// Fallback for content payloads that carry their own mention tokens (a message
-/// composed on web can), used only when the proto field delivered none.
 fn content_json_mentions(content_raw: &str) -> Vec<TransportMention> {
     let Ok(content) = serde_json::from_str::<ApiMessageContent>(content_raw) else {
         return Vec::new();
@@ -919,10 +912,8 @@ fn content_json_without_ogp(raw: &str, internal_domain: Option<&str>) -> Option<
 }
 
 fn forward_source(msg: &Message) -> ForwardSource {
-    let content_raw = msg.raw_content.as_deref().unwrap_or_default().to_string();
     ForwardSource {
-        mentions: message_mentions(msg),
-        content_raw,
+        content_raw: msg.raw_content.as_deref().unwrap_or_default().to_string(),
         text: msg.content.clone(),
         attachments: msg.attachments.iter().map(attachment_to_api).collect(),
     }
@@ -1015,16 +1006,9 @@ async fn send_forward(
     api: &AppApi,
     dest: ResolvedTarget,
     sources: &[ForwardSource],
-    source_channel_id: ChannelId,
     note: Option<&str>,
 ) -> anyhow::Result<()> {
-    let same_channel = dest.channel_id == source_channel_id.get();
     for source in sources {
-        let mentions = if same_channel {
-            source.mentions.clone()
-        } else {
-            Vec::new()
-        };
         let attachments = api
             .link_attachments_into_channel(source.attachments.clone(), dest.channel_id)
             .await;
@@ -1037,7 +1021,6 @@ async fn send_forward(
                 dest.is_public,
                 dest.mode,
                 attachments,
-                mentions,
             )
             .await
         {
@@ -4619,9 +4602,9 @@ impl MessagesStore {
         if messages.is_empty() || targets.is_empty() || self.forward_in_flight {
             return ForwardStart::NotStarted;
         }
-        let Some(source_channel_id) = self.active_channel_id else {
+        if self.active_channel_id.is_none() {
             return ForwardStart::NotStarted;
-        };
+        }
         let sources: Vec<ForwardSource> = messages
             .iter()
             .filter_map(|target| self.message_in_channel(self.bucket_of(*target), target.id))
@@ -4635,7 +4618,6 @@ impl MessagesStore {
                 &source.content_raw,
                 &source.text,
                 &source.attachments,
-                &source.mentions,
             )
         }) {
             return ForwardStart::PayloadTooLarge;
@@ -4652,10 +4634,7 @@ impl MessagesStore {
             for (index, target) in targets.iter().enumerate() {
                 match resolve_forward_target(target, cx).await {
                     Ok(dest) => {
-                        if let Err(e) =
-                            send_forward(&api, dest, &sources, source_channel_id, note.as_deref())
-                                .await
-                        {
+                        if let Err(e) = send_forward(&api, dest, &sources, note.as_deref()).await {
                             tracing::error!("forward to channel {} failed: {e}", dest.channel_id);
                             failed.push(dest_send_failed(target.label(), &e));
                         }
@@ -14224,10 +14203,6 @@ mod tests {
             source.content_raw, raw,
             "the server content payload must be forwarded verbatim, not collapsed to plain text"
         );
-        assert_eq!(source.mentions.len(), 1);
-        assert_eq!(source.mentions[0].user_id, "77");
-        assert_eq!(source.mentions[0].s, 4);
-        assert_eq!(source.mentions[0].e, 8);
     }
 
     #[gpui::test]
@@ -14280,7 +14255,6 @@ mod tests {
             false,
             2,
             &source.attachments,
-            &source.mentions,
         );
         assert!(!mezon_client::transport::forward_blocked_for_realtime_message(&message));
     }
@@ -14299,7 +14273,19 @@ mod tests {
 
         assert!(source.content_raw.is_empty());
         assert_eq!(source.text, "hello");
-        assert!(source.mentions.is_empty());
+        let message = mezon_client::transport::build_forward_channel_message_send(
+            1,
+            2,
+            &source.content_raw,
+            &source.text,
+            false,
+            2,
+            &[],
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&message.content).expect("forward content");
+        assert_eq!(value["t"], "hello");
+        assert_eq!(value["fwd"], serde_json::Value::Bool(true));
     }
 
     #[test]
@@ -14330,23 +14316,58 @@ mod tests {
     }
 
     #[test]
-    fn forward_mentions_come_from_the_proto_targets_not_the_content_json() {
-        let mut msg = Message::new(MessageId(1), "hey @bob", "7", "alice", 100);
-        msg.raw_content = Some(r#"{"t":"hey @bob"}"#.into());
-        msg.mention_targets = vec![MentionTarget {
-            user_id: Some("42".into()),
-            role_id: None,
-            username: "bob".into(),
-            s: 4,
-            e: 8,
-        }];
-
+    fn forward_sends_mention_text_without_chips_or_a_new_notification() {
+        let here_id = mezon_client::transport::MENTION_HERE_USER_ID;
+        let raw = format!(
+            r#"{{"t":"@here @bob @mods","mentions":[{{"s":0,"e":5,"user_id":"{here_id}","username":"@here"}},{{"s":6,"e":10,"user_id":"42","username":"bob"}},{{"s":11,"e":16,"role_id":"9","username":"@mods"}}]}}"#
+        );
+        let msg = Message::new(MessageId(1), "@here @bob @mods", "7", "alice", 100)
+            .with_raw_content(&raw)
+            .with_mention_targets(vec![
+                MentionTarget {
+                    user_id: Some(here_id.into()),
+                    role_id: None,
+                    username: "@here".into(),
+                    s: 0,
+                    e: 5,
+                },
+                MentionTarget {
+                    user_id: Some("42".into()),
+                    role_id: None,
+                    username: "bob".into(),
+                    s: 6,
+                    e: 10,
+                },
+                MentionTarget {
+                    user_id: None,
+                    role_id: Some("9".into()),
+                    username: "@mods".into(),
+                    s: 11,
+                    e: 16,
+                },
+            ]);
         let source = forward_source(&msg);
+        let message = mezon_client::transport::build_forward_channel_message_send(
+            1,
+            2,
+            &source.content_raw,
+            &source.text,
+            false,
+            2,
+            &[],
+        );
 
-        assert_eq!(source.mentions.len(), 1);
-        assert_eq!(source.mentions[0].user_id, "42");
-        assert_eq!(source.mentions[0].username, "bob");
-        assert_eq!((source.mentions[0].s, source.mentions[0].e), (4, 8));
+        assert!(message.mentions.is_empty());
+        assert!(!message.mention_everyone);
+        let tokens: ApiMessageContent = serde_json::from_str(&message.content).expect("content");
+        assert!(tokens.fwd);
+        assert!(tokens.mentions.is_empty());
+        assert_eq!(tokens.t, "@here @bob @mods");
+        assert!(
+            parse_spans(&tokens)
+                .iter()
+                .all(|span| !matches!(span, MessageSpan::Mention { .. }))
+        );
     }
 
     #[test]

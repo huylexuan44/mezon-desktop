@@ -21,6 +21,7 @@ pub mod channel_users;
 pub mod clan;
 pub mod clan_load;
 pub mod clan_members;
+pub mod clan_template;
 pub mod compose;
 pub mod config;
 pub mod connection;
@@ -147,6 +148,7 @@ pub use clan_load::ClanLoadScheduler;
 pub use clan_members::{
     ClanMember, ClanMembersEvent, ClanMembersStore, User, split_members_by_status,
 };
+pub use clan_template::{ClanTemplateChannel, ClanTemplateError, ClanTemplateSection};
 pub use compose::{ComposeDraft, ComposeStore, ComposeToken, ComposeTokenKind, PendingAttachment};
 pub use config::{
     AppConfig, ProPlanConfig, sticker_display_dimensions, sticker_search_display_dimensions,
@@ -181,8 +183,8 @@ pub use friend::{Friend, FriendEvent, FriendState, FriendStore};
 pub use gallery::{
     AttachmentSeedInput, ChannelAttachment, FetchedChannelAttachments, GalleryEvent, GalleryStore,
     LoadDirection, MediaFilter, UploaderInfo, enrich_uploader, fetch_channel_attachments,
-    initial_page_has_more, next_page_has_more, older_page_cursor, older_page_has_more,
-    resolve_attachment_uploader,
+    initial_page_has_more, keeps_paging_past_empty_page, next_page_has_more, older_page_cursor,
+    older_page_has_more, resolve_attachment_uploader,
 };
 pub use gif::{Gif, GifCategory, GifEvent, GifStore};
 pub use gifts::{
@@ -590,6 +592,9 @@ pub struct Settings {
     /// Selected virtual background mode
     #[serde(default)]
     pub virtual_background: mezon_voice::VirtualBackgroundMode,
+    /// Selected studio beauty preset, color filter & intensity
+    #[serde(default)]
+    pub beauty: mezon_voice::BeautySettings,
     /// User-uploaded custom virtual background images saved locally
     #[serde(default)]
     pub custom_virtual_backgrounds: Vec<CustomVirtualBackground>,
@@ -660,6 +665,7 @@ impl Default for Settings {
             output_device_id: None,
             camera_device_id: None,
             virtual_background: mezon_voice::VirtualBackgroundMode::None,
+            beauty: mezon_voice::BeautySettings::default(),
             custom_virtual_backgrounds: Vec::new(),
             clan_order: Vec::new(),
             last_clan_id: None,

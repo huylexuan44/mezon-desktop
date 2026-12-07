@@ -68,7 +68,10 @@ impl McpRuntime {
                 return;
             }
             match controller_for_backend.start(launch.read_only, None).await {
-                Ok(result) => tracing::info!("MCP server listening at {}", result.url),
+                Ok(result) => tracing::info!(
+                    "MCP server listening at {}",
+                    mezon_mcp::mcp_url_redacted(result.port)
+                ),
                 Err(error) => tracing::warn!("Failed to start the MCP server on launch: {error}"),
             }
         });
