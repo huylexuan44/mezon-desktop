@@ -381,6 +381,7 @@ impl Render for PhoneModal {
                                 .items(country_items)
                                 .selected(Some(self.country))
                                 .open(self.country_open)
+                                .interactive(COUNTRIES.len() > 1)
                                 .trigger_style(DropdownTriggerStyle::InputPrimary)
                                 .on_toggle({
                                     let entity = cx.entity().clone();

@@ -36,6 +36,7 @@ pub struct Dropdown {
     selected: Option<usize>,
     trigger_icon: Option<IconName>,
     open: bool,
+    interactive: bool,
     placeholder: SharedString,
     trigger_style: DropdownTriggerStyle,
     trigger_background: Option<Hsla>,
@@ -58,6 +59,7 @@ impl Dropdown {
             selected: None,
             trigger_icon: None,
             open: false,
+            interactive: true,
             placeholder: "Select…".into(),
             trigger_style: DropdownTriggerStyle::Default,
             trigger_background: None,
@@ -146,6 +148,11 @@ impl Dropdown {
         self
     }
 
+    pub fn interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = placeholder.into();
         self
@@ -174,9 +181,10 @@ impl RenderOnce for Dropdown {
             .selected
             .and_then(|i| self.items.get(i).cloned())
             .unwrap_or_else(|| self.placeholder.clone());
-        let toggle = self.on_toggle.clone();
+        let interactive = self.interactive;
+        let toggle = self.on_toggle.clone().filter(|_| interactive);
         let on_select = self.on_select.clone();
-        let open = self.open;
+        let open = self.open && interactive;
         let trigger_style = self.trigger_style;
         let selected_icon = self.trigger_icon.or_else(|| {
             self.selected
@@ -213,7 +221,7 @@ impl RenderOnce for Dropdown {
             .border_color(theme.border)
             .text_sm()
             .text_color(theme.text_primary)
-            .cursor_pointer()
+            .when(interactive, |el| el.cursor_pointer())
             .child(
                 h_flex()
                     .min_w_0()
@@ -229,12 +237,14 @@ impl RenderOnce for Dropdown {
                     })
                     .child(div().min_w_0().flex_1().truncate().child(label)),
             )
-            .child(
-                Icon::new(IconName::ArrowDown)
-                    .size(px(16.))
-                    .flex_shrink_0()
-                    .selected(false),
-            );
+            .when(interactive, |el| {
+                el.child(
+                    Icon::new(IconName::ArrowDown)
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .selected(false),
+                )
+            });
         match trigger_style {
             DropdownTriggerStyle::Default => {
                 trigger = trigger.px(px(10.)).py(px(6.)).bg(theme.bg_tertiary);
@@ -406,5 +416,56 @@ impl RenderOnce for Dropdown {
                     .children(header_bottom),
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render, point};
+    use std::cell::Cell;
+
+    struct DropdownHost {
+        interactive: bool,
+        toggles: Rc<Cell<usize>>,
+    }
+
+    impl Render for DropdownHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let toggles = self.toggles.clone();
+            div().w(px(150.)).child(
+                Dropdown::new("test-dropdown")
+                    .items(vec!["(+84)".into()])
+                    .selected(Some(0))
+                    .trigger_style(DropdownTriggerStyle::InputPrimary)
+                    .interactive(self.interactive)
+                    .on_toggle(move |_, _| toggles.set(toggles.get() + 1)),
+            )
+        }
+    }
+
+    fn toggles_after_click(interactive: bool, cx: &mut gpui::TestAppContext) -> usize {
+        let toggles = Rc::new(Cell::new(0));
+        let (_host, cx) = cx.add_window_view(|_, _| DropdownHost {
+            interactive,
+            toggles: toggles.clone(),
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_click(point(px(20.), px(20.)), gpui::Modifiers::none());
+        toggles.get()
+    }
+
+    #[gpui::test]
+    fn non_interactive_dropdown_ignores_clicks(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::theme::set_theme(crate::theme::Theme::dark(), cx));
+        assert_eq!(toggles_after_click(false, cx), 0);
+    }
+
+    #[gpui::test]
+    fn dropdown_stays_interactive_by_default(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::theme::set_theme(crate::theme::Theme::dark(), cx));
+        assert_eq!(toggles_after_click(true, cx), 1);
     }
 }
