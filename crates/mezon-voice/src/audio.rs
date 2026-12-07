@@ -64,10 +64,10 @@ const DOWNMIX_LOWPASS_HZ: f64 = 400.0;
 const DOWNMIX_WINDOW_SECONDS: f64 = 0.25;
 const DOWNMIX_ENTER_SECONDS: f64 = 0.25;
 const DOWNMIX_LEAVE_SECONDS: f64 = 0.05;
+const DOWNMIX_GAP_SECONDS: f64 = 0.5;
 const DOWNMIX_HOLD_SECONDS: f64 = 1.0;
 const DOWNMIX_FADE_SECONDS: f64 = 0.01;
 const DOWNMIX_FLOOR_POWER: f64 = 100.0;
-const DOWNMIX_LOUD_POWER: f64 = 1000.0;
 const DOWNMIX_ENTER_GAIN: f64 = 8.0;
 const DOWNMIX_LEAVE_GAIN: f64 = 2.0;
 const DOWNMIX_TINY: f64 = 1e-9;
@@ -160,6 +160,7 @@ struct ChannelDownmix {
     window_frames: f64,
     enter_frames: usize,
     leave_frames: usize,
+    gap_frames: usize,
     hold_frames: usize,
     fade_frames: usize,
     filters: Vec<BandFilter>,
@@ -169,6 +170,7 @@ struct ChannelDownmix {
     inverted: u32,
     enter_evidence: usize,
     leave_evidence: usize,
+    quiet_run: usize,
     hold_remaining: usize,
     fade_from: u32,
     fade_remaining: usize,
@@ -191,6 +193,7 @@ impl ChannelDownmix {
             window_frames: sample_rate * DOWNMIX_WINDOW_SECONDS,
             enter_frames: (sample_rate * DOWNMIX_ENTER_SECONDS) as usize,
             leave_frames: (sample_rate * DOWNMIX_LEAVE_SECONDS) as usize,
+            gap_frames: (sample_rate * DOWNMIX_GAP_SECONDS) as usize,
             hold_frames: (sample_rate * DOWNMIX_HOLD_SECONDS) as usize,
             fade_frames: ((sample_rate * DOWNMIX_FADE_SECONDS) as usize).max(1),
             filters: vec![BandFilter::default(); analyzed],
@@ -200,6 +203,7 @@ impl ChannelDownmix {
             inverted: 0,
             enter_evidence: 0,
             leave_evidence: 0,
+            quiet_run: 0,
             hold_remaining: 0,
             fade_from: 0,
             fade_remaining: 0,
@@ -261,8 +265,16 @@ impl ChannelDownmix {
 
     fn reselect(&mut self, frames: usize) {
         let channels = self.channels;
-        let block_power = mean_channel_power(&self.block_covariance, channels);
-        if self.inverted != 0 && block_power >= DOWNMIX_LOUD_POWER {
+        if mean_channel_power(&self.block_covariance, channels) < DOWNMIX_FLOOR_POWER {
+            self.quiet_run += frames;
+            if self.quiet_run >= self.gap_frames {
+                self.enter_evidence = 0;
+                self.leave_evidence = 0;
+            }
+            return;
+        }
+        self.quiet_run = 0;
+        if self.inverted != 0 {
             let plain = pattern_power(&self.block_covariance, channels, 0);
             let current = pattern_power(&self.block_covariance, channels, self.inverted);
             if plain <= current * DOWNMIX_LEAVE_GAIN {
@@ -274,9 +286,6 @@ impl ChannelDownmix {
                     return;
                 }
             }
-        }
-        if block_power < DOWNMIX_FLOOR_POWER {
-            return;
         }
         let current = pattern_power(&self.covariance, channels, self.inverted);
         let (best, best_power) = (0..1u32 << (channels - 1))
@@ -308,12 +317,16 @@ impl ChannelDownmix {
             Some(pending) => (pending.from, pending.gain_db),
             None => (self.inverted, 0.0),
         };
-        self.change = Some(DownmixChange {
-            channels: self.channels,
-            from,
-            to: next,
-            gain_db: earlier_gain_db + gain_db,
-        });
+        self.change = if from == next {
+            None
+        } else {
+            Some(DownmixChange {
+                channels: self.channels,
+                from,
+                to: next,
+                gain_db: earlier_gain_db + gain_db,
+            })
+        };
         self.fade_from = self.inverted;
         self.fade_remaining = self.fade_frames;
         self.inverted = next;
