@@ -1431,7 +1431,6 @@ impl FriendsPage {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(25.))
                         .text_color(theme.tokens.text_theme_primary)
                         .cursor_pointer()
                         .hover(|s| s.text_color(rgb(COLOR_DANGER)))
@@ -1441,7 +1440,7 @@ impl FriendsPage {
                             }
                             this.rebuild_friend_rows(cx);
                         }))
-                        .child("×"),
+                        .child(Icon::new(IconName::Close).size_4()),
                 )
             })
             .child(
@@ -2092,8 +2091,8 @@ fn render_row_actions(
             .gap_3()
             .flex_shrink_0()
             .child(
-                circle_button(("friend-cancel", id.get() as usize), "✕", theme).on_click(
-                    move |_, window, cx| {
+                round_button(("friend-cancel", id.get() as usize), IconName::Close, theme)
+                    .on_click(move |_, window, cx| {
                         open_remove_friend_modal(
                             id,
                             label.clone(),
@@ -2102,8 +2101,7 @@ fn render_row_actions(
                             window,
                             cx,
                         );
-                    },
-                ),
+                    }),
             )
             .into_any_element(),
         FriendState::InviteReceived => div()
@@ -2112,15 +2110,14 @@ fn render_row_actions(
             .gap_3()
             .flex_shrink_0()
             .child(
-                circle_button(("friend-accept", id.get() as usize), "✓", theme).on_click(
-                    move |_, _window, cx| {
+                round_button(("friend-accept", id.get() as usize), IconName::Check, theme)
+                    .on_click(move |_, _window, cx| {
                         FriendStore::global(cx).update(cx, |s, cx| s.accept_friend(id, cx));
-                    },
-                ),
+                    }),
             )
             .child(
-                circle_button(("friend-reject", id.get() as usize), "✕", theme).on_click(
-                    move |_, window, cx| {
+                round_button(("friend-reject", id.get() as usize), IconName::Close, theme)
+                    .on_click(move |_, window, cx| {
                         open_remove_friend_modal(
                             id,
                             label.clone(),
@@ -2129,8 +2126,7 @@ fn render_row_actions(
                             window,
                             cx,
                         );
-                    },
-                ),
+                    }),
             )
             .into_any_element(),
         FriendState::Blocked => div()
@@ -2198,25 +2194,6 @@ fn round_chat_button(id: impl Into<gpui::ElementId>, theme: &Theme) -> gpui::Sta
             theme.tokens.text_theme_primary,
             px(16.),
         ))
-}
-
-fn circle_button(
-    id: impl Into<gpui::ElementId>,
-    glyph: &'static str,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(32.))
-        .rounded_full()
-        .text_color(theme.tokens.text_theme_primary)
-        .cursor_pointer()
-        .occlude()
-        .hover(|s| s.bg(theme.tokens.bg_secondary_button_hover))
-        .child(glyph)
 }
 
 #[cfg(test)]
