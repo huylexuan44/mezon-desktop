@@ -217,12 +217,17 @@ impl AppConfig {
         let defaults = Self::dev_defaults();
         let api_host = opt_str(baked_env::NX_CHAT_APP_API_HOST, &defaults.api_host);
         let api_gw_host = opt_str(baked_env::NX_CHAT_APP_API_GW_HOST, &defaults.api_gw_host);
-        let default_captcha_url =
-            if is_prod_mezon_host(&api_host) || is_prod_mezon_host(&api_gw_host) {
-                "https://captcha.mezon.ai"
-            } else {
-                defaults.captcha_url.as_str()
-            };
+        let is_prod = is_prod_mezon_host(&api_host) || is_prod_mezon_host(&api_gw_host);
+        let default_captcha_url = if is_prod {
+            "https://captcha.mezon.ai"
+        } else {
+            defaults.captcha_url.as_str()
+        };
+        let default_captcha_site_key = if is_prod {
+            "mzc_pk_prod_mezon"
+        } else {
+            defaults.captcha_site_key.as_str()
+        };
         let mmn_api_url = opt_str(baked_env::NX_CHAT_APP_MMN_API_URL, &defaults.mmn_api_url);
         let indexer_api_url = opt_str(
             baked_env::NX_CHAT_APP_INDEXER_API_URL,
@@ -393,7 +398,7 @@ impl AppConfig {
             captcha_url: opt_str(baked_env::NX_CHAT_APP_CAPTCHA_URL, default_captcha_url),
             captcha_site_key: opt_str(
                 baked_env::NX_CHAT_APP_CAPTCHA_SITE_KEY,
-                &defaults.captcha_site_key,
+                default_captcha_site_key,
             ),
 
             pro_plan: ProPlanConfig {
