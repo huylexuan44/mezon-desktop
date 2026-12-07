@@ -3,12 +3,16 @@ mod model;
 use std::path::{Path, PathBuf};
 
 use mezon_matte::{
-    DualKawaseBlur, EffectMode, EffectOptions, EngineStats, HardwareBackend, MatteConfig,
-    MatteEngine,
+    BeautyFilter, BeautyOptions, BeautyPreset, ColorFilter, DualKawaseBlur, EffectMode,
+    EffectOptions, EngineStats, FaceSculptField, FaceTracker, HardwareBackend, MatteConfig,
+    MatteEngine, PixelFormat,
 };
 use serde::{Deserialize, Serialize};
 
-pub use model::{DEFAULT_MODEL_URL, MODEL_FILE, prefetch_model};
+pub use model::{
+    DEFAULT_FACE_DETECTOR_URL, DEFAULT_FACE_LANDMARKS_URL, DEFAULT_MODEL_URL, FACE_DETECTOR_FILE,
+    FACE_LANDMARKS_FILE, MODEL_FILE, prefetch_face_models, prefetch_model,
+};
 
 pub const MATTE_WIDTH: usize = 640;
 pub const MATTE_HEIGHT: usize = 360;
@@ -50,6 +54,194 @@ impl VirtualBackgroundMode {
             Self::Custom(path) => Some(path.as_path()),
             _ => None,
         }
+    }
+}
+
+/// Curated studio portrait beauty presets persisted in Mezon Desktop settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BeautyPresetMode {
+    #[default]
+    Off,
+    Natural,
+    Studio,
+    GlassSkin,
+    Glamour,
+    Cinema,
+    Crisp,
+}
+
+impl BeautyPresetMode {
+    pub const ALL: [BeautyPresetMode; 7] = [
+        Self::Off,
+        Self::Natural,
+        Self::Studio,
+        Self::GlassSkin,
+        Self::Glamour,
+        Self::Cinema,
+        Self::Crisp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Natural => "Natural",
+            Self::Studio => "Studio",
+            Self::GlassSkin => "Glass Skin",
+            Self::Glamour => "Glamour",
+            Self::Cinema => "Cinema",
+            Self::Crisp => "Crisp",
+        }
+    }
+
+    pub fn to_matte_preset(self) -> BeautyPreset {
+        match self {
+            Self::Off => BeautyPreset::Off,
+            Self::Natural => BeautyPreset::Natural,
+            Self::Studio => BeautyPreset::Studio,
+            Self::GlassSkin => BeautyPreset::GlassSkin,
+            Self::Glamour => BeautyPreset::Glamour,
+            Self::Cinema => BeautyPreset::Cinema,
+            Self::Crisp => BeautyPreset::Crisp,
+        }
+    }
+}
+
+/// Skin-protected studio & cinematic color-grading filters persisted in Mezon Desktop settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BeautyFilterMode {
+    #[default]
+    None,
+    CleanStudio,
+    CreamyMilk,
+    RosePeach,
+    FujifilmClassic,
+    KodakPortra,
+    GoldenHour,
+    TealOrange,
+    NordicCool,
+    CyberNeon,
+    Vintage70s,
+    MoodyDark,
+    LeicaMono,
+    NoirFilm,
+}
+
+impl BeautyFilterMode {
+    pub const ALL: [BeautyFilterMode; 14] = [
+        Self::None,
+        Self::CleanStudio,
+        Self::CreamyMilk,
+        Self::RosePeach,
+        Self::FujifilmClassic,
+        Self::KodakPortra,
+        Self::GoldenHour,
+        Self::TealOrange,
+        Self::NordicCool,
+        Self::CyberNeon,
+        Self::Vintage70s,
+        Self::MoodyDark,
+        Self::LeicaMono,
+        Self::NoirFilm,
+    ];
+
+    pub fn label(self) -> &'static str {
+        self.to_matte_filter().name()
+    }
+
+    pub fn to_matte_filter(self) -> ColorFilter {
+        match self {
+            Self::None => ColorFilter::None,
+            Self::CleanStudio => ColorFilter::CleanStudio,
+            Self::CreamyMilk => ColorFilter::CreamyMilk,
+            Self::RosePeach => ColorFilter::RosePeach,
+            Self::FujifilmClassic => ColorFilter::FujifilmClassic,
+            Self::KodakPortra => ColorFilter::KodakPortra,
+            Self::GoldenHour => ColorFilter::GoldenHour,
+            Self::TealOrange => ColorFilter::TealOrange,
+            Self::NordicCool => ColorFilter::NordicCool,
+            Self::CyberNeon => ColorFilter::CyberNeon,
+            Self::Vintage70s => ColorFilter::Vintage70s,
+            Self::MoodyDark => ColorFilter::MoodyDark,
+            Self::LeicaMono => ColorFilter::LeicaMono,
+            Self::NoirFilm => ColorFilter::NoirFilm,
+        }
+    }
+}
+
+fn default_beauty_intensity() -> f32 {
+    1.0
+}
+
+/// User-facing studio beauty & color-filter configuration shared across store, voice, and camera.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BeautySettings {
+    pub preset: BeautyPresetMode,
+    /// Optional color look override (`None` = use the selected preset's default color look).
+    pub color_filter: Option<BeautyFilterMode>,
+    /// Master intensity multiplier (`0.0..=1.5`, default `1.0`).
+    #[serde(default = "default_beauty_intensity")]
+    pub intensity: f32,
+}
+
+impl Default for BeautySettings {
+    fn default() -> Self {
+        Self {
+            preset: BeautyPresetMode::Off,
+            color_filter: None,
+            intensity: 1.0,
+        }
+    }
+}
+
+impl BeautySettings {
+    pub fn from_preset(preset: BeautyPresetMode) -> Self {
+        Self {
+            preset,
+            color_filter: None,
+            intensity: 1.0,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.preset != BeautyPresetMode::Off
+            || self
+                .color_filter
+                .is_some_and(|filter| filter != BeautyFilterMode::None)
+    }
+
+    pub fn effective_filter(&self) -> BeautyFilterMode {
+        if let Some(filter) = self.color_filter {
+            return filter;
+        }
+        match self.preset {
+            BeautyPresetMode::Off | BeautyPresetMode::Natural | BeautyPresetMode::Crisp => {
+                BeautyFilterMode::None
+            }
+            BeautyPresetMode::Studio | BeautyPresetMode::GlassSkin => BeautyFilterMode::CleanStudio,
+            BeautyPresetMode::Glamour => BeautyFilterMode::RosePeach,
+            BeautyPresetMode::Cinema => BeautyFilterMode::KodakPortra,
+        }
+    }
+
+    pub fn to_matte_options(&self) -> BeautyOptions {
+        let mut opts = BeautyOptions::from_preset(self.preset.to_matte_preset());
+        opts.intensity = self.intensity.clamp(0.0, 1.5);
+        if let Some(filter) = self.color_filter {
+            opts.color_filter = filter.to_matte_filter();
+            if filter == BeautyFilterMode::None {
+                opts.filter_strength = 0.0;
+            } else {
+                opts.filter_strength = 0.85;
+                opts.enabled = true;
+            }
+        }
+        if opts.color_filter != ColorFilter::None {
+            opts.filter_strength = (opts.filter_strength * opts.intensity).clamp(0.0, 1.0);
+        }
+        opts
     }
 }
 
@@ -137,13 +329,21 @@ pub struct MezonMatteProcessor {
     engine: Option<MatteEngine>,
     engine_generation: u64,
     failed_generation: Option<u64>,
-    state_dirty: bool,
+    engine_face_generation: u64,
+    engine_state_dirty: bool,
+    standalone_state_dirty: bool,
     cached_bg: Option<PreloadedBackgrounds>,
     cached_custom_bg: Option<CachedCustomBg>,
     failed_custom_path: Option<PathBuf>,
     out_buf: Vec<u8>,
     fallback_blur: DualKawaseBlur,
     fallback_blur_buf: Vec<u8>,
+    // Standalone beauty state so Beauty-only mode works at 0.0 ms matting cost even before VBG model loads
+    standalone_beauty: BeautyFilter,
+    standalone_face_tracker: Option<FaceTracker>,
+    standalone_face_generation: u64,
+    failed_face_generation: Option<u64>,
+    standalone_sculpt_buf: Vec<u8>,
 }
 
 impl Default for MezonMatteProcessor {
@@ -158,13 +358,20 @@ impl MezonMatteProcessor {
             engine: None,
             engine_generation: 0,
             failed_generation: None,
-            state_dirty: false,
+            engine_face_generation: 0,
+            engine_state_dirty: false,
+            standalone_state_dirty: false,
             cached_bg: None,
             cached_custom_bg: None,
             failed_custom_path: None,
             out_buf: Vec::new(),
             fallback_blur: DualKawaseBlur::new(),
             fallback_blur_buf: Vec::new(),
+            standalone_beauty: BeautyFilter::new(),
+            standalone_face_tracker: None,
+            standalone_face_generation: 0,
+            failed_face_generation: None,
+            standalone_sculpt_buf: Vec::new(),
         }
     }
 
@@ -186,8 +393,9 @@ impl MezonMatteProcessor {
                         Ok(engine) => {
                             self.engine = Some(engine);
                             self.engine_generation = generation;
+                            self.engine_face_generation = 0;
                             self.failed_generation = None;
-                            self.state_dirty = false;
+                            self.engine_state_dirty = false;
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -209,13 +417,152 @@ impl MezonMatteProcessor {
         self.engine.as_ref().map(MatteEngine::stats)
     }
 
-    pub fn reset_states(&mut self) {
-        if self.state_dirty {
+    fn reset_engine_state(&mut self) {
+        if self.engine_state_dirty {
             if let Some(engine) = self.engine.as_mut() {
                 engine.reset();
             }
-            self.state_dirty = false;
+            self.engine_state_dirty = false;
         }
+    }
+
+    fn reset_standalone_state(&mut self) {
+        if self.standalone_state_dirty {
+            self.standalone_beauty.reset();
+            if let Some(ft) = self.standalone_face_tracker.as_mut() {
+                ft.reset();
+            }
+            self.standalone_state_dirty = false;
+        }
+    }
+
+    pub fn reset_states(&mut self) {
+        self.reset_engine_state();
+        self.reset_standalone_state();
+    }
+
+    fn sync_engine_face_tracker(&mut self) {
+        match model::try_face_model_bytes() {
+            model::FaceModelLookup::Ready {
+                yunet,
+                landmarks,
+                generation,
+            } => {
+                if self.engine_face_generation == generation
+                    || self.failed_face_generation == Some(generation)
+                {
+                    return;
+                }
+                if let Some(engine) = self.engine.as_mut() {
+                    match FaceTracker::from_memory(&yunet, &landmarks, 2) {
+                        Ok(ft) => {
+                            engine.set_face_tracker(Some(ft));
+                            self.engine_face_generation = generation;
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to initialize MatteEngine FaceTracker: {e}");
+                            self.failed_face_generation = Some(generation);
+                        }
+                    }
+                }
+            }
+            model::FaceModelLookup::Loading | model::FaceModelLookup::Unavailable => {}
+        }
+    }
+
+    fn ensure_standalone_face_tracker(&mut self) {
+        match model::try_face_model_bytes() {
+            model::FaceModelLookup::Ready {
+                yunet,
+                landmarks,
+                generation,
+            } => {
+                let needs_init = self.standalone_face_tracker.is_none()
+                    || self.standalone_face_generation != generation;
+                if needs_init && self.failed_face_generation != Some(generation) {
+                    match FaceTracker::from_memory(&yunet, &landmarks, 2) {
+                        Ok(ft) => {
+                            self.standalone_face_tracker = Some(ft);
+                            self.standalone_face_generation = generation;
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to initialize standalone FaceTracker: {e}");
+                            self.failed_face_generation = Some(generation);
+                        }
+                    }
+                }
+            }
+            model::FaceModelLookup::Loading | model::FaceModelLookup::Unavailable => {}
+        }
+    }
+
+    /// Runs next-gen studio beauty directly on BGRA without loading or running the matting ONNX model.
+    fn apply_standalone_beauty(
+        &mut self,
+        bgra_pixels: &mut [u8],
+        width: usize,
+        height: usize,
+        beauty_opts: &BeautyOptions,
+    ) {
+        let len = width * height * 4;
+        if !beauty_opts.is_active() || bgra_pixels.len() < len {
+            return;
+        }
+        if beauty_opts.benefits_from_face_tracker() {
+            self.ensure_standalone_face_tracker();
+            if let Some(ft) = self.standalone_face_tracker.as_mut()
+                && let Err(e) = ft.update(&bgra_pixels[..len], width, height, PixelFormat::Bgra)
+            {
+                tracing::warn!("Standalone FaceTracker error: {e}");
+            }
+        }
+
+        if beauty_opts.has_portrait_pass() {
+            if self.out_buf.len() < len {
+                self.out_buf.resize(len, 0);
+            }
+            let fm_opt = self.standalone_face_tracker.as_ref().map(|ft| ft.masks());
+            self.standalone_beauty.apply_portrait(
+                &bgra_pixels[..len],
+                width,
+                height,
+                PixelFormat::Bgra,
+                beauty_opts,
+                None,
+                fm_opt,
+                &mut self.out_buf[..len],
+            );
+            bgra_pixels[..len].copy_from_slice(&self.out_buf[..len]);
+        }
+
+        if beauty_opts.has_sculpt_pass()
+            && let Some(ft) = self.standalone_face_tracker.as_ref()
+        {
+            let sculpt = FaceSculptField::build(ft.masks(), beauty_opts, width, height);
+            if sculpt.active {
+                if self.standalone_sculpt_buf.len() < len {
+                    self.standalone_sculpt_buf.resize(len, 0);
+                }
+                sculpt.warp_rgba(
+                    &bgra_pixels[..len],
+                    width,
+                    height,
+                    &mut self.standalone_sculpt_buf[..len],
+                );
+                bgra_pixels[..len].copy_from_slice(&self.standalone_sculpt_buf[..len]);
+            }
+        }
+
+        if beauty_opts.has_finish_pass() {
+            self.standalone_beauty.apply_finish(
+                &mut bgra_pixels[..len],
+                width,
+                height,
+                PixelFormat::Bgra,
+                beauty_opts,
+            );
+        }
+        self.standalone_state_dirty = true;
     }
 
     pub fn fail_closed(
@@ -363,7 +710,26 @@ impl MezonMatteProcessor {
         height: usize,
         mode: &VirtualBackgroundMode,
     ) {
-        if !mode.is_enabled() {
+        self.process_frame_vec_with_beauty(
+            bgra_pixels,
+            width,
+            height,
+            mode,
+            &BeautySettings::default(),
+        );
+    }
+
+    /// Processes a BGRA frame with Smooth Virtual Background / Zero-Halo Bokeh and/or Next-Gen Studio Beauty.
+    pub fn process_frame_vec_with_beauty(
+        &mut self,
+        bgra_pixels: &mut Vec<u8>,
+        width: usize,
+        height: usize,
+        mode: &VirtualBackgroundMode,
+        beauty: &BeautySettings,
+    ) {
+        let beauty_active = beauty.is_active();
+        if !mode.is_enabled() && !beauty_active {
             self.reset_states();
             return;
         }
@@ -373,11 +739,29 @@ impl MezonMatteProcessor {
             return;
         }
 
+        let beauty_opts = beauty.to_matte_options();
+
+        // Beauty-only fast path: zero matting ONNX cost, works immediately even while VBG model downloads!
+        if !mode.is_enabled() {
+            self.reset_engine_state();
+            self.apply_standalone_beauty(
+                &mut bgra_pixels[..expected_len],
+                width,
+                height,
+                &beauty_opts,
+            );
+            return;
+        }
+        self.reset_standalone_state();
+
         self.ensure_background_for_mode(mode, width, height);
 
         if self.ensure_engine().is_none() {
             self.fail_closed(bgra_pixels, width, height, mode);
             return;
+        }
+        if beauty_opts.benefits_from_face_tracker() {
+            self.sync_engine_face_tracker();
         }
 
         if self.out_buf.len() != expected_len {
@@ -404,6 +788,7 @@ impl MezonMatteProcessor {
             } else {
                 EffectMode::VirtualBackground
             },
+            beauty: beauty_opts,
             ..Default::default()
         };
 
@@ -426,7 +811,7 @@ impl MezonMatteProcessor {
                 } else {
                     bgra_pixels[..expected_len].copy_from_slice(&self.out_buf[..expected_len]);
                 }
-                self.state_dirty = true;
+                self.engine_state_dirty = true;
             }
             Err(e) => {
                 tracing::warn!("MezonMatte V2 inference failed: {e}");
@@ -442,7 +827,25 @@ impl MezonMatteProcessor {
         height: usize,
         mode: &VirtualBackgroundMode,
     ) {
-        if !mode.is_enabled() {
+        self.process_frame_with_beauty(
+            bgra_pixels,
+            width,
+            height,
+            mode,
+            &BeautySettings::default(),
+        );
+    }
+
+    pub fn process_frame_with_beauty(
+        &mut self,
+        bgra_pixels: &mut [u8],
+        width: usize,
+        height: usize,
+        mode: &VirtualBackgroundMode,
+        beauty: &BeautySettings,
+    ) {
+        let beauty_active = beauty.is_active();
+        if !mode.is_enabled() && !beauty_active {
             self.reset_states();
             return;
         }
@@ -452,11 +855,28 @@ impl MezonMatteProcessor {
             return;
         }
 
+        let beauty_opts = beauty.to_matte_options();
+
+        if !mode.is_enabled() {
+            self.reset_engine_state();
+            self.apply_standalone_beauty(
+                &mut bgra_pixels[..expected_len],
+                width,
+                height,
+                &beauty_opts,
+            );
+            return;
+        }
+        self.reset_standalone_state();
+
         self.ensure_background_for_mode(mode, width, height);
 
         if self.ensure_engine().is_none() {
             self.fail_closed(bgra_pixels, width, height, mode);
             return;
+        }
+        if beauty_opts.benefits_from_face_tracker() {
+            self.sync_engine_face_tracker();
         }
 
         if self.out_buf.len() < expected_len {
@@ -483,6 +903,7 @@ impl MezonMatteProcessor {
             } else {
                 EffectMode::VirtualBackground
             },
+            beauty: beauty_opts,
             ..Default::default()
         };
 
@@ -502,7 +923,7 @@ impl MezonMatteProcessor {
         match result {
             Ok(()) => {
                 frame_slice.copy_from_slice(&self.out_buf[..expected_len]);
-                self.state_dirty = true;
+                self.engine_state_dirty = true;
             }
             Err(e) => {
                 tracing::warn!("MezonMatte V2 inference failed: {e}");
@@ -611,5 +1032,127 @@ mod tests {
         let missing_mode = VirtualBackgroundMode::Custom(tmp_path.with_extension("missing.png"));
         processor.fail_closed(&mut missing_frame, 16, 12, &missing_mode);
         assert_ne!(missing_frame, original);
+    }
+
+    #[test]
+    fn beauty_settings_serde_and_standalone_processing() {
+        let beauty = BeautySettings {
+            preset: BeautyPresetMode::GlassSkin,
+            color_filter: Some(BeautyFilterMode::RosePeach),
+            intensity: 0.85,
+        };
+        let encoded = serde_json::to_string(&beauty).expect("serialize beauty");
+        let decoded: BeautySettings = serde_json::from_str(&encoded).expect("deserialize beauty");
+        assert_eq!(decoded, beauty);
+        assert!(decoded.is_active());
+
+        // Standalone beauty-only path modifies warm skin frame even without matting model loaded
+        let mut processor = MezonMatteProcessor::new();
+        let mut frame = vec![0u8; 64 * 48 * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px[0] = 132; // B
+            px[1] = 160; // G
+            px[2] = 205; // R (skin tone in BGRA)
+            px[3] = 255;
+        }
+        let original = frame.clone();
+        processor.process_frame_vec_with_beauty(
+            &mut frame,
+            64,
+            48,
+            &VirtualBackgroundMode::None,
+            &beauty,
+        );
+        assert_ne!(frame, original);
+        assert!(processor.stats().is_none());
+    }
+
+    #[test]
+    fn preset_off_with_color_filter_scales_strength_with_intensity() {
+        let low = BeautySettings {
+            preset: BeautyPresetMode::Off,
+            color_filter: Some(BeautyFilterMode::KodakPortra),
+            intensity: 0.50,
+        };
+        let mid = BeautySettings {
+            intensity: 1.00,
+            ..low.clone()
+        };
+        let high = BeautySettings {
+            intensity: 1.25,
+            ..low.clone()
+        };
+
+        let low_opts = low.to_matte_options();
+        let mid_opts = mid.to_matte_options();
+        let high_opts = high.to_matte_options();
+        assert!((low_opts.filter_strength - 0.425).abs() < 1e-5);
+        assert!((mid_opts.filter_strength - 0.85).abs() < 1e-5);
+        assert!((high_opts.filter_strength - 1.0).abs() < 1e-5);
+
+        let base = synthetic_bgra_frame(32, 24);
+        let mut frame_low = base.clone();
+        let mut frame_mid = base.clone();
+        let mut frame_high = base.clone();
+        let mut proc_low = MezonMatteProcessor::new();
+        let mut proc_mid = MezonMatteProcessor::new();
+        let mut proc_high = MezonMatteProcessor::new();
+        proc_low.process_frame_with_beauty(
+            &mut frame_low,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &low,
+        );
+        proc_mid.process_frame_with_beauty(
+            &mut frame_mid,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &mid,
+        );
+        proc_high.process_frame_with_beauty(
+            &mut frame_high,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &high,
+        );
+        assert_ne!(frame_low, base);
+        assert_ne!(frame_low, frame_mid);
+        assert_ne!(frame_mid, frame_high);
+    }
+
+    #[test]
+    fn beauty_only_mode_resets_dirty_engine_state() {
+        let beauty = BeautySettings {
+            preset: BeautyPresetMode::Natural,
+            color_filter: None,
+            intensity: 1.0,
+        };
+        let mut processor = MezonMatteProcessor::new();
+        let mut frame = synthetic_bgra_frame(32, 24);
+
+        processor.engine_state_dirty = true;
+        processor.process_frame_vec_with_beauty(
+            &mut frame,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &beauty,
+        );
+        assert!(!processor.engine_state_dirty);
+        assert!(processor.standalone_state_dirty);
+
+        processor.engine_state_dirty = true;
+        processor.process_frame_with_beauty(
+            &mut frame,
+            32,
+            24,
+            &VirtualBackgroundMode::None,
+            &beauty,
+        );
+        assert!(!processor.engine_state_dirty);
+        assert!(processor.standalone_state_dirty);
     }
 }

@@ -784,6 +784,7 @@ fn set_camera(
             video_source.clone(),
             err_tx,
             mezon_voice::VirtualBackgroundMode::None,
+            mezon_voice::BeautySettings::default(),
         );
         let event_tx = event_tx.clone();
         handle.spawn(async move {

@@ -966,10 +966,11 @@ fn voice_header<H: CallLayoutHost>(
                 if !camera_enabled {
                     return row;
                 }
-                let vtbg_active = store.virtual_background().is_enabled();
+                let effects_active =
+                    store.virtual_background().is_enabled() || store.beauty().is_active();
                 let is_vtbg_open = store.device_menu() == Some(DeviceMenuKind::VirtualBackground);
                 let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
-                let (bg, border_c, text_c): (Hsla, Hsla, Hsla) = if vtbg_active || is_vtbg_open {
+                let (bg, border_c, text_c): (Hsla, Hsla, Hsla) = if effects_active || is_vtbg_open {
                     (with_alpha(accent, 0.15), accent, accent)
                 } else {
                     (
@@ -995,7 +996,7 @@ fn voice_header<H: CallLayoutHost>(
                     .border_color(border_c)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .tooltip(Tooltip::text("Backgrounds"))
+                    .tooltip(Tooltip::text("Backgrounds & Beauty"))
                     .on_click({
                         let voice = voice.clone();
                         move |_, _, cx| {
@@ -1014,7 +1015,7 @@ fn voice_header<H: CallLayoutHost>(
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(text_c)
-                            .child("Backgrounds"),
+                            .child("Effects"),
                     );
 
                 let flyout =
@@ -5389,7 +5390,7 @@ fn device_flyout(
                                 div()
                                     .text_sm()
                                     .text_color(theme.text_primary)
-                                    .child("Virtual Background..."),
+                                    .child("Backgrounds & Beauty..."),
                             ),
                     )
                     .child(
@@ -5592,9 +5593,158 @@ fn virtual_background_flyout(
     store: &VoiceStore,
 ) -> AnyElement {
     let current_mode = store.virtual_background().clone();
+    let current_beauty = store.beauty().clone();
+    let active_filter = current_beauty.effective_filter();
     let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
     let muted: Hsla = theme.text_muted.into();
     let hover_bg = theme.bg_hover;
+
+    let beauty_pills = mezon_voice::BeautyPresetMode::ALL
+        .into_iter()
+        .map(|preset| {
+            let selected = current_beauty.preset == preset;
+            let voice = voice.clone();
+            let (pill_bg, pill_border, pill_text): (Hsla, Hsla, Hsla) = if selected {
+                (with_alpha(accent, 0.18), accent, accent)
+            } else {
+                (
+                    theme.bg_secondary.into(),
+                    theme.border.into(),
+                    theme.text_secondary.into(),
+                )
+            };
+            div()
+                .id(SharedString::from(format!("beauty-preset-{preset:?}")))
+                .px_2()
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, _, cx| {
+                    voice.update(cx, |store, cx| {
+                        store.set_beauty_preset(preset, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(pill_text)
+                        .child(preset.label()),
+                )
+                .into_any_element()
+        });
+
+    let intensity_row = current_beauty.is_active().then(|| {
+        let levels: [(f32, &'static str); 4] =
+            [(0.50, "50%"), (0.75, "75%"), (1.00, "100%"), (1.25, "125%")];
+        let chips = levels.into_iter().map(|(val, label)| {
+            let selected = (current_beauty.intensity - val).abs() < 0.08;
+            let voice = voice.clone();
+            let (chip_bg, chip_border, chip_text): (Hsla, Hsla, Hsla) = if selected {
+                (with_alpha(accent, 0.18), accent, accent)
+            } else {
+                (
+                    theme.bg_secondary.into(),
+                    theme.border.into(),
+                    theme.text_secondary.into(),
+                )
+            };
+            div()
+                .id(SharedString::from(format!("beauty-intensity-{label}")))
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .py(px(3.))
+                .rounded(px(5.))
+                .bg(chip_bg)
+                .border_1()
+                .border_color(chip_border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, _, cx| {
+                    voice.update(cx, |store, cx| {
+                        store.set_beauty_intensity(val, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(chip_text)
+                        .child(label),
+                )
+        });
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px_1()
+            .pt_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("Strength"),
+            )
+            .child(div().flex().flex_1().flex_row().gap_1().children(chips))
+    });
+
+    let filter_pills = mezon_voice::BeautyFilterMode::ALL
+        .into_iter()
+        .map(|filter| {
+            let selected = active_filter == filter;
+            let voice = voice.clone();
+            let (pill_bg, pill_border, pill_text): (Hsla, Hsla, Hsla) = if selected {
+                (with_alpha(accent, 0.18), accent, accent)
+            } else {
+                (
+                    theme.bg_secondary.into(),
+                    theme.border.into(),
+                    theme.text_secondary.into(),
+                )
+            };
+            div()
+                .id(SharedString::from(format!("beauty-filter-{filter:?}")))
+                .px_2()
+                .py(px(3.))
+                .rounded(px(6.))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, _, cx| {
+                    voice.update(cx, |store, cx| {
+                        store.set_beauty_filter(filter, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(pill_text)
+                        .child(filter.label()),
+                )
+                .into_any_element()
+        });
 
     let make_radio = |selected: bool| {
         div()
@@ -5947,7 +6097,7 @@ fn virtual_background_flyout(
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .w(px(280.))
+                    .w(px(316.))
                     .p_2()
                     .rounded_md()
                     .bg(theme.tokens.bg_theme_contexify)
@@ -5956,21 +6106,60 @@ fn virtual_background_flyout(
                     .shadow_lg()
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.text_secondary)
-                            .child("VIRTUAL BACKGROUND"),
-                    )
-                    .child(
-                        div()
                             .id("voice-vtbg-list")
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .max_h(px(340.))
+                            .max_h(px(460.))
                             .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_secondary)
+                                    .child("STUDIO BEAUTY"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .px_1()
+                                    .children(beauty_pills),
+                            )
+                            .children(intensity_row)
+                            .child(div().h(px(1.)).my_1().bg(theme.border))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_secondary)
+                                    .child("COLOR FILTER"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .px_1()
+                                    .children(filter_pills),
+                            )
+                            .child(div().h(px(1.)).my_1().bg(theme.border))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_secondary)
+                                    .child("VIRTUAL BACKGROUND"),
+                            )
                             .children(builtin_rows)
                             .children(custom_rows),
                     )

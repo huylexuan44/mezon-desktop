@@ -23,11 +23,12 @@ use parking_lot::Mutex;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use mezon_voice::record_wayland_session;
 pub use mezon_voice::{
-    CameraDeviceInfo, MediaRefusal, NetworkQuality, PickedScreen, RemovalCause, ScreenShareKind,
-    ScreenShareListError, ScreenShareMode, ScreenShareOption, ScreenSharePreview, SfuRole,
-    VideoFrameData, VideoFrameStore, VoiceParticipant, capture_screen_share_preview,
-    list_screen_share_options, peek_screen_share_options, request_screen_capture_access,
-    screen_capture_permitted, system_screen_share_pick,
+    BeautyFilterMode, BeautyPresetMode, BeautySettings, CameraDeviceInfo, MediaRefusal,
+    NetworkQuality, PickedScreen, RemovalCause, ScreenShareKind, ScreenShareListError,
+    ScreenShareMode, ScreenShareOption, ScreenSharePreview, SfuRole, VideoFrameData,
+    VideoFrameStore, VoiceParticipant, capture_screen_share_preview, list_screen_share_options,
+    peek_screen_share_options, request_screen_capture_access, screen_capture_permitted,
+    system_screen_share_pick,
 };
 
 use crate::AppConfig;
@@ -943,6 +944,7 @@ pub struct VoiceStore {
     mic_enabled: bool,
     camera_enabled: bool,
     virtual_background: mezon_voice::VirtualBackgroundMode,
+    beauty: mezon_voice::BeautySettings,
     custom_virtual_backgrounds: Vec<crate::CustomVirtualBackground>,
     screen_share_enabled: bool,
     noise_suppression_enabled: bool,
@@ -1075,6 +1077,7 @@ struct VoiceReconnectSnapshot {
     mic_enabled: bool,
     camera_enabled: bool,
     virtual_background: mezon_voice::VirtualBackgroundMode,
+    beauty: mezon_voice::BeautySettings,
     screen_share: Option<(PickedScreen, bool)>,
 }
 
@@ -1374,26 +1377,27 @@ impl VoiceStore {
                 _ => {}
             })
         });
-        let (virtual_background, custom_virtual_backgrounds) = crate::Settings::try_global(cx)
-            .map(|s| {
-                let settings = s.read(cx);
-                let custom: Vec<crate::CustomVirtualBackground> = settings
-                    .custom_virtual_backgrounds
-                    .iter()
-                    .filter(|bg| cfg!(test) || bg.path.is_file())
-                    .cloned()
-                    .collect();
-                let mode = match &settings.virtual_background {
-                    mezon_voice::VirtualBackgroundMode::Custom(path)
-                        if !cfg!(test) && !path.is_file() =>
-                    {
-                        mezon_voice::VirtualBackgroundMode::None
-                    }
-                    other => other.clone(),
-                };
-                (mode, custom)
-            })
-            .unwrap_or_default();
+        let (virtual_background, beauty, custom_virtual_backgrounds) =
+            crate::Settings::try_global(cx)
+                .map(|s| {
+                    let settings = s.read(cx);
+                    let custom: Vec<crate::CustomVirtualBackground> = settings
+                        .custom_virtual_backgrounds
+                        .iter()
+                        .filter(|bg| cfg!(test) || bg.path.is_file())
+                        .cloned()
+                        .collect();
+                    let mode = match &settings.virtual_background {
+                        mezon_voice::VirtualBackgroundMode::Custom(path)
+                            if !cfg!(test) && !path.is_file() =>
+                        {
+                            mezon_voice::VirtualBackgroundMode::None
+                        }
+                        other => other.clone(),
+                    };
+                    (mode, settings.beauty.clone(), custom)
+                })
+                .unwrap_or_default();
         Self {
             api,
             connection: VoiceConnection::Idle,
@@ -1402,6 +1406,7 @@ impl VoiceStore {
             mic_enabled: false,
             camera_enabled: false,
             virtual_background,
+            beauty,
             custom_virtual_backgrounds,
             screen_share_enabled: false,
             noise_suppression_enabled: NOISE_SUPPRESSION_DEFAULT_ENABLED,
@@ -2411,9 +2416,11 @@ impl VoiceStore {
             dispatch.on(RealtimeKind::SfuBreakoutRoom, &entity, |this, event, cx| {
                 this.handle_breakout_room(event, cx)
             });
-            dispatch.on(RealtimeKind::VoiceJoinWaiting, &entity, |this, event, cx| {
-                this.handle_voice_join_waiting(event, cx)
-            });
+            dispatch.on(
+                RealtimeKind::VoiceJoinWaiting,
+                &entity,
+                |this, event, cx| this.handle_voice_join_waiting(event, cx),
+            );
             dispatch.on(
                 RealtimeKind::VoiceJoinReviewed,
                 &entity,
@@ -4940,6 +4947,7 @@ impl VoiceStore {
             output_device_id,
             camera_device_id,
             virtual_background: self.virtual_background.clone(),
+            beauty: self.beauty.clone(),
             ice_servers,
             refresh_token: Some(TokenRefresher::new(move || {
                 let source = refresh_source.clone();
@@ -5092,6 +5100,7 @@ impl VoiceStore {
             mic_enabled: self.mic_enabled,
             camera_enabled: self.camera_enabled,
             virtual_background: self.virtual_background.clone(),
+            beauty: self.beauty.clone(),
             screen_share,
         })
     }
@@ -5281,6 +5290,7 @@ impl VoiceStore {
         self.clear_session_handles(None, cx);
         self.call_status = VoiceCallStatus::Reconnecting;
         self.virtual_background = snapshot.virtual_background;
+        self.beauty = snapshot.beauty;
 
         self.start_session(
             snapshot.ws_url,
@@ -5766,6 +5776,55 @@ impl VoiceStore {
 
     pub fn virtual_background(&self) -> &mezon_voice::VirtualBackgroundMode {
         &self.virtual_background
+    }
+
+    pub fn beauty(&self) -> &mezon_voice::BeautySettings {
+        &self.beauty
+    }
+
+    pub fn set_beauty(&mut self, mut beauty: mezon_voice::BeautySettings, cx: &mut Context<Self>) {
+        beauty.intensity = beauty.intensity.clamp(0.0, 1.5);
+        if self.beauty == beauty {
+            return;
+        }
+        self.beauty = beauty.clone();
+        if let Some(session) = &self.session {
+            session.set_beauty(beauty.clone());
+        }
+        if let Some(settings) = crate::Settings::try_global(cx) {
+            settings.update(cx, |s, _| {
+                s.beauty = beauty;
+            });
+            crate::schedule_settings_save(&settings, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_beauty_preset(
+        &mut self,
+        preset: mezon_voice::BeautyPresetMode,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.beauty.clone();
+        next.preset = preset;
+        next.color_filter = None;
+        self.set_beauty(next, cx);
+    }
+
+    pub fn set_beauty_filter(
+        &mut self,
+        filter: mezon_voice::BeautyFilterMode,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.beauty.clone();
+        next.color_filter = Some(filter);
+        self.set_beauty(next, cx);
+    }
+
+    pub fn set_beauty_intensity(&mut self, intensity: f32, cx: &mut Context<Self>) {
+        let mut next = self.beauty.clone();
+        next.intensity = intensity.clamp(0.0, 1.5);
+        self.set_beauty(next, cx);
     }
 
     pub fn custom_virtual_backgrounds(&self) -> &[crate::CustomVirtualBackground] {
@@ -8613,5 +8672,35 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn beauty_settings_preset_filter_and_intensity_update_store(cx: &mut gpui::TestAppContext) {
+        let voice = cx.update(init_voice_store);
+        cx.update(|cx| {
+            voice.update(cx, |store, cx| {
+                assert!(!store.beauty().is_active());
+
+                store.set_beauty_preset(mezon_voice::BeautyPresetMode::GlassSkin, cx);
+                assert_eq!(
+                    store.beauty().preset,
+                    mezon_voice::BeautyPresetMode::GlassSkin
+                );
+                assert_eq!(store.beauty().color_filter, None);
+                assert!(store.beauty().is_active());
+
+                store.set_beauty_filter(mezon_voice::BeautyFilterMode::RosePeach, cx);
+                assert_eq!(
+                    store.beauty().color_filter,
+                    Some(mezon_voice::BeautyFilterMode::RosePeach)
+                );
+
+                store.set_beauty_intensity(1.25, cx);
+                assert!((store.beauty().intensity - 1.25).abs() < 1e-5);
+
+                store.set_beauty_preset(mezon_voice::BeautyPresetMode::Off, cx);
+                assert!(!store.beauty().is_active());
+            });
+        });
     }
 }

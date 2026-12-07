@@ -103,6 +103,8 @@ pub struct AppConfig {
     pub max_length_name_allowed: u32,
     pub update_url: String,
     pub translate_api_url: String,
+    pub captcha_url: String,
+    pub captcha_site_key: String,
 
     pub pro_plan: ProPlanConfig,
 }
@@ -202,6 +204,8 @@ impl AppConfig {
             max_length_name_allowed: 64,
             update_url: "https://cdn.komu.vn/desktop/release/latest/".into(),
             translate_api_url: "https://talk.mezon.vn/api/translate".into(),
+            captcha_url: String::new(),
+            captcha_site_key: "mzc_pk_dev_mezon".into(),
 
             pro_plan: ProPlanConfig {
                 recipient_wallet: String::new(),
@@ -213,6 +217,19 @@ impl AppConfig {
 
     pub fn from_env() -> Self {
         let defaults = Self::dev_defaults();
+        let api_host = opt_str(baked_env::NX_CHAT_APP_API_HOST, &defaults.api_host);
+        let api_gw_host = opt_str(baked_env::NX_CHAT_APP_API_GW_HOST, &defaults.api_gw_host);
+        let is_prod = is_prod_mezon_host(&api_host) || is_prod_mezon_host(&api_gw_host);
+        let default_captcha_url = if is_prod {
+            "https://captcha.mezon.ai"
+        } else {
+            defaults.captcha_url.as_str()
+        };
+        let default_captcha_site_key = if is_prod {
+            "mzc_pk_prod_mezon"
+        } else {
+            defaults.captcha_site_key.as_str()
+        };
         let mmn_api_url = opt_str(baked_env::NX_CHAT_APP_MMN_API_URL, &defaults.mmn_api_url);
         let indexer_api_url = opt_str(
             baked_env::NX_CHAT_APP_INDEXER_API_URL,
@@ -224,11 +241,11 @@ impl AppConfig {
             indexer_api_url
         };
         Self {
-            api_host: opt_str(baked_env::NX_CHAT_APP_API_HOST, &defaults.api_host),
+            api_host,
             api_port: opt_u16(baked_env::NX_CHAT_APP_API_PORT, defaults.api_port),
             api_secure: opt_bool(baked_env::NX_CHAT_APP_API_SECURE, defaults.api_secure),
             api_key: opt_str(baked_env::NX_CHAT_APP_API_KEY, &defaults.api_key),
-            api_gw_host: opt_str(baked_env::NX_CHAT_APP_API_GW_HOST, &defaults.api_gw_host),
+            api_gw_host,
             api_gw_port: opt_u16(baked_env::NX_CHAT_APP_API_GW_PORT, defaults.api_gw_port),
 
             tcp_port: opt_tcp_port(baked_env::NX_CHAT_APP_TCP_PORT, defaults.tcp_port),
@@ -383,6 +400,11 @@ impl AppConfig {
             translate_api_url: opt_str(
                 baked_env::NX_CHAT_APP_TRANSLATE_API_URL,
                 &defaults.translate_api_url,
+            ),
+            captcha_url: opt_str(baked_env::NX_CHAT_APP_CAPTCHA_URL, default_captcha_url),
+            captcha_site_key: opt_str(
+                baked_env::NX_CHAT_APP_CAPTCHA_SITE_KEY,
+                default_captcha_site_key,
             ),
 
             pro_plan: ProPlanConfig {
@@ -936,6 +958,11 @@ fn url_origin_suffix<'a>(url: &'a str, origin: &str) -> Option<&'a str> {
 
 fn normalize(value: Option<&'static str>) -> Option<&'static str> {
     value.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn is_prod_mezon_host(host: &str) -> bool {
+    let trimmed = host.trim().to_ascii_lowercase();
+    trimmed == "mezon.ai" || trimmed.ends_with(".mezon.ai")
 }
 
 fn sibling_wallet_service_url(mmn_api_url: &str, service: &str) -> Option<String> {

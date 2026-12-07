@@ -253,17 +253,30 @@ impl MezonClient {
         path: &str,
         body: &B,
     ) -> Result<R> {
+        self.post_json_with_headers(path, body, &[]).await
+    }
+
+    async fn post_json_with_headers<B: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<R> {
         let url = format!("{}{}", self.base_url(), path);
         tracing::debug!("POST {url}");
 
         let body_bytes: Vec<u8> =
             serde_json::to_vec(body).context("Failed to serialise request body")?;
 
-        let request = http::Request::builder()
+        let mut builder = http::Request::builder()
             .method(http::Method::POST)
             .uri(&url)
             .header("Authorization", self.basic_auth_header())
-            .header("Content-Type", "application/json")
+            .header("Content-Type", "application/json");
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder
             .body(AsyncBody::from(body_bytes))
             .with_context(|| format!("Failed to build request for POST {url}"))?;
 
@@ -552,12 +565,27 @@ impl MezonClient {
     ///
     /// Returns the `req_id` to pass to [`confirm_otp`].
     pub async fn request_otp(&self, email: &str) -> Result<String> {
+        self.request_otp_with_captcha(email, None).await
+    }
+
+    /// OTP login — step 1: request an OTP email with optional `X-Captcha-Token`.
+    ///
+    /// `POST /v2/account/authenticate/emailotp`
+    pub async fn request_otp_with_captcha(
+        &self,
+        email: &str,
+        captcha_token: Option<&str>,
+    ) -> Result<String> {
         let body = OtpRequestBody {
             account: OtpAccount { email },
             username: None,
         };
+        let extra: Vec<(&str, &str)> = captcha_token
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| vec![("X-Captcha-Token", t.trim())])
+            .unwrap_or_default();
         let resp: OtpRequestResponse = self
-            .post_json("/v2/account/authenticate/emailotp", &body)
+            .post_json_with_headers("/v2/account/authenticate/emailotp", &body, &extra)
             .await?;
         Ok(resp.req_id)
     }
@@ -588,11 +616,23 @@ impl MezonClient {
     }
 
     pub async fn request_sms_otp(&self, phone: &str) -> Result<String> {
+        self.request_sms_otp_with_captcha(phone, None).await
+    }
+
+    pub async fn request_sms_otp_with_captcha(
+        &self,
+        phone: &str,
+        captcha_token: Option<&str>,
+    ) -> Result<String> {
         let body = SmsOtpRequestBody {
             account: SmsAccount { phoneno: phone },
         };
+        let extra: Vec<(&str, &str)> = captcha_token
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| vec![("X-Captcha-Token", t.trim())])
+            .unwrap_or_default();
         let resp: OtpConfirmResponse = self
-            .post_json("/v2/account/authenticate/smsotp", &body)
+            .post_json_with_headers("/v2/account/authenticate/smsotp", &body, &extra)
             .await?;
         resp.req_id
             .filter(|s| !s.is_empty())
