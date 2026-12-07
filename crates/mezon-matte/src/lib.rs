@@ -1,26 +1,25 @@
-//! # Mezon-Matte V2.3
+//! # Mezon-Matte V2.4 + Studio Beauty
 //!
-//! Production-grade real-time video portrait matting and virtual background engine,
-//! built specifically for the **Mezon Rust GPUI Desktop Application**.
-//!
-//! ## Architecture (V2 / V2.3)
-//! - **Unified `PrevMask` ONNX Contract**: `src, prev_mask[, motion_diff] -> pha, fgr, next_mask`
-//!   (auto-detects V2.3 3-input `motion_diff` and legacy V2 2-input `pro` 640x360 DGF,
-//!   `lite_dgf` 512x288 DGF, or `lite` 256x144 models).
-//! - **Aspect-Preserving Letterbox + Bilinear Anti-Aliased Downsampling**: zero shimmer,
-//!   zero aspect distortion on 4:3 / 16:9 / portrait webcams.
-//! - **Exposure-Compensated Temporal EMA + Static-Room Prior + Connected-Component Distractor Filter**:
-//!   rock-solid static chair/jacket suppression with zero ghosting on moving hands.
-//! - **3-Channel RGB Color-Line Guided Filter + Neural `fgr` Decontamination + Soft Blurred Light-Wrap**.
-//! - **Latest-Frame-Wins GPUI Mailbox**: zero frame-queue lag during live WebRTC calls.
+//! Real-time video portrait matting, smooth virtual background, zero-halo bokeh,
+//! and next-generation 478-point 3D studio beauty engine for Mezon Desktop (Rust + GPUI).
 
+pub mod beauty;
 pub mod compositor;
 pub mod engine;
+pub mod face_tracker;
 pub mod gpui_adapter;
+pub mod lut3d;
 
+pub use beauty::{
+    AlphaMaskRef, BeautyFilter, BeautyOptions, BeautyPreset, ColorFilter, FaceSculptField,
+};
 pub use compositor::{
-    Compositor, DualKawaseBlur, EffectMode, EffectOptions, FastGuidedFilter, PixelFormat,
-    RegionRect, TemporalAlphaFilter,
+    AdaptiveBackgroundModel, BilinearTap, BlobPruner, ColorLineGuide, ColorLineUpsampler,
+    Compositor, DualKawaseBlur, EdgeAlphaSmoother, EffectMode, EffectOptions, FastGuidedFilter,
+    ForegroundDecontaminator, PixelFormat, RegionRect, SceneHarmonizer, SceneHarmony,
+    TemporalAlphaFilter,
 };
 pub use engine::{EngineStats, HardwareBackend, MatteConfig, MatteEngine, MatteError};
+pub use face_tracker::{FaceRegionMasks, FaceTracker};
 pub use gpui_adapter::{CameraFrame, FrameSubmitter, GpuiMattingPipeline, ProcessedFrame};
+pub use lut3d::{FastLut17, Lut3D};

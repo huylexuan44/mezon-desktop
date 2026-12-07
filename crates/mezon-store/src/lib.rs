@@ -590,6 +590,9 @@ pub struct Settings {
     /// Selected virtual background mode
     #[serde(default)]
     pub virtual_background: mezon_voice::VirtualBackgroundMode,
+    /// Selected studio beauty preset, color filter & intensity
+    #[serde(default)]
+    pub beauty: mezon_voice::BeautySettings,
     /// User-uploaded custom virtual background images saved locally
     #[serde(default)]
     pub custom_virtual_backgrounds: Vec<CustomVirtualBackground>,
@@ -658,6 +661,7 @@ impl Default for Settings {
             output_device_id: None,
             camera_device_id: None,
             virtual_background: mezon_voice::VirtualBackgroundMode::None,
+            beauty: mezon_voice::BeautySettings::default(),
             custom_virtual_backgrounds: Vec::new(),
             clan_order: Vec::new(),
             last_clan_id: None,
