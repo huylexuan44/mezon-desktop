@@ -956,6 +956,7 @@ pub struct VoiceStore {
     desktop_draw: Option<Entity<DesktopDraw>>,
     pip: Option<PipWindow>,
     pip_dismissed: bool,
+    pip_presentation: Option<u64>,
     tracked_presentation_key: Option<u64>,
     room_name: String,
     participant_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
@@ -1416,6 +1417,7 @@ impl VoiceStore {
             desktop_draw: None,
             pip: None,
             pip_dismissed: false,
+            pip_presentation: None,
             tracked_presentation_key: None,
             room_name: String::new(),
             participant_menu: None,
@@ -2023,6 +2025,7 @@ impl VoiceStore {
             self.participant_roster_revision = self.participant_roster_revision.wrapping_add(1);
         }
         self.participants = list;
+        self.pip_presentation = next_pip_presentation(self.pip_presentation, &self.participants);
     }
 
     pub fn join_rank(&self, session_id: &str) -> usize {
@@ -4004,7 +4007,7 @@ impl VoiceStore {
     }
 
     fn desired_screen_full_res(&self) -> bool {
-        if self.pip_open() && self.primary_screen_key().is_some() {
+        if self.pip_key().is_some() {
             return true;
         }
         let Some(local) = self.participants.iter().find(|p| p.is_local) else {
@@ -4091,11 +4094,23 @@ impl VoiceStore {
     }
 
     pub fn pip_key(&self) -> Option<u64> {
-        self.pip_open().then(|| self.primary_screen_key()).flatten()
+        self.pip_open().then_some(self.pip_presentation).flatten()
     }
 
-    pub fn hides_presentation_on_main(&self) -> bool {
-        self.pip_open() && self.primary_screen_key().is_some()
+    pub fn feature_pip_screen(&mut self, tile_id: &str, cx: &mut Context<Self>) {
+        let Some(key) = self
+            .participants
+            .iter()
+            .find(|p| screen_tile_id(&p.session_id) == tile_id)
+            .and_then(|p| p.screenshare)
+        else {
+            return;
+        };
+        if self.pip_presentation != Some(key) {
+            self.pip_presentation = Some(key);
+            self.sync_screen_full_res();
+            cx.notify();
+        }
     }
 
     pub fn primary_screen_key(&self) -> Option<u64> {
@@ -4224,9 +4239,8 @@ impl VoiceStore {
                 .update(cx, |_, window, _| window.remove_window());
         }
         self.pip = Some(PipWindow { handle });
-        if self.primary_screen_key().is_some() {
-            self.fullscreen_screen = None;
-        }
+        self.pip_presentation = self.primary_screen_key();
+        self.fullscreen_screen = None;
         self.pip_dismissed = false;
         self.sync_screen_full_res();
         cx.notify();
@@ -4234,6 +4248,10 @@ impl VoiceStore {
 
     pub fn close_pip(&mut self, cx: &mut Context<Self>) {
         self.pip_dismissed = true;
+        self.remove_pip_window(cx);
+    }
+
+    fn remove_pip_window(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.pip.take() {
             let _ = prev
                 .handle
@@ -4243,8 +4261,13 @@ impl VoiceStore {
         }
     }
 
-    pub fn on_pip_closed(&mut self, cx: &mut Context<Self>) {
-        if self.pip.take().is_some() {
+    pub fn on_pip_closed(&mut self, window_id: gpui::WindowId, cx: &mut Context<Self>) {
+        if self
+            .pip
+            .as_ref()
+            .is_some_and(|pip| pip.handle.window_id() == window_id)
+        {
+            self.pip = None;
             self.pip_dismissed = true;
             self.sync_screen_full_res();
             cx.notify();
@@ -4261,20 +4284,16 @@ impl VoiceStore {
     }
 
     pub fn show_pip_full_display_capture_warning(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            if !self.pip_open() || !self.screen_share_enabled {
-                return false;
-            }
-            return self
+        self.pip_open() && self.pip_would_be_captured()
+    }
+
+    pub fn pip_would_be_captured(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.screen_share_enabled
+            && self
                 .last_screen_share
                 .as_ref()
-                .is_some_and(|(pick, _)| mezon_voice::pick_is_full_display(pick));
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
+                .is_some_and(|(pick, _)| mezon_voice::pick_is_full_display(pick))
     }
 
     pub fn clear_pip_dismissed_on_call_focus(&mut self) {
@@ -5321,7 +5340,6 @@ impl VoiceStore {
         let snapshot = current;
         let mic_enabled = snapshot.mic_enabled
             && !MediaPermissionStore::warn_if_denied_global(MediaDevice::Microphone, cx);
-        self.close_pip(cx);
         self.fullscreen_screen = None;
         self.clear_session_handles(None, cx);
         self.call_status = VoiceCallStatus::Reconnecting;
@@ -6665,7 +6683,9 @@ impl VoiceStore {
         self.cancel_reconnect_watchdog();
         self.reconnect_attempts = 0;
         self.reconnect_healthy_since = None;
-        self.close_pip(cx);
+        self.remove_pip_window(cx);
+        self.pip_dismissed = false;
+        self.tracked_presentation_key = None;
         self.fullscreen_screen = None;
         self.screen_draw = ScreenDrawState::default();
         self.screen_draw_editor = None;
@@ -6835,6 +6855,13 @@ fn validate_sound_bytes(
         _ => return Err("unsupported_type".into()),
     };
     Ok(filetype)
+}
+
+fn next_pip_presentation(current: Option<u64>, participants: &[VoiceParticipant]) -> Option<u64> {
+    let mut shares = participants.iter().filter_map(|p| p.screenshare);
+    current
+        .filter(|key| shares.clone().any(|share| share == *key))
+        .or_else(|| shares.next())
 }
 
 fn apply_presentation_pip_dismissed_sync(
@@ -8283,6 +8310,18 @@ mod tests {
             screenshare,
             quality: NetworkQuality::Unknown,
         }
+    }
+
+    #[test]
+    fn the_popped_out_share_stays_until_it_ends() {
+        let both = [
+            voice_participant("a", Some(1)),
+            voice_participant("b", Some(2)),
+        ];
+        assert_eq!(super::next_pip_presentation(None, &both), Some(1));
+        assert_eq!(super::next_pip_presentation(Some(2), &both), Some(2));
+        assert_eq!(super::next_pip_presentation(Some(3), &both), Some(1));
+        assert_eq!(super::next_pip_presentation(Some(2), &[]), None);
     }
 
     #[test]

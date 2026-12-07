@@ -1120,7 +1120,6 @@
   "channelVoice.comment.placeholder": "Комментарий языгыз…",
   "channelVoice.comment.hide": "Калкып чыгучы комментарийларны яшерү",
   "channelVoice.comment.show": "Калкып чыгучы комментарийларны күрсәтү",
-  "channelVoice.pipPresentation": "Презентация",
   "channelVoice.pipPresenter": "{{name}} презентациялий",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Бу сплывчы терезә Linux өстендә экран уртача күрсәтүдә күренергә мөмкин.",
   "channelVoice.moreOptions": "Өстәмә вариантлар",

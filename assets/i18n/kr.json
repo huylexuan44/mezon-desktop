@@ -1111,7 +1111,6 @@
   "channelVoice.comment.placeholder": "댓글 작성…",
   "channelVoice.comment.hide": "플로팅 댓글 숨기기",
   "channelVoice.comment.show": "플로팅 댓글 표시",
-  "channelVoice.pipPresentation": "프레젠테이션",
   "channelVoice.pipPresenter": "{{name}} 님이 발표 중",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Linux에서 화면 공유 시 이 팝업 창이 공유 화면에 보일 수 있습니다.",
   "channelVoice.moreOptions": "더 많은 옵션",

@@ -9,8 +9,8 @@ use gpui::{
     canvas, deferred, div, img, point, prelude::*, px, relative, rems, svg,
 };
 use mezon_store::{
-    AppConfig, AudioStore, Channel, ChannelId, ClanId, DeviceKind, DeviceMenuKind, DisplayedFlower,
-    DisplayedReaction, MediaDevice, MeetingChatStatus, NoiseSuppressionStatus,
+    AppConfig, AudioStore, Channel, ChannelId, ChannelList, ClanId, DeviceKind, DeviceMenuKind,
+    DisplayedFlower, DisplayedReaction, MediaDevice, MeetingChatStatus, NoiseSuppressionStatus,
     PERMISSION_MANAGE_CHANNEL, PermissionStore, RecordingState, ScreenShareMode, Settings, SfuRole,
     UserId, VoiceCallStatus, VoiceConnection, VoiceMember, VoiceParticipant, VoiceRenderFrame,
     VoiceStore, WalletStore, flower_menu_blocked,
@@ -1645,20 +1645,6 @@ fn join_role_button(
         .children(menu)
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum PipPinTarget {
-    ScreenShare,
-    Tile(String),
-}
-
-pub(crate) fn pip_pin_target(cell: &VideoCell) -> PipPinTarget {
-    if cell.is_screen {
-        PipPinTarget::ScreenShare
-    } else {
-        PipPinTarget::Tile(cell.id.clone())
-    }
-}
-
 pub(crate) struct VideoCell {
     id: String,
     session_id: String,
@@ -1673,6 +1659,20 @@ pub(crate) struct VideoCell {
     is_audience: bool,
     speaking: bool,
     muted: bool,
+}
+
+impl VideoCell {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn key(&self) -> Option<u64> {
+        self.key
+    }
+
+    pub(crate) fn is_screen(&self) -> bool {
+        self.is_screen
+    }
 }
 
 impl VideoCell {
@@ -2260,14 +2260,10 @@ fn render_in_call<H: CallLayoutHost>(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let store_snapshot = voice.read(cx);
-    let fullscreen_active = store_snapshot.fullscreen_screen().is_some()
-        && !store_snapshot.hides_presentation_on_main();
-    let hide_screen_on_main = store_snapshot
-        .hides_presentation_on_main()
-        .then(|| store_snapshot.pip_key())
-        .flatten();
-    let _ = store_snapshot;
+    let (fullscreen_active, screens_popped_out) = {
+        let store = voice.read(cx);
+        (store.fullscreen_screen().is_some(), store.pip_open())
+    };
 
     let body_layout = (!fullscreen_active).then(|| {
         let store = voice.read(cx);
@@ -2276,12 +2272,7 @@ fn render_in_call<H: CallLayoutHost>(
 
         let mut cells: Vec<VideoCell> = Vec::new();
         for p in participants {
-            if let Some(key) = p.screenshare
-                && hide_screen_on_main == Some(key)
-            {
-                continue;
-            }
-            if p.screenshare.is_some() {
+            if p.screenshare.is_some() && !screens_popped_out {
                 let (name, avatar, raw) = room.cell_identity(cx, p);
                 cells.push(VideoCell::screen(p, name, avatar, raw));
             }
@@ -2726,9 +2717,6 @@ pub(crate) fn render_screen_fullscreen_overlay(
     chat: Option<&Entity<ChatLayout>>,
     cx: &App,
 ) -> Option<AnyElement> {
-    if store.hides_presentation_on_main() {
-        return None;
-    }
     let key = store.fullscreen_screen()?;
     let exit_voice = voice.clone();
     let bg_voice = voice.clone();
@@ -4531,8 +4519,7 @@ fn control_bar(
         tail = tail.child(pip_button);
     }
     if let Some(key) = store.primary_screen_key() {
-        let is_fullscreen =
-            store.fullscreen_screen() == Some(key) && !store.hides_presentation_on_main();
+        let is_fullscreen = store.fullscreen_screen() == Some(key);
         let draw_active = store.desktop_draw().is_some();
 
         let draw_color: Hsla = if draw_active {
@@ -4562,7 +4549,7 @@ fn control_bar(
             .on_click(move |_, _, cx| toggle_desktop_annotation(&voice, cx))
         });
 
-        let fs_button = (!store.hides_presentation_on_main()).then(|| {
+        let fs_button = (!store.pip_open()).then(|| {
             let voice = voice.clone();
             circle_button(
                 "voice-fullscreen-btn",
@@ -6464,9 +6451,22 @@ mod device_menu_tests {
     }
 }
 
-pub(crate) fn pip_participant_identity(
+fn pip_voice_members<'a>(cx: &'a App, store: &VoiceStore) -> &'a [VoiceMember] {
+    let Some((channel_id, clan_id)) = store.connection().connected_channel() else {
+        return &[];
+    };
+    let (Ok(channel_id), Ok(clan_id)) = (channel_id.parse(), clan_id.parse()) else {
+        return &[];
+    };
+    ChannelList::try_global(cx)
+        .and_then(|channels| channels.read(cx).channel(clan_id, channel_id))
+        .map_or(&[], |channel| channel.voice_members.as_slice())
+}
+
+fn pip_participant_identity(
     cx: &App,
     store: &VoiceStore,
+    voice_members: &[VoiceMember],
     p: &VoiceParticipant,
 ) -> (String, String, String) {
     if store.external_meeting().is_some() && !p.is_local {
@@ -6479,7 +6479,7 @@ pub(crate) fn pip_participant_identity(
     if let Some((_, clan)) = store.connection().connected_channel()
         && let Ok(clan_id) = clan.parse::<ClanId>()
     {
-        return resolve_cell_identity(cx, clan_id, &[], p);
+        return resolve_cell_identity(cx, clan_id, voice_members, p);
     }
     (
         if p.name.is_empty() {
@@ -6498,12 +6498,17 @@ pub(crate) fn pip_presenter_display(
     cx: &App,
     store: &VoiceStore,
 ) -> Option<(String, String, String)> {
-    let key = store.primary_screen_key()?;
+    let key = store.pip_key()?;
     let p = store
         .participants()
         .iter()
         .find(|p| p.screenshare == Some(key))?;
-    Some(pip_participant_identity(cx, store, p))
+    Some(pip_participant_identity(
+        cx,
+        store,
+        pip_voice_members(cx, store),
+        p,
+    ))
 }
 
 pub(crate) fn render_pip_presenter_bar(
@@ -6550,36 +6555,21 @@ pub(crate) fn render_pip_presenter_bar(
 }
 
 pub(crate) fn build_pip_cards(cx: &App, store: &VoiceStore) -> Vec<VideoCell> {
+    let voice_members = pip_voice_members(cx, store);
     let mut cells = Vec::new();
-    if let Some(key) = store.primary_screen_key() {
-        if let Some(p) = store
-            .participants()
-            .iter()
-            .find(|p| p.screenshare == Some(key))
-        {
-            let (name, avatar, raw) = pip_participant_identity(cx, store, p);
-            cells.push(VideoCell::screen(p, name, avatar, raw));
-        }
+    for p in store
+        .participants()
+        .iter()
+        .filter(|p| p.screenshare.is_some())
+    {
+        let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
+        cells.push(VideoCell::screen(p, name, avatar, raw));
     }
     for p in store.participants() {
-        let (name, avatar, raw) = pip_participant_identity(cx, store, p);
+        let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
         cells.push(VideoCell::camera(p, name, avatar, raw));
     }
     cells
-}
-
-pub(crate) fn default_pip_pin(cards: &[VideoCell]) -> PipPinTarget {
-    if cards.iter().any(|c| c.is_screen) {
-        PipPinTarget::ScreenShare
-    } else if let Some(cell) = cards.first() {
-        pip_pin_target(cell)
-    } else {
-        PipPinTarget::ScreenShare
-    }
-}
-
-pub(crate) fn pip_pin_still_valid(pinned: &PipPinTarget, cards: &[VideoCell]) -> bool {
-    cards.iter().any(|c| &pip_pin_target(c) == pinned)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6587,19 +6577,16 @@ pub(crate) fn render_pip_pin_layout(
     theme: &Theme,
     locale: &str,
     voice: &Entity<VoiceStore>,
-    pinned: PipPinTarget,
+    pinned: String,
     content_width: Pixels,
     content_height: Pixels,
-    on_pin: std::rc::Rc<dyn Fn(PipPinTarget, &mut App)>,
-    window: &mut Window,
-    cx: &mut App,
+    on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
+    cards: &[VideoCell],
+    cx: &App,
 ) -> AnyElement {
     const PIP_GAP: f32 = 8.;
 
-    voice.update(cx, |store, cx| store.flush_texture_drops(Some(window), cx));
     let store = voice.read(cx);
-
-    let cards = build_pip_cards(cx, &store);
     if cards.is_empty() {
         return div()
             .flex()
@@ -6615,14 +6602,11 @@ pub(crate) fn render_pip_pin_layout(
             .into_any_element();
     }
 
-    let Some(pinned_cell) = cards.iter().find(|c| pip_pin_target(c) == pinned) else {
+    let Some(pinned_cell) = cards.iter().find(|c| c.id == pinned) else {
         return div().into_any_element();
     };
 
-    let strip_cells: Vec<&VideoCell> = cards
-        .iter()
-        .filter(|c| pip_pin_target(c) != pinned)
-        .collect();
+    let strip_cells: Vec<&VideoCell> = cards.iter().filter(|c| c.id != pinned).collect();
 
     const STRIP_GAP: f32 = 8.;
     const STRIP_SIDE_PAD: f32 = 16.;
@@ -6641,16 +6625,14 @@ pub(crate) fn render_pip_pin_layout(
     .max(aside_h));
 
     let pinned_card = render_pip_card(
-        theme,
         locale,
-        &store,
+        store,
         pinned_cell,
         f32::from(content_width),
         f32::from(main_h),
         true,
-        pinned == pip_pin_target(pinned_cell),
+        true,
         on_pin.clone(),
-        window,
         cx,
     );
 
@@ -6667,14 +6649,13 @@ pub(crate) fn render_pip_pin_layout(
         .when(!strip_overflows, |row| row.justify_center());
     for cell in strip_cells {
         strip_row = strip_row.child(render_pip_strip_card(
-            theme,
             locale,
-            &store,
+            store,
             cell,
             tile_w,
             aside_h,
             avatar_size,
-            pinned == pip_pin_target(cell),
+            false,
             on_pin.clone(),
             cx,
         ));
@@ -6704,7 +6685,6 @@ pub(crate) fn render_pip_pin_layout(
 
 #[allow(clippy::too_many_arguments)]
 fn render_pip_strip_card(
-    theme: &Theme,
     locale: &str,
     store: &VoiceStore,
     cell: &VideoCell,
@@ -6712,19 +6692,18 @@ fn render_pip_strip_card(
     height: f32,
     avatar_size: Pixels,
     is_pinned: bool,
-    on_pin: std::rc::Rc<dyn Fn(PipPinTarget, &mut App)>,
+    on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
     cx: &App,
 ) -> AnyElement {
     let decor = cell_decor(cell, cx);
-    let inner = pip_tile_inner(theme, store, cell, avatar_size, decor.frame, false, cx);
+    let inner = pip_tile_inner(store, cell, avatar_size, decor.frame);
     render_pip_card_frame(
-        theme, locale, store, cell, width, height, false, decor.pro, is_pinned, on_pin, inner, cx,
+        locale, store, cell, width, height, false, decor.pro, is_pinned, on_pin, inner, cx,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_pip_card(
-    theme: &Theme,
     locale: &str,
     store: &VoiceStore,
     cell: &VideoCell,
@@ -6732,22 +6711,19 @@ fn render_pip_card(
     height: f32,
     expanded: bool,
     is_pinned: bool,
-    on_pin: std::rc::Rc<dyn Fn(PipPinTarget, &mut App)>,
-    _window: &Window,
+    on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
     cx: &App,
 ) -> AnyElement {
     let decor = cell_decor(cell, cx);
     let avatar = px((height * 0.38).clamp(32.0, 56.0));
-    let inner = pip_tile_inner(theme, store, cell, avatar, decor.frame, expanded, cx);
+    let inner = pip_tile_inner(store, cell, avatar, decor.frame);
     render_pip_card_frame(
-        theme, locale, store, cell, width, height, expanded, decor.pro, is_pinned, on_pin, inner,
-        cx,
+        locale, store, cell, width, height, expanded, decor.pro, is_pinned, on_pin, inner, cx,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_pip_card_frame(
-    theme: &Theme,
     locale: &str,
     store: &VoiceStore,
     cell: &VideoCell,
@@ -6756,13 +6732,13 @@ fn render_pip_card_frame(
     expanded: bool,
     pro: bool,
     is_pinned: bool,
-    on_pin: std::rc::Rc<dyn Fn(PipPinTarget, &mut App)>,
+    on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
     inner: AnyElement,
     cx: &App,
 ) -> AnyElement {
     let border_color = speaking_border_color(cell);
     let group = SharedString::from(format!("pip-card-{}", cell.id));
-    let pin_target = pip_pin_target(cell);
+    let pin_target = cell.id.clone();
 
     let on_pin_click = on_pin.clone();
     let pin_click_target = pin_target.clone();
@@ -6829,20 +6805,22 @@ fn render_pip_card_frame(
 }
 
 fn pip_tile_inner(
-    theme: &Theme,
     store: &VoiceStore,
     cell: &VideoCell,
     avatar_size: Pixels,
     frame: Option<&'static str>,
-    _expanded: bool,
-    _cx: &App,
 ) -> AnyElement {
     if let Some(key) = cell.key
         && let Some(frame) = store.render_frame(key)
     {
+        let fit = if cell.is_screen {
+            ObjectFit::Contain
+        } else {
+            ObjectFit::Cover
+        };
         return div()
             .size_full()
-            .child(render_voice_frame(frame, ObjectFit::Cover))
+            .child(render_voice_frame(frame, fit))
             .into_any_element();
     }
 
@@ -6853,7 +6831,6 @@ fn pip_tile_inner(
             .into_any_element();
     }
 
-    let _ = theme;
     let mut avatar = Avatar::new().size_px(avatar_size);
     if !cell.avatar_url.is_empty() {
         avatar = avatar.src(cell.avatar_url.clone());
@@ -6934,14 +6911,13 @@ pub(crate) fn render_voice_call_pip_compact_bar(
             },
             color,
         )
-        .on_click(move |_, window, cx| {
+        .on_click(move |_, _, cx| {
             if screen_enabled {
                 voice.update(cx, |store, cx| store.stop_screen_share(cx));
             } else {
-                crate::chat::screen_share_modal::start_screen_share_flow(
+                crate::app::voice_call_pip::share_screen_from_pip(
                     voice.clone(),
                     settings.clone(),
-                    window,
                     cx,
                 );
             }
@@ -6956,8 +6932,9 @@ pub(crate) fn render_voice_call_pip_compact_bar(
             IconName::ExternalLink,
             theme.text_secondary,
         )
-        .on_click(move |_, _, cx| {
-            crate::app::voice_call_pip::focus_call_from_pip(cx);
+        .on_click(|_, window, cx| {
+            cx.stop_propagation();
+            crate::app::voice_call_pip::focus_call_from_pip(window, cx);
         })
     };
 

@@ -1114,7 +1114,6 @@
   "channelVoice.comment.placeholder": "Escribe un comentario…",
   "channelVoice.comment.hide": "Ocultar comentarios flotantes",
   "channelVoice.comment.show": "Mostrar comentarios flotantes",
-  "channelVoice.pipPresentation": "Presentación",
   "channelVoice.pipPresenter": "{{name}} está presentando",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Esta ventana emergente puede aparecer en tu pantalla compartida en Linux.",
   "channelVoice.moreOptions": "Más opciones",

@@ -1111,7 +1111,6 @@
   "channelVoice.comment.placeholder": "Kommentar schreiben…",
   "channelVoice.comment.hide": "Schwebende Kommentare ausblenden",
   "channelVoice.comment.show": "Schwebende Kommentare anzeigen",
-  "channelVoice.pipPresentation": "Präsentation",
   "channelVoice.pipPresenter": "{{name}} präsentiert",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Dieses Pop-out kann in deiner Bildschirmfreigabe unter Linux sichtbar sein.",
   "channelVoice.moreOptions": "Weitere Optionen",

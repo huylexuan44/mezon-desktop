@@ -1111,7 +1111,6 @@
   "channelVoice.comment.placeholder": "コメントを入力…",
   "channelVoice.comment.hide": "フローティングコメントを非表示",
   "channelVoice.comment.show": "フローティングコメントを表示",
-  "channelVoice.pipPresentation": "プレゼンテーション",
   "channelVoice.pipPresenter": "{{name}} が発表しています",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Linuxでは、このポップアウトが画面共有に映り込む場合があります。",
   "channelVoice.moreOptions": "その他のオプション",

@@ -1111,7 +1111,6 @@
   "channelVoice.comment.placeholder": "Viết bình luận…",
   "channelVoice.comment.hide": "Ẩn bình luận nổi",
   "channelVoice.comment.show": "Hiện bình luận nổi",
-  "channelVoice.pipPresentation": "Trình chiếu",
   "channelVoice.pipPresenter": "{{name}} đang trình chiếu",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Cửa sổ pop-out có thể bị lộ trong phần chia sẻ màn hình trên Linux.",
   "channelVoice.moreOptions": "Thêm tuỳ chọn",

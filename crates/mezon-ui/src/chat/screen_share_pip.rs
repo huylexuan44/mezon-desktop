@@ -1,16 +1,15 @@
 use std::rc::Rc;
 
 use crate::chat::voice::{
-    PIP_WINDOW_TITLE, PipPinTarget, build_pip_cards, default_pip_pin, pip_pin_still_valid,
-    render_pip_pin_layout, render_pip_presenter_bar, render_voice_call_pip_compact_bar,
-    spawn_voice_frame_pump,
+    PIP_WINDOW_TITLE, VideoCell, build_pip_cards, render_pip_pin_layout, render_pip_presenter_bar,
+    render_voice_call_pip_compact_bar, spawn_voice_frame_pump,
 };
 use crate::theme::{ActiveTheme, Theme};
 
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, MouseButton, Render,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowKind,
-    WindowOptions, div, prelude::*, px, size,
+    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowId,
+    WindowKind, WindowOptions, div, prelude::*, px, size,
 };
 use mezon_store::{Settings, VoiceStore};
 
@@ -24,24 +23,29 @@ const PIP_MIN_HEIGHT: f32 = 280.;
 pub struct VoiceCallPipView {
     voice: Entity<VoiceStore>,
     settings: Entity<Settings>,
-    pinned: PipPinTarget,
+    pinned: String,
     tracked_presentation_key: Option<u64>,
     _frame_pump: Option<gpui::Task<()>>,
 }
 
 impl VoiceCallPipView {
-    fn new(voice: Entity<VoiceStore>, settings: Entity<Settings>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        voice: Entity<VoiceStore>,
+        settings: Entity<Settings>,
+        window_id: WindowId,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&voice, |_, _, cx| cx.notify()).detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         let release_voice = voice.clone();
         cx.on_release(move |_, cx| {
-            release_voice.update(cx, |store, cx| store.on_pip_closed(cx));
+            release_voice.update(cx, |store, cx| store.on_pip_closed(window_id, cx));
         })
         .detach();
         let mut this = Self {
             voice,
             settings,
-            pinned: PipPinTarget::ScreenShare,
+            pinned: String::new(),
             tracked_presentation_key: None,
             _frame_pump: None,
         };
@@ -49,24 +53,28 @@ impl VoiceCallPipView {
         this
     }
 
-    fn sync_pin(&mut self, cx: &App) {
-        let store = self.voice.read(cx);
-        let presentation = store.primary_screen_key();
+    fn sync_pin(&mut self, presentation: Option<u64>, cards: &[VideoCell]) {
         if presentation != self.tracked_presentation_key {
             self.tracked_presentation_key = presentation;
-            if presentation.is_some() {
-                self.pinned = PipPinTarget::ScreenShare;
+            if let Some(screen) = cards
+                .iter()
+                .find(|card| card.is_screen() && card.key() == presentation)
+            {
+                self.pinned = screen.id().to_string();
             }
         }
-        let cards = build_pip_cards(cx, &store);
-        if !pip_pin_still_valid(&self.pinned, &cards) {
-            self.pinned = default_pip_pin(&cards);
+        if !cards.iter().any(|card| card.id() == self.pinned)
+            && let Some(first) = cards.first()
+        {
+            self.pinned = first.id().to_string();
         }
     }
 
-    fn set_pinned(&mut self, target: PipPinTarget, cx: &mut Context<Self>) {
-        if self.pinned != target {
-            self.pinned = target;
+    fn set_pinned(&mut self, tile_id: String, cx: &mut Context<Self>) {
+        self.voice
+            .update(cx, |store, cx| store.feature_pip_screen(&tile_id, cx));
+        if self.pinned != tile_id {
+            self.pinned = tile_id;
             cx.notify();
         }
     }
@@ -123,17 +131,18 @@ impl VoiceCallPipView {
 
 impl Render for VoiceCallPipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_window_title(PIP_WINDOW_TITLE);
-        self.sync_pin(cx);
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
-        let (has_share, show_warning) = {
+        let (presentation, show_warning, cards) = {
             let store = self.voice.read(cx);
             (
-                store.primary_screen_key().is_some(),
+                store.pip_key(),
                 store.show_pip_full_display_capture_warning(),
+                build_pip_cards(cx, store),
             )
         };
+        self.sync_pin(presentation, &cards);
+        let has_share = presentation.is_some();
         let viewport = window.viewport_size();
         let chrome_h = window_controls::APP_HEADER_HEIGHT;
         let bar_h = 48.;
@@ -144,11 +153,11 @@ impl Render for VoiceCallPipView {
         let pinned = self.pinned.clone();
         let presenter = has_share.then(|| {
             let store = self.voice.read(cx);
-            render_pip_presenter_bar(&theme, &locale, cx, &store)
+            render_pip_presenter_bar(&theme, &locale, cx, store)
         });
         let weak = cx.weak_entity();
-        let on_pin: Rc<dyn Fn(PipPinTarget, &mut App)> = Rc::new(move |target, app| {
-            let _ = weak.update(app, |view, cx| view.set_pinned(target, cx));
+        let on_pin: Rc<dyn Fn(String, &mut App)> = Rc::new(move |tile_id, app| {
+            let _ = weak.update(app, |view, cx| view.set_pinned(tile_id, cx));
         });
         let cards_area = render_pip_pin_layout(
             &theme,
@@ -158,15 +167,17 @@ impl Render for VoiceCallPipView {
             viewport.width,
             content_h,
             on_pin,
-            window,
+            &cards,
             cx,
         );
+        self.voice
+            .update(cx, |store, cx| store.flush_texture_drops(Some(window), cx));
         let bar = render_voice_call_pip_compact_bar(
             &theme,
             &locale,
             &self.voice,
             &self.settings,
-            &self.voice.read(cx),
+            self.voice.read(cx),
             cx,
         );
 
@@ -270,19 +281,12 @@ pub fn open_voice_call_pip(voice: Entity<VoiceStore>, cx: &mut App) -> Option<An
             window.set_window_title(PIP_WINDOW_TITLE);
             configure_pip_window(window);
             apply_pip_capture_exclusion(window);
-            cx.new(|cx| VoiceCallPipView::new(voice, settings, cx))
+            let window_id = window.window_handle().window_id();
+            cx.new(|cx| VoiceCallPipView::new(voice, settings, window_id, cx))
         })
         .ok()?;
 
     Some(handle.into())
-}
-
-pub fn open_screen_share_pip(
-    voice: Entity<VoiceStore>,
-    _key: u64,
-    cx: &mut App,
-) -> Option<AnyWindowHandle> {
-    open_voice_call_pip(voice, cx)
 }
 
 fn apply_pip_capture_exclusion(window: &Window) {
@@ -419,22 +423,18 @@ fn set_pip_window_hints_x11(window: &Window) {
     };
     let state = state.atom;
 
-    let names: [&[u8]; 3] = [
-        b"_NET_WM_STATE_ABOVE",
-        b"_NET_WM_STATE_SKIP_TASKBAR",
-        b"_NET_WM_STATE_SKIP_PAGER",
-    ];
-    for name in names {
-        let Ok(Ok(reply)) = conn.intern_atom(false, name).map(|c| c.reply()) else {
-            continue;
-        };
-        let event = ClientMessageEvent::new(32, window_id, state, [1, reply.atom, 0, 1, 0]);
-        let _ = conn.send_event(
-            false,
-            root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            event,
-        );
-    }
+    let Ok(Ok(above)) = conn
+        .intern_atom(false, b"_NET_WM_STATE_ABOVE")
+        .map(|c| c.reply())
+    else {
+        return;
+    };
+    let event = ClientMessageEvent::new(32, window_id, state, [1, above.atom, 0, 1, 0]);
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    );
     let _ = conn.flush();
 }

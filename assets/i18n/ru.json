@@ -1120,7 +1120,6 @@
   "channelVoice.comment.placeholder": "Написать комментарий…",
   "channelVoice.comment.hide": "Скрыть всплывающие комментарии",
   "channelVoice.comment.show": "Показать всплывающие комментарии",
-  "channelVoice.pipPresentation": "Презентация",
   "channelVoice.pipPresenter": "{{name}} демонстрирует экран",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Это окно может отображаться в вашей демонстрации экрана в Linux.",
   "channelVoice.moreOptions": "Дополнительные параметры",

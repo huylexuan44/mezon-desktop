@@ -1111,7 +1111,6 @@
   "channelVoice.comment.placeholder": "Schrijf een opmerking…",
   "channelVoice.comment.hide": "Zwevende opmerkingen verbergen",
   "channelVoice.comment.show": "Zwevende opmerkingen tonen",
-  "channelVoice.pipPresentation": "Presentatie",
   "channelVoice.pipPresenter": "{{name}} presenteert",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Dit pop-outvenster kan zichtbaar zijn in je schermdeling op Linux.",
   "channelVoice.moreOptions": "Meer opties",

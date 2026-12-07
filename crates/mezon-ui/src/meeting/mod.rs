@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, DismissEvent, Entity, FocusHandle, FontWeight,
-    Global, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, ListAlignment, ListState,
-    MouseButton, ParentElement, Pixels, Render, ScrollHandle, Size, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    deferred, div, hsla, list, prelude::FluentBuilder, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DismissEvent, Entity,
+    FocusHandle, FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
+    ListAlignment, ListState, MouseButton, ParentElement, Pixels, Render, ScrollHandle, Size,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, deferred, div, hsla, list, prelude::FluentBuilder, px, size,
 };
 use mezon_store::{
     AccountStore, AuthState, LoginStore, MeetingChatMessage, MeetingChatNotification,
@@ -82,6 +82,13 @@ pub fn open_meeting_from_external_trigger(code: String, cx: &mut App) {
         code: Some(code),
         _auth: subscription,
     });
+}
+
+pub(crate) fn meeting_window(room_id: &str, cx: &App) -> Option<AnyWindowHandle> {
+    cx.try_global::<MeetingWindows>()?
+        .0
+        .get(room_id)
+        .map(|handle| (*handle).into())
 }
 
 pub fn open_meeting_window(code: String, cx: &mut App) {
@@ -216,6 +223,7 @@ impl MeetingView {
             }),
             cx.observe(&settings, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {
+                crate::app::voice_call_pip::on_call_window_activation_changed(cx);
                 if window.is_window_active() || !this.in_meeting(cx) {
                     return;
                 }
@@ -224,7 +232,6 @@ impl MeetingView {
                 }
                 this.voice
                     .update(cx, |store, cx| store.set_push_to_talk(false, cx));
-                crate::app::voice_call_pip::sync_voice_call_pip_auto_open(cx, false);
             }),
         ];
         let mut subscriptions = subscriptions;

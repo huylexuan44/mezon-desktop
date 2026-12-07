@@ -1111,7 +1111,6 @@
   "channelVoice.comment.placeholder": "Écrire un commentaire…",
   "channelVoice.comment.hide": "Masquer les commentaires flottants",
   "channelVoice.comment.show": "Afficher les commentaires flottants",
-  "channelVoice.pipPresentation": "Présentation",
   "channelVoice.pipPresenter": "{{name}} présente",
   "channelVoice.pipLinuxFullDisplayCaptureWarning": "Cette fenêtre pop-out peut apparaître dans votre partage d'écran sur Linux.",
   "channelVoice.moreOptions": "Plus d'options",
