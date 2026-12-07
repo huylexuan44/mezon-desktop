@@ -52,8 +52,124 @@ fn flush_capture(
     }
 }
 
-struct CaptureConverter {
+const DOWNMIX_WINDOW_SECONDS: f64 = 0.25;
+const DOWNMIX_FLOOR_RMS: f64 = 10.0;
+const DOWNMIX_CANCELLED_RATIO: f64 = 0.25;
+const DOWNMIX_RESTORED_RATIO: f64 = 0.7;
+const DOWNMIX_LOUDER_CHANNEL_RATIO: f64 = 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownmixSource {
+    Average,
+    Channel(usize),
+}
+
+struct ChannelDownmix {
     channels: usize,
+    window_frames: f64,
+    channel_power: Vec<f64>,
+    block_power: Vec<f64>,
+    average_power: f64,
+    source: DownmixSource,
+}
+
+impl ChannelDownmix {
+    fn new(channels: usize, sample_rate: u32) -> Self {
+        Self {
+            channels,
+            window_frames: sample_rate.max(1) as f64 * DOWNMIX_WINDOW_SECONDS,
+            channel_power: vec![0.0; channels],
+            block_power: vec![0.0; channels],
+            average_power: 0.0,
+            source: DownmixSource::Average,
+        }
+    }
+
+    fn mix(&mut self, interleaved: &[i16], mono: &mut Vec<i16>) {
+        if self.channels > 2 {
+            self.observe(interleaved);
+        }
+        for frame in interleaved.chunks_exact(self.channels) {
+            let sample = match self.source {
+                DownmixSource::Average => {
+                    let sum: i32 = frame.iter().map(|sample| *sample as i32).sum();
+                    (sum / self.channels as i32) as i16
+                }
+                DownmixSource::Channel(index) => frame[index],
+            };
+            mono.push(sample);
+        }
+    }
+
+    fn observe(&mut self, interleaved: &[i16]) {
+        let frames = interleaved.len() / self.channels;
+        if frames == 0 {
+            return;
+        }
+        self.block_power.fill(0.0);
+        let mut average_power = 0.0;
+        for frame in interleaved.chunks_exact(self.channels) {
+            let mut sum = 0.0;
+            for (power, &sample) in self.block_power.iter_mut().zip(frame) {
+                let value = sample as f64;
+                *power += value * value;
+                sum += value;
+            }
+            let average = sum / self.channels as f64;
+            average_power += average * average;
+        }
+        let frames = frames as f64;
+        let weight = frames / (frames + self.window_frames);
+        for (smoothed, block) in self.channel_power.iter_mut().zip(&self.block_power) {
+            *smoothed += (block / frames - *smoothed) * weight;
+        }
+        self.average_power += (average_power / frames - self.average_power) * weight;
+        self.reselect();
+    }
+
+    fn reselect(&mut self) {
+        let mean_level =
+            self.channel_power.iter().map(|power| power.sqrt()).sum::<f64>() / self.channels as f64;
+        if mean_level < DOWNMIX_FLOOR_RMS {
+            return;
+        }
+        let ratio = self.average_power.sqrt() / mean_level;
+        let (loudest, loudest_level) = self
+            .channel_power
+            .iter()
+            .map(|power| power.sqrt())
+            .enumerate()
+            .fold((0, 0.0), |best, (index, level)| {
+                if level > best.1 { (index, level) } else { best }
+            });
+        let next = match self.source {
+            DownmixSource::Average if ratio < DOWNMIX_CANCELLED_RATIO => {
+                DownmixSource::Channel(loudest)
+            }
+            DownmixSource::Channel(_) if ratio > DOWNMIX_RESTORED_RATIO => DownmixSource::Average,
+            DownmixSource::Channel(current)
+                if loudest_level
+                    > self.channel_power[current].sqrt() * DOWNMIX_LOUDER_CHANNEL_RATIO =>
+            {
+                DownmixSource::Channel(loudest)
+            }
+            source => source,
+        };
+        if next != self.source {
+            tracing::info!(
+                channels = self.channels,
+                from = ?self.source,
+                to = ?next,
+                average_ratio = ratio,
+                "voice mic downmix source changed",
+            );
+            self.source = next;
+        }
+    }
+}
+
+struct CaptureConverter {
+    downmix: ChannelDownmix,
     step: f64,
     position: f64,
     history: [i16; CAPTURE_HISTORY],
@@ -63,7 +179,7 @@ struct CaptureConverter {
 impl CaptureConverter {
     fn new(device: AudioFormat) -> Self {
         Self {
-            channels: device.channels.max(1) as usize,
+            downmix: ChannelDownmix::new(device.channels.max(1) as usize, device.sample_rate),
             step: device.sample_rate.max(1) as f64 / CAPTURE_SAMPLE_RATE as f64,
             position: 1.0,
             history: [0; CAPTURE_HISTORY],
@@ -74,10 +190,7 @@ impl CaptureConverter {
     fn push(&mut self, interleaved: &[i16], out: &mut Vec<i16>) {
         self.mono.clear();
         self.mono.extend_from_slice(&self.history);
-        for frame in interleaved.chunks_exact(self.channels) {
-            let sum: i32 = frame.iter().map(|sample| *sample as i32).sum();
-            self.mono.push((sum / self.channels as i32) as i16);
-        }
+        self.downmix.mix(interleaved, &mut self.mono);
         let fresh = self.mono.len() - CAPTURE_HISTORY;
         if fresh == 0 {
             return;
