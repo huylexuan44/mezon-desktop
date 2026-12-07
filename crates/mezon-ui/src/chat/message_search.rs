@@ -1032,6 +1032,14 @@ fn render_search_row(
                 .into_any_element(),
         )
     });
+    let more_attachments =
+        crate::chat::message::parts::more_attachments_label(hit.hidden_attachment_count, locale)
+            .map(|label| {
+                div()
+                    .text_xs()
+                    .text_color(theme.tokens.text_secondary)
+                    .child(label)
+            });
     let ogp = resolve_search_hit_ogp(hit, cx);
     let poll_card = hit.poll.as_deref().map(|poll| {
         let voted = MessagesStore::try_global(cx)
@@ -1139,7 +1147,8 @@ fn render_search_row(
                                             .into_any_element(),
                                     )
                                 }))
-                                .children(image_preview),
+                                .children(image_preview)
+                                .children(more_attachments),
                         ),
                 ),
         )
@@ -2920,6 +2929,7 @@ mod header_search_bar_tests {
             time_hhmm: gpui::SharedString::default(),
             local_date: None,
             image_attachment: None,
+            hidden_attachment_count: 0,
         };
 
         assert_eq!(
@@ -3290,6 +3300,7 @@ mod search_suggestion_source_tests {
                 time_hhmm: gpui::SharedString::default(),
                 local_date: None,
                 image_attachment: None,
+                hidden_attachment_count: 0,
             },
         };
         let rows = [row];
