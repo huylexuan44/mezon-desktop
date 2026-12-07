@@ -45,23 +45,30 @@ fn flush_capture(
     }
     while acc.len() >= frame {
         let data: Vec<i16> = acc.drain(..frame).collect();
-        let _ = tx.try_send(CaptureChunk {
+        let chunk = CaptureChunk {
             data,
             rate,
             channels,
             delay_ms,
             downmix_change: downmix_change.take(),
-        });
+        };
+        if let Err(error) = tx.try_send(chunk) {
+            *downmix_change = error.into_inner().downmix_change;
+        }
     }
 }
 
 const DOWNMIX_MAX_CHANNELS: usize = 8;
+const DOWNMIX_HIGHPASS_HZ: f64 = 100.0;
+const DOWNMIX_LOWPASS_HZ: f64 = 500.0;
 const DOWNMIX_WINDOW_SECONDS: f64 = 0.25;
-const DOWNMIX_DC_SECONDS: f64 = 0.1;
+const DOWNMIX_FAST_WINDOW_SECONDS: f64 = 0.1;
+const DOWNMIX_SUSTAIN_SECONDS: f64 = 0.25;
+const DOWNMIX_HOLD_SECONDS: f64 = 1.0;
 const DOWNMIX_FADE_SECONDS: f64 = 0.01;
-const DOWNMIX_FLOOR_RMS: f64 = 10.0;
+const DOWNMIX_FLOOR_POWER: f64 = 100.0;
 const DOWNMIX_ENTER_GAIN: f64 = 8.0;
-const DOWNMIX_KEEP_GAIN: f64 = 0.5;
+const DOWNMIX_LEAVE_GAIN: f64 = 0.5;
 
 struct DownmixChange {
     channels: usize,
@@ -93,18 +100,62 @@ fn signed_average(frame: &[i16], inverted: u32) -> i16 {
     (sum / frame.len() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
+fn pattern_power(covariance: &[f64], channels: usize, inverted: u32) -> f64 {
+    let mut power = 0.0;
+    for (row, values) in covariance.chunks_exact(channels).enumerate() {
+        for (column, &value) in values.iter().enumerate() {
+            if is_inverted(inverted, row) == is_inverted(inverted, column) {
+                power += value;
+            } else {
+                power -= value;
+            }
+        }
+    }
+    power
+}
+
+fn mean_channel_power(covariance: &[f64], channels: usize) -> f64 {
+    covariance.iter().step_by(channels + 1).sum::<f64>() / channels as f64
+}
+
+fn level_change_db(to: f64, from: f64) -> f64 {
+    10.0 * (to.max(DOWNMIX_FLOOR_POWER) / from.max(DOWNMIX_FLOOR_POWER)).log10()
+}
+
+#[derive(Clone, Copy, Default)]
+struct BandFilter {
+    baseline: f64,
+    first: f64,
+    second: f64,
+}
+
+impl BandFilter {
+    fn process(&mut self, value: f64, highpass: f64, lowpass: f64) -> f64 {
+        self.baseline += (value - self.baseline) * highpass;
+        self.first += (value - self.baseline - self.first) * lowpass;
+        self.second += (self.first - self.second) * lowpass;
+        self.second
+    }
+}
+
 struct ChannelDownmix {
     channels: usize,
+    highpass: f64,
+    lowpass: f64,
     window_frames: f64,
-    dc_alpha: f64,
+    fast_window_frames: f64,
+    sustain_frames: usize,
+    hold_frames: usize,
     fade_frames: usize,
-    settle_frames: usize,
-    dc_primed: bool,
-    dc: Vec<f64>,
-    centered: Vec<f64>,
+    filters: Vec<BandFilter>,
+    band: Vec<f64>,
     block_covariance: Vec<f64>,
     covariance: Vec<f64>,
+    fast_covariance: Vec<f64>,
     inverted: u32,
+    candidate: u32,
+    candidate_frames: usize,
+    hold_remaining: usize,
     fade_from: u32,
     fade_remaining: usize,
     change: Option<DownmixChange>,
@@ -113,24 +164,30 @@ struct ChannelDownmix {
 impl ChannelDownmix {
     fn new(channels: usize, sample_rate: u32) -> Self {
         let sample_rate = sample_rate.max(1) as f64;
-        let window_frames = sample_rate * DOWNMIX_WINDOW_SECONDS;
         let analyzed = if (3..=DOWNMIX_MAX_CHANNELS).contains(&channels) {
             channels
         } else {
             0
         };
+        let one_pole = |hertz: f64| 1.0 - (-std::f64::consts::TAU * hertz / sample_rate).exp();
         Self {
             channels,
-            window_frames,
-            dc_alpha: 1.0 / (sample_rate * DOWNMIX_DC_SECONDS),
+            highpass: one_pole(DOWNMIX_HIGHPASS_HZ),
+            lowpass: one_pole(DOWNMIX_LOWPASS_HZ),
+            window_frames: sample_rate * DOWNMIX_WINDOW_SECONDS,
+            fast_window_frames: sample_rate * DOWNMIX_FAST_WINDOW_SECONDS,
+            sustain_frames: (sample_rate * DOWNMIX_SUSTAIN_SECONDS) as usize,
+            hold_frames: (sample_rate * DOWNMIX_HOLD_SECONDS) as usize,
             fade_frames: ((sample_rate * DOWNMIX_FADE_SECONDS) as usize).max(1),
-            settle_frames: window_frames as usize,
-            dc_primed: false,
-            dc: vec![0.0; analyzed],
-            centered: vec![0.0; analyzed],
+            filters: vec![BandFilter::default(); analyzed],
+            band: vec![0.0; analyzed],
             block_covariance: vec![0.0; analyzed * analyzed],
             covariance: vec![0.0; analyzed * analyzed],
+            fast_covariance: vec![0.0; analyzed * analyzed],
             inverted: 0,
+            candidate: 0,
+            candidate_frames: 0,
+            hold_remaining: 0,
             fade_from: 0,
             fade_remaining: 0,
             change: None,
@@ -160,91 +217,91 @@ impl ChannelDownmix {
         if frames == 0 {
             return;
         }
-        if !self.dc_primed {
-            for (dc, &sample) in self.dc.iter_mut().zip(interleaved) {
-                *dc = sample as f64;
-            }
-            self.dc_primed = true;
-        }
-        let dc_alpha = self.dc_alpha;
+        let (highpass, lowpass) = (self.highpass, self.lowpass);
         self.block_covariance.fill(0.0);
         for frame in interleaved.chunks_exact(channels) {
-            for ((dc, centered), &sample) in self.dc.iter_mut().zip(&mut self.centered).zip(frame) {
-                let value = sample as f64;
-                *dc += (value - *dc) * dc_alpha;
-                *centered = value - *dc;
+            for ((filter, band), &sample) in self.filters.iter_mut().zip(&mut self.band).zip(frame) {
+                *band = filter.process(sample as f64, highpass, lowpass);
             }
             for (row, &left) in self
                 .block_covariance
                 .chunks_exact_mut(channels)
-                .zip(&self.centered)
+                .zip(&self.band)
             {
-                for (cell, &right) in row.iter_mut().zip(&self.centered) {
+                for (cell, &right) in row.iter_mut().zip(&self.band) {
                     *cell += left * right;
                 }
             }
         }
-        let frames = frames as f64;
-        let weight = frames / (frames + self.window_frames);
-        for (smoothed, block) in self.covariance.iter_mut().zip(&self.block_covariance) {
-            *smoothed += (block / frames - *smoothed) * weight;
+        let count = frames as f64;
+        let slow = count / (count + self.window_frames);
+        let fast = count / (count + self.fast_window_frames);
+        for ((smoothed, quick), block) in self
+            .covariance
+            .iter_mut()
+            .zip(&mut self.fast_covariance)
+            .zip(&self.block_covariance)
+        {
+            let value = block / count;
+            *smoothed += (value - *smoothed) * slow;
+            *quick += (value - *quick) * fast;
         }
-        if self.settle_frames > 0 {
-            self.settle_frames = self.settle_frames.saturating_sub(frames as usize);
-            return;
+        self.hold_remaining = self.hold_remaining.saturating_sub(frames);
+        if self.fade_remaining == 0 {
+            self.reselect(frames);
         }
-        self.reselect();
     }
 
-    fn reselect(&mut self) {
+    fn reselect(&mut self, frames: usize) {
         let channels = self.channels;
-        let mean_power =
-            self.covariance.iter().step_by(channels + 1).sum::<f64>() / channels as f64;
-        if mean_power < DOWNMIX_FLOOR_RMS * DOWNMIX_FLOOR_RMS {
+        if self.inverted != 0
+            && mean_channel_power(&self.fast_covariance, channels) >= DOWNMIX_FLOOR_POWER
+        {
+            let plain = pattern_power(&self.fast_covariance, channels, 0);
+            let current = pattern_power(&self.fast_covariance, channels, self.inverted);
+            if current < plain * DOWNMIX_LEAVE_GAIN {
+                self.switch_to(0, level_change_db(plain, current));
+                return;
+            }
+        }
+        if mean_channel_power(&self.covariance, channels) < DOWNMIX_FLOOR_POWER {
+            self.candidate_frames = 0;
             return;
         }
-        let plain = self.mix_power(0);
-        let current = self.mix_power(self.inverted);
+        let current = pattern_power(&self.covariance, channels, self.inverted);
         let (best, best_power) = (0..1u32 << (channels - 1))
             .map(|half| half << 1)
-            .map(|inverted| (inverted, self.mix_power(inverted)))
-            .fold((0, plain), |best, candidate| {
+            .map(|inverted| (inverted, pattern_power(&self.covariance, channels, inverted)))
+            .fold((0, f64::NEG_INFINITY), |best, candidate| {
                 if candidate.1 > best.1 { candidate } else { best }
             });
-        let next = if best_power > current * DOWNMIX_ENTER_GAIN {
-            best
-        } else if self.inverted != 0 && current < plain * DOWNMIX_KEEP_GAIN {
-            0
-        } else {
-            self.inverted
-        };
-        if next == self.inverted {
+        if best_power <= current * DOWNMIX_ENTER_GAIN {
+            self.candidate_frames = 0;
             return;
         }
-        let next_power = if next == best { best_power } else { plain };
+        if best != self.candidate {
+            self.candidate = best;
+            self.candidate_frames = 0;
+        }
+        self.candidate_frames += frames;
+        if self.candidate_frames < self.sustain_frames || self.hold_remaining > 0 {
+            return;
+        }
+        self.switch_to(best, level_change_db(best_power, current));
+    }
+
+    fn switch_to(&mut self, next: u32, gain_db: f64) {
         self.change = Some(DownmixChange {
-            channels,
+            channels: self.channels,
             from: self.inverted,
             to: next,
-            gain_db: 10.0 * (next_power / current.max(f64::MIN_POSITIVE)).log10(),
+            gain_db,
         });
         self.fade_from = self.inverted;
         self.fade_remaining = self.fade_frames;
         self.inverted = next;
-    }
-
-    fn mix_power(&self, inverted: u32) -> f64 {
-        let mut power = 0.0;
-        for (row, values) in self.covariance.chunks_exact(self.channels).enumerate() {
-            for (column, &value) in values.iter().enumerate() {
-                if is_inverted(inverted, row) == is_inverted(inverted, column) {
-                    power += value;
-                } else {
-                    power -= value;
-                }
-            }
-        }
-        power
+        self.candidate_frames = 0;
+        self.hold_remaining = self.hold_frames;
     }
 }
 
