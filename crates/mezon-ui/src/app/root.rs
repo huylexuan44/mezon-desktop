@@ -840,6 +840,11 @@ fn uncached_fill(view: impl Into<AnyView>) -> gpui::AnyElement {
 }
 
 fn render_awaiting_callback(theme: &Theme, locale: &str) -> gpui::AnyElement {
+    let logo = if crate::util::theme::theme_is_light(theme) {
+        crate::util::assets::MEZON_LOGO_ON_LIGHT
+    } else {
+        crate::util::assets::MEZON_LOGO_ON_DARK
+    };
     div()
         .flex()
         .flex_1()
@@ -848,9 +853,9 @@ fn render_awaiting_callback(theme: &Theme, locale: &str) -> gpui::AnyElement {
         .flex_col()
         .gap_4()
         .child(
-            img(crate::util::assets::MEZON_LOGO)
-                .w(px(280.))
-                .h(px(50.))
+            img(logo)
+                .w(px(SPLASH_LOGO_WIDTH))
+                .h(px(SPLASH_LOGO_HEIGHT))
                 .object_fit(gpui::ObjectFit::Contain),
         )
         .child(
@@ -877,7 +882,7 @@ const SPLASH_ACCENT: u32 = 0x5865f2;
 const SPLASH_ACCENT_END: u32 = 0x7289da;
 const SPLASH_STATUS_TEXT: u32 = 0xd1d5db;
 const SPLASH_LOGO_WIDTH: f32 = 280.;
-const SPLASH_LOGO_HEIGHT: f32 = 50.;
+const SPLASH_LOGO_HEIGHT: f32 = 53.;
 const SPLASH_LOGO_VIEWPORT_FRACTION: f32 = 0.72;
 const SPLASH_DOT_BASE_SIZE: f32 = 6.;
 const SPLASH_DOT_SCALE_MIN: f32 = 0.8;
@@ -1029,7 +1034,7 @@ fn render_connecting(locale: &str, attempt: u32, online: bool, animate: bool) ->
                 .flex_col()
                 .items_center()
                 .child(
-                    img(crate::util::assets::MEZON_LOGO)
+                    img(crate::util::assets::MEZON_LOGO_ON_DARK)
                         .w(px(SPLASH_LOGO_WIDTH))
                         .h(px(SPLASH_LOGO_HEIGHT))
                         .max_w(gpui::relative(SPLASH_LOGO_VIEWPORT_FRACTION))
