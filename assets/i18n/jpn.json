@@ -5107,5 +5107,15 @@
   "setting.profile.proFrame.group.tet": "旧正月",
   "setting.profile.proFrame.group.xmas": "クリスマス",
   "setting.profile.proFrame.group.legend": "伝説",
-  "setting.profile.proFrame.group.it": "ITチーム"
+  "setting.profile.proFrame.group.it": "ITチーム",
+  "contextMenu.translateMessage": "メッセージを翻訳",
+  "contextMenu.hideTranslation": "翻訳を非表示",
+  "chat.translation.translating": "翻訳中...",
+  "chat.translation.translatedTo": "翻訳先:",
+  "chat.translation.hide": "翻訳を非表示",
+  "chat.translation.retry": "再試行",
+  "chat.translation.copy": "翻訳をコピー",
+  "chat.translation.failed": "翻訳に失敗しました",
+  "chat.translation.showOriginal": "原文を表示",
+  "chat.translation.showTranslation": "翻訳を表示"
 }

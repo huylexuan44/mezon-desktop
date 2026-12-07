@@ -39,6 +39,7 @@ mod time;
 mod token_transaction_card;
 mod topic_view_button;
 mod transaction_history_modal;
+mod translation_card;
 mod user_row;
 mod video_player;
 

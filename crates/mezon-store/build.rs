@@ -65,6 +65,7 @@ const BAKED_ENV_VARS: &[&str] = &[
     "NX_PRO_PLAN_RECIPIENT_WALLET",
     "NX_PRO_PLAN_USER_PRICE",
     "NX_PRO_PLAN_CLAN_PRICE",
+    "NX_CHAT_APP_TRANSLATE_API_URL",
 ];
 
 fn workspace_dotenv() -> Option<PathBuf> {

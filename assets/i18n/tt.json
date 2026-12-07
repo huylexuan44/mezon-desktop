@@ -5117,5 +5117,15 @@
   "setting.profile.proFrame.group.tet": "Ай Яңа елы",
   "setting.profile.proFrame.group.xmas": "Раштуа",
   "setting.profile.proFrame.group.legend": "Риваятьләр",
-  "setting.profile.proFrame.group.it": "IT командасы"
+  "setting.profile.proFrame.group.it": "IT командасы",
+  "contextMenu.translateMessage": "Хәбәрне тәрҗемә итү",
+  "contextMenu.hideTranslation": "Тәрҗемәне яшерү",
+  "chat.translation.translating": "Тәрҗемә ителә...",
+  "chat.translation.translatedTo": "Тәрҗемә теле:",
+  "chat.translation.hide": "Тәрҗемәне яшерү",
+  "chat.translation.retry": "Кабатлау",
+  "chat.translation.copy": "Тәрҗемәне күчерү",
+  "chat.translation.failed": "Тәрҗемә итеп булмады",
+  "chat.translation.showOriginal": "Төп нөсхәне күрсәтү",
+  "chat.translation.showTranslation": "Тәрҗемәне күрсәтү"
 }

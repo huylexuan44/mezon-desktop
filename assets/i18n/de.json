@@ -5105,5 +5105,15 @@
   "setting.profile.proFrame.group.tet": "Mond-Neujahr",
   "setting.profile.proFrame.group.xmas": "Weihnachten",
   "setting.profile.proFrame.group.legend": "Legendär",
-  "setting.profile.proFrame.group.it": "Tech-Crew"
+  "setting.profile.proFrame.group.it": "Tech-Crew",
+  "contextMenu.translateMessage": "Nachricht übersetzen",
+  "contextMenu.hideTranslation": "Übersetzung ausblenden",
+  "chat.translation.translating": "Wird übersetzt...",
+  "chat.translation.translatedTo": "Übersetzt ins",
+  "chat.translation.hide": "Übersetzung ausblenden",
+  "chat.translation.retry": "Erneut versuchen",
+  "chat.translation.copy": "Übersetzung kopieren",
+  "chat.translation.failed": "Übersetzung fehlgeschlagen",
+  "chat.translation.showOriginal": "Original anzeigen",
+  "chat.translation.showTranslation": "Übersetzung anzeigen"
 }

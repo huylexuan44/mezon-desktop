@@ -25,6 +25,7 @@ pub mod server_clock;
 pub mod session;
 pub mod social;
 pub mod tls_crypto;
+pub mod translate;
 pub mod transport;
 pub mod transport_adapter;
 pub mod transport_runtime;
@@ -80,6 +81,12 @@ pub use search_message::{
 };
 pub use server_clock::{now_secs as server_now_secs, observe_http_date};
 pub use session::{HealthyEndpointReason, HealthyEndpointSession, Session, jwt_expires_at};
+pub use translate::{
+    DEFAULT_TRANSLATE_API_URL, MAX_BATCH_ITEMS, MAX_BATCH_TOTAL_CHARS, MAX_TRANSLATE_TEXT_LENGTH,
+    TranslateBatchRequest, TranslateBatchResponse, TranslateRequest, TranslateResponse,
+    normalize_translate_batch_url, normalize_translate_url, translate_batch,
+    translate_batch_request, translate_request, translate_text,
+};
 pub use transport::MezonTransport;
 pub use transport::RealtimeEvent;
 #[cfg(any(test, feature = "test-support"))]

@@ -96,16 +96,22 @@ pub fn render_message_content(
     } else {
         ctx.theme.tokens.text_theme_message
     };
-    let content = render_message_content_with_options(
-        msg,
-        ctx,
-        selection_context,
-        ContentRenderOptions {
-            body_color,
-            mentions_only: false,
-            inline: false,
-        },
-    );
+    let content = if let Some(translated_text) =
+        super::translation_card::active_in_place_translation(msg, ctx.app)
+    {
+        render_translated_text_content(msg, translated_text, ctx, body_color, selection_context)
+    } else {
+        render_message_content_with_options(
+            msg,
+            ctx,
+            selection_context,
+            ContentRenderOptions {
+                body_color,
+                mentions_only: false,
+                inline: false,
+            },
+        )
+    };
     match msg.invite.as_deref() {
         Some(invite) => div()
             .flex()
@@ -1426,13 +1432,16 @@ pub(crate) fn selectable_embed_text(
 }
 
 pub(crate) fn selectable_message_body_text(msg: &Message, locale: &str, cx: &App) -> String {
-    let mut text = if msg.is_deleted_placeholder || msg.spans.is_empty() {
-        let mut text = String::new();
-        text.push_str(&msg.content);
-        text
-    } else {
-        selectable_spans_text(&msg.spans, locale, cx)
-    };
+    let mut text =
+        if let Some(translated) = super::translation_card::active_in_place_translation(msg, cx) {
+            translated.to_string()
+        } else if msg.is_deleted_placeholder || msg.spans.is_empty() {
+            let mut text = String::new();
+            text.push_str(&msg.content);
+            text
+        } else {
+            selectable_spans_text(&msg.spans, locale, cx)
+        };
     if !msg.attachments.is_empty() {
         text.push(ATTACHMENT_PLACEHOLDER);
     }
@@ -1466,6 +1475,7 @@ struct SelectableMessageLayoutIdentity {
 pub(crate) struct SelectableMessageLayoutCacheEntry {
     identity: SelectableMessageLayoutIdentity,
     locale: SharedString,
+    translated_text: Option<SharedString>,
     layout: Rc<SelectableMessageLayout>,
 }
 
@@ -1529,10 +1539,13 @@ pub(crate) fn memoized_selectable_message_layout(
     ctx: &RowCtx,
 ) -> Rc<SelectableMessageLayout> {
     let identity = selectable_message_layout_identity(msg, ctx.current_user_id);
+    let translated_text = super::translation_card::active_in_place_translation(msg, ctx.app);
     if let Some(layout) = {
         let memo = ctx.row_memo.borrow();
         memo.selection_layouts.get(&msg.id).and_then(|cached| {
-            (cached.identity == identity && cached.locale.as_ref() == ctx.locale)
+            (cached.identity == identity
+                && cached.locale.as_ref() == ctx.locale
+                && cached.translated_text == translated_text)
                 .then(|| cached.layout.clone())
         })
     } {
@@ -1556,6 +1569,7 @@ pub(crate) fn memoized_selectable_message_layout(
         SelectableMessageLayoutCacheEntry {
             identity,
             locale: SharedString::from(ctx.locale),
+            translated_text,
             layout: layout.clone(),
         },
     );
@@ -3129,6 +3143,57 @@ fn clan_for_channel(channel_id: ChannelId, cx: &App) -> Option<ClanId> {
 // linked-channel-api:     let clans = ClanList::global(cx).read(cx);
 // linked-channel-api:     clans.has_listed() && clans.clan(clan_id).is_some()
 // linked-channel-api: }
+
+fn render_translated_text_content(
+    msg: &Message,
+    translated_text: SharedString,
+    ctx: &RowCtx,
+    body_color: gpui::Rgba,
+    selection_context: Option<&SelectableTextContext>,
+) -> AnyElement {
+    if translated_text.is_empty() {
+        return empty_message_content().into_any_element();
+    }
+
+    let styled = if let Some(selection_context) = selection_context {
+        selection_context.text_node(translated_text.as_ref(), 0..translated_text.len())
+    } else {
+        let selection_range = ctx
+            .selection
+            .borrow()
+            .range_for_message(msg.id, &translated_text);
+        let styled = if let Some(range) = selection_range {
+            let merged = merge_selection_background(&[], range, rgba(SELECTION_BG).into());
+            StyledText::new(translated_text.clone()).with_highlights(merged)
+        } else {
+            StyledText::new(translated_text.clone())
+        };
+        ctx.selection
+            .borrow_mut()
+            .registry
+            .insert(msg.id, styled.layout().clone());
+        styled
+    };
+
+    if msg.is_edited {
+        message_content_row(body_color)
+            .cursor(gpui::CursorStyle::IBeam)
+            .child(div().min_w_0().max_w_full().child(styled))
+            .child(edited_marker(msg.id, ctx))
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .min_w_0()
+            .min_h(px(MESSAGE_CONTENT_MIN_HEIGHT))
+            .cursor(gpui::CursorStyle::IBeam)
+            .text_base()
+            .line_height(rems(1.375))
+            .text_color(body_color)
+            .child(styled)
+            .into_any_element()
+    }
+}
 
 fn render_plain_text_spans(msg: &Message, ctx: &RowCtx, color: gpui::Rgba) -> AnyElement {
     let text: SharedString = match msg.spans.as_slice() {

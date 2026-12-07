@@ -24,7 +24,8 @@ use mezon_store::{
     MessageRef, MessagesEvent, MessagesStore, PERMISSION_DELETE_MESSAGE, PERMISSION_MANAGE_THREAD,
     PERMISSION_SEND_MESSAGE, PermissionStore, ProfileContext, QUICK_MENU_TYPE_QUICK,
     QuickMenuStore, RolesEvent, RolesStore, Settings, SpriteAtlas, TopicBadgeEvent,
-    TopicBadgeStore, TopicsEvent, TopicsStore, UserId, UsersByUserStore,
+    TopicBadgeStore, TopicsEvent, TopicsStore, TranslateEvent, TranslateStore, UserId,
+    UsersByUserStore,
     message::{Message, composer_edit_source},
 };
 
@@ -1798,6 +1799,15 @@ impl ChannelMessages {
         });
         subs.push(topic_badge_sub);
 
+        if let Some(translate_store) = TranslateStore::try_global(cx) {
+            subs.push(
+                cx.subscribe(&translate_store, |this, _, event: &TranslateEvent, cx| {
+                    let TranslateEvent::Changed(target) = *event;
+                    this.on_translation_changed(target, cx);
+                }),
+            );
+        }
+
         let store = MessagesStore::global(cx);
         subs.push(cx.subscribe(&store, |this, _store, event, cx| {
             if this.is_topic_box {
@@ -1957,6 +1967,13 @@ impl ChannelMessages {
                     this.embed_select_seeded.retain(|(id, _)| id != message_id);
                     this.embed_field_specs.retain(|(id, _), _| id != message_id);
                     this.embed_input_fingerprint = None;
+                    let removed_id = *message_id;
+                    cx.defer(move |cx| {
+                        if let Some(translate_store) = TranslateStore::try_global(cx) {
+                            translate_store
+                                .update(cx, |store, cx| store.clear_message(removed_id, cx));
+                        }
+                    });
                     let at = usize::from(this.header_shown) + *index;
                     if at < this.list_state.item_count() {
                         this.list_state.splice(at..at + 1, 0);
@@ -2620,6 +2637,42 @@ impl ChannelMessages {
         }
     }
 
+    fn on_translation_changed(&mut self, target: MessageRef, cx: &mut Context<Self>) {
+        if self
+            .selection
+            .try_borrow()
+            .is_ok_and(|state| state.includes_message(target.id))
+            && let Ok(mut state) = self.selection.try_borrow_mut()
+        {
+            state.clear();
+        }
+        if self.is_topic_box {
+            if let Some(ix) = self
+                .topic_messages
+                .iter()
+                .position(|m| m.message_ref() == target)
+            {
+                self.remeasure_topic_rows(ix..ix + 1);
+                cx.notify();
+            }
+            return;
+        }
+        let vp_index = {
+            let store = MessagesStore::global(cx).read(cx);
+            if store.active_channel_id() != Some(target.bucket) {
+                return;
+            }
+            store.viewport_position(target.id)
+        };
+        if let Some(vp_index) = vp_index {
+            let at = usize::from(self.header_shown) + vp_index;
+            if at < self.list_state.item_count() {
+                self.list_state.remeasure_items(at..at + 1);
+            }
+            cx.notify();
+        }
+    }
+
     fn on_topic_store_event(&mut self, event: &MessagesEvent, cx: &mut Context<Self>) {
         if let MessagesEvent::OwnReactionAdded {
             message_id,
@@ -2655,6 +2708,15 @@ impl ChannelMessages {
             MessagesEvent::Updated {
                 message_id: Some(id),
             } => self.topic_row_ids.iter().position(|row| row == id),
+            MessagesEvent::RemovedAt { message_id, .. } => {
+                let removed_id = *message_id;
+                cx.defer(move |cx| {
+                    if let Some(translate_store) = TranslateStore::try_global(cx) {
+                        translate_store.update(cx, |store, cx| store.clear_message(removed_id, cx));
+                    }
+                });
+                None
+            }
             _ => None,
         };
 
