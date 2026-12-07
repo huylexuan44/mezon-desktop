@@ -321,7 +321,12 @@ impl ClanEventsModal {
         let date = if ongoing {
             tr("eventMenu.countdown.joinNow").to_string()
         } else if starts_soon {
-            tr("eventMenu.countdown.joinIn_other").replace("{{count}}", &minutes_until.to_string())
+            if minutes_until == 1 {
+                tr("eventMenu.countdown.joinIn_one").to_string()
+            } else {
+                tr("eventMenu.countdown.joinIn_other")
+                    .replace("{{count}}", &minutes_until.to_string())
+            }
         } else {
             scheduled_date
         };
