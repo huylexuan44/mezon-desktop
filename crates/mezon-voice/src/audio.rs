@@ -59,8 +59,8 @@ fn flush_capture(
 }
 
 const DOWNMIX_MAX_CHANNELS: usize = 8;
-const DOWNMIX_HIGHPASS_HZ: f64 = 100.0;
-const DOWNMIX_LOWPASS_HZ: f64 = 500.0;
+const DOWNMIX_HIGHPASS_HZ: f64 = 60.0;
+const DOWNMIX_LOWPASS_HZ: f64 = 400.0;
 const DOWNMIX_WINDOW_SECONDS: f64 = 0.25;
 const DOWNMIX_ENTER_SECONDS: f64 = 0.25;
 const DOWNMIX_LEAVE_SECONDS: f64 = 0.05;
@@ -138,16 +138,18 @@ fn flush_tiny(value: f64) -> f64 {
 #[derive(Clone, Copy, Default)]
 struct BandFilter {
     baseline: f64,
-    first: f64,
-    second: f64,
+    stages: [f64; 4],
 }
 
 impl BandFilter {
     fn process(&mut self, value: f64, highpass: f64, lowpass: f64) -> f64 {
         self.baseline = flush_tiny(self.baseline + (value - self.baseline) * highpass);
-        self.first = flush_tiny(self.first + (value - self.baseline - self.first) * lowpass);
-        self.second = flush_tiny(self.second + (self.first - self.second) * lowpass);
-        self.second
+        let mut signal = value - self.baseline;
+        for stage in &mut self.stages {
+            *stage = flush_tiny(*stage + (signal - *stage) * lowpass);
+            signal = *stage;
+        }
+        signal
     }
 }
 
