@@ -13,6 +13,7 @@ struct CaptureChunk {
     rate: i32,
     channels: i32,
     delay_ms: i32,
+    downmix_change: Option<DownmixChange>,
 }
 
 #[derive(Clone)]
@@ -36,6 +37,7 @@ fn flush_capture(
     rate: i32,
     channels: i32,
     delay_ms: i32,
+    downmix_change: &mut Option<DownmixChange>,
     tx: &flume::Sender<CaptureChunk>,
 ) {
     if frame == 0 {
@@ -48,73 +50,104 @@ fn flush_capture(
             rate,
             channels,
             delay_ms,
+            downmix_change: downmix_change.take(),
         });
     }
 }
 
+const DOWNMIX_MAX_CHANNELS: usize = 8;
 const DOWNMIX_WINDOW_SECONDS: f64 = 0.25;
+const DOWNMIX_DC_SECONDS: f64 = 0.1;
 const DOWNMIX_FADE_SECONDS: f64 = 0.01;
 const DOWNMIX_FLOOR_RMS: f64 = 10.0;
-const DOWNMIX_CANCELLED_COHERENCE: f64 = 0.25;
-const DOWNMIX_RESTORED_COHERENCE: f64 = 2.0;
+const DOWNMIX_ENTER_GAIN: f64 = 8.0;
+const DOWNMIX_KEEP_GAIN: f64 = 0.5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DownmixSource {
-    Average,
-    Channel(usize),
+struct DownmixChange {
+    channels: usize,
+    from: u32,
+    to: u32,
+    gain_db: f64,
 }
 
-impl DownmixSource {
-    fn sample(self, frame: &[i16]) -> i32 {
-        match self {
-            DownmixSource::Average => {
-                let sum: i32 = frame.iter().map(|sample| *sample as i32).sum();
-                sum / frame.len() as i32
-            }
-            DownmixSource::Channel(index) => frame[index] as i32,
-        }
-    }
+fn is_inverted(inverted: u32, channel: usize) -> bool {
+    inverted & (1 << channel) != 0
+}
+
+fn signed_average(frame: &[i16], inverted: u32) -> i16 {
+    let sum: i32 = if inverted == 0 {
+        frame.iter().map(|sample| *sample as i32).sum()
+    } else {
+        frame
+            .iter()
+            .enumerate()
+            .map(|(channel, &sample)| {
+                if is_inverted(inverted, channel) {
+                    -(sample as i32)
+                } else {
+                    sample as i32
+                }
+            })
+            .sum()
+    };
+    (sum / frame.len() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
 struct ChannelDownmix {
     channels: usize,
     window_frames: f64,
+    dc_alpha: f64,
     fade_frames: usize,
-    channel_power: Vec<f64>,
-    block_power: Vec<f64>,
-    average_power: f64,
-    source: DownmixSource,
-    fade_from: DownmixSource,
+    settle_frames: usize,
+    dc_primed: bool,
+    dc: Vec<f64>,
+    centered: Vec<f64>,
+    block_covariance: Vec<f64>,
+    covariance: Vec<f64>,
+    inverted: u32,
+    fade_from: u32,
     fade_remaining: usize,
+    change: Option<DownmixChange>,
 }
 
 impl ChannelDownmix {
     fn new(channels: usize, sample_rate: u32) -> Self {
         let sample_rate = sample_rate.max(1) as f64;
+        let window_frames = sample_rate * DOWNMIX_WINDOW_SECONDS;
+        let analyzed = if (3..=DOWNMIX_MAX_CHANNELS).contains(&channels) {
+            channels
+        } else {
+            0
+        };
         Self {
             channels,
-            window_frames: sample_rate * DOWNMIX_WINDOW_SECONDS,
+            window_frames,
+            dc_alpha: 1.0 / (sample_rate * DOWNMIX_DC_SECONDS),
             fade_frames: ((sample_rate * DOWNMIX_FADE_SECONDS) as usize).max(1),
-            channel_power: vec![0.0; channels],
-            block_power: vec![0.0; channels],
-            average_power: 0.0,
-            source: DownmixSource::Average,
-            fade_from: DownmixSource::Average,
+            settle_frames: window_frames as usize,
+            dc_primed: false,
+            dc: vec![0.0; analyzed],
+            centered: vec![0.0; analyzed],
+            block_covariance: vec![0.0; analyzed * analyzed],
+            covariance: vec![0.0; analyzed * analyzed],
+            inverted: 0,
+            fade_from: 0,
             fade_remaining: 0,
+            change: None,
         }
     }
 
     fn mix(&mut self, interleaved: &[i16], mono: &mut Vec<i16>) {
-        if self.channels > 2 {
+        if !self.covariance.is_empty() {
             self.observe(interleaved);
         }
         for frame in interleaved.chunks_exact(self.channels) {
-            let current = self.source.sample(frame);
+            let current = signed_average(frame, self.inverted);
             if self.fade_remaining == 0 {
-                mono.push(current as i16);
+                mono.push(current);
                 continue;
             }
-            let previous = self.fade_from.sample(frame);
+            let previous = signed_average(frame, self.fade_from);
             let weight = self.fade_remaining as f32 / self.fade_frames as f32;
             self.fade_remaining -= 1;
             mono.push((previous as f32 * weight + current as f32 * (1.0 - weight)).round() as i16);
@@ -122,67 +155,96 @@ impl ChannelDownmix {
     }
 
     fn observe(&mut self, interleaved: &[i16]) {
-        let frames = interleaved.len() / self.channels;
+        let channels = self.channels;
+        let frames = interleaved.len() / channels;
         if frames == 0 {
             return;
         }
-        self.block_power.fill(0.0);
-        let mut average_power = 0.0;
-        for frame in interleaved.chunks_exact(self.channels) {
-            let mut sum = 0.0;
-            for (power, &sample) in self.block_power.iter_mut().zip(frame) {
-                let value = sample as f64;
-                *power += value * value;
-                sum += value;
+        if !self.dc_primed {
+            for (dc, &sample) in self.dc.iter_mut().zip(interleaved) {
+                *dc = sample as f64;
             }
-            let average = sum / self.channels as f64;
-            average_power += average * average;
+            self.dc_primed = true;
+        }
+        let dc_alpha = self.dc_alpha;
+        self.block_covariance.fill(0.0);
+        for frame in interleaved.chunks_exact(channels) {
+            for ((dc, centered), &sample) in self.dc.iter_mut().zip(&mut self.centered).zip(frame) {
+                let value = sample as f64;
+                *dc += (value - *dc) * dc_alpha;
+                *centered = value - *dc;
+            }
+            for (row, &left) in self
+                .block_covariance
+                .chunks_exact_mut(channels)
+                .zip(&self.centered)
+            {
+                for (cell, &right) in row.iter_mut().zip(&self.centered) {
+                    *cell += left * right;
+                }
+            }
         }
         let frames = frames as f64;
         let weight = frames / (frames + self.window_frames);
-        for (smoothed, block) in self.channel_power.iter_mut().zip(&self.block_power) {
+        for (smoothed, block) in self.covariance.iter_mut().zip(&self.block_covariance) {
             *smoothed += (block / frames - *smoothed) * weight;
         }
-        self.average_power += (average_power / frames - self.average_power) * weight;
+        if self.settle_frames > 0 {
+            self.settle_frames = self.settle_frames.saturating_sub(frames as usize);
+            return;
+        }
         self.reselect();
     }
 
     fn reselect(&mut self) {
-        let total_power: f64 = self.channel_power.iter().sum();
-        let channels = self.channels as f64;
-        if (total_power / channels).sqrt() < DOWNMIX_FLOOR_RMS {
+        let channels = self.channels;
+        let mean_power =
+            self.covariance.iter().step_by(channels + 1).sum::<f64>() / channels as f64;
+        if mean_power < DOWNMIX_FLOOR_RMS * DOWNMIX_FLOOR_RMS {
             return;
         }
-        let coherence = channels * channels * self.average_power / total_power;
-        let next = match self.source {
-            DownmixSource::Average if coherence < DOWNMIX_CANCELLED_COHERENCE => {
-                DownmixSource::Channel(self.loudest_channel())
-            }
-            DownmixSource::Channel(_) if coherence > DOWNMIX_RESTORED_COHERENCE => {
-                DownmixSource::Average
-            }
-            source => source,
+        let plain = self.mix_power(0);
+        let current = self.mix_power(self.inverted);
+        let (best, best_power) = (0..1u32 << (channels - 1))
+            .map(|half| half << 1)
+            .map(|inverted| (inverted, self.mix_power(inverted)))
+            .fold((0, plain), |best, candidate| {
+                if candidate.1 > best.1 { candidate } else { best }
+            });
+        let next = if best_power > current * DOWNMIX_ENTER_GAIN {
+            best
+        } else if self.inverted != 0 && current < plain * DOWNMIX_KEEP_GAIN {
+            0
+        } else {
+            self.inverted
         };
-        if next != self.source {
-            tracing::info!(
-                channels = self.channels,
-                from = ?self.source,
-                to = ?next,
-                coherence,
-                "voice mic downmix source changed",
-            );
-            self.fade_from = self.source;
-            self.fade_remaining = self.fade_frames;
-            self.source = next;
+        if next == self.inverted {
+            return;
         }
+        let next_power = if next == best { best_power } else { plain };
+        self.change = Some(DownmixChange {
+            channels,
+            from: self.inverted,
+            to: next,
+            gain_db: 10.0 * (next_power / current.max(f64::MIN_POSITIVE)).log10(),
+        });
+        self.fade_from = self.inverted;
+        self.fade_remaining = self.fade_frames;
+        self.inverted = next;
     }
 
-    fn loudest_channel(&self) -> usize {
-        self.channel_power
-            .iter()
-            .enumerate()
-            .max_by(|left, right| left.1.total_cmp(right.1))
-            .map_or(0, |(index, _)| index)
+    fn mix_power(&self, inverted: u32) -> f64 {
+        let mut power = 0.0;
+        for (row, values) in self.covariance.chunks_exact(self.channels).enumerate() {
+            for (column, &value) in values.iter().enumerate() {
+                if is_inverted(inverted, row) == is_inverted(inverted, column) {
+                    power += value;
+                } else {
+                    power -= value;
+                }
+            }
+        }
+        power
     }
 }
 
@@ -203,6 +265,10 @@ impl CaptureConverter {
             history: [0; CAPTURE_HISTORY],
             mono: Vec::new(),
         }
+    }
+
+    fn downmix_change(&mut self) -> &mut Option<DownmixChange> {
+        &mut self.downmix.change
     }
 
     fn push(&mut self, interleaved: &[i16], out: &mut Vec<i16>) {
@@ -389,6 +455,15 @@ fn process_capture_dual(
     mezon_ns_requested: &AtomicBool,
     mezon_ns_ready: &AtomicBool,
 ) {
+    if let Some(change) = chunk.downmix_change.take() {
+        tracing::info!(
+            channels = change.channels,
+            inverted_from = %format!("{:#b}", change.from),
+            inverted_to = %format!("{:#b}", change.to),
+            gain_db = change.gain_db,
+            "voice mic downmix polarity changed",
+        );
+    }
     for _ in 0..MAX_REVERSE_DRAIN_PER_CAPTURE {
         let Ok(render) = reverse_rx.try_recv() else {
             break;
@@ -1783,7 +1858,15 @@ where
             scratch.clear();
             scratch.extend(data.iter().copied().map(to_i16));
             converter.push(&scratch, &mut acc);
-            flush_capture(&mut acc, frame, rate, channels, delay, &capture_tx);
+            flush_capture(
+                &mut acc,
+                frame,
+                rate,
+                channels,
+                delay,
+                converter.downmix_change(),
+                &capture_tx,
+            );
         },
         input_err_fn(err_hook),
         None,
