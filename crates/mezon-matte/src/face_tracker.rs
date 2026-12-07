@@ -25,6 +25,8 @@ use std::path::Path;
 const YUNET_SIZE: usize = 640;
 const LM_SIZE: usize = 256;
 const NUM_LANDMARKS: usize = 478;
+/// Re-probe every 8 frames (skip 7) when YuNet finds no valid face.
+const DETECT_COOLDOWN_FRAMES: u32 = 7;
 
 // Official MediaPipe 468/478 contour vertex indices (verified closed order)
 pub const FACE_OVAL: &[usize] = &[
@@ -261,7 +263,7 @@ impl FaceTracker {
         }
 
         // Step 1: Acquire face ROI via YuNet ONLY when not currently tracked
-        if !self.tracked {
+        let ran_yunet = if !self.tracked {
             if self.detect_cooldown > 0 {
                 self.detect_cooldown -= 1;
                 self.masks.valid = false;
@@ -271,24 +273,29 @@ impl FaceTracker {
                 self.roi_cx = cx;
                 self.roi_cy = cy;
                 self.roi_side = side;
-                self.tracked = true;
                 self.has_smoothed = false;
+                true
             } else {
                 // Re-probe every 8 frames when nobody is in front of the camera
-                self.detect_cooldown = 7;
+                self.detect_cooldown = DETECT_COOLDOWN_FRAMES;
                 self.masks.valid = false;
                 return Ok(&self.masks);
             }
-        }
+        } else {
+            false
+        };
 
         // Step 2: Run 478-point MediaPipe FaceLandmarker on square ROI crop
         if self.run_landmarker(pixels, width, height, format)? {
             self.rasterize_semantic_masks(qw, qh);
+            self.tracked = true;
             self.masks.valid = true;
         } else {
             self.tracked = false;
             self.has_smoothed = false;
-            self.detect_cooldown = 7;
+            if ran_yunet {
+                self.detect_cooldown = DETECT_COOLDOWN_FRAMES;
+            }
             self.masks.valid = false;
         }
 
@@ -1328,5 +1335,31 @@ mod tests {
         assert!(!masks.valid, "Blank gray frame should not detect a face");
         assert_eq!(masks.width, 160);
         assert_eq!(masks.height, 120);
+        assert_eq!(tracker.detect_cooldown, DETECT_COOLDOWN_FRAMES);
+
+        // Losing an already-tracked face (without running YuNet) must NOT trigger cooldown,
+        // so YuNet can re-acquire immediately on the next frame.
+        tracker.set_track_interval(1);
+        tracker.tracked = true;
+        tracker.has_smoothed = true;
+        tracker.detect_cooldown = 0;
+
+        let masks = tracker
+            .update(&blank, 640, 480, PixelFormat::Rgba)
+            .expect("update tracked miss");
+        assert!(!masks.valid);
+        assert!(!tracker.tracked);
+        assert!(!tracker.has_smoothed);
+        assert_eq!(
+            tracker.detect_cooldown, 0,
+            "Losing a tracked face should allow immediate YuNet re-acquisition on the next frame"
+        );
+
+        // Next frame runs YuNet immediately (cooldown is 0) and enters cooldown on miss.
+        let masks = tracker
+            .update(&blank, 640, 480, PixelFormat::Rgba)
+            .expect("update yunet miss after tracked loss");
+        assert!(!masks.valid);
+        assert_eq!(tracker.detect_cooldown, DETECT_COOLDOWN_FRAMES);
     }
 }
