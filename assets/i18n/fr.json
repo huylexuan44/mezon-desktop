@@ -2447,6 +2447,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Arnaque",
   "contextMenu.reportMessageModal.reasons.spam": "Spam",
   "contextMenu.reportMessageModal.reasons.violence": "Violence ou Menace",
+  "contextMenu.reportMessageModal.reportFailed": "Impossible de signaler le message. Veuillez réessayer.",
   "contextMenu.reportMessageModal.selectReason": "Sélectionner une raison :",
   "contextMenu.reportMessageModal.submit": "Soumettre le signalement",
   "contextMenu.reportMessageModal.submitting": "Soumission en cours...",

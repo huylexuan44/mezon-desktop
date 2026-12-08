@@ -2448,6 +2448,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Golpe",
   "contextMenu.reportMessageModal.reasons.spam": "Spam",
   "contextMenu.reportMessageModal.reasons.violence": "Violência ou Ameaça",
+  "contextMenu.reportMessageModal.reportFailed": "Não foi possível denunciar a mensagem. Tente novamente.",
   "contextMenu.reportMessageModal.selectReason": "Selecione o motivo:",
   "contextMenu.reportMessageModal.submit": "Enviar denúncia",
   "contextMenu.reportMessageModal.submitting": "Enviando...",

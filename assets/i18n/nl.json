@@ -2447,6 +2447,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Oplichting",
   "contextMenu.reportMessageModal.reasons.spam": "Spam",
   "contextMenu.reportMessageModal.reasons.violence": "Geweld of dreigementen",
+  "contextMenu.reportMessageModal.reportFailed": "Het bericht kon niet worden gemeld. Probeer het opnieuw.",
   "contextMenu.reportMessageModal.selectReason": "Selecteer reden:",
   "contextMenu.reportMessageModal.submit": "Rapport indienen",
   "contextMenu.reportMessageModal.submitting": "Aan het verzenden...",

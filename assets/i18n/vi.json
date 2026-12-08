@@ -2447,6 +2447,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Lừa đảo",
   "contextMenu.reportMessageModal.reasons.spam": "Spam",
   "contextMenu.reportMessageModal.reasons.violence": "Bạo lực hoặc Đe dọa",
+  "contextMenu.reportMessageModal.reportFailed": "Không thể báo cáo tin nhắn. Vui lòng thử lại.",
   "contextMenu.reportMessageModal.selectReason": "Chọn lý do:",
   "contextMenu.reportMessageModal.submit": "Gửi báo cáo",
   "contextMenu.reportMessageModal.submitting": "Đang gửi...",

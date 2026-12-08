@@ -2448,6 +2448,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "詐欺",
   "contextMenu.reportMessageModal.reasons.spam": "スパム",
   "contextMenu.reportMessageModal.reasons.violence": "暴力または脅迫",
+  "contextMenu.reportMessageModal.reportFailed": "メッセージを報告できませんでした。もう一度お試しください。",
   "contextMenu.reportMessageModal.selectReason": "理由を選択:",
   "contextMenu.reportMessageModal.submit": "報告を送信",
   "contextMenu.reportMessageModal.submitting": "送信中...",

@@ -2456,6 +2456,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Алдаклык",
   "contextMenu.reportMessageModal.reasons.spam": "Спам",
   "contextMenu.reportMessageModal.reasons.violence": "Көч куллану яки янаулар",
+  "contextMenu.reportMessageModal.reportFailed": "Хәбәргә шикаять җибәреп булмады. Кабат тырышып карагыз.",
   "contextMenu.reportMessageModal.selectReason": "Сәбәп сайлагыз:",
   "contextMenu.reportMessageModal.submit": "Шикаятьне раслау",
   "contextMenu.reportMessageModal.submitting": "Раслау...",

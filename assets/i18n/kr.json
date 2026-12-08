@@ -2448,6 +2448,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "사기",
   "contextMenu.reportMessageModal.reasons.spam": "스팸",
   "contextMenu.reportMessageModal.reasons.violence": "폭력 또는 위협",
+  "contextMenu.reportMessageModal.reportFailed": "메시지를 신고하지 못했습니다. 다시 시도해 주세요.",
   "contextMenu.reportMessageModal.selectReason": "이유 선택:",
   "contextMenu.reportMessageModal.submit": "신고 제출",
   "contextMenu.reportMessageModal.submitting": "제출 중...",

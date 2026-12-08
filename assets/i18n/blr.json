@@ -2447,6 +2447,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Махлярства",
   "contextMenu.reportMessageModal.reasons.spam": "Спам",
   "contextMenu.reportMessageModal.reasons.violence": "Гвалт або пагрозы",
+  "contextMenu.reportMessageModal.reportFailed": "Не ўдалося паскардзіцца на паведамленне. Паспрабуйце яшчэ раз.",
   "contextMenu.reportMessageModal.selectReason": "Абярыце прычыну:",
   "contextMenu.reportMessageModal.submit": "Даслаць скаргу",
   "contextMenu.reportMessageModal.submitting": "Адпраўка...",

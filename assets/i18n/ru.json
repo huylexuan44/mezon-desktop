@@ -2686,6 +2686,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Мошенничество",
   "contextMenu.reportMessageModal.reasons.spam": "Спам",
   "contextMenu.reportMessageModal.reasons.violence": "Насилие или угрозы",
+  "contextMenu.reportMessageModal.reportFailed": "Не удалось пожаловаться на сообщение. Попробуйте ещё раз.",
   "contextMenu.reportMessageModal.selectReason": "Выберите причину:",
   "contextMenu.reportMessageModal.submit": "Подтвердить репорт",
   "contextMenu.reportMessageModal.submitting": "Подтверждение...",

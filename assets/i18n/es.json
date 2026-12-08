@@ -2472,6 +2472,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Estafa o Fraude",
   "contextMenu.reportMessageModal.reasons.spam": "Spam",
   "contextMenu.reportMessageModal.reasons.violence": "Violencia o Amenazas",
+  "contextMenu.reportMessageModal.reportFailed": "No se pudo reportar el mensaje. Inténtalo de nuevo.",
   "contextMenu.reportMessageModal.selectReason": "Seleccionar una razón:",
   "contextMenu.reportMessageModal.submit": "Enviar Reporte",
   "contextMenu.reportMessageModal.submitting": "Enviando...",

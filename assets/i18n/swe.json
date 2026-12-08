@@ -2448,6 +2448,7 @@
   "contextMenu.reportMessageModal.reasons.scam": "Fuskeri",
   "contextMenu.reportMessageModal.reasons.spam": "Spam",
   "contextMenu.reportMessageModal.reasons.violence": "Våld eller Hot",
+  "contextMenu.reportMessageModal.reportFailed": "Det gick inte att rapportera meddelandet. Försök igen.",
   "contextMenu.reportMessageModal.selectReason": "Välj anledning:",
   "contextMenu.reportMessageModal.submit": "Skicka rapport",
   "contextMenu.reportMessageModal.submitting": "Skickar...",
