@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Task};
-use mezon_client::translate::{DEFAULT_TRANSLATE_API_URL, TranslateResponse, translate_text};
+use mezon_client::translate::{
+    DEFAULT_TRANSLATE_API_URL, TranslateAuth, TranslateResponse, translate_text,
+};
 
 use crate::config::AppConfig;
 use crate::ids::MessageRef;
@@ -234,10 +236,11 @@ impl TranslateStore {
         };
 
         let api_url = self.api_url.clone();
+        let auth = resolve_translate_auth(cx);
         let req_text = source_text.to_string();
         let req_lang = target_lang.to_string();
         let task = cx.spawn(async move |this, cx| {
-            let result = translate_text(&api_url, &req_text, &req_lang).await;
+            let result = translate_text(&api_url, &req_text, &req_lang, auth.as_ref()).await;
             let _ = this.update(cx, |this, cx| {
                 this.apply_result(target, request_id, &req_text, &req_lang, result, cx);
             });
@@ -433,6 +436,18 @@ impl TranslateStore {
             self.entries.remove(&victim);
             self.tasks.remove(&victim);
         }
+    }
+}
+
+fn resolve_translate_auth(cx: &App) -> Option<TranslateAuth> {
+    let login = crate::login::LoginStore::try_global(cx)?;
+    let auth_state = login.read(cx).auth_state();
+    match auth_state.read(cx) {
+        crate::AuthState::Authenticated(session) | crate::AuthState::Connecting(session) => {
+            let creds = TranslateAuth::from_session(session);
+            creds.primary_bearer().is_some().then_some(creds)
+        }
+        _ => None,
     }
 }
 
