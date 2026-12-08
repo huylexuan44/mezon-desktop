@@ -2656,6 +2656,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Benutzernamen deiner Freunde eingeben",
   "directMessage.createMessageGroup.selectFriends": "Freunde auswählen",
   "directMessage.directMessages": "DIREKTNACHRICHTEN",
+  "directMessage.editGroup.avatarUploadFailed": "Der Avatar konnte nicht hochgeladen werden. Bitte versuche es erneut.",
   "directMessage.editGroup.cancel": "Abbrechen",
   "directMessage.editGroup.groupNameLabel": "Gruppenname",
   "directMessage.editGroup.groupNamePlaceholder": "Gruppennamen eingeben",

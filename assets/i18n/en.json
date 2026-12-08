@@ -2657,6 +2657,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Type the username of a friend",
   "directMessage.createMessageGroup.selectFriends": "Select Friends",
   "directMessage.directMessages": "DIRECT MESSAGES",
+  "directMessage.editGroup.avatarUploadFailed": "Couldn't upload the avatar. Please try again.",
   "directMessage.editGroup.cancel": "Cancel",
   "directMessage.editGroup.groupNameLabel": "Group Name",
   "directMessage.editGroup.groupNamePlaceholder": "Enter group name",

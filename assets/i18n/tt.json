@@ -2664,6 +2664,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Дустыгызның кулланучы исемен керетегез",
   "directMessage.createMessageGroup.selectFriends": "Дусларны сайлау",
   "directMessage.directMessages": "Шәхси хәбәрләр",
+  "directMessage.editGroup.avatarUploadFailed": "Аватарны йөкләп булмады. Кабат тырышып карагыз.",
   "directMessage.editGroup.cancel": "Кире кагу",
   "directMessage.editGroup.groupNameLabel": "Төркем исеме",
   "directMessage.editGroup.groupNamePlaceholder": "Төркем исемен керетегез",

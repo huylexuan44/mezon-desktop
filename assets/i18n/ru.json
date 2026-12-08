@@ -2894,6 +2894,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Введите имя пользователя друга",
   "directMessage.createMessageGroup.selectFriends": "Выбрать друзей",
   "directMessage.directMessages": "Личные сообщения",
+  "directMessage.editGroup.avatarUploadFailed": "Не удалось загрузить аватар. Попробуйте ещё раз.",
   "directMessage.editGroup.cancel": "Отменить",
   "directMessage.editGroup.groupNameLabel": "Название группы",
   "directMessage.editGroup.groupNamePlaceholder": "Введите название группы",

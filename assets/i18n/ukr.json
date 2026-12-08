@@ -2655,6 +2655,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Введіть імена друзів",
   "directMessage.createMessageGroup.selectFriends": "Оберіть друзів",
   "directMessage.directMessages": "ПРЯМІ ПОВІДОМЛЕННЯ",
+  "directMessage.editGroup.avatarUploadFailed": "Не вдалося завантажити аватар. Спробуйте ще раз.",
   "directMessage.editGroup.cancel": "Скасувати",
   "directMessage.editGroup.groupNameLabel": "Назва групи",
   "directMessage.editGroup.groupNamePlaceholder": "Введіть назву групи",

@@ -2655,6 +2655,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Voer vriend gebruikersnaam in",
   "directMessage.createMessageGroup.selectFriends": "Vrienden selecteren",
   "directMessage.directMessages": "DIRECTE BERICHTEN",
+  "directMessage.editGroup.avatarUploadFailed": "De avatar kon niet worden geüpload. Probeer het opnieuw.",
   "directMessage.editGroup.cancel": "Annuleren",
   "directMessage.editGroup.groupNameLabel": "Groep naam",
   "directMessage.editGroup.groupNamePlaceholder": "Voer groepsnaam in",

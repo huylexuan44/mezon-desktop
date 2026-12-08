@@ -6,14 +6,63 @@ use crate::components::primitives::{
 use crate::theme::ActiveTheme;
 use crate::util::imgproxy;
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, FontWeight, PathPromptOptions, SharedString,
-    Subscription, Task, Window, div, prelude::*, px,
+    AnyWindowHandle, App, AsyncApp, Context, Entity, FocusHandle, Focusable, FontWeight,
+    PathPromptOptions, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use mezon_store::{
     ChannelId, ClanImageMimeType, ClanList, DirectMessageStore, validate_channel_name,
 };
 
-const MAX_GROUP_AVATAR_BYTES: u64 = 8 * 1024 * 1024;
+const BYTES_PER_MB: u64 = 1024 * 1024;
+const MAX_GROUP_AVATAR_BYTES: u64 = 8 * BYTES_PER_MB;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvatarError {
+    UnsupportedType,
+    TooLarge,
+    UploadFailed,
+}
+
+impl AvatarError {
+    fn show(self, locale: &str, window: AnyWindowHandle, cx: &mut AsyncApp) {
+        let (title, content) = match self {
+            Self::UnsupportedType => (
+                mezon_i18n::t(locale, "common.onlyImageFiles"),
+                mezon_i18n::t(locale, "common.uploadImageTypes").to_string(),
+            ),
+            Self::TooLarge => (
+                mezon_i18n::t(locale, "common.filesTooPowerful"),
+                mezon_i18n::t(locale, "common.maxFileSize").replace(
+                    "{{sizeLimit}}",
+                    &format!("{} MB", MAX_GROUP_AVATAR_BYTES / BYTES_PER_MB),
+                ),
+            ),
+            Self::UploadFailed => {
+                let message = mezon_i18n::t(locale, "directMessage.editGroup.avatarUploadFailed");
+                cx.update(|cx| {
+                    Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
+                });
+                return;
+            }
+        };
+        let _ = window.update(cx, |_, window, cx| {
+            Shell::global(cx).update(cx, |shell, cx| {
+                shell.show_upload_limit(title, content, window, cx);
+            });
+        });
+    }
+}
+
+fn check_avatar_file(extension: &str, size: Option<u64>) -> Result<(), AvatarError> {
+    if !ClanImageMimeType::is_allowed_extension(extension) {
+        return Err(AvatarError::UnsupportedType);
+    }
+    match size {
+        None => Err(AvatarError::UploadFailed),
+        Some(size) if size > MAX_GROUP_AVATAR_BYTES => Err(AvatarError::TooLarge),
+        Some(_) => Ok(()),
+    }
+}
 
 pub struct EditGroupModal {
     focus_handle: FocusHandle,
@@ -88,7 +137,7 @@ impl EditGroupModal {
         cx.notify();
     }
 
-    fn pick_avatar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.uploading || self.saving {
             return;
         }
@@ -105,6 +154,8 @@ impl EditGroupModal {
         // opens a second native dialog while the first is still up.
         self.uploading = true;
         cx.notify();
+        let window = window.window_handle();
+        let locale = self.locale.clone();
         self._upload_task.take();
         self._upload_task = Some(cx.spawn(async move |this, cx| {
             let Some(paths) = crate::util::file_dialog::resolve(rx, cx).await else {
@@ -124,30 +175,15 @@ impl EditGroupModal {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !ClanImageMimeType::is_allowed_extension(&ext) {
-                tracing::warn!("group avatar pick rejected: unsupported file type .{ext}");
-                let _ = this.update(cx, |this, cx| this.finish_upload(cx));
-                return;
-            }
-
             let path_buf = path.clone();
-            let file_size = match cx
+            let file_size = cx
                 .background_spawn(async move { std::fs::metadata(&path_buf).ok().map(|m| m.len()) })
-                .await
-            {
-                Some(size) => size,
-                None => {
-                    tracing::warn!("group avatar pick: cannot read file metadata");
-                    let _ = this.update(cx, |this, cx| this.finish_upload(cx));
-                    return;
-                }
-            };
-            if file_size > MAX_GROUP_AVATAR_BYTES {
+                .await;
+            if let Err(error) = check_avatar_file(&ext, file_size) {
                 tracing::warn!(
-                    "group avatar pick rejected: file size {} > {} bytes",
-                    file_size,
-                    MAX_GROUP_AVATAR_BYTES
+                    "group avatar pick rejected: {error:?}, .{ext}, {file_size:?} bytes"
                 );
+                error.show(&locale, window, cx);
                 let _ = this.update(cx, |this, cx| this.finish_upload(cx));
                 return;
             }
@@ -173,6 +209,7 @@ impl EditGroupModal {
                 }
                 Err(err) => {
                     tracing::error!("group avatar upload failed: {err}");
+                    AvatarError::UploadFailed.show(&locale, window, cx);
                     let _ = this.update(cx, |this, cx| this.finish_upload(cx));
                 }
             }
@@ -472,5 +509,84 @@ impl Render for EditGroupModal {
                             .on_click(cx.listener(|this, _, _window, cx| this.save(cx))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Empty, TestAppContext};
+
+    #[test]
+    fn an_avatar_is_rejected_for_its_type_before_its_size() {
+        let too_large = Some(MAX_GROUP_AVATAR_BYTES + 1);
+        assert_eq!(
+            check_avatar_file("pdf", too_large),
+            Err(AvatarError::UnsupportedType)
+        );
+        assert_eq!(
+            check_avatar_file("", Some(1)),
+            Err(AvatarError::UnsupportedType)
+        );
+        assert_eq!(
+            check_avatar_file("png", too_large),
+            Err(AvatarError::TooLarge)
+        );
+        assert_eq!(
+            check_avatar_file("png", None),
+            Err(AvatarError::UploadFailed)
+        );
+        assert_eq!(
+            check_avatar_file("png", Some(MAX_GROUP_AVATAR_BYTES)),
+            Ok(())
+        );
+    }
+
+    #[gpui::test]
+    fn a_rejected_avatar_shows_a_popup_and_returns_to_the_modal(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let (shell, modal_id) = cx.update(|cx| {
+            crate::router::Router::init(cx);
+            let shell = Shell::init(cx);
+            let modal = cx.new(|_| Empty);
+            let modal_id = modal.entity_id();
+            shell.update(cx, |shell, cx| shell.show_modal(modal.into(), cx));
+            (shell, modal_id)
+        });
+        for error in [AvatarError::TooLarge, AvatarError::UnsupportedType] {
+            error.show("en", window.into(), &mut cx.to_async());
+            shell.read_with(cx, |shell, _| {
+                assert!(shell.modal_view_id().is_some_and(|id| id != modal_id));
+            });
+            window
+                .update(cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| shell.dismiss_modal(window, cx));
+                })
+                .expect("window is open");
+            shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.modal_view_id(), Some(modal_id));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_failed_upload_keeps_the_modal_and_shows_an_error_toast(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let (shell, modal_id) = cx.update(|cx| {
+            crate::router::Router::init(cx);
+            let shell = Shell::init(cx);
+            let modal = cx.new(|_| Empty);
+            let modal_id = modal.entity_id();
+            shell.update(cx, |shell, cx| shell.show_modal(modal.into(), cx));
+            (shell, modal_id)
+        });
+        AvatarError::UploadFailed.show("en", window.into(), &mut cx.to_async());
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.modal_view_id(), Some(modal_id));
+            assert_eq!(
+                shell.toast_messages(),
+                vec![mezon_i18n::t("en", "directMessage.editGroup.avatarUploadFailed").to_string()]
+            );
+        });
     }
 }

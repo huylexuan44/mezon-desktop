@@ -2655,6 +2655,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Entrez le nom d'utilisateur de vos amis",
   "directMessage.createMessageGroup.selectFriends": "Sélectionnez des amis",
   "directMessage.directMessages": "MESSAGES DIRECTS",
+  "directMessage.editGroup.avatarUploadFailed": "Impossible de téléverser l'avatar. Veuillez réessayer.",
   "directMessage.editGroup.cancel": "Annuler",
   "directMessage.editGroup.groupNameLabel": "Nom du groupe",
   "directMessage.editGroup.groupNamePlaceholder": "Entrez le nom du groupe",

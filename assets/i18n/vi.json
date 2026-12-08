@@ -2655,6 +2655,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Nhập tên người dùng của bạn bè",
   "directMessage.createMessageGroup.selectFriends": "Chọn bạn bè",
   "directMessage.directMessages": "TIN NHẮN TRỰC TIẾP",
+  "directMessage.editGroup.avatarUploadFailed": "Không thể tải ảnh đại diện lên. Vui lòng thử lại.",
   "directMessage.editGroup.cancel": "Hủy",
   "directMessage.editGroup.groupNameLabel": "Tên nhóm",
   "directMessage.editGroup.groupNamePlaceholder": "Nhập tên nhóm",

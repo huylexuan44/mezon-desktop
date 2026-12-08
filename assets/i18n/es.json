@@ -2680,6 +2680,7 @@
   "directMessage.createMessageGroup.searchPlaceholder": "Escribe el nombre de usuario de un amigo",
   "directMessage.createMessageGroup.selectFriends": "Seleccionar amigos",
   "directMessage.directMessages": "MENSAJES DIRECTOS",
+  "directMessage.editGroup.avatarUploadFailed": "No se pudo subir el avatar. Inténtalo de nuevo.",
   "directMessage.editGroup.cancel": "Cancelar",
   "directMessage.editGroup.groupNameLabel": "Nombre del grupo",
   "directMessage.editGroup.groupNamePlaceholder": "Introduce nombre del grupo",
