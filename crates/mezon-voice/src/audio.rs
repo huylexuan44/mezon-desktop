@@ -60,7 +60,7 @@ fn flush_capture(
 
 const DOWNMIX_MAX_CHANNELS: usize = 8;
 const DOWNMIX_HIGHPASS_HZ: f64 = 60.0;
-const DOWNMIX_LOWPASS_HZ: f64 = 400.0;
+const DOWNMIX_LOWPASS_STAGE_HZ: f64 = 400.0;
 const DOWNMIX_WINDOW_SECONDS: f64 = 0.25;
 const DOWNMIX_ENTER_SECONDS: f64 = 0.25;
 const DOWNMIX_LEAVE_SECONDS: f64 = 0.05;
@@ -189,7 +189,7 @@ impl ChannelDownmix {
         Self {
             channels,
             highpass: one_pole(DOWNMIX_HIGHPASS_HZ),
-            lowpass: one_pole(DOWNMIX_LOWPASS_HZ),
+            lowpass: one_pole(DOWNMIX_LOWPASS_STAGE_HZ),
             window_frames: sample_rate * DOWNMIX_WINDOW_SECONDS,
             enter_frames: (sample_rate * DOWNMIX_ENTER_SECONDS) as usize,
             leave_frames: (sample_rate * DOWNMIX_LEAVE_SECONDS) as usize,
@@ -266,10 +266,10 @@ impl ChannelDownmix {
     fn reselect(&mut self, frames: usize) {
         let channels = self.channels;
         if mean_channel_power(&self.block_covariance, channels) < DOWNMIX_FLOOR_POWER {
+            self.leave_evidence = 0;
             self.quiet_run += frames;
             if self.quiet_run >= self.gap_frames {
                 self.enter_evidence = 0;
-                self.leave_evidence = 0;
             }
             return;
         }
@@ -290,7 +290,12 @@ impl ChannelDownmix {
         let current = pattern_power(&self.covariance, channels, self.inverted);
         let (best, best_power) = (0..1u32 << (channels - 1))
             .map(|half| half << 1)
-            .map(|inverted| (inverted, pattern_power(&self.covariance, channels, inverted)))
+            .map(|inverted| {
+                (
+                    inverted,
+                    pattern_power(&self.covariance, channels, inverted),
+                )
+            })
             .fold((0, f64::NEG_INFINITY), |best, candidate| {
                 if candidate.1 > best.1 {
                     candidate
