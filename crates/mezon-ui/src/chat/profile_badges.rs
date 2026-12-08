@@ -1,7 +1,14 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, AnyView, App, Background, BoxShadow, Context, Div, ElementId, Entity, FontWeight,
-    Hsla, ImageSource, Pixels, Resource, Rgba, SharedString, Subscription, div, img,
-    linear_color_stop, linear_gradient, point, prelude::*, px, white,
+    AnyElement, AnyView, App, AvailableSpace, Background, Bounds, BoxShadow, Context, Corners,
+    DispatchPhase, Div, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
+    Hsla, ImageSource, InspectorElementId, LayoutId, MouseExitEvent, MouseMoveEvent, ObjectFit,
+    Pixels, Point, RenderImage, Resource, Rgba, SharedString, Style, Subscription, Task, Window,
+    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative, size, white,
 };
 use mezon_store::{
     ClanId, ClanMembersEvent, ClanMembersStore, DecorationEvent, DecorationStore, ProfileBadge,
@@ -302,40 +309,271 @@ fn avatar_decoration_asset(avatar_size: Pixels, frame_id: &str, animated: bool) 
 fn avatar_decoration_div(
     avatar: impl IntoElement,
     avatar_size: Pixels,
-    frame_id: &str,
-    animated: bool,
-    image_cache: Entity<LruImageCache>,
+    overlay: AnyElement,
 ) -> Div {
-    let frame_size = avatar_size * 1.25;
     let offset = -avatar_size * 0.125;
-    let path = avatar_decoration_asset(avatar_size, frame_id, animated);
-    let overlay: AnyElement = if animated {
-        img(ImageSource::Resource(Resource::Uri(path.clone().into())))
-            .image_cache(&image_cache)
-            .id((
-                ElementId::Name(SharedString::new_static("avatar-frame")),
-                path,
-            ))
-            .absolute()
-            .left(offset)
-            .top(offset)
-            .size(frame_size)
-            .into_any_element()
-    } else {
-        img(ImageSource::Resource(Resource::Uri(path.into())))
-            .image_cache(&image_cache)
-            .absolute()
-            .left(offset)
-            .top(offset)
-            .size(frame_size)
-            .into_any_element()
-    };
     div()
         .relative()
         .size(avatar_size)
         .flex_shrink_0()
         .child(avatar)
-        .child(overlay)
+        .child(
+            div()
+                .absolute()
+                .left(offset)
+                .top(offset)
+                .size(avatar_size * 1.25)
+                .child(overlay),
+        )
+}
+
+const FRAME_HOVER_INTENT: Duration = Duration::from_millis(150);
+
+fn animated_frame_img(path: SharedString, cache: &Entity<LruImageCache>) -> AnyElement {
+    img(ImageSource::Resource(Resource::Uri(path.clone().into())))
+        .image_cache(cache)
+        .size_full()
+        .id((
+            ElementId::Name(SharedString::new_static("avatar-frame")),
+            path,
+        ))
+        .into_any_element()
+}
+
+struct HoverIntent {
+    avatar: Bounds<Pixels>,
+    ready: Rc<Cell<bool>>,
+    _wakeup: Task<()>,
+}
+
+#[derive(Default)]
+struct HoverFrameState {
+    intent: Option<HoverIntent>,
+    pointer_left_window: Rc<Cell<bool>>,
+    window_hover_reported: bool,
+}
+
+impl HoverFrameState {
+    fn pointer_outside_window(&mut self, window: &Window) -> bool {
+        let window_hovered = window.is_window_hovered();
+        self.window_hover_reported |= window_hovered;
+        self.pointer_left_window.get() || (self.window_hover_reported && !window_hovered)
+    }
+
+    fn intent_ready(&self, avatar: Bounds<Pixels>, mouse: Point<Pixels>) -> bool {
+        self.intent.as_ref().is_some_and(|intent| {
+            intent.avatar == avatar && avatar.contains(&mouse) && intent.ready.get()
+        })
+    }
+}
+
+fn pointer_over(hitbox: &Hitbox, window: &Window) -> bool {
+    window.is_window_active() && hitbox.is_hovered(window)
+}
+
+fn frame_avatar_bounds(frame: Bounds<Pixels>) -> Bounds<Pixels> {
+    let inset = frame.size.width * 0.1;
+    Bounds::new(
+        frame.origin + point(inset, inset),
+        size(
+            frame.size.width - inset * 2.,
+            frame.size.height - inset * 2.,
+        ),
+    )
+}
+
+struct HoverFramePrepaint {
+    hitbox: Option<Hitbox>,
+    animated_prepainted: bool,
+    static_image: Option<Arc<RenderImage>>,
+    animated: Option<AnyElement>,
+}
+
+struct HoverFrame {
+    id: ElementId,
+    static_path: SharedString,
+    animated_path: SharedString,
+    image_cache: Entity<LruImageCache>,
+}
+
+impl IntoElement for HoverFrame {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for HoverFrame {
+    type RequestLayoutState = ();
+    type PrepaintState = HoverFramePrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = Style {
+            size: size(relative(1.).into(), relative(1.).into()),
+            ..Style::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let motion = mezon_store::Settings::try_global(cx).is_none_or(|s| s.read(cx).icon_motion);
+        let mut hitbox = None;
+        let mut animated_prepainted = false;
+        let mut show_animated = false;
+        if motion && let Some(global_id) = global_id {
+            let avatar = frame_avatar_bounds(bounds);
+            let mouse = window.mouse_position();
+            let ready =
+                window.with_element_state(global_id, |state: Option<HoverFrameState>, window| {
+                    let mut state = state.unwrap_or_default();
+                    let ready =
+                        !state.pointer_outside_window(window) && state.intent_ready(avatar, mouse);
+                    (ready, state)
+                });
+            animated_prepainted = ready && window.is_window_active();
+            show_animated = animated_prepainted
+                && self
+                    .image_cache
+                    .read(cx)
+                    .ready_render_image(&Resource::Uri(self.animated_path.clone().into()))
+                    .is_some();
+            hitbox = Some(window.insert_hitbox(avatar, HitboxBehavior::Normal));
+        }
+        let static_image = if show_animated {
+            None
+        } else {
+            let resource = Resource::Uri(self.static_path.clone().into());
+            self.image_cache
+                .update(cx, |cache, cx| {
+                    <LruImageCache as gpui::ImageCache>::load(cache, &resource, window, cx)
+                })
+                .and_then(Result::ok)
+        };
+        let animated = animated_prepainted.then(|| {
+            let mut element = animated_frame_img(self.animated_path.clone(), &self.image_cache);
+            element.prepaint_as_root(
+                bounds.origin,
+                size(
+                    AvailableSpace::Definite(bounds.size.width),
+                    AvailableSpace::Definite(bounds.size.height),
+                ),
+                window,
+                cx,
+            );
+            element
+        });
+        HoverFramePrepaint {
+            hitbox,
+            animated_prepainted,
+            static_image,
+            animated,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(image) = prepaint.static_image.take() {
+            let image_bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            let _ = window.paint_image(bounds, image_bounds, Corners::default(), image, 0, false);
+        }
+        if let Some(element) = prepaint.animated.as_mut() {
+            element.paint(window, cx);
+        }
+        let (Some(hitbox), Some(global_id)) = (prepaint.hitbox.take(), global_id) else {
+            return;
+        };
+        let avatar = hitbox.bounds;
+        let mouse = window.mouse_position();
+        let animated_prepainted = prepaint.animated_prepainted;
+        let view = window.current_view();
+        let (over, pointer_left_window, needs_frame) =
+            window.with_element_state(global_id, |state: Option<HoverFrameState>, window| {
+                let mut state = state.unwrap_or_default();
+                let left = state.pointer_left_window.clone();
+                let over = pointer_over(&hitbox, window);
+                let hovered = !state.pointer_outside_window(window) && over;
+                let needs_frame = match &state.intent {
+                    Some(intent) if hovered && intent.avatar == avatar => false,
+                    _ if hovered => {
+                        let ready = Rc::new(Cell::new(false));
+                        let fired = ready.clone();
+                        state.intent = Some(HoverIntent {
+                            avatar,
+                            ready,
+                            _wakeup: window.spawn(cx, async move |cx| {
+                                cx.background_executor().timer(FRAME_HOVER_INTENT).await;
+                                fired.set(true);
+                                cx.update(move |_, cx| cx.notify(view)).ok();
+                            }),
+                        });
+                        false
+                    }
+                    Some(intent) if intent.avatar == avatar || !intent.avatar.contains(&mouse) => {
+                        state.intent = None;
+                        animated_prepainted
+                    }
+                    _ => false,
+                };
+                ((over, left, needs_frame), state)
+            });
+        if needs_frame {
+            window.request_animation_frame();
+        }
+        let entered_window = pointer_left_window.clone();
+        let mut left_before_move = pointer_left_window.get();
+        let mut was_over = over;
+        window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            entered_window.set(false);
+            let came_back = std::mem::take(&mut left_before_move);
+            let now_over = pointer_over(&hitbox, window);
+            if now_over != was_over || (came_back && now_over) {
+                was_over = now_over;
+                cx.notify(view);
+            }
+        });
+        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                pointer_left_window.set(true);
+                if over {
+                    cx.notify(view);
+                }
+            }
+        });
+    }
 }
 
 pub(crate) fn avatar_decoration(
@@ -345,7 +583,22 @@ pub(crate) fn avatar_decoration(
     animated: bool,
     image_cache: Entity<LruImageCache>,
 ) -> AnyElement {
-    avatar_decoration_div(avatar, avatar_size, frame_id, animated, image_cache).into_any_element()
+    let overlay = if animated {
+        animated_frame_img(
+            avatar_decoration_asset(avatar_size, frame_id, true),
+            &image_cache,
+        )
+    } else {
+        let static_path = avatar_decoration_asset(avatar_size, frame_id, false);
+        HoverFrame {
+            id: ElementId::Name(static_path.clone()),
+            static_path,
+            animated_path: avatar_decoration_asset(avatar_size, frame_id, true),
+            image_cache,
+        }
+        .into_any_element()
+    };
+    avatar_decoration_div(avatar, avatar_size, overlay).into_any_element()
 }
 
 pub(crate) fn decorate_avatar(
@@ -825,9 +1078,13 @@ mod tests {
                         avatar_decoration_div(
                             div().size(px(32.)),
                             px(32.),
-                            "edu_1",
-                            false,
-                            self.cache.clone(),
+                            HoverFrame {
+                                id: ElementId::Name(frame_png_small("edu_1")),
+                                static_path: frame_png_small("edu_1"),
+                                animated_path: frame_webp("edu_1"),
+                                image_cache: self.cache.clone(),
+                            }
+                            .into_any_element(),
                         )
                         .on_children_prepainted(move |bounds, _, _| {
                             *static_slot.borrow_mut() = Some(bounds);
@@ -837,9 +1094,7 @@ mod tests {
                         avatar_decoration_div(
                             div().size(px(96.)),
                             px(96.),
-                            "mascot_2",
-                            true,
-                            self.cache.clone(),
+                            animated_frame_img(frame_webp("mascot_2"), &self.cache),
                         )
                         .on_children_prepainted(move |bounds, _, _| {
                             *animated_slot.borrow_mut() = Some(bounds);
@@ -883,6 +1138,339 @@ mod tests {
 
         drop(window);
         app.update(|cx| cx.shutdown());
+    }
+
+    struct HoverPreview {
+        cache: Entity<LruImageCache>,
+        frames: usize,
+        bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
+    }
+
+    impl gpui::Render for HoverPreview {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let slot = self.bounds.clone();
+            div().p(px(24.)).child(
+                div()
+                    .flex()
+                    .gap(px(40.))
+                    .children((0..self.frames).map(|_| {
+                        avatar_decoration(
+                            div().size(px(32.)),
+                            px(32.),
+                            "edu_1",
+                            false,
+                            self.cache.clone(),
+                        )
+                    }))
+                    .on_children_prepainted(move |bounds, _, _| {
+                        *slot.borrow_mut() = bounds;
+                    }),
+            )
+        }
+    }
+
+    struct HoverHarness {
+        app: gpui::TestApp,
+        window: gpui::TestAppWindow<HoverPreview>,
+        cache: Entity<LruImageCache>,
+        notifies: std::rc::Rc<std::cell::Cell<usize>>,
+        bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
+    }
+
+    impl HoverHarness {
+        fn new(icon_motion: bool, frames: usize) -> Self {
+            let mut app = gpui::TestApp::with_text_system_and_assets(
+                std::sync::Arc::new(gpui::NoopTextSystem),
+                std::sync::Arc::new(crate::util::assets::Assets),
+            );
+            app.update(|cx| {
+                let settings = cx.new(|_| mezon_store::Settings {
+                    icon_motion,
+                    ..Default::default()
+                });
+                mezon_store::Settings::init_global(&settings, cx);
+            });
+            let cache = app.update(crate::image_cache::shared_avatar_cache);
+            let notifies = std::rc::Rc::new(std::cell::Cell::new(0));
+            let bounds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let (view_cache, view_bounds) = (cache.clone(), bounds.clone());
+            let mut window = app.open_window(move |_, _| HoverPreview {
+                cache: view_cache,
+                frames,
+                bounds: view_bounds,
+            });
+            let view = window.update(|_, window, cx| {
+                window.activate_window();
+                cx.entity()
+            });
+            let counter = notifies.clone();
+            app.update(|cx| {
+                cx.observe(&view, move |_, _| counter.set(counter.get() + 1))
+                    .detach();
+            });
+            let mut harness = Self {
+                app,
+                window,
+                cache,
+                notifies,
+                bounds,
+            };
+            harness.settle();
+            harness.app.advance_clock(Duration::from_secs(1));
+            harness.settle();
+            harness.notifies.set(0);
+            harness
+        }
+
+        fn settle(&mut self) {
+            self.window.draw();
+            self.app.run_until_parked();
+            self.window.draw();
+        }
+
+        fn hover(&mut self, index: usize) {
+            let center = self.bounds.borrow()[index].center();
+            self.window.simulate_mouse_move(center);
+            self.settle();
+        }
+
+        fn wait_hover_intent(&mut self) {
+            self.app.advance_clock(FRAME_HOVER_INTENT);
+            self.app.run_until_parked();
+            self.settle();
+        }
+
+        fn finish(self) {
+            let Self {
+                mut app,
+                window,
+                cache,
+                ..
+            } = self;
+            drop(window);
+            drop(cache);
+            app.update(|cx| cx.shutdown());
+        }
+
+        fn swap_cache(&mut self) {
+            let fresh = self.app.update(|cx| {
+                cx.new(|cx| {
+                    LruImageCache::avatar_thumbnail_small(
+                        "avatar-hover-test",
+                        64,
+                        8 * 1024 * 1024,
+                        crate::image_cache::AVATAR_ENTRY_MAX_BYTES,
+                        cx,
+                    )
+                })
+            });
+            let view_cache = fresh.clone();
+            self.window.update(|view, _, cx| {
+                view.cache = view_cache;
+                cx.notify();
+            });
+            self.cache = fresh;
+            self.settle();
+        }
+
+        fn requested(&mut self, path: SharedString) -> bool {
+            self.app.read_entity(&self.cache, |cache, _| {
+                cache.is_resident(&Resource::Uri(path.into()))
+            })
+        }
+    }
+
+    #[test]
+    fn hovered_frame_requests_the_webp_only_after_the_hover_intent_delay() {
+        let mut h = HoverHarness::new(true, 1);
+        assert!(h.requested(frame_png_small("edu_1")));
+        assert!(!h.requested(frame_webp("edu_1")));
+
+        h.hover(0);
+        assert!(!h.requested(frame_webp("edu_1")));
+
+        h.wait_hover_intent();
+        assert!(h.requested(frame_webp("edu_1")));
+        assert!(h.requested(frame_png_small("edu_1")));
+        h.finish();
+    }
+
+    #[test]
+    fn the_hover_intent_timer_wakes_the_view_once_at_the_deadline() {
+        let mut h = HoverHarness::new(true, 1);
+        h.hover(0);
+        let after_enter = h.notifies.get();
+        h.app
+            .advance_clock(FRAME_HOVER_INTENT - Duration::from_millis(10));
+        h.app.run_until_parked();
+        assert_eq!(h.notifies.get(), after_enter);
+        h.app.advance_clock(Duration::from_millis(20));
+        h.app.run_until_parked();
+        assert_eq!(h.notifies.get(), after_enter + 1);
+        h.settle();
+        assert!(h.requested(frame_webp("edu_1")));
+        h.finish();
+    }
+
+    #[test]
+    fn leaving_before_the_hover_intent_delay_cancels_the_timer_and_never_requests_the_webp() {
+        let mut h = HoverHarness::new(true, 1);
+        h.hover(0);
+        let notifies_while_hovered = h.notifies.get();
+        h.window.simulate_mouse_move(point(px(2.), px(2.)));
+        h.settle();
+        let notifies_after_leave = h.notifies.get();
+        assert!(notifies_after_leave > notifies_while_hovered);
+        h.app.advance_clock(FRAME_HOVER_INTENT * 2);
+        h.app.run_until_parked();
+        assert_eq!(h.notifies.get(), notifies_after_leave);
+        h.settle();
+        assert!(!h.requested(frame_webp("edu_1")));
+        h.finish();
+    }
+
+    #[test]
+    fn leaving_after_the_frame_animated_goes_back_to_the_static_png() {
+        let mut h = HoverHarness::new(true, 1);
+        h.hover(0);
+        h.wait_hover_intent();
+        assert!(h.requested(frame_webp("edu_1")));
+        let notifies_while_animating = h.notifies.get();
+        h.window.simulate_mouse_move(point(px(2.), px(2.)));
+        h.settle();
+        assert!(h.notifies.get() > notifies_while_animating);
+        h.swap_cache();
+        assert!(h.requested(frame_png_small("edu_1")));
+        assert!(!h.requested(frame_webp("edu_1")));
+        h.finish();
+    }
+
+    #[test]
+    fn pointer_leaving_the_window_stops_the_animation() {
+        let mut h = HoverHarness::new(true, 1);
+        h.hover(0);
+        h.wait_hover_intent();
+        assert!(h.requested(frame_webp("edu_1")));
+        let center = h.bounds.borrow()[0].center();
+        let notifies_before_exit = h.notifies.get();
+        h.window.simulate_event(gpui::MouseExitEvent {
+            position: center,
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        h.settle();
+        assert!(h.notifies.get() > notifies_before_exit);
+        h.swap_cache();
+        assert!(h.requested(frame_png_small("edu_1")));
+        assert!(!h.requested(frame_webp("edu_1")));
+        h.finish();
+    }
+
+    #[test]
+    fn a_pointer_that_crosses_the_avatar_and_leaves_the_window_in_one_frame_never_animates() {
+        let mut h = HoverHarness::new(true, 1);
+        let center = h.bounds.borrow()[0].center();
+        h.window.simulate_mouse_move(center);
+        h.window.simulate_event(gpui::MouseExitEvent {
+            position: center,
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        h.settle();
+        h.wait_hover_intent();
+        assert!(!h.requested(frame_webp("edu_1")));
+        h.finish();
+    }
+
+    #[test]
+    fn moving_the_pointer_inside_a_hovered_avatar_does_not_redraw_on_every_move() {
+        let mut h = HoverHarness::new(true, 1);
+        let bounds = h.bounds.borrow()[0];
+        h.hover(0);
+        let after_enter = h.notifies.get();
+        for step in 1..=8 {
+            h.window
+                .simulate_mouse_move(bounds.center() + point(px(step as f32), px(0.)));
+        }
+        h.settle();
+        assert_eq!(h.notifies.get(), after_enter);
+        h.finish();
+    }
+
+    #[test]
+    fn re_entering_the_window_onto_the_same_avatar_restarts_the_hover() {
+        let mut h = HoverHarness::new(true, 1);
+        let center = h.bounds.borrow()[0].center();
+        h.hover(0);
+        h.window.simulate_event(gpui::MouseExitEvent {
+            position: center,
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        h.settle();
+        h.wait_hover_intent();
+        assert!(!h.requested(frame_webp("edu_1")));
+        let notifies_outside = h.notifies.get();
+        h.window.simulate_mouse_move(center);
+        h.app.run_until_parked();
+        assert_eq!(h.notifies.get(), notifies_outside + 1);
+        h.settle();
+        h.wait_hover_intent();
+        assert!(h.requested(frame_webp("edu_1")));
+        h.finish();
+    }
+
+    #[test]
+    fn re_entering_the_window_onto_the_second_of_two_identical_frames_restarts_it() {
+        let mut h = HoverHarness::new(true, 2);
+        let center = h.bounds.borrow()[1].center();
+        h.hover(1);
+        h.window.simulate_event(gpui::MouseExitEvent {
+            position: center,
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        h.settle();
+        h.wait_hover_intent();
+        assert!(!h.requested(frame_webp("edu_1")));
+        let notifies_outside = h.notifies.get();
+        h.window.simulate_mouse_move(center);
+        h.app.run_until_parked();
+        assert_eq!(h.notifies.get(), notifies_outside + 1);
+        h.settle();
+        h.wait_hover_intent();
+        assert!(h.requested(frame_webp("edu_1")));
+        h.finish();
+    }
+
+    #[test]
+    fn hover_does_nothing_when_icon_animations_are_off() {
+        let mut h = HoverHarness::new(false, 1);
+        let notifies_at_rest = h.notifies.get();
+        h.hover(0);
+        h.wait_hover_intent();
+        assert!(!h.requested(frame_webp("edu_1")));
+        assert_eq!(h.notifies.get(), notifies_at_rest);
+        h.finish();
+    }
+
+    #[test]
+    fn two_identical_frames_side_by_side_do_not_rerender_in_a_loop() {
+        let mut h = HoverHarness::new(true, 2);
+        assert_eq!(h.bounds.borrow().len(), 2);
+        h.hover(0);
+        h.wait_hover_intent();
+        assert!(h.requested(frame_webp("edu_1")));
+        let settled = h.notifies.get();
+        for _ in 0..5 {
+            h.settle();
+        }
+        assert_eq!(h.notifies.get(), settled);
+        h.finish();
     }
 
     #[test]
