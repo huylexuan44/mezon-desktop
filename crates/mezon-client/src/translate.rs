@@ -20,10 +20,10 @@ fn clean_credential(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct TranslateAuth {
-    pub session_id: Option<String>,
-    pub jwt: Option<String>,
+    session_id: Option<String>,
+    jwt: Option<String>,
 }
 
 impl TranslateAuth {
@@ -40,24 +40,13 @@ impl TranslateAuth {
 
     /// Primary Bearer credential: prefer `session_id` (SID), fall back to JWT.
     pub fn primary_bearer(&self) -> Option<&str> {
-        self.session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.jwt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        self.session_id.as_deref().or(self.jwt.as_deref())
     }
 
     /// Secondary Bearer credential tried once if `session_id` receives HTTP 401.
     pub fn fallback_bearer(&self) -> Option<&str> {
-        let sid = self
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        self.jwt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != sid)
+        let sid = self.session_id.as_deref()?;
+        self.jwt.as_deref().filter(|jwt| *jwt != sid)
     }
 }
 
