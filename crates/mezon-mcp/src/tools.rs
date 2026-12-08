@@ -44,6 +44,12 @@ impl McpBackend {
     }
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
+        let mut result = self.dispatch_tool(name, arguments).await?;
+        stringify_ids(&mut result);
+        Ok(result)
+    }
+
+    async fn dispatch_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
         match name {
             "get_app_info" => self.get_app_info().await,
             "ping" => Ok(serde_json::json!({ "ok": true })),
@@ -70,10 +76,7 @@ impl McpBackend {
             "list_messages" => {
                 let clan_id = parse_i64_field(&arguments, "clan_id")?;
                 let channel_id = parse_i64_field(&arguments, "channel_id")?;
-                let message_id = arguments
-                    .get("message_id")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
+                let message_id = optional_i64_field(&arguments, "message_id").unwrap_or(0);
                 let direction = arguments
                     .get("direction")
                     .and_then(Value::as_i64)
@@ -2610,6 +2613,35 @@ struct StickerSummary {
     media_type: i32,
 }
 
+fn stringify_ids(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if is_id_key(key) {
+                    stringify_integers(field);
+                }
+                stringify_ids(field);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(stringify_ids),
+        _ => {}
+    }
+}
+
+fn is_id_key(key: &str) -> bool {
+    key == "id" || key.ends_with("_id") || key.ends_with("_ids")
+}
+
+fn stringify_integers(value: &mut Value) {
+    match value {
+        Value::Number(number) if number.is_i64() || number.is_u64() => {
+            *value = Value::String(number.to_string());
+        }
+        Value::Array(items) => items.iter_mut().for_each(stringify_integers),
+        _ => {}
+    }
+}
+
 fn to_json<T: Serialize>(value: &T) -> anyhow::Result<Value> {
     Ok(serde_json::to_value(value)?)
 }
@@ -2689,6 +2721,41 @@ mod tests {
                 .expect("spans")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn snowflake_ids_leave_as_strings_wherever_they_are_nested() {
+        let mut value = serde_json::json!([{
+            "id": 2042062935735406592_i64,
+            "user_id": u64::MAX,
+            "role_ids": [2042062935735406593_i64, 0],
+            "members": [{ "sender_id": 2042062935735406594_i64 }],
+        }]);
+        stringify_ids(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!([{
+                "id": "2042062935735406592",
+                "user_id": "18446744073709551615",
+                "role_ids": ["2042062935735406593", "0"],
+                "members": [{ "sender_id": "2042062935735406594" }],
+            }])
+        );
+    }
+
+    #[test]
+    fn non_id_numbers_and_non_numeric_ids_are_left_alone() {
+        let original = serde_json::json!({
+            "member_count": 3,
+            "create_time": 1700000000,
+            "paid": 1,
+            "user_id": null,
+            "channel_id": "12",
+            "id": "button-1",
+        });
+        let mut value = original.clone();
+        stringify_ids(&mut value);
+        assert_eq!(value, original);
     }
 
     #[test]
