@@ -386,9 +386,12 @@ impl FriendStore {
 
     pub fn is_blocked_by_me(&self, username: &str, cx: &App) -> bool {
         let me = self.current_user_id(cx);
-        self.friends
-            .iter()
-            .any(|f| f.state == FriendState::Blocked && f.source_id == me && f.username == username)
+        let username = username.to_lowercase();
+        self.friends.iter().any(|f| {
+            f.state == FriendState::Blocked
+                && f.source_id == me
+                && f.username.to_lowercase() == username
+        })
     }
 
     pub fn is_user_blocked_by_me(&self, user_id: UserId, cx: &App) -> bool {
