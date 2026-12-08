@@ -2430,10 +2430,10 @@ mod pro_frame_tests {
     fn can_select_user_frame_enforces_pro_and_stale_clear_rules() {
         assert!(can_select_user_frame(true, 0, FRAME_HIDDEN));
         assert!(can_select_user_frame(true, 0, FRAME_AUTO));
-        for kept in [1, 18, 23, 43, 46, 47, 58, 65, 70, 71, 74, 75, 82] {
+        for kept in [1, 18, 23, 43, 46, 47, 58, 65, 70, 71, 74, 75, 82, 83, 99] {
             assert!(can_select_user_frame(true, 0, kept));
         }
-        for retired_or_invalid in [19, 22, 26, 42, 59, 69, 76, 83, -2] {
+        for retired_or_invalid in [19, 22, 26, 42, 59, 69, 76, 148, 999, -2] {
             assert!(!can_select_user_frame(true, 0, retired_or_invalid));
         }
 
@@ -2453,10 +2453,10 @@ mod pro_frame_tests {
     fn retired_or_unknown_stored_frame_shows_as_automatic_and_can_be_cleared() {
         assert!(!shows_automatic_frame(FRAME_HIDDEN));
         assert!(shows_automatic_frame(FRAME_AUTO));
-        for kept in [1, 18, 23, 43, 46, 47, 58, 65, 70, 71, 74, 75, 82] {
+        for kept in [1, 18, 23, 43, 46, 47, 58, 65, 70, 71, 74, 75, 82, 83, 99] {
             assert!(!shows_automatic_frame(kept));
         }
-        for retired_or_unknown in [19, 22, 26, 42, 59, 69, 76, 83, 99] {
+        for retired_or_unknown in [19, 22, 26, 42, 59, 69, 76, 148, 999] {
             assert!(shows_automatic_frame(retired_or_unknown));
             assert!(can_select_user_frame(
                 false,

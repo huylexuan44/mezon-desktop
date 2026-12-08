@@ -531,7 +531,9 @@ mod tests {
         assert!(can_select_frame(true, 0, 1));
         assert!(can_select_frame(true, 0, 18));
         assert!(can_select_frame(true, 0, 24));
-        assert!(!can_select_frame(true, 0, 25));
+        assert!(can_select_frame(true, 0, 25));
+        assert!(can_select_frame(true, 0, 30));
+        assert!(!can_select_frame(true, 0, 31));
         assert!(!can_select_frame(true, 0, -1));
 
         assert!(!can_select_frame(false, 0, 0));
