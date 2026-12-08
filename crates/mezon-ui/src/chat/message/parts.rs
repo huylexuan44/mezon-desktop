@@ -566,6 +566,7 @@ fn profile_name_trigger(msg: &Message, ctx: &RowCtx, name: gpui::Div) -> AnyElem
         ("msg-head-trigger", key),
         user_id,
         profile_ctx,
+        Some(msg.message_ref()),
         ctx,
         name.into_any_element(),
     )

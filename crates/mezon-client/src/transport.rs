@@ -4825,6 +4825,8 @@ pub struct ApiMessage {
     pub code: i32,
     pub sender_id: i64,
     pub sender_name: String,
+    #[serde(default)]
+    pub sender_username: String,
     pub avatar: String,
     pub create_time: i64,
     pub update_time: i64,
@@ -5487,6 +5489,7 @@ impl MezonTransport {
             code: message.code,
             sender_id: message.sender_id,
             sender_name,
+            sender_username: message.username.clone(),
             avatar: prioritize_avatar(&message.clan_avatar, &message.avatar),
             create_time: i64::from(message.create_time_seconds),
             update_time: i64::from(message.update_time_seconds),
@@ -6909,7 +6912,8 @@ impl MezonTransport {
             content_tokens,
             code: flags.message_code,
             sender_id: 0,
-            sender_name: ack.username,
+            sender_name: ack.username.clone(),
+            sender_username: ack.username,
             avatar: String::new(),
             create_time: i64::from(ack.create_time_seconds),
             update_time: 0,
@@ -12472,6 +12476,22 @@ mod tests {
         let parsed = MezonTransport::message_from_proto(&msg);
         assert_eq!(parsed.avatar, "clan.png");
         assert_eq!(parsed.content, "hi");
+    }
+
+    #[test]
+    fn message_from_proto_keeps_username_beside_clan_nick() {
+        let msg = api::ChannelMessage {
+            message_id: 1,
+            sender_id: 42,
+            username: "user1".into(),
+            display_name: "Disp".into(),
+            clan_nick: "Nick".into(),
+            content: r#"{"t":"hi"}"#.into(),
+            ..Default::default()
+        };
+        let parsed = MezonTransport::message_from_proto(&msg);
+        assert_eq!(parsed.sender_name, "Nick");
+        assert_eq!(parsed.sender_username, "user1");
     }
 
     #[test]

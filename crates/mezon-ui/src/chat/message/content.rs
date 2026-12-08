@@ -11,8 +11,8 @@ use gpui::{
 };
 use mezon_store::{
     AppConfig, ChannelId, ChannelList, ChannelType, ClanId, ClanList, Embed, HashtagMeta, LinkKind,
-    Message, MessageCode, MessageId, MessageSpan, PlatformStore, ProfileContext, RichClick,
-    RichLayout, RichRunKind, RichToken, UserId, invite_id_from_url, is_age_restricted,
+    Message, MessageCode, MessageId, MessageRef, MessageSpan, PlatformStore, ProfileContext,
+    RichClick, RichLayout, RichRunKind, RichToken, UserId, invite_id_from_url, is_age_restricted,
     is_clan_invite_url, is_here_user_id,
 };
 
@@ -2545,6 +2545,7 @@ fn render_mention_chip_with_child(
         ("msg-mention", mention_key),
         user_id,
         profile_ctx,
+        None,
         ctx,
         chip.into_any_element(),
     )
@@ -2557,6 +2558,7 @@ pub(crate) fn profile_popover_trigger(
     id: impl Into<gpui::ElementId>,
     user_id: UserId,
     profile_ctx: ProfileContext,
+    sender_message: Option<MessageRef>,
     ctx: &RowCtx,
     child: AnyElement,
 ) -> ClickableContainer {
@@ -2571,11 +2573,16 @@ pub(crate) fn profile_popover_trigger(
             if selection.borrow().has_selection() {
                 return;
             }
+            let fallback = sender_message.and_then(|row| {
+                host.upgrade()
+                    .and_then(|host| host.read(cx).sender_profile_fallback(row, cx))
+            });
             let position = window.mouse_position();
             let popover = cx.new(|cx| {
-                UserProfilePopover::new(
+                UserProfilePopover::new_with_fallback(
                     user_id,
                     profile_ctx,
+                    fallback,
                     settings.clone(),
                     avatar_cache.clone(),
                     window,

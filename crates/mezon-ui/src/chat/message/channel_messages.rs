@@ -25,7 +25,7 @@ use mezon_store::{
     PERMISSION_SEND_MESSAGE, PermissionStore, ProfileContext, QUICK_MENU_TYPE_QUICK,
     QuickMenuStore, RolesEvent, RolesStore, Settings, SpriteAtlas, TopicBadgeEvent,
     TopicBadgeStore, TopicsEvent, TopicsStore, TranslateEvent, TranslateStore, UserId,
-    UsersByUserStore,
+    UserProfileView, UsersByUserStore,
     message::{Message, composer_edit_source},
 };
 
@@ -2799,6 +2799,23 @@ impl ChannelMessages {
                 .viewport_message_by_id(message_id)
                 .cloned()
         }
+    }
+
+    pub(crate) fn sender_profile_fallback(
+        &self,
+        row: MessageRef,
+        cx: &App,
+    ) -> Option<UserProfileView> {
+        let message = if self.is_topic_box {
+            self.topic_messages
+                .iter()
+                .find(|m| m.id == row.id && m.channel_id == row.bucket)
+        } else {
+            MessagesStore::global(cx)
+                .read(cx)
+                .viewport_message_by_id(row.id)
+        };
+        message.and_then(UserProfileView::from_message_sender)
     }
 
     pub(crate) fn profile_popover_open(&self) -> bool {
