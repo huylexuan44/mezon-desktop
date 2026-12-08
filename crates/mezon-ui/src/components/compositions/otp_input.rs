@@ -16,6 +16,10 @@ pub struct OtpInput {
     _subscriptions: Vec<Subscription>,
 }
 
+fn is_otp_separator(c: char) -> bool {
+    c.is_whitespace() || c == '-'
+}
+
 impl OtpInput {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, digit_count: usize) -> Self {
         let inputs: Vec<Entity<InputState>> = (0..digit_count)
@@ -24,7 +28,8 @@ impl OtpInput {
                     InputState::new(window, cx)
                         .text_align_center()
                         .validate(|text, _cx| {
-                            text.is_empty() || text.chars().all(|c| c.is_ascii_digit())
+                            text.chars()
+                                .all(|c| c.is_ascii_digit() || is_otp_separator(c))
                         })
                 })
             })
@@ -47,6 +52,10 @@ impl OtpInput {
                             }
                         }
 
+                        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                        let separators_only = digits.is_empty()
+                            || (digits.len() != raw.len() && digits == this.last_values[i]);
+
                         if raw.is_empty() {
                             this.set_box_value(i, String::new(), window, cx);
                             if i > 0 {
@@ -54,8 +63,11 @@ impl OtpInput {
                                     input.focus(window, cx);
                                 });
                             }
-                        } else if raw.len() == 1 {
-                            this.set_box_value(i, raw, window, cx);
+                        } else if separators_only {
+                            let previous = this.last_values[i].clone();
+                            this.set_box_value(i, previous, window, cx);
+                        } else if digits.len() == 1 {
+                            this.set_box_value(i, digits, window, cx);
                             let next = i + 1;
                             if next < this.digit_count {
                                 this.inputs[next].update(cx, |input, cx| {
@@ -65,7 +77,7 @@ impl OtpInput {
                             this.emit_complete_if_filled(window, cx);
                         } else {
                             let mut end = i;
-                            for (offset, ch) in raw.chars().enumerate() {
+                            for (offset, ch) in digits.chars().enumerate() {
                                 let idx = i + offset;
                                 if idx >= this.digit_count {
                                     break;
@@ -365,5 +377,87 @@ mod tests {
 
         assert_eq!(box_values(&otp, cx), vec!["3", "4", "5", "6", "7", "8"]);
         assert_eq!(*completed.lock().unwrap(), vec!["345678".to_string()]);
+    }
+
+    fn focused_box(otp: &Entity<OtpInput>, cx: &mut VisualTestContext) -> Option<usize> {
+        cx.update(|window, cx| {
+            otp.read(cx)
+                .inputs
+                .iter()
+                .position(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        })
+    }
+
+    fn focus_box(otp: &Entity<OtpInput>, index: usize, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let target = otp.read(cx).inputs[index].clone();
+            target.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn pasting_a_code_with_separators_keeps_only_its_digits(cx: &mut TestAppContext) {
+        for pasted in ["123 456", "123-456", "123456 ", " 12 34 56 "] {
+            let completed = Arc::new(Mutex::new(Vec::new()));
+            let (otp, cx) = setup_otp(cx, Some(completed.clone()));
+
+            cx.update(|window, cx| {
+                let first = otp.read(cx).inputs[0].clone();
+                first.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, pasted, window, cx);
+                });
+            });
+            cx.run_until_parked();
+
+            assert_eq!(
+                box_values(&otp, cx),
+                vec!["1", "2", "3", "4", "5", "6"],
+                "pasted {pasted:?}"
+            );
+            assert_eq!(*completed.lock().unwrap(), vec!["123456".to_string()]);
+        }
+    }
+
+    #[gpui::test]
+    fn typing_a_separator_changes_nothing(cx: &mut TestAppContext) {
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let (otp, cx) = setup_otp(cx, Some(completed.clone()));
+        focus_box(&otp, 0, cx);
+
+        type_into_focused(&otp, " ", cx);
+        assert_eq!(box_values(&otp, cx), vec!["", "", "", "", "", ""]);
+        assert_eq!(focused_box(&otp, cx), Some(0));
+
+        type_into_focused(&otp, "4", cx);
+        assert_eq!(focused_box(&otp, cx), Some(1));
+        focus_box(&otp, 0, cx);
+        cx.update(|window, cx| {
+            let first = otp.read(cx).inputs[0].clone();
+            first.update(cx, |input, cx| {
+                input.replace_text_in_range(Some(1..1), "-", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(box_values(&otp, cx), vec!["4", "", "", "", "", ""]);
+        assert_eq!(focused_box(&otp, cx), Some(0));
+        assert!(completed.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn letters_are_still_rejected(cx: &mut TestAppContext) {
+        let (otp, cx) = setup_otp(cx, None);
+        focus_box(&otp, 0, cx);
+
+        type_into_focused(&otp, "a", cx);
+        type_into_focused(&otp, "12a456", cx);
+
+        assert_eq!(box_values(&otp, cx), vec!["", "", "", "", "", ""]);
+        assert_eq!(focused_box(&otp, cx), Some(0));
     }
 }
