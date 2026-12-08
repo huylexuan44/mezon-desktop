@@ -1302,7 +1302,7 @@
   "chatWelcome.welcome.beginningOfDM": "C'est ici que commence votre conversation avec {{userName}}",
   "chatWelcome.welcome.block": "Bloquer",
   "chatWelcome.welcome.editGroup": "Modifier le groupe",
-  "chatWelcome.welcome.friendRequestSent": "Vous avez envoyé une demande d'amitié :",
+  "chatWelcome.welcome.friendRequestSent": "Vous a envoyé une demande d'amitié :",
   "chatWelcome.welcome.friendRequestSentButton": "Demande d'amitié envoyée",
   "chatWelcome.welcome.ignore": "Ignorer",
   "chatWelcome.welcome.private": "privé",

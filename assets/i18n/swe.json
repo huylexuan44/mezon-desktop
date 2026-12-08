@@ -1302,7 +1302,7 @@
   "chatWelcome.welcome.beginningOfDM": "Här är början på din chatt med {{userName}}",
   "chatWelcome.welcome.block": "Blokera",
   "chatWelcome.welcome.editGroup": "Redigera grupp",
-  "chatWelcome.welcome.friendRequestSent": "Din vän förfrågan skickad till:",
+  "chatWelcome.welcome.friendRequestSent": "Skickade en vänförfrågan till dig:",
   "chatWelcome.welcome.friendRequestSentButton": "Vän förfrågan skickad",
   "chatWelcome.welcome.ignore": "Ignorera",
   "chatWelcome.welcome.private": "privat",

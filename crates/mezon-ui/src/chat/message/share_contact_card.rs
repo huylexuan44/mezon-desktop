@@ -167,6 +167,9 @@ pub fn render_share_contact_card(
     let call_label = name.clone();
     let call_avatar = avatar.clone();
     let call_username = username.clone();
+    let message_label = name.clone();
+    let message_avatar = avatar.clone();
+    let message_username = username.clone();
     let cannot_call_self: SharedString =
         mezon_i18n::t(ctx.locale, "shareContact.card.cannotCallSelf").into();
     let blocked_action: SharedString =
@@ -198,7 +201,14 @@ pub fn render_share_contact_card(
         let Some(user) = target_user else {
             return;
         };
-        open_dm_with_user(user, message_error.clone(), cx);
+        open_dm_with_user(
+            user,
+            message_label.to_string(),
+            message_avatar.to_string(),
+            message_username.to_string(),
+            message_error.clone(),
+            cx,
+        );
     };
 
     let footer = div()
@@ -287,12 +297,19 @@ fn is_blocked(user: UserId, cx: &App) -> bool {
     })
 }
 
-fn open_dm_with_user(user: UserId, error_message: SharedString, cx: &mut App) {
+fn open_dm_with_user(
+    user: UserId,
+    label: String,
+    avatar: String,
+    username: String,
+    error_message: SharedString,
+    cx: &mut App,
+) {
     let Some(store) = DirectMessageStore::try_global(cx) else {
         return;
     };
     let task = store.update(cx, |store, cx| {
-        store.create_dm_with_user(user, String::new(), String::new(), String::new(), cx)
+        store.create_dm_with_user(user, label, avatar, username, cx)
     });
     cx.spawn(async move |cx| match task.await {
         Ok((channel_id, channel_type)) => {
