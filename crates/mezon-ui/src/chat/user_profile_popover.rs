@@ -1296,17 +1296,7 @@ fn render_banner_actions(
         "profile-transfer",
         false,
         cx.listener(|this, _: &ClickEvent, window, cx| {
-            let profile = resolve_user_profile(this.user_id, this.context, cx);
-            let username = profile
-                .as_ref()
-                .map(|p| {
-                    if !p.display_name.is_empty() {
-                        p.display_name.clone()
-                    } else {
-                        p.username.clone()
-                    }
-                })
-                .unwrap_or_default();
+            let username = this.account_username(cx);
             let recipient_id = this.user_id.0.to_string();
             let locale: SharedString = this.settings.read(cx).language.clone().into();
             SendTokenModal::open(locale, Some((recipient_id, username)), window, cx);
