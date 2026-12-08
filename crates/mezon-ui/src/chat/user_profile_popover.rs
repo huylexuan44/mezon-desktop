@@ -11,8 +11,8 @@ use mezon_store::{
     AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DecorationEvent,
     DecorationStore, DirectMessageBody, DirectMessageStore, FriendState, FriendStore,
     PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN, PermissionStore, PresenceStore, ProfileBadge,
-    ProfileContext, RoleId, RolesStore, Settings, UserId, UsersByUserStore, current_user_status,
-    resolve_profile_badges, resolve_user_profile,
+    ProfileContext, RoleId, RolesStore, Settings, UserId, UserProfileView, UsersByUserStore,
+    current_user_status, resolve_profile_badges, resolve_user_profile_or,
 };
 use ui::{Clickable, PopoverMenu, Toggleable};
 
@@ -67,6 +67,7 @@ pub struct UserProfilePopover {
     focus_handle: FocusHandle,
     user_id: UserId,
     context: ProfileContext,
+    fallback: Option<UserProfileView>,
     settings: gpui::Entity<Settings>,
     avatar_image_cache: gpui::Entity<LruImageCache>,
     cover_image_cache: gpui::Entity<LruImageCache>,
@@ -112,6 +113,28 @@ impl UserProfilePopover {
         Self::build(
             user_id,
             context,
+            None,
+            settings,
+            avatar_image_cache,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    pub fn new_with_fallback(
+        user_id: UserId,
+        context: ProfileContext,
+        fallback: Option<UserProfileView>,
+        settings: gpui::Entity<Settings>,
+        avatar_image_cache: gpui::Entity<LruImageCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            user_id,
+            context,
+            fallback,
             settings,
             avatar_image_cache,
             false,
@@ -131,6 +154,7 @@ impl UserProfilePopover {
         Self::build(
             user_id,
             context,
+            None,
             settings,
             avatar_image_cache,
             true,
@@ -142,6 +166,7 @@ impl UserProfilePopover {
     fn build(
         user_id: UserId,
         context: ProfileContext,
+        fallback: Option<UserProfileView>,
         settings: gpui::Entity<Settings>,
         avatar_image_cache: gpui::Entity<LruImageCache>,
         embedded: bool,
@@ -268,6 +293,7 @@ impl UserProfilePopover {
             focus_handle,
             user_id,
             context,
+            fallback,
             settings,
             avatar_image_cache,
             cover_image_cache: crate::image_cache::profile_cover_cache(cx),
@@ -298,6 +324,10 @@ impl UserProfilePopover {
         this
     }
 
+    fn profile(&self, cx: &App) -> Option<UserProfileView> {
+        resolve_user_profile_or(self.user_id, self.context, self.fallback.as_ref(), cx)
+    }
+
     fn sync_avatar_frame(&mut self, cx: &App) -> bool {
         let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
         let frame = DecorationStore::try_global(cx)
@@ -312,7 +342,8 @@ impl UserProfilePopover {
     }
 
     fn refresh_profile_banner(&mut self, cx: &mut Context<Self>) {
-        let avatar_raw = resolve_user_profile(self.user_id, self.context, cx)
+        let avatar_raw = self
+            .profile(cx)
             .map(|profile| profile.avatar_url)
             .unwrap_or_default();
         let avatar = crate::util::imgproxy::profile_url(cx, &avatar_raw);
@@ -366,7 +397,8 @@ impl UserProfilePopover {
         else {
             return RoleSection::default();
         };
-        let assigned_ids = resolve_user_profile(self.user_id, self.context, cx)
+        let assigned_ids = self
+            .profile(cx)
             .map(|profile| profile.role_ids)
             .unwrap_or_default();
         let permissions = permission_store.read(cx);
@@ -739,7 +771,7 @@ impl UserProfilePopover {
         if content.is_empty() {
             return;
         }
-        let Some(profile) = resolve_user_profile(self.user_id, self.context, cx) else {
+        let Some(profile) = self.profile(cx) else {
             return;
         };
         if profile.username.is_empty() {
@@ -799,7 +831,7 @@ impl EventEmitter<DismissEvent> for UserProfilePopover {}
 
 impl Render for UserProfilePopover {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let profile = resolve_user_profile(self.user_id, self.context, cx);
+        let profile = self.profile(cx);
         let locale: SharedString = self.settings.read(cx).language.clone().into();
 
         let message_placeholder = mezon_i18n::t(&locale, "userProfile.placeholders.messageUser")
@@ -1259,7 +1291,7 @@ fn render_banner_actions(
         "profile-transfer",
         false,
         cx.listener(|this, _: &ClickEvent, window, cx| {
-            let profile = resolve_user_profile(this.user_id, this.context, cx);
+            let profile = this.profile(cx);
             let username = profile
                 .as_ref()
                 .map(|p| {
@@ -1286,7 +1318,7 @@ fn render_banner_actions(
         false,
         true,
         cx.listener(|this, _: &ClickEvent, _window, cx| {
-            let profile = resolve_user_profile(this.user_id, this.context, cx).unwrap_or_default();
+            let profile = this.profile(cx).unwrap_or_default();
             let label = if !profile.display_name.is_empty() {
                 profile.display_name
             } else {
@@ -1312,9 +1344,7 @@ fn render_banner_actions(
             "profile-share-contact",
             false,
             cx.listener(|this, _: &ClickEvent, window, cx| {
-                let fallback = resolve_user_profile(this.user_id, this.context, cx)
-                    .map(|p| p.display_name)
-                    .unwrap_or_default();
+                let fallback = this.profile(cx).map(|p| p.display_name).unwrap_or_default();
                 let contact =
                     share_contact_subject(this.user_id, &fallback, Some(this.context), cx);
                 let locale = this.settings.read(cx).language.clone().into();
@@ -1327,9 +1357,7 @@ fn render_banner_actions(
     match friend_state {
         Some(FriendState::Friend) => {
             let user_id = this.user_id;
-            let remove_username = resolve_user_profile(user_id, this.context, cx)
-                .map(|p| p.username)
-                .unwrap_or_default();
+            let remove_username = this.profile(cx).map(|p| p.username).unwrap_or_default();
             buttons.push(
                 div()
                     .relative()
@@ -1405,9 +1433,7 @@ fn render_banner_actions(
             buttons.push(
                 banner_icon_button("profile-ignore", IconName::Close, true, false, {
                     let user_id = this.user_id;
-                    let username = resolve_user_profile(user_id, this.context, cx)
-                        .map(|p| p.username)
-                        .unwrap_or_default();
+                    let username = this.profile(cx).map(|p| p.username).unwrap_or_default();
                     let locale_str = locale.to_string();
                     move |_: &ClickEvent, window, cx| {
                         Shell::global(cx).update(cx, |shell, cx| {
@@ -1426,7 +1452,7 @@ fn render_banner_actions(
             );
         }
         _ => {
-            if let Some(profile) = resolve_user_profile(this.user_id, this.context, cx) {
+            if let Some(profile) = this.profile(cx) {
                 let user_id = this.user_id;
                 let username = profile.username.clone();
                 let display_name = profile.display_name.clone();

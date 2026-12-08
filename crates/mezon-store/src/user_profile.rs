@@ -12,6 +12,7 @@ use crate::direct::{DirectChannel, DirectKind, DirectMessageStore};
 use crate::friend::FriendStore;
 use crate::group_members::{GroupMember, GroupMembersStore};
 use crate::ids::{ChannelId, ClanId, RoleId, UserId};
+use crate::message::Message;
 use crate::presence::PresenceStore;
 use crate::users_by_user::UsersByUserStore;
 
@@ -231,6 +232,20 @@ impl UserProfileView {
         }
     }
 
+    pub fn from_message_sender(msg: &Message) -> Option<Self> {
+        if msg.anonymous_sender {
+            return None;
+        }
+        let user_id = msg.sender_user_id.filter(|id| !id.is_zero())?;
+        Some(Self {
+            user_id,
+            display_name: msg.sender_name.to_string(),
+            username: msg.sender_username.to_string(),
+            avatar_url: msg.avatar_url.to_string(),
+            ..Default::default()
+        })
+    }
+
     pub fn since_time_seconds(&self, context: ProfileContext) -> u32 {
         match context {
             ProfileContext::Clan(_) => self.join_time_seconds,
@@ -280,6 +295,21 @@ pub fn resolve_user_profile(
             .map(|member| UserProfileView::from_clan_member(member, online)),
         ProfileContext::Direct(channel_id) => resolve_direct(channel_id, user_id, online, cx),
     }
+}
+
+pub fn resolve_user_profile_or(
+    user_id: UserId,
+    context: ProfileContext,
+    fallback: Option<&UserProfileView>,
+    cx: &App,
+) -> Option<UserProfileView> {
+    resolve_user_profile(user_id, context, cx).or_else(|| {
+        let mut profile = fallback.filter(|p| p.user_id == user_id)?.clone();
+        profile.online = PresenceStore::global(cx)
+            .read(cx)
+            .member_online(user_id, cx);
+        Some(profile)
+    })
 }
 
 pub fn resolve_profile_banner(user_id: UserId, cx: &App) -> Option<String> {
@@ -475,7 +505,8 @@ mod tests {
     use crate::clan_members::{ClanMember, User};
     use crate::direct::{DirectChannel, DirectKind};
     use crate::group_members::GroupMember;
-    use crate::ids::{ChannelId, RoleId, UserId};
+    use crate::ids::{ChannelId, ClanId, MessageId, RoleId, UserId};
+    use crate::message::Message;
 
     fn user(id: i64, username: &str, display: &str) -> User {
         User {
@@ -885,5 +916,121 @@ mod tests {
             assert_eq!(view.about_me, "hi there");
             assert_eq!(view.since_time_seconds(clan), 1_700_000_100);
         });
+    }
+
+    fn init_profile_stores(cx: &mut gpui::TestAppContext) {
+        let api = std::sync::Arc::new(mezon_client::AppApi::new(
+            std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
+            String::new(),
+        ));
+        cx.update(|cx| {
+            crate::realtime::RealtimeDispatch::init(api.clone(), cx);
+            let auth = gpui::AppContext::new(cx, |_| crate::AuthState::NotAuthenticated);
+            crate::badge::BadgeService::init(auth, cx);
+            crate::clan::ClanList::init(api.clone(), cx);
+            crate::channel::ChannelList::init(api.clone(), cx);
+            crate::account::AccountStore::init(api.clone(), cx);
+            crate::clan_members::ClanMembersStore::init(api.clone(), cx);
+            crate::presence::PresenceStore::init(api.clone(), cx);
+            crate::users_by_user::UsersByUserStore::init(api.clone(), cx);
+            crate::direct::DirectMessageStore::init(api.clone(), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn fallback_fills_the_profile_when_the_roster_misses_the_user(cx: &mut gpui::TestAppContext) {
+        init_profile_stores(cx);
+        let context = super::ProfileContext::Clan(ClanId(10));
+        let fallback = UserProfileView {
+            user_id: UserId(5),
+            display_name: "Alice".into(),
+            username: "alice".into(),
+            avatar_url: "av.png".into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            let view =
+                super::resolve_user_profile_or(UserId(5), context, Some(&fallback), cx).unwrap();
+            assert_eq!(view.user_id, UserId(5));
+            assert_eq!(view.display_name, "Alice");
+            assert_eq!(view.username, "alice");
+            assert_eq!(view.avatar_url, "av.png");
+        });
+    }
+
+    #[gpui::test]
+    fn roster_member_wins_over_the_message_fallback(cx: &mut gpui::TestAppContext) {
+        init_profile_stores(cx);
+        let context = super::ProfileContext::Clan(ClanId(10));
+        let fallback = UserProfileView {
+            user_id: UserId(5),
+            display_name: "MsgName".into(),
+            username: "msg_user".into(),
+            avatar_url: "msg.png".into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            crate::clan_members::ClanMembersStore::global(cx).update(cx, |store, _| {
+                store.seed_members_for_test(
+                    ClanId(10),
+                    vec![ClanMember {
+                        user: user(5, "alice", "Alice"),
+                        clan_nick: "RosterNick".into(),
+                        clan_avatar: "roster.png".into(),
+                        ..Default::default()
+                    }],
+                );
+            });
+            let view =
+                super::resolve_user_profile_or(UserId(5), context, Some(&fallback), cx).unwrap();
+            assert_eq!(view.display_name, "RosterNick");
+            assert_eq!(view.username, "alice");
+            assert_eq!(view.avatar_url, "roster.png");
+        });
+    }
+
+    #[gpui::test]
+    fn fallback_for_another_user_is_ignored(cx: &mut gpui::TestAppContext) {
+        init_profile_stores(cx);
+        let context = super::ProfileContext::Clan(ClanId(10));
+        let fallback = UserProfileView {
+            user_id: UserId(6),
+            display_name: "Other".into(),
+            username: "other".into(),
+            avatar_url: "other.png".into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            assert!(
+                super::resolve_user_profile_or(UserId(5), context, Some(&fallback), cx).is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn from_message_sender_skips_anonymous_and_missing_sender() {
+        let anon = Message::new(MessageId(1), "hi", "5", "Anon", 0)
+            .with_sender_username("anon".into())
+            .with_avatar("a.png")
+            .with_anonymous_sender(true);
+        assert!(UserProfileView::from_message_sender(&anon).is_none());
+
+        let non_numeric = Message::new(MessageId(2), "hi", "not-a-user", "Sys", 0)
+            .with_sender_username("sys".into());
+        assert!(UserProfileView::from_message_sender(&non_numeric).is_none());
+
+        let zero =
+            Message::new(MessageId(3), "hi", "0", "Zero", 0).with_sender_username("zero".into());
+        assert!(UserProfileView::from_message_sender(&zero).is_none());
+
+        let valid = Message::new(MessageId(4), "hi", "5", "Nick", 0)
+            .with_sender_username("alice".into())
+            .with_avatar("av.png");
+        let view = UserProfileView::from_message_sender(&valid).unwrap();
+        assert_eq!(view.user_id, UserId(5));
+        assert_eq!(view.display_name, "Nick");
+        assert_eq!(view.username, "alice");
+        assert_eq!(view.avatar_url, "av.png");
     }
 }

@@ -530,6 +530,7 @@ fn build_avatar_element(msg: &Message, ctx: &RowCtx, cx: &App) -> AnyElement {
         ("msg-avatar-trigger", avatar_key),
         user_id,
         profile_ctx,
+        Some(msg.id),
         ctx,
         plain,
     )

@@ -2545,6 +2545,7 @@ fn render_mention_chip_with_child(
         ("msg-mention", mention_key),
         user_id,
         profile_ctx,
+        None,
         ctx,
         chip.into_any_element(),
     )
@@ -2557,6 +2558,7 @@ pub(crate) fn profile_popover_trigger(
     id: impl Into<gpui::ElementId>,
     user_id: UserId,
     profile_ctx: ProfileContext,
+    sender_message: Option<MessageId>,
     ctx: &RowCtx,
     child: AnyElement,
 ) -> ClickableContainer {
@@ -2571,11 +2573,16 @@ pub(crate) fn profile_popover_trigger(
             if selection.borrow().has_selection() {
                 return;
             }
+            let fallback = sender_message.and_then(|id| {
+                host.upgrade()
+                    .and_then(|host| host.read(cx).sender_profile_fallback(id, cx))
+            });
             let position = window.mouse_position();
             let popover = cx.new(|cx| {
-                UserProfilePopover::new(
+                UserProfilePopover::new_with_fallback(
                     user_id,
                     profile_ctx,
+                    fallback,
                     settings.clone(),
                     avatar_cache.clone(),
                     window,

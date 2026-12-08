@@ -66,6 +66,7 @@ mod tests {
             sender_id: String::new(),
             sender_user_id: None,
             sender_name: gpui::SharedString::default(),
+            sender_username: gpui::SharedString::default(),
             avatar_url: gpui::SharedString::default(),
             avatar_proxied: gpui::SharedString::default(),
             anonymous_sender: false,

@@ -2966,6 +2966,7 @@ mod tests {
             code: 0,
             sender_id,
             sender_name: format!("u{sender_id}"),
+            sender_username: String::new(),
             avatar: "a.png".to_string(),
             create_time: 1_700_000_000,
             update_time: 0,

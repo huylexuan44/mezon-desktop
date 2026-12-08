@@ -5343,6 +5343,7 @@ impl MessagesStore {
             code: 0,
             sender_id: 0,
             sender_name: sender_name.unwrap_or_else(|| "Embed Preview".to_string()),
+            sender_username: String::new(),
             avatar: String::new(),
             create_time: unix_now_seconds(),
             update_time: 0,
@@ -10555,6 +10556,7 @@ fn command_api_message(
         code: EPHEMERAL_MESSAGE_CODE,
         sender_id: sender_id.parse().unwrap_or(0),
         sender_name,
+        sender_username: String::new(),
         avatar,
         create_time: unix_now_seconds(),
         update_time: 0,
@@ -10760,11 +10762,18 @@ fn message_from_api(m: ApiMessage, cfg: Option<&AppConfig>, viewer_id: Option<Us
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|&id| id != 0)
         .map(UserId);
+    let same_username = m.sender_username == m.sender_name;
+    let sender_name = SharedString::from(m.sender_name);
+    let sender_username = if same_username {
+        sender_name.clone()
+    } else {
+        SharedString::from(m.sender_username)
+    };
     Message::new(
         MessageId(m.message_id),
         m.content,
         m.sender_id.to_string(),
-        m.sender_name,
+        sender_name,
         m.create_time,
     )
     .with_raw_content(&m.content_raw)
@@ -10788,6 +10797,7 @@ fn message_from_api(m: ApiMessage, cfg: Option<&AppConfig>, viewer_id: Option<Us
     .with_only_emoji(is_only_emoji)
     .with_deleted_placeholder(is_deleted_placeholder)
     .with_viewer_highlight(highlight)
+    .with_sender_username(sender_username)
     .with_avatar(m.avatar)
     .with_avatar_proxied(avatar_proxied)
     .with_anonymous_sender(anonymous_sender)
@@ -12955,6 +12965,7 @@ mod tests {
                     code: 0,
                     sender_id: 5,
                     sender_name: "Bob".into(),
+                    sender_username: String::new(),
                     avatar: "av.png".into(),
                     create_time: 100 + *id,
                     update_time: 0,
@@ -14978,6 +14989,7 @@ mod tests {
                 code: 0,
                 sender_id: 1,
                 sender_name: "Alice".into(),
+                sender_username: String::new(),
                 avatar: "av.png".into(),
                 create_time: 100,
                 update_time: 0,
@@ -15001,6 +15013,71 @@ mod tests {
     }
 
     #[test]
+    fn message_from_api_keeps_a_username_that_differs_from_the_name() {
+        let m = message_from_api(
+            ApiMessage {
+                message_id: 1,
+                content: "hi".into(),
+                content_raw: String::new(),
+                content_tokens: mezon_client::transport::ApiMessageContent {
+                    t: "hi".into(),
+                    ..Default::default()
+                },
+                code: 0,
+                sender_id: 1,
+                sender_name: "Nick".into(),
+                sender_username: "user1".into(),
+                avatar: String::new(),
+                create_time: 100,
+                update_time: 0,
+                hide_editted: false,
+                attachments: vec![],
+                references: vec![],
+                reactions: vec![],
+                entity_mentions: vec![],
+                topic_id: 0,
+            },
+            None,
+            None,
+        );
+        assert_eq!(m.sender_name, "Nick");
+        assert_eq!(m.sender_username, "user1");
+    }
+
+    #[test]
+    fn message_from_api_shares_the_name_when_username_equals_it() {
+        let m = message_from_api(
+            ApiMessage {
+                message_id: 1,
+                content: "hi".into(),
+                content_raw: String::new(),
+                content_tokens: mezon_client::transport::ApiMessageContent {
+                    t: "hi".into(),
+                    ..Default::default()
+                },
+                code: 0,
+                sender_id: 1,
+                sender_name: "a_long_username_over_23_bytes".into(),
+                sender_username: "a_long_username_over_23_bytes".into(),
+                avatar: String::new(),
+                create_time: 100,
+                update_time: 0,
+                hide_editted: false,
+                attachments: vec![],
+                references: vec![],
+                reactions: vec![],
+                entity_mentions: vec![],
+                topic_id: 0,
+            },
+            None,
+            None,
+        );
+        assert_eq!(m.sender_name, "a_long_username_over_23_bytes");
+        assert_eq!(m.sender_username, "a_long_username_over_23_bytes");
+        assert_eq!(m.sender_username.as_ptr(), m.sender_name.as_ptr());
+    }
+
+    #[test]
     fn message_from_api_uses_proto_topic_id_when_content_has_no_tp() {
         let m = message_from_api(
             ApiMessage {
@@ -15014,6 +15091,7 @@ mod tests {
                 code: 0,
                 sender_id: 1,
                 sender_name: "Alice".into(),
+                sender_username: String::new(),
                 avatar: String::new(),
                 create_time: 100,
                 update_time: 0,
@@ -15051,6 +15129,7 @@ mod tests {
                 code: 0,
                 sender_id: 1,
                 sender_name: "Alice".into(),
+                sender_username: String::new(),
                 avatar: String::new(),
                 create_time: 0,
                 update_time: 0,
@@ -15099,6 +15178,7 @@ mod tests {
             code: 0,
             sender_id: 1,
             sender_name: "Alice".into(),
+            sender_username: String::new(),
             avatar: String::new(),
             create_time: 0,
             update_time: 0,
@@ -15241,6 +15321,7 @@ mod tests {
             code: 0,
             sender_id: 1,
             sender_name: "Alice".into(),
+            sender_username: String::new(),
             avatar: String::new(),
             create_time: 0,
             update_time: 0,
@@ -15304,6 +15385,7 @@ mod tests {
             code: 0,
             sender_id: 1,
             sender_name: "Alice".into(),
+            sender_username: String::new(),
             avatar: String::new(),
             create_time: 0,
             update_time: 0,
@@ -15485,6 +15567,7 @@ mod tests {
             code,
             sender_id: 3,
             sender_name: "Bob".into(),
+            sender_username: String::new(),
             avatar: String::new(),
             create_time: 100,
             update_time: 0,
@@ -15578,6 +15661,7 @@ mod tests {
             code: 0,
             sender_id,
             sender_name: name.into(),
+            sender_username: String::new(),
             avatar: avatar.into(),
             create_time: 100,
             update_time: 0,
@@ -17396,6 +17480,7 @@ mod tests {
             code: 0,
             sender_id: 1,
             sender_name: "Alice".into(),
+            sender_username: String::new(),
             avatar: String::new(),
             create_time: created,
             update_time: 0,

@@ -449,6 +449,7 @@ mod tests {
             code: 0,
             sender_id: 7,
             sender_name: String::new(),
+            sender_username: String::new(),
             avatar: String::new(),
             create_time: 0,
             update_time: 0,
