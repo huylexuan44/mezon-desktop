@@ -328,6 +328,12 @@ impl UserProfilePopover {
         resolve_user_profile_or(self.user_id, self.context, self.fallback.as_ref(), cx)
     }
 
+    fn account_username(&self, cx: &App) -> String {
+        resolve_user_profile(self.user_id, self.context, cx)
+            .map(|profile| profile.username)
+            .unwrap_or_default()
+    }
+
     fn sync_avatar_frame(&mut self, cx: &App) -> bool {
         let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
         let frame = DecorationStore::try_global(cx)
@@ -781,7 +787,7 @@ impl UserProfilePopover {
         let user_id = self.user_id;
         let label = profile.display_name.clone();
         let avatar = profile.avatar_url.clone();
-        let username = profile.username.clone();
+        let username = self.account_username(cx);
         let origin = Router::global(cx).read(cx).route();
         let error_message =
             mezon_i18n::t(&self.settings.read(cx).language, "message.toast.sendFailed");
@@ -1290,7 +1296,7 @@ fn render_banner_actions(
         "profile-transfer",
         false,
         cx.listener(|this, _: &ClickEvent, window, cx| {
-            let profile = this.profile(cx);
+            let profile = resolve_user_profile(this.user_id, this.context, cx);
             let username = profile
                 .as_ref()
                 .map(|p| {
@@ -1321,13 +1327,13 @@ fn render_banner_actions(
             let label = if !profile.display_name.is_empty() {
                 profile.display_name
             } else {
-                profile.username.clone()
+                profile.username
             };
             let target = CallTarget {
                 user: this.user_id,
                 label: label.into(),
                 avatar: profile.avatar_url.into(),
-                username: profile.username.into(),
+                username: this.account_username(cx).into(),
             };
             let error = SharedString::from(mezon_i18n::t(
                 &this.settings.read(cx).language,
