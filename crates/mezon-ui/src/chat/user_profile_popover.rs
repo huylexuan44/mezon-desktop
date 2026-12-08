@@ -12,7 +12,7 @@ use mezon_store::{
     DecorationStore, DirectMessageBody, DirectMessageStore, FriendState, FriendStore,
     PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN, PermissionStore, PresenceStore, ProfileBadge,
     ProfileContext, RoleId, RolesStore, Settings, UserId, UserProfileView, UsersByUserStore,
-    current_user_status, resolve_profile_badges, resolve_user_profile_or,
+    current_user_status, resolve_profile_badges, resolve_user_profile, resolve_user_profile_or,
 };
 use ui::{Clickable, PopoverMenu, Toggleable};
 
@@ -397,8 +397,7 @@ impl UserProfilePopover {
         else {
             return RoleSection::default();
         };
-        let assigned_ids = self
-            .profile(cx)
+        let assigned_ids = resolve_user_profile(self.user_id, self.context, cx)
             .map(|profile| profile.role_ids)
             .unwrap_or_default();
         let permissions = permission_store.read(cx);

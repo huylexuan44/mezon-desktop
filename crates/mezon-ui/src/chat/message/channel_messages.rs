@@ -2775,28 +2775,33 @@ impl ChannelMessages {
         message_context_menu::resolve_forward_group_in(&messages[start..], message_id, sender_id)
     }
 
-    fn local_message<'a>(&'a self, message_id: MessageId, cx: &'a App) -> Option<&'a Message> {
+    fn find_local_message(&self, message_id: MessageId, cx: &App) -> Option<Message> {
         if self.is_topic_box {
             topic_row_index(&self.topic_messages, message_id, active_topic_bucket(cx))
-                .map(|idx| &self.topic_messages[idx])
+                .map(|idx| self.topic_messages[idx].clone())
         } else {
             MessagesStore::global(cx)
                 .read(cx)
                 .viewport_message_by_id(message_id)
+                .cloned()
         }
-    }
-
-    fn find_local_message(&self, message_id: MessageId, cx: &App) -> Option<Message> {
-        self.local_message(message_id, cx).cloned()
     }
 
     pub(crate) fn sender_profile_fallback(
         &self,
-        message_id: MessageId,
+        row: MessageRef,
         cx: &App,
     ) -> Option<UserProfileView> {
-        self.local_message(message_id, cx)
-            .and_then(UserProfileView::from_message_sender)
+        let message = if self.is_topic_box {
+            self.topic_messages
+                .iter()
+                .find(|m| m.id == row.id && m.channel_id == row.bucket)
+        } else {
+            MessagesStore::global(cx)
+                .read(cx)
+                .viewport_message_by_id(row.id)
+        };
+        message.and_then(UserProfileView::from_message_sender)
     }
 
     pub(crate) fn profile_popover_open(&self) -> bool {

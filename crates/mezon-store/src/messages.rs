@@ -10279,6 +10279,9 @@ fn merge_sparse_sender(prior: &Message, mut incoming: Message) -> Message {
     if incoming.sender_name.is_empty() {
         incoming.sender_name = prior.sender_name.clone();
     }
+    if incoming.sender_username.is_empty() {
+        incoming.sender_username = prior.sender_username.clone();
+    }
     if incoming.avatar_url.is_empty() {
         incoming.avatar_url = prior.avatar_url.clone();
         incoming.avatar_proxied = prior.avatar_proxied.clone();
@@ -15940,6 +15943,17 @@ mod tests {
         assert_eq!(merged.avatar_url, "avatar.png");
         assert_eq!(merged.create_time, 100);
         assert_eq!(merged.row_anchor_id, optimistic.row_anchor_id);
+    }
+
+    #[test]
+    fn merge_sparse_sender_keeps_prior_username_when_incoming_is_empty() {
+        let prior = Message::new(MessageId(99), "hello", "42", "Alice Nick", 100)
+            .with_sender_username("alice".into())
+            .with_avatar("avatar.png");
+        let incoming = Message::new(MessageId(99), "hello edited", "42", String::new(), 100);
+        let merged = merge_sparse_sender(&prior, incoming);
+        assert_eq!(merged.sender_username, "alice");
+        assert_eq!(merged.sender_name, "Alice Nick");
     }
 
     #[test]

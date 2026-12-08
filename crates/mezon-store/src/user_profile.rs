@@ -233,10 +233,10 @@ impl UserProfileView {
     }
 
     pub fn from_message_sender(msg: &Message) -> Option<Self> {
-        if msg.anonymous_sender {
+        if msg.anonymous_sender || msg.sender_username.is_empty() {
             return None;
         }
-        let user_id = msg.sender_user_id.filter(|id| !id.is_zero())?;
+        let user_id = msg.sender_user_id.filter(|id| id.get() > 0)?;
         Some(Self {
             user_id,
             display_name: msg.sender_name.to_string(),
@@ -304,6 +304,13 @@ pub fn resolve_user_profile_or(
     cx: &App,
 ) -> Option<UserProfileView> {
     resolve_user_profile(user_id, context, cx).or_else(|| {
+        if let ProfileContext::Clan(clan_id) = context
+            && ClanMembersStore::global(cx)
+                .read(cx)
+                .is_known_non_member(clan_id, user_id)
+        {
+            return None;
+        }
         let mut profile = fallback.filter(|p| p.user_id == user_id)?.clone();
         profile.online = PresenceStore::global(cx)
             .read(cx)
@@ -1008,6 +1015,64 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn fallback_is_not_used_for_a_member_who_left_an_uncapped_clan(cx: &mut gpui::TestAppContext) {
+        init_profile_stores(cx);
+        let context = super::ProfileContext::Clan(ClanId(10));
+        let fallback = UserProfileView {
+            user_id: UserId(5),
+            display_name: "Alice".into(),
+            username: "alice".into(),
+            avatar_url: "av.png".into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            crate::clan_members::ClanMembersStore::global(cx).update(cx, |store, _| {
+                store.seed_members_for_test(
+                    ClanId(10),
+                    vec![ClanMember {
+                        user: user(6, "bob", "Bob"),
+                        ..Default::default()
+                    }],
+                );
+            });
+            assert!(
+                super::resolve_user_profile_or(UserId(5), context, Some(&fallback), cx).is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn fallback_is_used_when_the_roster_is_capped(cx: &mut gpui::TestAppContext) {
+        init_profile_stores(cx);
+        let context = super::ProfileContext::Clan(ClanId(10));
+        let fallback = UserProfileView {
+            user_id: UserId(5),
+            display_name: "Alice".into(),
+            username: "alice".into(),
+            avatar_url: "av.png".into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            crate::clan_members::ClanMembersStore::global(cx).update(cx, |store, _| {
+                store.seed_members_for_test(
+                    ClanId(10),
+                    vec![ClanMember {
+                        user: user(6, "bob", "Bob"),
+                        ..Default::default()
+                    }],
+                );
+                store.mark_roster_capped_for_test(ClanId(10));
+            });
+            let view =
+                super::resolve_user_profile_or(UserId(5), context, Some(&fallback), cx).unwrap();
+            assert_eq!(view.user_id, UserId(5));
+            assert_eq!(view.display_name, "Alice");
+            assert_eq!(view.username, "alice");
+            assert_eq!(view.avatar_url, "av.png");
+        });
+    }
+
     #[test]
     fn from_message_sender_skips_anonymous_and_missing_sender() {
         let anon = Message::new(MessageId(1), "hi", "5", "Anon", 0)
@@ -1023,6 +1088,13 @@ mod tests {
         let zero =
             Message::new(MessageId(3), "hi", "0", "Zero", 0).with_sender_username("zero".into());
         assert!(UserProfileView::from_message_sender(&zero).is_none());
+
+        let empty_username = Message::new(MessageId(5), "hi", "5", "Nick", 0);
+        assert!(UserProfileView::from_message_sender(&empty_username).is_none());
+
+        let negative =
+            Message::new(MessageId(6), "hi", "-5", "Neg", 0).with_sender_username("neg".into());
+        assert!(UserProfileView::from_message_sender(&negative).is_none());
 
         let valid = Message::new(MessageId(4), "hi", "5", "Nick", 0)
             .with_sender_username("alice".into())

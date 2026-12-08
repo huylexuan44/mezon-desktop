@@ -11,8 +11,8 @@ use gpui::{
 };
 use mezon_store::{
     AppConfig, ChannelId, ChannelList, ChannelType, ClanId, ClanList, Embed, HashtagMeta, LinkKind,
-    Message, MessageCode, MessageId, MessageSpan, PlatformStore, ProfileContext, RichClick,
-    RichLayout, RichRunKind, RichToken, UserId, invite_id_from_url, is_age_restricted,
+    Message, MessageCode, MessageId, MessageRef, MessageSpan, PlatformStore, ProfileContext,
+    RichClick, RichLayout, RichRunKind, RichToken, UserId, invite_id_from_url, is_age_restricted,
     is_clan_invite_url, is_here_user_id,
 };
 
@@ -2558,7 +2558,7 @@ pub(crate) fn profile_popover_trigger(
     id: impl Into<gpui::ElementId>,
     user_id: UserId,
     profile_ctx: ProfileContext,
-    sender_message: Option<MessageId>,
+    sender_message: Option<MessageRef>,
     ctx: &RowCtx,
     child: AnyElement,
 ) -> ClickableContainer {
@@ -2573,9 +2573,9 @@ pub(crate) fn profile_popover_trigger(
             if selection.borrow().has_selection() {
                 return;
             }
-            let fallback = sender_message.and_then(|id| {
+            let fallback = sender_message.and_then(|row| {
                 host.upgrade()
-                    .and_then(|host| host.read(cx).sender_profile_fallback(id, cx))
+                    .and_then(|host| host.read(cx).sender_profile_fallback(row, cx))
             });
             let position = window.mouse_position();
             let popover = cx.new(|cx| {

@@ -357,6 +357,13 @@ impl ClanMembersStore {
         self.cache.insert(clan_id, bucket, None);
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_roster_capped_for_test(&mut self, clan_id: ClanId) {
+        if let Some(bucket) = self.cache.get_mut(&clan_id) {
+            bucket.cut_by_server = true;
+        }
+    }
+
     pub fn apply_role_membership(
         &mut self,
         clan_id: ClanId,
