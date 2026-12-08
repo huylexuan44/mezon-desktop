@@ -21,6 +21,7 @@ use crate::theme::ActiveTheme;
 use crate::util::text_utils::normalize_diacritics;
 
 const EVENT_LOCATION_MAX_CHARS: usize = 100;
+const NO_REPEAT_INDEX: usize = 0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -89,6 +90,17 @@ fn event_repeat_labels(locale: &str, date: chrono::NaiveDate) -> Vec<SharedStrin
         labels.push(t("eventCreator.fields.eventFrequency.everyWeekday"));
     }
     labels.into_iter().map(Into::into).collect()
+}
+
+fn apply_repeat_labels(
+    select: &mut EventSelect,
+    labels: Vec<SharedString>,
+    cx: &mut Context<EventSelect>,
+) {
+    select.set_items(labels, Vec::new(), cx);
+    if select.selected().is_none() {
+        select.set_selected(Some(NO_REPEAT_INDEX), cx);
+    }
 }
 
 fn event_default_end_seconds(start_seconds: u32, time_values: &[u32]) -> Option<u32> {
@@ -546,7 +558,9 @@ impl CreateEventModal {
         let repeat_select = cx.new(|_| {
             EventSelect::new("event-repeat", repeat_labels).placement(EventSelectPlacement::Down)
         });
-        repeat_select.update(cx, |select, cx| select.set_selected(Some(0), cx));
+        repeat_select.update(cx, |select, cx| {
+            select.set_selected(Some(NO_REPEAT_INDEX), cx)
+        });
 
         let mut start_at = now;
         if now.minute() != 0 || now.second() != 0 || now.nanosecond() != 0 {
@@ -675,7 +689,7 @@ impl CreateEventModal {
                 if let DatePickerEvent::Change(Some(date)) = event {
                     let labels = event_repeat_labels(&this.settings.read(cx).language, *date);
                     this.repeat_select
-                        .update(cx, |select, cx| select.set_items(labels, Vec::new(), cx));
+                        .update(cx, |select, cx| apply_repeat_labels(select, labels, cx));
                 }
                 this.error = None;
                 cx.notify();
@@ -776,7 +790,7 @@ impl CreateEventModal {
             let repeat_labels =
                 event_repeat_labels(&modal.settings.read(cx).language, start.date_naive());
             modal.repeat_select.update(cx, |select, cx| {
-                select.set_items(repeat_labels, Vec::new(), cx)
+                apply_repeat_labels(select, repeat_labels, cx)
             });
             modal.start_date.update(cx, |picker, cx| {
                 picker.set_selected_silent(Some(start.date_naive()), cx)
@@ -1072,7 +1086,12 @@ impl CreateEventModal {
                     .and_then(|i| self.audience_channels.get(i))
                     .map(|v| v.0)
             },
-            repeat_type: self.repeat_select.read(cx).selected().unwrap_or(0) as i32 + 1,
+            repeat_type: self
+                .repeat_select
+                .read(cx)
+                .selected()
+                .unwrap_or(NO_REPEAT_INDEX) as i32
+                + 1,
             is_external: self.location_kind == Some(LocationKind::External),
             co_host: if self.can_change_co_host(cx) {
                 (self.location_kind == Some(LocationKind::External))
@@ -2154,12 +2173,14 @@ pub fn open_edit_event_modal(
 #[cfg(test)]
 mod tests {
     use super::{
-        EventSelect, event_date_selection_changed, event_default_end_seconds, event_repeat_labels,
-        event_schedule_timestamps, event_search_matches, event_selection_changed,
+        EventSelect, NO_REPEAT_INDEX, apply_repeat_labels, event_date_selection_changed,
+        event_default_end_seconds, event_repeat_labels, event_schedule_timestamps,
+        event_search_matches, event_selection_changed,
     };
     use crate::components::primitives::DatePickerEvent;
     use crate::util::text_utils::normalize_diacritics;
     use chrono::{Local, NaiveDate, TimeZone};
+    use gpui::AppContext as _;
 
     #[test]
     fn repeat_labels_match_the_selected_weekday_and_occurrence() {
@@ -2181,6 +2202,64 @@ mod tests {
         assert_eq!(labels[1], "Weekly on Saturday");
         assert_eq!(labels[3], "Monthly on Fifth Saturday");
         assert_eq!(labels.len(), 5);
+    }
+
+    #[gpui::test]
+    fn moving_an_every_weekday_event_to_the_weekend_falls_back_to_no_repeat(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let friday = NaiveDate::from_ymd_opt(2026, 8, 28).expect("valid date");
+        let monday = NaiveDate::from_ymd_opt(2026, 8, 31).expect("valid date");
+        let every_weekday = event_repeat_labels("en", friday).len() - 1;
+        let select = cx.new(|_| EventSelect::new("test-repeat", event_repeat_labels("en", friday)));
+
+        select.update(cx, |select, cx| {
+            select.set_selected(Some(every_weekday), cx);
+            apply_repeat_labels(select, event_repeat_labels("en", monday), cx);
+        });
+        assert_eq!(
+            select.read_with(cx, |select, _| select.selected()),
+            Some(every_weekday)
+        );
+
+        for weekend in [
+            NaiveDate::from_ymd_opt(2026, 8, 29).expect("valid date"),
+            NaiveDate::from_ymd_opt(2026, 8, 30).expect("valid date"),
+        ] {
+            select.update(cx, |select, cx| {
+                select.set_selected(Some(every_weekday), cx);
+                apply_repeat_labels(select, event_repeat_labels("en", weekend), cx);
+            });
+            select.read_with(cx, |select, _| {
+                assert_eq!(select.selected(), Some(NO_REPEAT_INDEX));
+                assert_eq!(
+                    select.value().map(|label| label.to_string()),
+                    Some(
+                        mezon_i18n::t("en", "eventCreator.fields.eventFrequency.noRepeat")
+                            .to_string()
+                    )
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn changing_the_date_keeps_a_repeat_that_still_exists(cx: &mut gpui::TestAppContext) {
+        let friday = NaiveDate::from_ymd_opt(2026, 8, 28).expect("valid date");
+        let saturday = NaiveDate::from_ymd_opt(2026, 8, 29).expect("valid date");
+        let select = cx.new(|_| EventSelect::new("test-repeat", event_repeat_labels("en", friday)));
+
+        for kept in 0..event_repeat_labels("en", saturday).len() {
+            select.update(cx, |select, cx| {
+                select.set_selected(Some(kept), cx);
+                apply_repeat_labels(select, event_repeat_labels("en", saturday), cx);
+                apply_repeat_labels(select, event_repeat_labels("en", friday), cx);
+            });
+            assert_eq!(
+                select.read_with(cx, |select, _| select.selected()),
+                Some(kept)
+            );
+        }
     }
 
     #[test]
