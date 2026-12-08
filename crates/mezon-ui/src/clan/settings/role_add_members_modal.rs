@@ -35,22 +35,35 @@ const CANDIDATE_ROW_HEIGHT: f32 = 25.0;
 const CANDIDATE_AVATAR_SIZE: f32 = 20.0;
 const ACTION_GAP: f32 = 28.0;
 
-pub(super) fn member_matches_lowercase_query(member: &ClanMember, query: &str) -> bool {
+fn member_matches_lowercase_query(member: &ClanMember, query: &str) -> bool {
     query.is_empty()
         || member.clan_nick.to_lowercase().contains(query)
         || member.user.display_name.to_lowercase().contains(query)
         || member.user.username.to_lowercase().contains(query)
 }
 
-pub(super) fn role_member_candidates<'a>(
+fn role_member_candidates<'a>(
     members: impl IntoIterator<Item = &'a ClanMember>,
     assigned: &HashSet<UserId>,
-    query: &str,
 ) -> Vec<&'a ClanMember> {
-    let query = query.trim().to_lowercase();
     members
         .into_iter()
         .filter(|member| !assigned.contains(&member.id()))
+        .collect()
+}
+
+fn visible_candidates<'a>(
+    members: impl IntoIterator<Item = &'a ClanMember>,
+    assigned: &HashSet<UserId>,
+    selected: &mut HashSet<UserId>,
+    raw_query: &str,
+) -> Vec<&'a ClanMember> {
+    let eligible = role_member_candidates(members, assigned);
+    let eligible_ids: HashSet<UserId> = eligible.iter().map(|member| member.id()).collect();
+    selected.retain(|id| eligible_ids.contains(id));
+    let query = raw_query.trim().to_lowercase();
+    eligible
+        .into_iter()
         .filter(|member| member_matches_lowercase_query(member, &query))
         .collect()
 }
@@ -177,17 +190,17 @@ impl RoleAddMembersModal {
             .iter()
             .map(|user| user.id)
             .collect();
-        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let query = self.search_input.read(cx).value();
         let members = ClanMembersStore::global(cx);
-        let eligible =
-            role_member_candidates(members.read(cx).members(self.clan_id), &assigned, "");
-        let eligible_ids: HashSet<UserId> = eligible.iter().map(|member| member.id()).collect();
-        self.selected.retain(|id| eligible_ids.contains(id));
-        self.candidates = eligible
-            .into_iter()
-            .filter(|member| member_matches_lowercase_query(member, &query))
-            .map(clan_member_display)
-            .collect();
+        self.candidates = visible_candidates(
+            members.read(cx).members(self.clan_id),
+            &assigned,
+            &mut self.selected,
+            query,
+        )
+        .into_iter()
+        .map(clan_member_display)
+        .collect();
     }
 
     fn is_saving(&self, cx: &App) -> bool {
@@ -456,6 +469,15 @@ mod tests {
         members.iter().map(|member| member.id().get()).collect()
     }
 
+    fn visible(members: &[ClanMember], assigned: &HashSet<UserId>, query: &str) -> Vec<i64> {
+        ids(&visible_candidates(
+            members,
+            assigned,
+            &mut HashSet::new(),
+            query,
+        ))
+    }
+
     #[test]
     fn candidates_exclude_members_already_in_the_role() {
         let members = [
@@ -464,17 +486,14 @@ mod tests {
             member(3, "c", "", ""),
         ];
         let assigned = HashSet::from([UserId(2)]);
-        assert_eq!(
-            ids(&role_member_candidates(&members, &assigned, "")),
-            vec![1, 3]
-        );
+        assert_eq!(visible(&members, &assigned, ""), vec![1, 3]);
     }
 
     #[test]
     fn candidates_are_empty_when_every_member_has_the_role() {
         let members = [member(1, "a", "", ""), member(2, "b", "", "")];
         let assigned = HashSet::from([UserId(1), UserId(2)]);
-        assert!(role_member_candidates(&members, &assigned, "").is_empty());
+        assert!(visible(&members, &assigned, "").is_empty());
     }
 
     #[test]
@@ -485,11 +504,7 @@ mod tests {
             member(3, "charlie", "Delta", "alps"),
             member(4, "echo", "Foxtrot", ""),
         ];
-        let assigned = HashSet::new();
-        assert_eq!(
-            ids(&role_member_candidates(&members, &assigned, "ALP")),
-            vec![1, 2, 3]
-        );
+        assert_eq!(visible(&members, &HashSet::new(), "ALP"), vec![1, 2, 3]);
     }
 
     #[test]
@@ -498,16 +513,31 @@ mod tests {
             member(1, "duoc", "Đức Phùng", ""),
             member(2, "other", "", ""),
         ];
-        let assigned = HashSet::new();
-        assert_eq!(
-            ids(&role_member_candidates(&members, &assigned, "  đỨC ")),
-            vec![1]
-        );
+        assert_eq!(visible(&members, &HashSet::new(), "  đỨC "), vec![1]);
     }
 
     #[test]
     fn search_without_match_returns_nothing() {
         let members = [member(1, "alpha", "", "")];
-        assert!(role_member_candidates(&members, &HashSet::new(), "zzz").is_empty());
+        assert!(visible(&members, &HashSet::new(), "zzz").is_empty());
+    }
+
+    #[test]
+    fn selection_hidden_by_search_is_kept() {
+        let members = [member(1, "alpha", "", ""), member(2, "bravo", "", "")];
+        let mut selected = HashSet::from([UserId(1), UserId(2)]);
+        let shown = visible_candidates(&members, &HashSet::new(), &mut selected, "bra");
+        assert_eq!(ids(&shown), vec![2]);
+        assert_eq!(selected, HashSet::from([UserId(1), UserId(2)]));
+    }
+
+    #[test]
+    fn selection_drops_members_who_already_have_the_role() {
+        let members = [member(1, "alpha", "", ""), member(2, "bravo", "", "")];
+        let mut selected = HashSet::from([UserId(1), UserId(2)]);
+        let assigned = HashSet::from([UserId(1)]);
+        let shown = visible_candidates(&members, &assigned, &mut selected, "");
+        assert_eq!(ids(&shown), vec![2]);
+        assert_eq!(selected, HashSet::from([UserId(2)]));
     }
 }

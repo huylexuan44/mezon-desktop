@@ -1431,6 +1431,7 @@ impl FriendsPage {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .text_size(px(25.))
                         .text_color(theme.tokens.text_theme_primary)
                         .cursor_pointer()
                         .hover(|s| s.text_color(rgb(COLOR_DANGER)))
@@ -1440,7 +1441,7 @@ impl FriendsPage {
                             }
                             this.rebuild_friend_rows(cx);
                         }))
-                        .child(Icon::new(IconName::Close).size_4()),
+                        .child("×"),
                 )
             })
             .child(
