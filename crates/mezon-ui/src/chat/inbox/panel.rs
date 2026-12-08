@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, ListAlignment, ListState, MouseButton, MouseDownEvent, Render,
+    InteractiveElement, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Render,
     SharedString, Subscription, Window, div, list, prelude::*, px, rgb, svg,
 };
 use mezon_store::user_profile::CachedUserProfiles;
@@ -19,6 +19,7 @@ use crate::image_cache::{
     LruImageCache, MESSAGE_ENTRY_MAX_BYTES, MESSAGE_IMAGE_CACHE_BYTES, MESSAGE_IMAGE_CACHE_CAPACITY,
 };
 
+use crate::app::window_controls::APP_HEADER_HEIGHT;
 use crate::chat::inbox::row::{
     NotificationRowView, TopicRowView, build_notification_row_view, build_topic_row_view,
     notification_copy_text, notification_jump_route, notification_sender_id,
@@ -32,12 +33,17 @@ use crate::theme::{ActiveTheme, Theme};
 
 const PANEL_WIDTH: f32 = 480.;
 const LIST_BODY_HEIGHT: f32 = 520.;
+const PANEL_MAX_HEIGHT: f32 = LIST_BODY_HEIGHT + 120.;
+const PANEL_MIN_HEIGHT: f32 = 240.;
+const PANEL_FALLBACK_TOP: f32 = APP_HEADER_HEIGHT + 4.;
+const PANEL_BOTTOM_MARGIN: f32 = 8.;
 const LIST_OVERDRAW: f32 = row_height_for_tab(InboxTab::Mentions) + 40.;
 const PREFETCH_THRESHOLD: usize = 5;
 const EMPTY_PROTIP_COLOR: u32 = 0x2dc770;
 
 pub struct InboxPopoverPanel {
     tab: InboxTab,
+    panel_top: Option<Pixels>,
     clan_id: String,
     locale: SharedString,
     inbox_handle: ui::PopoverMenuHandle<InboxPopoverPanel>,
@@ -65,6 +71,7 @@ impl InboxPopoverPanel {
         clan_id: String,
         locale: String,
         inbox_handle: ui::PopoverMenuHandle<InboxPopoverPanel>,
+        panel_top: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -199,6 +206,7 @@ impl InboxPopoverPanel {
 
         let mut this = Self {
             tab: InboxTab::Mentions,
+            panel_top,
             clan_id,
             locale: locale.into(),
             inbox_handle,
@@ -557,6 +565,14 @@ impl Render for InboxPopoverPanel {
                 .into_any_element()
         };
 
+        let panel_top = self
+            .panel_top
+            .map(Pixels::as_f32)
+            .unwrap_or(PANEL_FALLBACK_TOP);
+        let panel_max_h =
+            (window.viewport_size().height.as_f32() - panel_top - PANEL_BOTTOM_MARGIN)
+                .clamp(PANEL_MIN_HEIGHT, PANEL_MAX_HEIGHT);
+
         v_flex()
             .flex()
             .flex_col()
@@ -570,7 +586,7 @@ impl Render for InboxPopoverPanel {
                 cx.emit(DismissEvent);
             }))
             .w(px(PANEL_WIDTH))
-            .max_h(px(LIST_BODY_HEIGHT + 120.))
+            .max_h(px(panel_max_h))
             .bg(theme.bg_primary)
             .border_1()
             .border_color(theme.border)
@@ -579,6 +595,7 @@ impl Render for InboxPopoverPanel {
             .shadow_lg()
             .child(
                 v_flex()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
                     .child(render_header(theme_ref, &locale))
@@ -593,6 +610,8 @@ impl Render for InboxPopoverPanel {
             .child(
                 div()
                     .h(px(LIST_BODY_HEIGHT))
+                    .flex_shrink_1()
+                    .min_h_0()
                     .w_full()
                     .overflow_hidden()
                     .child(list_body),
