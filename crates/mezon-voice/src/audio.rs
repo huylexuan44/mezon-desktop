@@ -404,6 +404,195 @@ impl CaptureConverter {
     }
 }
 
+#[cfg(test)]
+mod downmix_tests {
+    use std::f64::consts::TAU;
+
+    use super::{ChannelDownmix, is_inverted};
+
+    struct Feed {
+        downmix: ChannelDownmix,
+        channels: usize,
+        sample_rate: u32,
+        frame: i64,
+    }
+
+    impl Feed {
+        fn new(channels: usize, sample_rate: u32) -> Self {
+            Self {
+                downmix: ChannelDownmix::new(channels, sample_rate),
+                channels,
+                sample_rate,
+                frame: 0,
+            }
+        }
+
+        fn block(&mut self, source: impl Fn(i64, usize) -> i16) -> (Vec<i16>, Vec<i16>) {
+            let frames = i64::from(self.sample_rate / 100);
+            let mut interleaved = Vec::new();
+            for frame in self.frame..self.frame + frames {
+                for channel in 0..self.channels {
+                    interleaved.push(source(frame, channel));
+                }
+            }
+            self.frame += frames;
+            let mut mono = Vec::new();
+            self.downmix.mix(&interleaved, &mut mono);
+            (interleaved, mono)
+        }
+
+        fn blocks(&mut self, count: usize, source: impl Fn(i64, usize) -> i16) {
+            for _ in 0..count {
+                self.block(&source);
+            }
+        }
+    }
+
+    fn voice(frame: i64, sample_rate: u32) -> i16 {
+        let seconds = frame as f64 / f64::from(sample_rate);
+        let fundamental = 6000.0 * (TAU * 120.0 * seconds).sin();
+        let harmonic = 3000.0 * (TAU * 240.0 * seconds + 0.7).sin();
+        let presence = 1500.0 * (TAU * 1000.0 * seconds + 1.3).sin();
+        (fundamental + harmonic + presence).round() as i16
+    }
+
+    fn voice_from(start: i64, len: usize, sample_rate: u32) -> Vec<i16> {
+        (start..start + len as i64)
+            .map(|frame| voice(frame, sample_rate))
+            .collect()
+    }
+
+    fn signed(value: i16, inverted: u32, channel: usize) -> i16 {
+        if is_inverted(inverted, channel) {
+            -value
+        } else {
+            value
+        }
+    }
+
+    fn inverted_copies(mask: u32, sample_rate: u32) -> impl Fn(i64, usize) -> i16 {
+        move |frame, channel| signed(voice(frame, sample_rate), mask, channel)
+    }
+
+    fn in_phase(sample_rate: u32) -> impl Fn(i64, usize) -> i16 {
+        move |frame, _| voice(frame, sample_rate)
+    }
+
+    fn spaced_mics(sample_rate: u32) -> impl Fn(i64, usize) -> i16 {
+        move |frame, channel| {
+            let value = voice(frame - channel as i64, sample_rate);
+            let gain = 1.0 - 0.06 * channel as f64;
+            (f64::from(value) * gain).round() as i16
+        }
+    }
+
+    fn silence(_: i64, _: usize) -> i16 {
+        0
+    }
+
+    fn old_average(interleaved: &[i16], channels: usize) -> Vec<i16> {
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| {
+                let sum: i32 = frame.iter().map(|&sample| sample as i32).sum();
+                (sum / channels as i32) as i16
+            })
+            .collect()
+    }
+
+    fn assert_old_average_kept(channels: usize, source: impl Fn(i64, usize) -> i16) {
+        let mut feed = Feed::new(channels, 48_000);
+        for _ in 0..200 {
+            let (interleaved, mono) = feed.block(&source);
+            let expected = old_average(&interleaved, channels);
+            assert_eq!(mono, expected, "{channels} channels");
+        }
+        assert_eq!(feed.downmix.inverted, 0, "{channels} channels");
+        assert!(feed.downmix.change.is_none(), "{channels} channels");
+    }
+
+    #[test]
+    fn devices_outside_three_to_eight_channels_keep_the_old_average() {
+        for channels in [1, 2, 9] {
+            assert_old_average_kept(channels, inverted_copies(0b1010_1010, 48_000));
+        }
+    }
+
+    #[test]
+    fn in_phase_arrays_never_flip() {
+        for channels in 3..=8 {
+            assert_old_average_kept(channels, in_phase(48_000));
+            assert_old_average_kept(channels, spaced_mics(48_000));
+        }
+    }
+
+    #[test]
+    fn inverted_copies_flip_after_a_quarter_second_and_restore_the_voice() {
+        let cases: [(usize, u32, u32); 5] = [
+            (4, 0b1100, 48_000),
+            (4, 0b1100, 44_100),
+            (4, 0b1100, 16_000),
+            (6, 0b11_1000, 48_000),
+            (8, 0b1010_1010, 48_000),
+        ];
+        for (channels, mask, sample_rate) in cases {
+            let case = format!("{channels} channels at {sample_rate} Hz");
+            let source = inverted_copies(mask, sample_rate);
+            let mut feed = Feed::new(channels, sample_rate);
+            for _ in 0..20 {
+                let (interleaved, mono) = feed.block(&source);
+                assert_eq!(mono, old_average(&interleaved, channels), "{case}");
+            }
+            assert_eq!(feed.downmix.inverted, 0, "{case}");
+            feed.blocks(30, &source);
+            assert_eq!(feed.downmix.inverted, mask, "{case}");
+            let change = feed.downmix.change.take().expect("change reported");
+            assert_eq!(change.channels, channels, "{case}");
+            assert_eq!((change.from, change.to), (0, mask), "{case}");
+            assert!(change.gain_db > 20.0, "{case}: {} dB", change.gain_db);
+            let start = feed.frame;
+            let (_, mono) = feed.block(source);
+            let expected = voice_from(start, mono.len(), sample_rate);
+            assert_eq!(mono, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_flip_returns_to_the_plain_average_within_sixty_milliseconds() {
+        let mut feed = Feed::new(4, 48_000);
+        feed.blocks(50, inverted_copies(0b1100, 48_000));
+        assert_eq!(feed.downmix.inverted, 0b1100);
+        assert!(feed.downmix.change.take().is_some());
+        let speech = in_phase(48_000);
+        let mut blocks = 0;
+        while feed.downmix.inverted != 0 && blocks < 10 {
+            feed.block(&speech);
+            blocks += 1;
+        }
+        assert!((5..=6).contains(&blocks), "left after {blocks} blocks");
+        let change = feed.downmix.change.take().expect("change reported");
+        assert_eq!((change.from, change.to), (0b1100, 0));
+        assert!(change.gain_db > 20.0, "gain {} dB", change.gain_db);
+        let start = feed.frame;
+        let (_, mono) = feed.block(speech);
+        assert_eq!(mono, voice_from(start, mono.len(), 48_000));
+    }
+
+    #[test]
+    fn a_quiet_block_restarts_the_leave_evidence() {
+        let mut feed = Feed::new(4, 48_000);
+        let speech = in_phase(48_000);
+        feed.blocks(50, inverted_copies(0b1100, 48_000));
+        feed.blocks(20, silence);
+        feed.block(&speech);
+        feed.blocks(10, silence);
+        feed.blocks(4, &speech);
+        assert_eq!(feed.downmix.inverted, 0b1100);
+        feed.block(speech);
+        assert_eq!(feed.downmix.inverted, 0);
+    }
+}
+
 fn update_out_latency(info: &cpal::OutputCallbackInfo, out_latency_ms: &AtomicU32) {
     let ts = info.timestamp();
     if let Some(d) = ts.playback.duration_since(&ts.callback) {
