@@ -1451,7 +1451,7 @@ fn render_banner_actions(
             );
         }
         _ => {
-            if let Some(profile) = this.profile(cx) {
+            if let Some(profile) = resolve_user_profile(this.user_id, this.context, cx) {
                 let user_id = this.user_id;
                 let username = profile.username.clone();
                 let display_name = profile.display_name.clone();
