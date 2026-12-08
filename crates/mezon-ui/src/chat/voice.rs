@@ -9,8 +9,8 @@ use gpui::{
     canvas, deferred, div, img, point, prelude::*, px, relative, rems, svg,
 };
 use mezon_store::{
-    AppConfig, AudioStore, Channel, ChannelId, ClanId, DeviceKind, DeviceMenuKind, DisplayedFlower,
-    DisplayedReaction, MediaDevice, MeetingChatStatus, NoiseSuppressionStatus,
+    AppConfig, AudioStore, Channel, ChannelId, ChannelList, ClanId, DeviceKind, DeviceMenuKind,
+    DisplayedFlower, DisplayedReaction, MediaDevice, MeetingChatStatus, NoiseSuppressionStatus,
     PERMISSION_MANAGE_CHANNEL, PermissionStore, RecordingState, ScreenShareMode, Settings, SfuRole,
     UserId, VoiceCallStatus, VoiceConnection, VoiceMember, VoiceParticipant, VoiceRenderFrame,
     VoiceStore, WalletStore, flower_menu_blocked,
@@ -1646,7 +1646,7 @@ fn join_role_button(
         .children(menu)
 }
 
-struct VideoCell {
+pub(crate) struct VideoCell {
     id: String,
     session_id: String,
     identity: String,
@@ -1660,6 +1660,20 @@ struct VideoCell {
     is_audience: bool,
     speaking: bool,
     muted: bool,
+}
+
+impl VideoCell {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn key(&self) -> Option<u64> {
+        self.key
+    }
+
+    pub(crate) fn is_screen(&self) -> bool {
+        self.is_screen
+    }
 }
 
 impl VideoCell {
@@ -2247,7 +2261,10 @@ fn render_in_call<H: CallLayoutHost>(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let fullscreen_active = voice.read(cx).fullscreen_screen().is_some();
+    let (fullscreen_active, screens_popped_out) = {
+        let store = voice.read(cx);
+        (store.fullscreen_screen().is_some(), store.pip_open())
+    };
 
     let body_layout = (!fullscreen_active).then(|| {
         let store = voice.read(cx);
@@ -2256,7 +2273,7 @@ fn render_in_call<H: CallLayoutHost>(
 
         let mut cells: Vec<VideoCell> = Vec::new();
         for p in participants {
-            if p.screenshare.is_some() {
+            if p.screenshare.is_some() && !screens_popped_out {
                 let (name, avatar, raw) = room.cell_identity(cx, p);
                 cells.push(VideoCell::screen(p, name, avatar, raw));
             }
@@ -3861,7 +3878,7 @@ fn tile_inner(
     decorated_avatar_shared_cache(avatar, avatar_size, frame)
 }
 
-fn render_voice_frame(frame: VoiceRenderFrame, fit: ObjectFit) -> AnyElement {
+pub(crate) fn render_voice_frame(frame: VoiceRenderFrame, fit: ObjectFit) -> AnyElement {
     match frame {
         VoiceRenderFrame::Image(image) => img(image).size_full().object_fit(fit).into_any_element(),
         #[cfg(target_os = "macos")]
@@ -3956,6 +3973,110 @@ fn tile_metadata(
                 }),
         )
         .into_any_element()
+}
+
+const PIP_NAME_MAX_LEN: usize = 25;
+
+fn pip_display_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= PIP_NAME_MAX_LEN {
+        name.to_string()
+    } else {
+        format!(
+            "{}...",
+            chars.into_iter().take(PIP_NAME_MAX_LEN).collect::<String>()
+        )
+    }
+}
+
+fn pip_tile_metadata(
+    locale: &str,
+    cell: &VideoCell,
+    badge_prefix: &'static str,
+    pro: bool,
+    expanded: bool,
+    cx: &App,
+) -> AnyElement {
+    let raw_label = if cell.is_screen {
+        mezon_i18n::t(locale, "channelVoice.usernameScreen").replace("{{username}}", &cell.name)
+    } else {
+        cell.name.clone()
+    };
+    let label = pip_display_name(&raw_label);
+    let pro_badge = (!cell.is_screen)
+        .then(|| {
+            cell.user_id.and_then(|uid| {
+                name_pro_badge(
+                    (SharedString::new_static(badge_prefix), uid.0 as usize),
+                    pro,
+                    locale,
+                    cx,
+                )
+            })
+        })
+        .flatten();
+
+    let text_size = if expanded { px(13.) } else { px(11.) };
+
+    div()
+        .flex_none()
+        .w_full()
+        .px_1()
+        .pb_1()
+        .flex()
+        .justify_center()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .max_w_full()
+                .overflow_hidden()
+                .p(px(4.))
+                .rounded_md()
+                .bg(gpui::rgba(0x00000080))
+                .when(cell.muted && !cell.is_screen, |this| {
+                    this.child(
+                        Icon::new(IconName::MicOff)
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(gpui::rgba(0xffffff80)),
+                    )
+                })
+                .when(cell.is_screen, |this| {
+                    this.child(
+                        Icon::new(IconName::ScreenShare)
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(gpui::rgb(0xffffff)),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(text_size)
+                        .line_height(px(14.))
+                        .text_color(gpui::rgb(0xffffff))
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .when_some(pro_badge, |this, badge| {
+                    this.child(div().ml(px(2.)).flex_shrink_0().child(badge))
+                }),
+        )
+        .into_any_element()
+}
+
+fn pip_strip_carousel_metrics(viewport_width: f32, tile_count: usize) -> (f32, f32, bool) {
+    const GAP: f32 = 8.;
+    let aside_h = CAROUSEL_MAX_ROW_HEIGHT;
+    let tile_w = carousel_tile_width(aside_h);
+    let overflows = carousel_overflows(viewport_width, tile_count, aside_h, GAP);
+    (aside_h, tile_w, overflows)
 }
 
 fn tile_audience_badge(locale: &str, cell: &VideoCell) -> Option<AnyElement> {
@@ -4370,8 +4491,35 @@ fn control_bar(
     });
 
     let mut tail = div().flex().flex_row().items_center().gap_1();
+    if store.connection().connected_channel().is_some() {
+        let pip_active = store.pip_open();
+        let pip_color: Hsla = if pip_active {
+            gpui::rgb(ACCENT_BLUE).into()
+        } else {
+            theme.text_secondary.into()
+        };
+        let pip_button = {
+            let voice = voice.clone();
+            circle_button(
+                "voice-pip-btn",
+                gpui::transparent_black(),
+                theme.bg_secondary.into(),
+                IconName::ExternalLink,
+                pip_color,
+            )
+            .on_click(move |_, _, cx| {
+                if pip_active {
+                    voice.update(cx, |store, cx| store.close_pip(cx));
+                } else if let Some(handle) =
+                    crate::chat::screen_share_pip::open_voice_call_pip(voice.clone(), cx)
+                {
+                    voice.update(cx, |store, cx| store.set_pip(handle, cx));
+                }
+            })
+        };
+        tail = tail.child(pip_button);
+    }
     if let Some(key) = store.primary_screen_key() {
-        let pip_active = store.pip_key() == Some(key);
         let is_fullscreen = store.fullscreen_screen() == Some(key);
         let draw_active = store.desktop_draw().is_some();
 
@@ -4402,33 +4550,7 @@ fn control_bar(
             .on_click(move |_, _, cx| toggle_desktop_annotation(&voice, cx))
         });
 
-        let pip_color: Hsla = if pip_active {
-            gpui::rgb(ACCENT_BLUE).into()
-        } else {
-            theme.text_secondary.into()
-        };
-
-        let pip_button = {
-            let voice = voice.clone();
-            circle_button(
-                "voice-pip-btn",
-                gpui::transparent_black(),
-                theme.bg_secondary.into(),
-                IconName::ExternalLink,
-                pip_color,
-            )
-            .on_click(move |_, _, cx| {
-                if pip_active {
-                    voice.update(cx, |store, cx| store.close_pip(cx));
-                } else if let Some(handle) =
-                    crate::chat::screen_share_pip::open_screen_share_pip(voice.clone(), key, cx)
-                {
-                    voice.update(cx, |store, cx| store.set_pip(key, handle, cx));
-                }
-            })
-        };
-
-        let fs_button = {
+        let fs_button = (!store.pip_open()).then(|| {
             let voice = voice.clone();
             circle_button(
                 "voice-fullscreen-btn",
@@ -4444,12 +4566,9 @@ fn control_bar(
             .on_click(move |_, _, cx| {
                 voice.update(cx, |store, cx| store.toggle_fullscreen_screen(key, cx));
             })
-        };
+        });
 
-        tail = tail
-            .children(draw_button)
-            .child(pip_button)
-            .child(fs_button);
+        tail = tail.children(draw_button).children(fs_button);
     }
 
     let right = div()
@@ -6538,6 +6657,520 @@ mod device_menu_tests {
     }
 }
 
+fn pip_voice_members<'a>(cx: &'a App, store: &VoiceStore) -> &'a [VoiceMember] {
+    let Some((channel_id, clan_id)) = store.connection().connected_channel() else {
+        return &[];
+    };
+    let (Ok(channel_id), Ok(clan_id)) = (channel_id.parse(), clan_id.parse()) else {
+        return &[];
+    };
+    ChannelList::try_global(cx)
+        .and_then(|channels| channels.read(cx).channel(clan_id, channel_id))
+        .map_or(&[], |channel| channel.voice_members.as_slice())
+}
+
+fn pip_participant_identity(
+    cx: &App,
+    store: &VoiceStore,
+    voice_members: &[VoiceMember],
+    p: &VoiceParticipant,
+) -> (String, String, String) {
+    if store.external_meeting().is_some() && !p.is_local {
+        return (
+            p.metadata_name.clone(),
+            guest_avatar_url(cx, &p.metadata_avatar, 320),
+            String::new(),
+        );
+    }
+    if let Some((_, clan)) = store.connection().connected_channel()
+        && let Ok(clan_id) = clan.parse::<ClanId>()
+    {
+        return resolve_cell_identity(cx, clan_id, voice_members, p);
+    }
+    (
+        if p.name.is_empty() {
+            p.metadata_name.clone()
+        } else {
+            p.name.clone()
+        },
+        String::new(),
+        String::new(),
+    )
+}
+
+pub(crate) const PIP_WINDOW_TITLE: &str = "meet.mezon.com";
+
+pub(crate) fn pip_presenter_display(
+    cx: &App,
+    store: &VoiceStore,
+) -> Option<(String, String, String)> {
+    let key = store.pip_key()?;
+    let p = store
+        .participants()
+        .iter()
+        .find(|p| p.screenshare == Some(key))?;
+    Some(pip_participant_identity(
+        cx,
+        store,
+        pip_voice_members(cx, store),
+        p,
+    ))
+}
+
+pub(crate) fn render_pip_presenter_bar(
+    theme: &Theme,
+    locale: &str,
+    cx: &App,
+    store: &VoiceStore,
+) -> Option<AnyElement> {
+    let (name, avatar_url, avatar_raw) = pip_presenter_display(cx, store)?;
+    let label = mezon_i18n::t(locale, "channelVoice.pipPresenter").replace("{{name}}", &name);
+    let avatar_size = px(28.);
+    let mut avatar = Avatar::new().size_px(avatar_size);
+    if !avatar_url.is_empty() {
+        avatar = avatar.src(avatar_url);
+    }
+    if !avatar_raw.is_empty() {
+        avatar = avatar.fallback_src(avatar_raw);
+    }
+    Some(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .w_full()
+            .h(px(36.))
+            .px_3()
+            .bg(theme.bg_tertiary)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(avatar)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .into_any_element(),
+    )
+}
+
+pub(crate) fn build_pip_cards(cx: &App, store: &VoiceStore) -> Vec<VideoCell> {
+    let voice_members = pip_voice_members(cx, store);
+    let mut cells = Vec::new();
+    for p in store
+        .participants()
+        .iter()
+        .filter(|p| p.screenshare.is_some())
+    {
+        let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
+        cells.push(VideoCell::screen(p, name, avatar, raw));
+    }
+    for p in store.participants() {
+        let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
+        cells.push(VideoCell::camera(p, name, avatar, raw));
+    }
+    cells
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_pip_pin_layout(
+    theme: &Theme,
+    locale: &str,
+    voice: &Entity<VoiceStore>,
+    pinned: String,
+    content_width: Pixels,
+    content_height: Pixels,
+    on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
+    cards: &[VideoCell],
+    cx: &App,
+) -> AnyElement {
+    const PIP_GAP: f32 = 8.;
+
+    let store = voice.read(cx);
+    if cards.is_empty() {
+        return div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_full()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .child(mezon_i18n::t(locale, "channelVoice.noOneInRoom")),
+            )
+            .into_any_element();
+    }
+
+    let Some(pinned_cell) = cards.iter().find(|c| c.id == pinned) else {
+        return div().into_any_element();
+    };
+
+    let strip_cells: Vec<&VideoCell> = cards.iter().filter(|c| c.id != pinned).collect();
+
+    const STRIP_GAP: f32 = 8.;
+    const STRIP_SIDE_PAD: f32 = 16.;
+    let viewport_w = (f32::from(content_width) - STRIP_SIDE_PAD).max(0.);
+    let (aside_h, tile_w, strip_overflows) =
+        pip_strip_carousel_metrics(viewport_w, strip_cells.len());
+    let strip_h = if strip_cells.is_empty() {
+        px(0.)
+    } else {
+        px(aside_h)
+    };
+    let strip_content_w = carousel_content_width(strip_cells.len(), tile_w, STRIP_GAP);
+    let main_h = px((f32::from(content_height)
+        - f32::from(strip_h)
+        - if strip_cells.is_empty() { 0. } else { PIP_GAP })
+    .max(aside_h));
+
+    let pinned_card = render_pip_card(
+        locale,
+        store,
+        pinned_cell,
+        f32::from(content_width),
+        f32::from(main_h),
+        on_pin.clone(),
+        cx,
+    );
+
+    let show_strip = !strip_cells.is_empty();
+    let avatar_size = px((aside_h * 0.6).clamp(24., 80.));
+    let mut strip_row = div()
+        .id("pip-card-strip")
+        .flex()
+        .flex_row()
+        .flex_none()
+        .h(px(aside_h))
+        .gap(px(STRIP_GAP))
+        .w(px(strip_content_w))
+        .when(!strip_overflows, |row| row.justify_center());
+    for cell in strip_cells {
+        strip_row = strip_row.child(render_pip_strip_card(
+            locale,
+            store,
+            cell,
+            tile_w,
+            aside_h,
+            avatar_size,
+            on_pin.clone(),
+            cx,
+        ));
+    }
+    let strip = div().flex().flex_none().w_full().h(strip_h).px_2().child(
+        div()
+            .id("pip-card-strip-scroll")
+            .w_full()
+            .h(strip_h)
+            .overflow_x_scroll()
+            .flex()
+            .when(!strip_overflows, |row| row.justify_center())
+            .child(strip_row),
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .gap(px(PIP_GAP))
+        .child(pinned_card)
+        .when(show_strip, |col| col.child(strip))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pip_strip_card(
+    locale: &str,
+    store: &VoiceStore,
+    cell: &VideoCell,
+    width: f32,
+    height: f32,
+    avatar_size: Pixels,
+    on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
+    cx: &App,
+) -> AnyElement {
+    let decor = cell_decor(cell, cx);
+    let inner = pip_tile_inner(store, cell, avatar_size, decor.frame);
+    render_pip_card_frame(
+        locale, store, cell, width, height, false, decor.pro, false, on_pin, inner, cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pip_card(
+    locale: &str,
+    store: &VoiceStore,
+    cell: &VideoCell,
+    width: f32,
+    height: f32,
+    on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
+    cx: &App,
+) -> AnyElement {
+    let decor = cell_decor(cell, cx);
+    let avatar = px((height * 0.38).clamp(32.0, 56.0));
+    let inner = pip_tile_inner(store, cell, avatar, decor.frame);
+    render_pip_card_frame(
+        locale, store, cell, width, height, true, decor.pro, true, on_pin, inner, cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pip_card_frame(
+    locale: &str,
+    store: &VoiceStore,
+    cell: &VideoCell,
+    width: f32,
+    height: f32,
+    expanded: bool,
+    pro: bool,
+    is_pinned: bool,
+    on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
+    inner: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    let border_color = speaking_border_color(cell);
+    let group = SharedString::from(format!("pip-card-{}", cell.id));
+    let pin_target = cell.id.clone();
+
+    let on_pin_click = on_pin.clone();
+    let mut pin_control = div()
+        .id(SharedString::from(format!("pip-pin-{}", cell.id)))
+        .absolute()
+        .top_1()
+        .right_1()
+        .p_1()
+        .rounded_md()
+        .bg(gpui::hsla(0., 0., 0., 0.55))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| on_pin_click(pin_target.clone(), cx))
+        .child(
+            Icon::new(if is_pinned {
+                IconName::Pin
+            } else {
+                IconName::PinOff
+            })
+            .size(px(16.))
+            .text_color(gpui::rgb(0xffffff)),
+        );
+    if is_pinned {
+        pin_control = pin_control.opacity(1.);
+    } else {
+        pin_control = pin_control
+            .opacity(0.)
+            .group_hover(group.clone(), |s| s.opacity(1.));
+    }
+
+    let body = div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .child(inner);
+
+    div()
+        .id(SharedString::from(format!("pip-{}", cell.id)))
+        .group(group)
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(gpui::rgb(PARTICIPANT_TILE_BG))
+        .border(px(SPEAKING_BORDER_WIDTH))
+        .border_color(border_color)
+        .child(body)
+        .child(pip_tile_metadata(
+            locale, cell, "pip-pro", pro, expanded, cx,
+        ))
+        .children(tile_audience_badge(locale, cell))
+        .children(tile_sound_overlay(store, cell))
+        .child(pin_control)
+        .into_any_element()
+}
+
+fn pip_tile_inner(
+    store: &VoiceStore,
+    cell: &VideoCell,
+    avatar_size: Pixels,
+    frame: Option<&'static str>,
+) -> AnyElement {
+    if let Some(key) = cell.key
+        && let Some(frame) = store.render_frame(key)
+    {
+        let fit = if cell.is_screen {
+            ObjectFit::Contain
+        } else {
+            ObjectFit::Cover
+        };
+        return div()
+            .size_full()
+            .child(render_voice_frame(frame, fit))
+            .into_any_element();
+    }
+
+    if cell.is_screen {
+        return Icon::new(IconName::ScreenShare)
+            .size(px(48.))
+            .selected(false)
+            .into_any_element();
+    }
+
+    let mut avatar = Avatar::new().size_px(avatar_size);
+    if !cell.avatar_url.is_empty() {
+        avatar = avatar.src(cell.avatar_url.clone());
+    }
+    if !cell.avatar_raw.is_empty() {
+        avatar = avatar.fallback_src(cell.avatar_raw.clone());
+    }
+    decorated_avatar_shared_cache(avatar, avatar_size, frame)
+}
+
+pub(crate) fn render_voice_call_pip_compact_bar(
+    theme: &Theme,
+    voice: &Entity<VoiceStore>,
+    settings: &Entity<Settings>,
+    store: &VoiceStore,
+) -> AnyElement {
+    let mic_enabled = store.mic_enabled();
+    let camera_enabled = store.camera_enabled();
+    let screen_enabled = store.screen_share_enabled();
+    let is_audience = store.is_audience();
+    let neutral_bg = theme.bg_secondary;
+    let neutral_hover = darken(theme.bg_secondary, 0.1);
+
+    let mic_button = {
+        let voice = voice.clone();
+        circle_button(
+            "pip-mic-btn",
+            neutral_bg,
+            neutral_hover,
+            if mic_enabled {
+                IconName::Mic
+            } else {
+                IconName::MicOff
+            },
+            theme.text_primary,
+        )
+        .on_click(move |_, _, cx| voice.update(cx, |store, cx| store.toggle_mic(cx)))
+    };
+
+    let camera_button = {
+        let voice = voice.clone();
+        circle_button(
+            "pip-camera-btn",
+            neutral_bg,
+            neutral_hover,
+            if camera_enabled {
+                IconName::Video
+            } else {
+                IconName::VideoOff
+            },
+            theme.text_primary,
+        )
+        .on_click(move |_, _, cx| voice.update(cx, |store, cx| store.toggle_camera(cx)))
+    };
+
+    let screen_button = {
+        let voice = voice.clone();
+        let settings = settings.clone();
+        let (bg, hover, color): (Hsla, Hsla, Hsla) = if screen_enabled {
+            (
+                gpui::rgb(ACCENT_BLUE).into(),
+                darken(gpui::rgb(ACCENT_BLUE), 0.1),
+                gpui::rgb(0xffffff).into(),
+            )
+        } else {
+            (neutral_bg.into(), neutral_hover, theme.text_primary.into())
+        };
+        circle_button(
+            "pip-screen-btn",
+            bg,
+            hover,
+            if screen_enabled {
+                IconName::ScreenShareOff
+            } else {
+                IconName::ScreenShare
+            },
+            color,
+        )
+        .on_click(move |_, _, cx| {
+            if screen_enabled {
+                voice.update(cx, |store, cx| store.stop_screen_share(cx));
+            } else {
+                crate::app::voice_call_pip::share_screen_from_pip(
+                    voice.clone(),
+                    settings.clone(),
+                    cx,
+                );
+            }
+        })
+    };
+
+    let pop_in = {
+        circle_button(
+            "pip-pop-in-btn",
+            neutral_bg,
+            neutral_hover,
+            IconName::ExternalLink,
+            theme.text_secondary,
+        )
+        .on_click(|_, window, cx| {
+            cx.stop_propagation();
+            crate::app::voice_call_pip::focus_call_from_pip(window, cx);
+        })
+    };
+
+    let close = {
+        circle_button(
+            "pip-bar-close",
+            neutral_bg,
+            neutral_hover,
+            IconName::Close,
+            theme.text_primary,
+        )
+        .on_click(|_, window, cx| {
+            cx.stop_propagation();
+            window.remove_window();
+        })
+    };
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .w_full()
+        .h(px(48.))
+        .px_2()
+        .bg(theme.bg_secondary)
+        .border_t_1()
+        .border_color(theme.border)
+        .when(!is_audience, |this| {
+            this.child(mic_button)
+                .child(camera_button)
+                .child(screen_button)
+        })
+        .child(pop_in)
+        .child(close)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod visual_order_tests {
     use super::{
@@ -6630,6 +7263,19 @@ mod visual_order_tests {
             target_visual_order(&cells, &|_| usize::MAX, &|_| 0),
             expected
         );
+    }
+
+    #[test]
+    fn pip_display_name_truncates_only_beyond_twenty_five_chars() {
+        assert_eq!(super::pip_display_name("gia.chuvan"), "gia.chuvan");
+        assert_eq!(
+            super::pip_display_name("lich.duongthanh"),
+            "lich.duongthanh"
+        );
+        let long = "a".repeat(30);
+        let shown = super::pip_display_name(&long);
+        assert!(shown.ends_with("..."));
+        assert_eq!(shown.chars().count(), 28);
     }
 
     #[test]
