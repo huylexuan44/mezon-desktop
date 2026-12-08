@@ -9,6 +9,7 @@ mod context;
 mod create_poll_modal;
 mod custom_status_modal;
 mod dispatch;
+mod dm_friend_actions;
 mod embed_card;
 mod embed_fields;
 mod forward_modal;

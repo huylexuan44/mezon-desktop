@@ -1517,6 +1517,7 @@ fn render_friend_menu(
                             });
                             entity.update(cx, |this, cx| {
                                 this.friend_menu_open = false;
+                                cx.emit(DismissEvent);
                                 cx.notify();
                             });
                         }

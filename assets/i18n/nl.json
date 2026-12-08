@@ -1304,7 +1304,7 @@
   "chatWelcome.welcome.beginningOfDM": "Dit is de start van je gesprek met {{userName}}",
   "chatWelcome.welcome.block": "Blokken",
   "chatWelcome.welcome.editGroup": "Groep bewerken",
-  "chatWelcome.welcome.friendRequestSent": "Je vriend verzoek is verzonden:",
+  "chatWelcome.welcome.friendRequestSent": "Heeft je een vriendschapsverzoek gestuurd:",
   "chatWelcome.welcome.friendRequestSentButton": "Vriend verzoek verzonden",
   "chatWelcome.welcome.ignore": "Negeren",
   "chatWelcome.welcome.private": "privé",
