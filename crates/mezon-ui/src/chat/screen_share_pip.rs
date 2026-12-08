@@ -174,11 +174,9 @@ impl Render for VoiceCallPipView {
             .update(cx, |store, cx| store.flush_texture_drops(Some(window), cx));
         let bar = render_voice_call_pip_compact_bar(
             &theme,
-            &locale,
             &self.voice,
             &self.settings,
             self.voice.read(cx),
-            cx,
         );
 
         let linux_capture_warning =

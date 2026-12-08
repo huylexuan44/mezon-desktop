@@ -4016,9 +4016,6 @@ impl VoiceStore {
     }
 
     fn desired_screen_full_res(&self) -> bool {
-        if self.pip_key().is_some() {
-            return true;
-        }
         let Some(local) = self.participants.iter().find(|p| p.is_local) else {
             return false;
         };
@@ -4030,7 +4027,8 @@ impl VoiceStore {
             .as_deref()
             .is_some_and(|id| id == screen_tile_id(&local.session_id));
         let fullscreen = self.fullscreen_screen == Some(screen_key);
-        focused || fullscreen
+        let pip = self.pip_key() == Some(screen_key);
+        focused || fullscreen || pip
     }
 
     fn sync_screen_full_res(&self) {
@@ -4713,7 +4711,7 @@ impl VoiceStore {
         true
     }
 
-    fn prune_screen_targets(&mut self, _cx: &mut Context<Self>) {
+    fn prune_screen_targets(&mut self) {
         if let Some(key) = self.fullscreen_screen
             && !self.participants.iter().any(|p| p.screenshare == Some(key))
         {
@@ -5629,7 +5627,7 @@ impl VoiceStore {
                 self.sync_screen_auto_focus();
                 self.evict_stale_render_cache();
                 self.flush_texture_drops(None, cx);
-                self.prune_screen_targets(cx);
+                self.prune_screen_targets();
                 self.sync_presentation_pip_dismissed();
                 self.sync_screen_full_res();
             }

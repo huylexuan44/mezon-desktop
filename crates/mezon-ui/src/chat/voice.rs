@@ -7025,11 +7025,9 @@ fn pip_tile_inner(
 
 pub(crate) fn render_voice_call_pip_compact_bar(
     theme: &Theme,
-    _locale: &str,
     voice: &Entity<VoiceStore>,
     settings: &Entity<Settings>,
     store: &VoiceStore,
-    _cx: &App,
 ) -> AnyElement {
     let mic_enabled = store.mic_enabled();
     let camera_enabled = store.camera_enabled();
@@ -7147,9 +7145,10 @@ pub(crate) fn render_voice_call_pip_compact_bar(
         .border_t_1()
         .border_color(theme.border)
         .when(!is_audience, |this| {
-            this.child(mic_button).child(camera_button)
+            this.child(mic_button)
+                .child(camera_button)
+                .child(screen_button)
         })
-        .child(screen_button)
         .child(pop_in)
         .child(close)
         .into_any_element()
