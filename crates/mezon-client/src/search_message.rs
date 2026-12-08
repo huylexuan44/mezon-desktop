@@ -162,7 +162,7 @@ pub fn search_content_highlight_terms(query: &str) -> Vec<String> {
         }
         for word in filter.field_value.split_whitespace() {
             let trimmed = word.trim_matches(|c| c == '"' || c == '\'');
-            if trimmed.len() >= 2 {
+            if trimmed.chars().count() >= 2 {
                 terms.push(trimmed.to_string());
             }
         }

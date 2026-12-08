@@ -1774,18 +1774,26 @@ fn search_highlight_ranges(text: &str, terms: &[String]) -> Vec<Range<usize>> {
     if terms.is_empty() || text.is_empty() {
         return Vec::new();
     }
-    let lower = text.to_lowercase();
+    let mut lower = String::with_capacity(text.len());
+    let mut origin: Vec<Range<usize>> = Vec::with_capacity(text.len());
+    for (index, ch) in text.char_indices() {
+        let char_range = index..index + ch.len_utf8();
+        for lower_ch in ch.to_lowercase() {
+            lower.push(lower_ch);
+            origin.extend(std::iter::repeat_n(char_range.clone(), lower_ch.len_utf8()));
+        }
+    }
     let mut ranges = Vec::new();
     for term in terms {
-        let needle = term.to_lowercase();
-        if needle.len() < 2 {
+        if term.chars().count() < 2 {
             continue;
         }
+        let needle = term.to_lowercase();
         let mut start = 0;
         while let Some(rel) = lower[start..].find(&needle) {
             let begin = start + rel;
             let end = begin + needle.len();
-            ranges.push(begin..end);
+            ranges.push(origin[begin].start..origin[end - 1].end);
             start = end;
         }
     }
@@ -3300,5 +3308,62 @@ mod search_suggestion_source_tests {
             id == mezon_store::UserId(88)
         }));
         assert!(!super::search_rows_contain_user(&rows, |_| false));
+    }
+}
+
+#[cfg(test)]
+mod search_highlight_range_tests {
+    use super::search_highlight_ranges;
+
+    fn highlighted<'a>(text: &'a str, terms: &[&str]) -> Vec<&'a str> {
+        let terms: Vec<String> = terms.iter().map(|t| t.to_string()).collect();
+        search_highlight_ranges(text, &terms)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect()
+    }
+
+    #[test]
+    fn ascii_match_is_case_insensitive() {
+        assert_eq!(
+            highlighted("Hello HELLO", &["hello"]),
+            vec!["Hello", "HELLO"]
+        );
+    }
+
+    #[test]
+    fn vietnamese_match_maps_to_original_text() {
+        assert_eq!(highlighted("Xin chào Việt Nam", &["việt"]), vec!["Việt"]);
+    }
+
+    #[test]
+    fn lowercase_expansion_before_match_does_not_shift_range() {
+        assert_eq!(highlighted("İstanbul hello", &["hello"]), vec!["hello"]);
+        assert_eq!(highlighted("İİ hello world", &["world"]), vec!["world"]);
+        assert_eq!(highlighted("ȺȺ abcdef", &["cd"]), vec!["cd"]);
+    }
+
+    #[test]
+    fn lowercase_shrink_before_match_does_not_shift_range() {
+        assert_eq!(
+            highlighted("\u{212A}elvin hello", &["hello"]),
+            vec!["hello"]
+        );
+        assert_eq!(
+            highlighted("\u{212A}\u{212A}\u{212A} test", &["test"]),
+            vec!["test"]
+        );
+    }
+
+    #[test]
+    fn match_on_changed_char_covers_whole_original_char() {
+        assert_eq!(highlighted("İstanbul", &["i̇st"]), vec!["İst"]);
+        assert_eq!(highlighted("\u{212A}elvin", &["kel"]), vec!["\u{212A}el"]);
+    }
+
+    #[test]
+    fn single_char_terms_are_skipped_regardless_of_byte_length() {
+        assert!(highlighted("ở đây ở", &["ở"]).is_empty());
+        assert!(highlighted("a b a", &["a"]).is_empty());
     }
 }
