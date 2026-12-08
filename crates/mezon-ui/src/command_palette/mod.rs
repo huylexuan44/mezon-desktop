@@ -318,13 +318,13 @@ impl CommandPaletteModal {
         });
     }
 
-    fn flush_pending_query(&mut self, cx: &mut Context<Self>) {
+    fn flush_pending_query(&mut self, cx: &mut Context<Self>) -> bool {
         if self.search_input.read(cx).value() == self.debounced_query {
-            return;
+            return false;
         }
         self._debounce_task = Task::ready(());
         self.apply_debounced_query(cx);
-        self.request_server_search(cx);
+        true
     }
 
     fn apply_debounced_query(&mut self, cx: &mut Context<Self>) {
@@ -490,8 +490,12 @@ impl CommandPaletteModal {
     }
 
     fn select_current(&mut self, cx: &mut Context<Self>) {
-        self.flush_pending_query(cx);
-        self.select_visible(self.selected_visible, cx);
+        let query_flushed = self.flush_pending_query(cx);
+        if self.selected_item_id().is_some() {
+            self.select_visible(self.selected_visible, cx);
+        } else if query_flushed {
+            self.request_server_search(cx);
+        }
     }
 
     fn select_visible(&mut self, visible_ix: usize, cx: &mut Context<Self>) {
@@ -1038,7 +1042,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn enter_before_the_debounce_on_a_query_without_matches_opens_nothing(cx: &mut TestAppContext) {
+    fn enter_before_the_debounce_on_a_query_without_matches_searches_the_server(
+        cx: &mut TestAppContext,
+    ) {
         let cx = cx.add_empty_window();
         let palette = palette_filtered_by("a", cx);
         let route_before = current_route(cx);
@@ -1047,6 +1053,7 @@ mod tests {
 
         assert_eq!(current_route(cx), route_before);
         assert!(palette.read_with(cx, |palette, _| palette.display_rows.is_empty()));
+        assert!(cx.read(|cx| CtrlKSearchStore::global(cx).read(cx).state().is_searching));
     }
 
     #[gpui::test]
