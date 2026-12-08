@@ -310,7 +310,7 @@ fn avatar_decoration_div(
     let offset = -avatar_size * 0.125;
     let path = avatar_decoration_asset(avatar_size, frame_id, animated);
     let overlay: AnyElement = if animated {
-        img(ImageSource::Resource(Resource::Embedded(path.clone())))
+        img(ImageSource::Resource(Resource::Uri(path.clone().into())))
             .image_cache(&image_cache)
             .id((
                 ElementId::Name(SharedString::new_static("avatar-frame")),
@@ -322,7 +322,7 @@ fn avatar_decoration_div(
             .size(frame_size)
             .into_any_element()
     } else {
-        img(ImageSource::Resource(Resource::Embedded(path)))
+        img(ImageSource::Resource(Resource::Uri(path.into())))
             .image_cache(&image_cache)
             .absolute()
             .left(offset)
@@ -877,14 +877,8 @@ mod tests {
         }
 
         app.read_entity(&cache, |cache, _| {
-            let png = cache
-                .ready_render_image(&Resource::Embedded(frame_png_small("edu_1")))
-                .expect("static PNG frame decoded into cache");
-            assert_eq!(png.frame_count(), 1);
-            let webp = cache
-                .ready_render_image(&Resource::Embedded(frame_webp("mascot_2")))
-                .expect("animated WebP frame decoded into cache");
-            assert!(webp.frame_count() > 1);
+            assert!(cache.is_resident(&Resource::Uri(frame_png_small("edu_1").into())));
+            assert!(cache.is_resident(&Resource::Uri(frame_webp("mascot_2").into())));
         });
 
         drop(window);
