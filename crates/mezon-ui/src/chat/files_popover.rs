@@ -11,9 +11,10 @@ use mezon_store::{
     ChannelDocument, ChannelId, ClanId, ClanMembersStore, DirectKind, DirectMessageStore,
     FilesStore, GroupMembersStore, MessageId, MessagesStore, Settings, filename_matches_query,
 };
-use ui::{PopoverMenuHandle, ScrollAxes, Scrollbars, WithScrollbar};
+use ui::{PopoverMenuHandle, ScrollAxes, Scrollbars, Tooltip, WithScrollbar};
 
 use crate::chat::file_type_icon::file_type_icon_for;
+use crate::chat::layout::ChatLayout;
 use crate::components::primitives::{
     Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, Sizable, Size, Spinner,
     h_flex, v_flex,
@@ -106,6 +107,7 @@ impl FileRowVm {
 
 pub struct FilesPopoverPanel {
     settings: Entity<Settings>,
+    layout: WeakEntity<ChatLayout>,
     channel_id: ChannelId,
     clan_id: ClanId,
     search_input: Entity<InputState>,
@@ -148,6 +150,9 @@ impl FilesPopoverPanel {
         if let Some(route) = route_before_message_jump(&current_route) {
             crate::router::navigate(cx, route);
         }
+        self.layout
+            .update(cx, |layout, cx| layout.leave_media_channel_view(cx))
+            .ok();
         let channel_id = self.channel_id;
         MessagesStore::global(cx).update(cx, |store, cx| {
             store.request_jump(channel_id, message_id, cx);
@@ -157,6 +162,7 @@ impl FilesPopoverPanel {
 
     pub fn new(
         settings: Entity<Settings>,
+        layout: WeakEntity<ChatLayout>,
         clan_id: ClanId,
         channel_id: ChannelId,
         _popover_handle: PopoverMenuHandle<FilesPopoverPanel>,
@@ -224,6 +230,7 @@ impl FilesPopoverPanel {
 
         let mut this = Self {
             settings,
+            layout,
             channel_id,
             clan_id,
             search_input,
@@ -897,19 +904,33 @@ fn file_row(
     let download_name = filename.clone();
     let jump_panel = panel.clone();
     let jump_button = vm.message_id.map(|message_id| {
-        Button::new(("file-jump", index))
-            .label(mezon_i18n::t(locale, "channelTopbar.tooltips.jump"))
-            .ghost()
-            .with_size(Size::XSmall)
+        let jump_tooltip = SharedString::from(mezon_i18n::t(locale, "common.jumpToMessage"));
+        div()
+            .id(("file-jump", index))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(32.))
+            .rounded_md()
+            .border_1()
+            .border_color(tokens.border_theme_primary)
+            .bg(tokens.theme_input)
+            .cursor_pointer()
+            .tooltip(Tooltip::text(jump_tooltip))
             .on_click(move |_: &ClickEvent, _window, cx| {
                 cx.stop_propagation();
                 jump_panel
                     .update(cx, |panel, cx| panel.jump_to_message(message_id, cx))
                     .ok();
             })
+            .child(
+                Icon::new(IconName::ArrowUpRight)
+                    .size(px(16.))
+                    .text_color(tokens.text_theme_primary),
+            )
     });
     let text_reserve = if jump_button.is_some() {
-        px(96.)
+        px(80.)
     } else {
         px(40.)
     };

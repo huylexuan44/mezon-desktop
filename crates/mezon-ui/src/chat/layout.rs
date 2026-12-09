@@ -1251,6 +1251,12 @@ impl ChatLayout {
             .detach();
     }
 
+    pub(crate) fn leave_media_channel_view(&mut self, cx: &mut Context<Self>) {
+        if self.media_channel_view_mode {
+            self.toggle_media_channel_view(cx);
+        }
+    }
+
     pub(crate) fn toggle_media_channel_view(&mut self, cx: &mut Context<Self>) {
         self.media_channel_view_mode = !self.media_channel_view_mode;
         if self.media_channel_view_mode {
