@@ -57,10 +57,10 @@ fn sync_voice_call_pip_auto_open(cx: &mut App) {
     };
     let mode = settings.read(cx).voice_call_pip_auto_open;
     let mode_changed = cx.default_global::<PipAutoOpen>().mode.replace(mode) != Some(mode);
-    let (background, returned_to_app) = observe_background(cx);
+    let background = observe_background(cx);
     let sharing_own_screen = voice.read(cx).screen_share_enabled();
     if voice.read(cx).pip_dismissed()
-        && dismissal_expires(mode, sharing_own_screen, returned_to_app, mode_changed)
+        && dismissal_expires(mode, sharing_own_screen, background, mode_changed)
     {
         voice.update(cx, |store, _| store.clear_pip_dismissed());
     }
@@ -98,23 +98,22 @@ fn should_auto_open(
 fn dismissal_expires(
     mode: VoiceCallPipAutoOpen,
     sharing_own_screen: bool,
-    returned_to_app: bool,
+    background: BackgroundState,
     mode_changed: bool,
 ) -> bool {
     let share_keeps_it_closed = mode.opens_when_sharing_screen() && sharing_own_screen;
-    mode_changed || (returned_to_app && mode.opens_when_switching_away() && !share_keeps_it_closed)
+    let in_app = background == BackgroundState::Foreground;
+    mode_changed || (in_app && mode.opens_when_switching_away() && !share_keeps_it_closed)
 }
 
-fn observe_background(cx: &mut App) -> (BackgroundState, bool) {
+fn observe_background(cx: &mut App) -> BackgroundState {
     let in_background = no_app_window_active(cx);
     let auto_open = cx.default_global::<PipAutoOpen>();
-    let was_in_background = auto_open.clock.since.is_some();
     let state = auto_open.clock.observe(in_background, Instant::now());
-    let returned_to_app = was_in_background && state == BackgroundState::Foreground;
     if state == BackgroundState::Foreground {
         auto_open.recheck = None;
     }
-    (state, returned_to_app)
+    state
 }
 
 fn no_app_window_active(cx: &mut App) -> bool {
@@ -143,9 +142,6 @@ pub fn on_call_window_activation_changed(cx: &mut App) {
 }
 
 pub fn focus_call_from_pip(pip_window: &mut Window, cx: &mut App) {
-    if let Some(voice) = VoiceStore::try_global(cx) {
-        voice.update(cx, |store, cx| store.release_pip_returning_to_call(cx));
-    }
     activate_call_window(cx);
     pip_window.remove_window();
 }
@@ -215,24 +211,45 @@ mod tests {
     #[test]
     fn a_closed_pip_comes_back_on_the_next_switch_away() {
         let mode = VoiceCallPipAutoOpen::WhenSwitchingAway;
-        assert!(dismissal_expires(mode, false, true, false));
-        assert!(!dismissal_expires(mode, false, false, false));
+        assert!(dismissal_expires(
+            mode,
+            false,
+            BackgroundState::Foreground,
+            false
+        ));
+        assert!(!dismissal_expires(
+            mode,
+            false,
+            BackgroundState::Settled,
+            false
+        ));
+    }
+
+    #[test]
+    fn returning_to_the_call_from_pip_keeps_it_closed_until_the_app_is_in_front() {
+        let mode = VoiceCallPipAutoOpen::WhenSwitchingAway;
+        assert!(!dismissal_expires(
+            mode,
+            false,
+            BackgroundState::Settled,
+            false
+        ));
+        assert!(!should_auto_open(mode, false, BackgroundState::Foreground));
     }
 
     #[test]
     fn a_closed_pip_stays_closed_for_the_rest_of_my_share() {
-        assert!(!dismissal_expires(
+        for mode in [
             VoiceCallPipAutoOpen::Always,
-            true,
-            true,
-            false
-        ));
-        assert!(!dismissal_expires(
             VoiceCallPipAutoOpen::WhenSharingScreen,
-            true,
-            true,
-            false
-        ));
+        ] {
+            assert!(!dismissal_expires(
+                mode,
+                true,
+                BackgroundState::Foreground,
+                false
+            ));
+        }
     }
 
     #[test]
@@ -240,7 +257,7 @@ mod tests {
         assert!(dismissal_expires(
             VoiceCallPipAutoOpen::WhenSharingScreen,
             true,
-            false,
+            BackgroundState::Settled,
             true
         ));
     }

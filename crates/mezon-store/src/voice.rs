@@ -960,7 +960,6 @@ pub struct VoiceStore {
     pip: Option<PipWindow>,
     pip_dismissed: bool,
     pip_presentation: Option<u64>,
-    tracked_presentation_key: Option<u64>,
     tracked_local_screen_share: bool,
     room_name: String,
     participant_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
@@ -1425,7 +1424,6 @@ impl VoiceStore {
             pip: None,
             pip_dismissed: false,
             pip_presentation: None,
-            tracked_presentation_key: None,
             tracked_local_screen_share: false,
             room_name: String::new(),
             participant_menu: None,
@@ -4285,16 +4283,11 @@ impl VoiceStore {
     }
 
     pub fn sync_presentation_pip_dismissed(&mut self) {
-        let current = self.primary_screen_key();
-        apply_presentation_pip_dismissed_sync(
-            &mut self.tracked_presentation_key,
+        apply_local_share_pip_dismissed_sync(
+            &mut self.tracked_local_screen_share,
             &mut self.pip_dismissed,
-            current,
+            self.screen_share_enabled,
         );
-        if self.screen_share_enabled && !self.tracked_local_screen_share {
-            self.pip_dismissed = false;
-        }
-        self.tracked_local_screen_share = self.screen_share_enabled;
     }
 
     pub fn show_pip_full_display_capture_warning(&self) -> bool {
@@ -4312,13 +4305,6 @@ impl VoiceStore {
 
     pub fn clear_pip_dismissed(&mut self) {
         self.pip_dismissed = false;
-    }
-
-    pub fn release_pip_returning_to_call(&mut self, cx: &mut Context<Self>) {
-        if self.pip.take().is_some() {
-            self.sync_screen_full_res();
-            cx.notify();
-        }
     }
 
     pub fn participant_menu(&self) -> Option<(&str, gpui::Point<gpui::Pixels>)> {
@@ -5680,6 +5666,7 @@ impl VoiceStore {
                 } else if message.starts_with("screen:") {
                     self.screen_share_enabled = false;
                     self.last_screen_share = None;
+                    self.sync_presentation_pip_dismissed();
                     self.end_desktop_draw(cx);
                 }
             }
@@ -6758,7 +6745,6 @@ impl VoiceStore {
         self.reconnect_healthy_since = None;
         self.remove_pip_window(cx);
         self.pip_dismissed = false;
-        self.tracked_presentation_key = None;
         self.tracked_local_screen_share = false;
         self.fullscreen_screen = None;
         self.screen_draw = ScreenDrawState::default();
@@ -6941,15 +6927,15 @@ fn next_pip_presentation(current: Option<u64>, participants: &[VoiceParticipant]
         .or_else(|| shares.next())
 }
 
-fn apply_presentation_pip_dismissed_sync(
-    tracked_presentation_key: &mut Option<u64>,
+fn apply_local_share_pip_dismissed_sync(
+    tracked_local_screen_share: &mut bool,
     pip_dismissed: &mut bool,
-    current: Option<u64>,
+    sharing: bool,
 ) {
-    if tracked_presentation_key.is_none() && current.is_some() {
+    if *tracked_local_screen_share != sharing {
         *pip_dismissed = false;
     }
-    *tracked_presentation_key = current;
+    *tracked_local_screen_share = sharing;
 }
 
 #[cfg(test)]
@@ -8801,30 +8787,31 @@ mod tests {
     }
 
     #[test]
-    fn presentation_pip_dismissed_clears_when_share_starts() {
-        let mut tracked = None;
+    fn starting_my_share_forgets_a_closed_pip() {
+        let mut tracked = false;
         let mut dismissed = true;
-        super::apply_presentation_pip_dismissed_sync(&mut tracked, &mut dismissed, Some(42));
+        super::apply_local_share_pip_dismissed_sync(&mut tracked, &mut dismissed, true);
         assert!(!dismissed);
-        assert_eq!(tracked, Some(42));
+        assert!(tracked);
     }
 
     #[test]
-    fn presentation_pip_dismissed_unchanged_while_share_continues() {
-        let mut tracked = Some(1);
+    fn a_pip_closed_during_my_share_stays_closed_until_it_ends() {
+        let mut tracked = true;
         let mut dismissed = true;
-        super::apply_presentation_pip_dismissed_sync(&mut tracked, &mut dismissed, Some(2));
+        super::apply_local_share_pip_dismissed_sync(&mut tracked, &mut dismissed, true);
         assert!(dismissed);
-        assert_eq!(tracked, Some(2));
+        super::apply_local_share_pip_dismissed_sync(&mut tracked, &mut dismissed, false);
+        assert!(!dismissed);
+        assert!(!tracked);
     }
 
     #[test]
-    fn presentation_pip_dismissed_keeps_off_when_no_share() {
-        let mut tracked = None;
-        let mut dismissed = false;
-        super::apply_presentation_pip_dismissed_sync(&mut tracked, &mut dismissed, None);
-        assert!(!dismissed);
-        assert_eq!(tracked, None);
+    fn a_pip_closed_without_my_share_stays_closed() {
+        let mut tracked = false;
+        let mut dismissed = true;
+        super::apply_local_share_pip_dismissed_sync(&mut tracked, &mut dismissed, false);
+        assert!(dismissed);
     }
 
     #[gpui::test]

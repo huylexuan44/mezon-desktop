@@ -4721,6 +4721,23 @@ fn control_bar(
         .when(channel_tools, |center| {
             center.child(raise_hand_button).children(more_button)
         })
+        .when(!channel_tools, |center| {
+            center.child(
+                circle_button(
+                    "voice-call-settings-btn",
+                    neutral_bg,
+                    neutral_hover,
+                    IconName::Settings,
+                    theme.text_primary,
+                )
+                .tooltip(Tooltip::text(mezon_i18n::t(locale, "common.settings")))
+                .on_click(|_, window, cx| {
+                    window.defer(cx, |window, cx| {
+                        crate::chat::call_settings_modal::CallSettingsModal::show(window, cx);
+                    });
+                }),
+            )
+        })
         .child(leave_button);
 
     div()

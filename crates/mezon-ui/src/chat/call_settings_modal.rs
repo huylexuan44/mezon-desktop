@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, Entity, FocusHandle, FontWeight, SharedString, Subscription, Window, div,
-    prelude::*, px,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, FontWeight, SharedString,
+    Subscription, Window, div, prelude::*, px,
 };
 use mezon_store::{Settings, VoiceCallPipAutoOpen};
 
@@ -8,6 +8,7 @@ use crate::app::shell::Shell;
 use crate::components::primitives::{
     Dropdown, DropdownTriggerStyle, Icon, IconName, h_flex, v_flex,
 };
+use crate::meeting::MeetingView;
 use crate::theme::ActiveTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,8 @@ fn pip_trigger_index(mode: VoiceCallPipAutoOpen) -> Option<usize> {
     VoiceCallPipAutoOpen::ALL.iter().position(|m| *m == mode)
 }
 
+impl EventEmitter<DismissEvent> for CallSettingsModal {}
+
 pub struct CallSettingsModal {
     focus_handle: FocusHandle,
     settings: Entity<Settings>,
@@ -68,6 +71,10 @@ impl CallSettingsModal {
         let view = cx.new(|cx| Self::new(settings, cx));
         let focus_handle = view.read(cx).focus_handle.clone();
         window.focus(&focus_handle, cx);
+        if let Some(Some(meeting)) = window.root::<MeetingView>() {
+            meeting.update(cx, |meeting, cx| meeting.show_modal(view, window, cx));
+            return;
+        }
         Shell::global(cx).update(cx, |shell, cx| shell.show_modal(view.into(), cx));
     }
 
@@ -94,6 +101,7 @@ impl CallSettingsModal {
             cx.notify();
             return;
         }
+        cx.emit(DismissEvent);
         let owner = cx.entity_id();
         Shell::global(cx).update(cx, |shell, cx| shell.close_modal_if_current(owner, cx));
     }
