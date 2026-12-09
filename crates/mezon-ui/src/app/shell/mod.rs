@@ -96,7 +96,7 @@ impl Render for StackedModalHost {
             .key_context("menu")
             .on_action(cx.listener(|_, _: &::menu::Cancel, window, cx| {
                 Shell::global(cx).update(cx, |shell, cx| {
-                    if shell.modal_backdrop_dismissible {
+                    if shell.modal_keyboard_dismissible {
                         shell.dismiss_modal(window, cx);
                     }
                 });
@@ -120,6 +120,7 @@ pub struct Shell {
     modal_restore_focus: Option<gpui::FocusHandle>,
     modal_fullscreen: bool,
     modal_backdrop_dismissible: bool,
+    modal_keyboard_dismissible: bool,
     command_palette_open: bool,
     next_id: usize,
 }
@@ -136,6 +137,7 @@ impl Shell {
             modal_restore_focus: None,
             modal_fullscreen: false,
             modal_backdrop_dismissible: true,
+            modal_keyboard_dismissible: true,
             command_palette_open: false,
             next_id: 0,
         });
@@ -330,6 +332,7 @@ impl Shell {
         self.command_palette_open = false;
         self.modal_fullscreen = false;
         self.modal_backdrop_dismissible = true;
+        self.modal_keyboard_dismissible = true;
         self.modal = Some(view);
         cx.notify();
     }
@@ -352,6 +355,7 @@ impl Shell {
 
     pub fn set_modal_backdrop_dismissible(&mut self, dismissible: bool) {
         self.modal_backdrop_dismissible = dismissible;
+        self.modal_keyboard_dismissible = dismissible;
     }
 
     pub fn modal_backdrop_dismissible(&self) -> bool {
@@ -397,6 +401,7 @@ impl Shell {
         self.command_palette_open = false;
         self.modal_fullscreen = false;
         self.modal_backdrop_dismissible = true;
+        self.modal_keyboard_dismissible = true;
         self.modal = Some(host.into());
         cx.notify();
     }
@@ -1300,7 +1305,7 @@ impl Shell {
         });
         let focus_handle = view.read(cx).focus_handle.clone();
         self.show_modal_restoring_focus(view.into(), window, cx);
-        self.modal_backdrop_dismissible = false;
+        self.set_modal_backdrop_dismissible(false);
         window.focus(&focus_handle, cx);
     }
 
@@ -1695,6 +1700,7 @@ impl Shell {
     fn pop_modal(&mut self, cx: &mut Context<Self>) -> Option<gpui::FocusHandle> {
         self.modal.take()?;
         self.modal_backdrop_dismissible = true;
+        self.modal_keyboard_dismissible = true;
         let focus = if let Some((underlay, fullscreen, command_palette_open, focus_handle)) =
             self.modal_underlay.take()
         {
@@ -1731,6 +1737,7 @@ impl Shell {
         self.command_palette_open = false;
         self.modal_fullscreen = false;
         self.modal_backdrop_dismissible = true;
+        self.modal_keyboard_dismissible = true;
         cx.notify();
     }
 
@@ -1825,8 +1832,11 @@ impl Shell {
                         .occlude()
                         .key_context("modal_backdrop")
                         .on_action(|_: &::menu::Cancel, window, cx| {
-                            Shell::global(cx)
-                                .update(cx, |shell, cx| shell.dismiss_modal(window, cx));
+                            Shell::global(cx).update(cx, |shell, cx| {
+                                if shell.modal_keyboard_dismissible {
+                                    shell.dismiss_modal(window, cx);
+                                }
+                            });
                         })
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             Shell::global(cx).update(cx, |shell, cx| {
@@ -1959,10 +1969,77 @@ mod tests {
             });
         });
         assert!(!shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible));
+        assert!(!shell.read_with(cx, |shell, _| shell.modal_keyboard_dismissible));
         cx.update(|cx| {
             shell.update(cx, |shell, cx| shell.close_modal(cx));
         });
         assert!(shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible));
+        assert!(shell.read_with(cx, |shell, _| shell.modal_keyboard_dismissible));
+    }
+
+    struct FocusableStubModal {
+        focus_handle: gpui::FocusHandle,
+    }
+
+    impl Render for FocusableStubModal {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle).size_full()
+        }
+    }
+
+    struct OverlayHost {
+        shell: Entity<Shell>,
+    }
+
+    impl Render for OverlayHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.shell.clone())
+        }
+    }
+
+    fn modal_survives_escape(
+        cx: &mut TestAppContext,
+        open: impl FnOnce(&mut Shell, AnyView, &mut Context<Shell>),
+    ) -> bool {
+        let shell = cx.update(Shell::init);
+        let host_shell = shell.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| OverlayHost { shell: host_shell });
+        let modal = cx.update(|_, cx| {
+            cx.new(|cx| FocusableStubModal {
+                focus_handle: cx.focus_handle(),
+            })
+        });
+        let focus_handle = modal.read_with(cx, |modal, _| modal.focus_handle.clone());
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| open(shell, modal.into(), cx));
+            window.focus(&focus_handle, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(::menu::Cancel);
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| shell.has_modal())
+    }
+
+    #[gpui::test]
+    fn escape_closes_a_dismissible_modal(cx: &mut TestAppContext) {
+        assert!(!modal_survives_escape(cx, |shell, view, cx| {
+            shell.show_modal(view, cx);
+        }));
+    }
+
+    #[gpui::test]
+    fn escape_cannot_close_a_modal_marked_not_dismissible(cx: &mut TestAppContext) {
+        assert!(modal_survives_escape(cx, |shell, view, cx| {
+            shell.show_modal(view, cx);
+            shell.set_modal_backdrop_dismissible(false);
+        }));
+    }
+
+    #[gpui::test]
+    fn escape_still_closes_a_keyboard_dismiss_only_modal(cx: &mut TestAppContext) {
+        assert!(!modal_survives_escape(cx, |shell, view, cx| {
+            shell.show_modal_keyboard_dismiss_only(view, cx);
+        }));
     }
 
     #[gpui::test]
