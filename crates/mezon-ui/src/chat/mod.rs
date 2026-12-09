@@ -4,6 +4,7 @@ pub mod area;
 pub mod avatar_frames;
 pub use mezon_canvas::{CanvasPopoverPanel, CanvasView, canvas_popover_on_open};
 pub mod call_actions;
+pub mod call_settings_modal;
 pub mod call_window;
 pub mod channel_app_bar;
 pub mod channel_header;

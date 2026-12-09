@@ -1,8 +1,52 @@
-use gpui::{AnyWindowHandle, App, AppContext, Entity, Window};
+use std::time::{Duration, Instant};
+
+use gpui::{AnyWindowHandle, App, AppContext, Entity, Global, Subscription, Task, Window};
 use mezon_store::{Settings, VoiceCallPipAutoOpen, VoiceStore};
 
 use crate::app::main_window::{activate_main_window, handle as main_window_handle};
 use crate::chat::screen_share_pip::open_voice_call_pip;
+
+const BACKGROUND_GRACE: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundState {
+    Foreground,
+    Settling(Duration),
+    Settled,
+}
+
+#[derive(Default)]
+struct BackgroundClock {
+    since: Option<Instant>,
+}
+
+impl BackgroundClock {
+    fn observe(&mut self, in_background: bool, now: Instant) -> BackgroundState {
+        if !in_background {
+            self.since = None;
+            return BackgroundState::Foreground;
+        }
+        let since = *self.since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= BACKGROUND_GRACE {
+            BackgroundState::Settled
+        } else {
+            BackgroundState::Settling(BACKGROUND_GRACE - elapsed)
+        }
+    }
+}
+
+struct ActivationProbe;
+
+#[derive(Default)]
+struct PipAutoOpen {
+    clock: BackgroundClock,
+    recheck: Option<Task<()>>,
+    mode: Option<VoiceCallPipAutoOpen>,
+    _main_window_activation: Option<(Entity<ActivationProbe>, Subscription)>,
+}
+
+impl Global for PipAutoOpen {}
 
 fn sync_voice_call_pip_auto_open(cx: &mut App) {
     let Some(settings) = Settings::try_global(cx) else {
@@ -12,20 +56,28 @@ fn sync_voice_call_pip_auto_open(cx: &mut App) {
         return;
     };
     let mode = settings.read(cx).voice_call_pip_auto_open;
-    let store = voice.read(cx);
-    if store.pip_open()
-        || store.pip_dismissed()
-        || store.pip_would_be_captured()
-        || store.connection().connected_channel().is_none()
-        || store.primary_screen_key().is_none()
+    let mode_changed = cx.default_global::<PipAutoOpen>().mode.replace(mode) != Some(mode);
+    let (background, returned_to_app) = observe_background(cx);
+    let sharing_own_screen = voice.read(cx).screen_share_enabled();
+    if voice.read(cx).pip_dismissed()
+        && dismissal_expires(mode, sharing_own_screen, returned_to_app, mode_changed)
     {
+        voice.update(cx, |store, _| store.clear_pip_dismissed());
+    }
+    let store = voice.read(cx);
+    let eligible = !store.pip_open()
+        && !store.pip_dismissed()
+        && !store.pip_would_be_captured()
+        && store.connection().connected_channel().is_some();
+    if !eligible {
         return;
     }
-    let should_open = match mode {
-        VoiceCallPipAutoOpen::Never => false,
-        VoiceCallPipAutoOpen::OnShare => true,
-        VoiceCallPipAutoOpen::WhenCallWindowInactive => !call_window_is_active(cx),
-    };
+    if let BackgroundState::Settling(remaining) = background
+        && mode.opens_when_switching_away()
+    {
+        schedule_recheck(remaining, cx);
+    }
+    let should_open = should_auto_open(mode, sharing_own_screen, background);
     if !should_open {
         return;
     }
@@ -34,23 +86,66 @@ fn sync_voice_call_pip_auto_open(cx: &mut App) {
     }
 }
 
-pub fn on_call_window_activation_changed(cx: &mut App) {
-    cx.defer(|cx| {
-        if !call_window_is_active(cx) {
+fn should_auto_open(
+    mode: VoiceCallPipAutoOpen,
+    sharing_own_screen: bool,
+    background: BackgroundState,
+) -> bool {
+    (mode.opens_when_sharing_screen() && sharing_own_screen)
+        || (mode.opens_when_switching_away() && background == BackgroundState::Settled)
+}
+
+fn dismissal_expires(
+    mode: VoiceCallPipAutoOpen,
+    sharing_own_screen: bool,
+    returned_to_app: bool,
+    mode_changed: bool,
+) -> bool {
+    let share_keeps_it_closed = mode.opens_when_sharing_screen() && sharing_own_screen;
+    mode_changed || (returned_to_app && mode.opens_when_switching_away() && !share_keeps_it_closed)
+}
+
+fn observe_background(cx: &mut App) -> (BackgroundState, bool) {
+    let in_background = no_app_window_active(cx);
+    let auto_open = cx.default_global::<PipAutoOpen>();
+    let was_in_background = auto_open.clock.since.is_some();
+    let state = auto_open.clock.observe(in_background, Instant::now());
+    let returned_to_app = was_in_background && state == BackgroundState::Foreground;
+    if state == BackgroundState::Foreground {
+        auto_open.recheck = None;
+    }
+    (state, returned_to_app)
+}
+
+fn no_app_window_active(cx: &mut App) -> bool {
+    cx.windows().into_iter().all(|handle| {
+        cx.update_window(handle, |_, window, _| !window.is_window_active())
+            .unwrap_or(false)
+    })
+}
+
+fn schedule_recheck(delay: Duration, cx: &mut App) {
+    if cx.default_global::<PipAutoOpen>().recheck.is_some() {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(delay).await;
+        cx.update(|cx| {
+            cx.default_global::<PipAutoOpen>().recheck = None;
             sync_voice_call_pip_auto_open(cx);
-            return;
-        }
-        let reopens_on_leave = Settings::try_global(cx).is_some_and(|settings| {
-            settings.read(cx).voice_call_pip_auto_open
-                == VoiceCallPipAutoOpen::WhenCallWindowInactive
         });
-        if reopens_on_leave && let Some(voice) = VoiceStore::try_global(cx) {
-            voice.update(cx, |store, _| store.clear_pip_dismissed_on_call_focus());
-        }
     });
+    cx.default_global::<PipAutoOpen>().recheck = Some(task);
+}
+
+pub fn on_call_window_activation_changed(cx: &mut App) {
+    cx.defer(sync_voice_call_pip_auto_open);
 }
 
 pub fn focus_call_from_pip(pip_window: &mut Window, cx: &mut App) {
+    if let Some(voice) = VoiceStore::try_global(cx) {
+        voice.update(cx, |store, cx| store.release_pip_returning_to_call(cx));
+    }
     activate_call_window(cx);
     pip_window.remove_window();
 }
@@ -68,8 +163,33 @@ pub fn install_voice_call_pip_observers(cx: &mut App) {
     let Some(voice) = VoiceStore::try_global(cx) else {
         return;
     };
+    observe_main_window_activation(cx);
     cx.observe(&voice, |_, cx: &mut App| sync_voice_call_pip_auto_open(cx))
         .detach();
+    if let Some(settings) = Settings::try_global(cx) {
+        cx.observe(&settings, |_, cx: &mut App| {
+            sync_voice_call_pip_auto_open(cx)
+        })
+        .detach();
+    }
+}
+
+fn observe_main_window_activation(cx: &mut App) {
+    let Some(main) = main_window_handle(cx) else {
+        return;
+    };
+    let probe = cx.new(|_| ActivationProbe);
+    let subscription = cx
+        .update_window(main, |_, window, cx| {
+            probe.update(cx, |_, cx| {
+                cx.observe_window_activation(window, |_, _, cx| {
+                    on_call_window_activation_changed(cx)
+                })
+            })
+        })
+        .ok();
+    cx.default_global::<PipAutoOpen>()._main_window_activation =
+        subscription.map(|subscription| (probe, subscription));
 }
 
 fn meeting_call_window(cx: &App) -> Option<AnyWindowHandle> {
@@ -88,10 +208,135 @@ fn activate_call_window(cx: &mut App) -> Option<AnyWindowHandle> {
     Some(meeting)
 }
 
-fn call_window_is_active(cx: &mut App) -> bool {
-    let Some(handle) = meeting_call_window(cx).or_else(|| main_window_handle(cx)) else {
-        return true;
-    };
-    cx.update_window(handle, |_, window, _| window.is_window_active())
-        .unwrap_or(true)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_pip_comes_back_on_the_next_switch_away() {
+        let mode = VoiceCallPipAutoOpen::WhenSwitchingAway;
+        assert!(dismissal_expires(mode, false, true, false));
+        assert!(!dismissal_expires(mode, false, false, false));
+    }
+
+    #[test]
+    fn a_closed_pip_stays_closed_for_the_rest_of_my_share() {
+        assert!(!dismissal_expires(
+            VoiceCallPipAutoOpen::Always,
+            true,
+            true,
+            false
+        ));
+        assert!(!dismissal_expires(
+            VoiceCallPipAutoOpen::WhenSharingScreen,
+            true,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn picking_another_option_forgets_a_closed_pip() {
+        assert!(dismissal_expires(
+            VoiceCallPipAutoOpen::WhenSharingScreen,
+            true,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn never_opens_on_its_own() {
+        for background in [
+            BackgroundState::Foreground,
+            BackgroundState::Settling(BACKGROUND_GRACE),
+            BackgroundState::Settled,
+        ] {
+            assert!(!should_auto_open(
+                VoiceCallPipAutoOpen::Never,
+                true,
+                background
+            ));
+        }
+    }
+
+    #[test]
+    fn sharing_my_screen_opens_without_leaving_the_app() {
+        let mode = VoiceCallPipAutoOpen::WhenSharingScreen;
+        assert!(should_auto_open(mode, true, BackgroundState::Foreground));
+        assert!(!should_auto_open(mode, false, BackgroundState::Settled));
+    }
+
+    #[test]
+    fn switching_away_opens_only_once_the_grace_has_passed() {
+        let mode = VoiceCallPipAutoOpen::WhenSwitchingAway;
+        assert!(!should_auto_open(mode, true, BackgroundState::Foreground));
+        assert!(!should_auto_open(
+            mode,
+            false,
+            BackgroundState::Settling(BACKGROUND_GRACE)
+        ));
+        assert!(should_auto_open(mode, false, BackgroundState::Settled));
+    }
+
+    #[test]
+    fn always_opens_on_either_trigger() {
+        let mode = VoiceCallPipAutoOpen::Always;
+        assert!(should_auto_open(mode, true, BackgroundState::Foreground));
+        assert!(should_auto_open(mode, false, BackgroundState::Settled));
+        assert!(!should_auto_open(mode, false, BackgroundState::Foreground));
+    }
+
+    #[test]
+    fn foreground_never_settles() {
+        let mut clock = BackgroundClock::default();
+        let now = Instant::now();
+        assert_eq!(clock.observe(false, now), BackgroundState::Foreground);
+        assert_eq!(
+            clock.observe(false, now + BACKGROUND_GRACE * 2),
+            BackgroundState::Foreground
+        );
+    }
+
+    #[test]
+    fn a_brief_focus_loss_does_not_settle() {
+        let mut clock = BackgroundClock::default();
+        let now = Instant::now();
+        assert_eq!(
+            clock.observe(true, now),
+            BackgroundState::Settling(BACKGROUND_GRACE)
+        );
+        let half = BACKGROUND_GRACE / 2;
+        assert_eq!(
+            clock.observe(true, now + half),
+            BackgroundState::Settling(BACKGROUND_GRACE - half)
+        );
+        assert_eq!(
+            clock.observe(false, now + half),
+            BackgroundState::Foreground
+        );
+    }
+
+    #[test]
+    fn staying_in_background_past_the_grace_settles() {
+        let mut clock = BackgroundClock::default();
+        let now = Instant::now();
+        clock.observe(true, now);
+        assert_eq!(
+            clock.observe(true, now + BACKGROUND_GRACE),
+            BackgroundState::Settled
+        );
+    }
+
+    #[test]
+    fn returning_to_the_app_restarts_the_grace() {
+        let mut clock = BackgroundClock::default();
+        let now = Instant::now();
+        clock.observe(true, now);
+        clock.observe(false, now + BACKGROUND_GRACE * 2);
+        assert_eq!(
+            clock.observe(true, now + BACKGROUND_GRACE * 3),
+            BackgroundState::Settling(BACKGROUND_GRACE)
+        );
+    }
 }

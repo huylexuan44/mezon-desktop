@@ -961,6 +961,7 @@ pub struct VoiceStore {
     pip_dismissed: bool,
     pip_presentation: Option<u64>,
     tracked_presentation_key: Option<u64>,
+    tracked_local_screen_share: bool,
     room_name: String,
     participant_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     pending_kick: Option<(String, String)>,
@@ -1425,6 +1426,7 @@ impl VoiceStore {
             pip_dismissed: false,
             pip_presentation: None,
             tracked_presentation_key: None,
+            tracked_local_screen_share: false,
             room_name: String::new(),
             participant_menu: None,
             pending_kick: None,
@@ -4246,7 +4248,8 @@ impl VoiceStore {
                 .update(cx, |_, window, _| window.remove_window());
         }
         self.pip = Some(PipWindow { handle });
-        self.pip_presentation = self.primary_screen_key();
+        self.pip_presentation =
+            next_pip_presentation(self.primary_screen_key(), &self.participants);
         self.fullscreen_screen = None;
         self.pip_dismissed = false;
         self.sync_screen_full_res();
@@ -4288,6 +4291,10 @@ impl VoiceStore {
             &mut self.pip_dismissed,
             current,
         );
+        if self.screen_share_enabled && !self.tracked_local_screen_share {
+            self.pip_dismissed = false;
+        }
+        self.tracked_local_screen_share = self.screen_share_enabled;
     }
 
     pub fn show_pip_full_display_capture_warning(&self) -> bool {
@@ -4300,11 +4307,18 @@ impl VoiceStore {
             && self
                 .last_screen_share
                 .as_ref()
-                .is_some_and(|(pick, _)| mezon_voice::pick_is_full_display(pick))
+                .is_none_or(|(pick, _)| mezon_voice::pick_is_full_display(pick))
     }
 
-    pub fn clear_pip_dismissed_on_call_focus(&mut self) {
+    pub fn clear_pip_dismissed(&mut self) {
         self.pip_dismissed = false;
+    }
+
+    pub fn release_pip_returning_to_call(&mut self, cx: &mut Context<Self>) {
+        if self.pip.take().is_some() {
+            self.sync_screen_full_res();
+            cx.notify();
+        }
     }
 
     pub fn participant_menu(&self) -> Option<(&str, gpui::Point<gpui::Pixels>)> {
@@ -6745,6 +6759,7 @@ impl VoiceStore {
         self.remove_pip_window(cx);
         self.pip_dismissed = false;
         self.tracked_presentation_key = None;
+        self.tracked_local_screen_share = false;
         self.fullscreen_screen = None;
         self.screen_draw = ScreenDrawState::default();
         self.screen_draw_editor = None;
@@ -6917,7 +6932,10 @@ fn validate_sound_bytes(
 }
 
 fn next_pip_presentation(current: Option<u64>, participants: &[VoiceParticipant]) -> Option<u64> {
-    let mut shares = participants.iter().filter_map(|p| p.screenshare);
+    let mut shares = participants
+        .iter()
+        .filter(|p| !p.is_local)
+        .filter_map(|p| p.screenshare);
     current
         .filter(|key| shares.clone().any(|share| share == *key))
         .or_else(|| shares.next())
@@ -8381,6 +8399,18 @@ mod tests {
         assert_eq!(super::next_pip_presentation(Some(2), &both), Some(2));
         assert_eq!(super::next_pip_presentation(Some(3), &both), Some(1));
         assert_eq!(super::next_pip_presentation(Some(2), &[]), None);
+    }
+
+    #[test]
+    fn the_popped_out_share_is_never_your_own_screen() {
+        let mut own = voice_participant("me", Some(7));
+        own.is_local = true;
+        let remote = voice_participant("b", Some(2));
+        assert_eq!(super::next_pip_presentation(Some(7), &[own.clone()]), None);
+        assert_eq!(
+            super::next_pip_presentation(Some(7), &[own, remote]),
+            Some(2)
+        );
     }
 
     #[test]
