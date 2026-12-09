@@ -11,6 +11,8 @@ pub mod power;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod startup_notification;
 pub mod tray;
+#[cfg(any(windows, test))]
+mod win_pipe;
 pub mod window_icon;
 
 pub(crate) fn ensure_http_url(url: &str) -> anyhow::Result<()> {
