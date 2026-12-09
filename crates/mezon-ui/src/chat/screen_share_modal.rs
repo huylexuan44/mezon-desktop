@@ -1023,7 +1023,7 @@ pub fn start_screen_share_flow(
     let modal =
         cx.new(|cx| ScreenShareModal::new(ShareTarget::Voice(voice), settings, portal, window, cx));
     if let Some(Some(meeting)) = window.root::<MeetingView>() {
-        meeting.update(cx, |view, cx| view.show_share_modal(modal, window, cx));
+        meeting.update(cx, |view, cx| view.show_modal(modal, window, cx));
         return;
     }
     Shell::global(cx).update(cx, |shell, cx| shell.show_modal(modal.into(), cx));

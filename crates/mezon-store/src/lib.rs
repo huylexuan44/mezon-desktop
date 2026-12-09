@@ -647,7 +647,7 @@ pub struct Settings {
     pub quick_reaction_enabled: bool,
     #[serde(default)]
     pub quick_reaction_emoji_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, rename = "voice_call_pip_auto_open_v2")]
     pub voice_call_pip_auto_open: voice_call_pip_auto_open::VoiceCallPipAutoOpen,
 }
 
@@ -971,6 +971,33 @@ mod settings_tests {
     }
 
     use super::{ActivityStripDismissal, Settings};
+    use crate::VoiceCallPipAutoOpen;
+
+    #[test]
+    fn automatic_pip_starts_off_even_where_the_old_default_was_saved() {
+        let fresh: Settings = serde_json::from_str("{}").expect("empty settings parse");
+        assert_eq!(fresh.voice_call_pip_auto_open, VoiceCallPipAutoOpen::Never);
+        let legacy = r#"{"voice_call_pip_auto_open":"when_call_window_inactive"}"#;
+        let settings: Settings = serde_json::from_str(legacy).expect("legacy settings parse");
+        assert_eq!(
+            settings.voice_call_pip_auto_open,
+            VoiceCallPipAutoOpen::Never
+        );
+    }
+
+    #[test]
+    fn a_chosen_pip_trigger_survives_a_roundtrip() {
+        let settings = Settings {
+            voice_call_pip_auto_open: VoiceCallPipAutoOpen::WhenSharingScreen,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("encode");
+        let restored: Settings = serde_json::from_str(&json).expect("decode");
+        assert_eq!(
+            restored.voice_call_pip_auto_open,
+            VoiceCallPipAutoOpen::WhenSharingScreen
+        );
+    }
 
     #[test]
     fn a_settings_file_written_before_the_tour_existed_still_parses() {

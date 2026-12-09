@@ -4721,6 +4721,23 @@ fn control_bar(
         .when(channel_tools, |center| {
             center.child(raise_hand_button).children(more_button)
         })
+        .when(!channel_tools, |center| {
+            center.child(
+                circle_button(
+                    "voice-call-settings-btn",
+                    neutral_bg,
+                    neutral_hover,
+                    IconName::Settings,
+                    theme.text_primary,
+                )
+                .tooltip(Tooltip::text(mezon_i18n::t(locale, "common.settings")))
+                .on_click(|_, window, cx| {
+                    window.defer(cx, |window, cx| {
+                        crate::chat::call_settings_modal::CallSettingsModal::show(window, cx);
+                    });
+                }),
+            )
+        })
         .child(leave_button);
 
     div()
@@ -5333,7 +5350,20 @@ impl Render for VoiceMorePanel {
                 })),
             );
         }
-        menu
+        menu.child(divider()).child(
+            action_row(
+                "voice-more-settings",
+                IconName::Settings,
+                mezon_i18n::t(&self.locale, "common.settings"),
+                text_color.into(),
+            )
+            .on_click(cx.listener(|_, _, window, cx| {
+                cx.emit(DismissEvent);
+                window.defer(cx, |window, cx| {
+                    crate::chat::call_settings_modal::CallSettingsModal::show(window, cx);
+                });
+            })),
+        )
     }
 }
 
@@ -6766,7 +6796,7 @@ pub(crate) fn build_pip_cards(cx: &App, store: &VoiceStore) -> Vec<VideoCell> {
     for p in store
         .participants()
         .iter()
-        .filter(|p| p.screenshare.is_some())
+        .filter(|p| !p.is_local && p.screenshare.is_some())
     {
         let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
         cells.push(VideoCell::screen(p, name, avatar, raw));

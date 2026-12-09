@@ -3462,7 +3462,6 @@ impl ChatLayout {
                                     store.set_push_to_talk(false, cx);
                                 });
                             }
-                            crate::app::voice_call_pip::on_call_window_activation_changed(cx);
                             cx.notify();
                         }));
                 }

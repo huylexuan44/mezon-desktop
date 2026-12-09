@@ -1,10 +1,10 @@
 use crate::components::primitives::{Label, Slider, SliderEvent, SliderState, h_flex, v_flex};
 use crate::theme::{ActiveTheme, Theme};
 use gpui::{
-    App, ClickEvent, Context, Entity, SharedString, Subscription, Task, WeakEntity, Window,
-    deferred, div, prelude::*, px,
+    App, ClickEvent, Context, Entity, Subscription, Task, WeakEntity, Window, deferred, div,
+    prelude::*, px,
 };
-use mezon_store::{AudioDeviceInfo, AudioStore, Settings, VoiceCallPipAutoOpen};
+use mezon_store::{AudioDeviceInfo, AudioStore, Settings};
 
 pub struct VoicePage {
     settings: Entity<Settings>,
@@ -293,77 +293,6 @@ impl Render for VoicePage {
                                             ),
                                     ),
                             ),
-                    )
-                    .child(
-                        v_flex()
-                            .mt_4()
-                            .gap_2()
-                            .child(
-                                Label::new(mezon_i18n::t(&locale, "setting.voice.pipAutoOpen"))
-                                    .text_color(theme.text_primary),
-                            )
-                            .child({
-                                let current = self.settings.read(cx).voice_call_pip_auto_open;
-                                let settings = self.settings.clone();
-                                let handle = this_handle.clone();
-                                h_flex()
-                                    .gap_2()
-                                    .children(VoiceCallPipAutoOpen::ALL.into_iter().map(
-                                        |mode| {
-                                            let label_key = match mode {
-                                                VoiceCallPipAutoOpen::Never => {
-                                                    "setting.voice.pipAutoOpen.never"
-                                                }
-                                                VoiceCallPipAutoOpen::OnShare => {
-                                                    "setting.voice.pipAutoOpen.onShare"
-                                                }
-                                                VoiceCallPipAutoOpen::WhenCallWindowInactive => {
-                                                    "setting.voice.pipAutoOpen.whenInactive"
-                                                }
-                                            };
-                                            let active = current == mode;
-                                            let settings = settings.clone();
-                                            let handle = handle.clone();
-                                            let chip_bg: gpui::Fill = if active {
-                                                theme.brand.into()
-                                            } else {
-                                                theme.bg_primary.into()
-                                            };
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "pip-auto-open-{mode:?}"
-                                                )))
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_lg()
-                                                .cursor_pointer()
-                                                .bg(chip_bg)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .child(
-                                                    Label::new(mezon_i18n::t(
-                                                        &locale,
-                                                        label_key,
-                                                    ))
-                                                    .text_sm()
-                                                    .text_color(if active {
-                                                        gpui::white()
-                                                    } else {
-                                                        theme.text_primary.into()
-                                                    }),
-                                                )
-                                                .on_click(move |_, _, cx| {
-                                                    settings.update(cx, |s, _| {
-                                                        s.voice_call_pip_auto_open = mode;
-                                                    });
-                                                    mezon_store::schedule_settings_save(
-                                                        &settings, cx,
-                                                    );
-                                                    handle.update(cx, |_, cx| cx.notify());
-                                                })
-                                        },
-                                    ))
-                            }),
                     )
                     // Mic Test section
                     .child(
