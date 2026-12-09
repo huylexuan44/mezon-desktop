@@ -624,6 +624,19 @@ impl From<ApiClanDesc> for Clan {
 pub struct AcceptInviteResult {
     pub clan_id: ClanId,
     pub channel_id: ChannelId,
+    pub join_pending: bool,
+}
+
+fn accept_result_from(res: &api::InviteUserRes) -> Result<AcceptInviteResult, AcceptInviteError> {
+    if res.clan_id == 0 {
+        Err(AcceptInviteError::Failed("cannot join clan".into()))
+    } else {
+        Ok(AcceptInviteResult {
+            clan_id: ClanId(res.clan_id),
+            channel_id: ChannelId(res.channel_id),
+            join_pending: res.join_pending,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1295,16 +1308,7 @@ impl ClanList {
                 .invite_user(invite_id)
                 .await
                 .map_err(|e| AcceptInviteError::Failed(e.to_string()))
-                .and_then(|res| {
-                    if res.clan_id == 0 {
-                        Err(AcceptInviteError::Failed("cannot join clan".into()))
-                    } else {
-                        Ok(AcceptInviteResult {
-                            clan_id: ClanId(res.clan_id),
-                            channel_id: ChannelId(res.channel_id),
-                        })
-                    }
-                });
+                .and_then(|res| accept_result_from(&res));
             let _ = this.update(cx, |this, cx| {
                 this.joining_invite_urls.remove(&invite_url_for_task);
                 if this.reset_generation != generation {
@@ -1315,8 +1319,10 @@ impl ClanList {
                         this.invite_join_failed_urls.remove(&invite_url_for_task);
                         // `select_clan` runs the clan load, which joins the chat
                         // once the channel listing has landed.
-                        this.select_clan(accept.clan_id, cx);
-                        this.reload(cx);
+                        if !accept.join_pending {
+                            this.select_clan(accept.clan_id, cx);
+                            this.reload(cx);
+                        }
                     }
                     Err(AcceptInviteError::AlreadyJoining) => {}
                     Err(_) => {
@@ -3154,5 +3160,49 @@ mod tests {
                 "a rejected leave must not drop the clan locally"
             );
         });
+    }
+
+    #[test]
+    fn accept_result_from_maps_pending_and_zero_clan() {
+        let zero = api::InviteUserRes {
+            clan_id: 0,
+            channel_id: 10,
+            join_pending: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            accept_result_from(&zero),
+            Err(AcceptInviteError::Failed("cannot join clan".into()))
+        );
+
+        let pending = api::InviteUserRes {
+            clan_id: 42,
+            channel_id: 99,
+            join_pending: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            accept_result_from(&pending),
+            Ok(AcceptInviteResult {
+                clan_id: ClanId(42),
+                channel_id: ChannelId(99),
+                join_pending: true,
+            })
+        );
+
+        let joined = api::InviteUserRes {
+            clan_id: 42,
+            channel_id: 99,
+            join_pending: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            accept_result_from(&joined),
+            Ok(AcceptInviteResult {
+                clan_id: ClanId(42),
+                channel_id: ChannelId(99),
+                join_pending: false,
+            })
+        );
     }
 }

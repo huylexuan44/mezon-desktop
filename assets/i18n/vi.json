@@ -3195,6 +3195,8 @@
   "invitation.acceptModal.memberCount": "{{count}} Thành viên",
   "invitation.acceptModal.memberCount_plural": "{{count}} Thành viên",
   "invitation.acceptModal.noThanks": "Không, cảm ơn",
+  "invitation.acceptModal.requestSentDesc": "Yêu cầu tham gia clan của bạn đang chờ chủ sở hữu clan phê duyệt.",
+  "invitation.acceptModal.requestSentTitle": "Đã gửi yêu cầu tham gia",
   "invitation.acceptModal.title": "Tham gia Clan",
   "invitation.acceptModal.toast.alreadyMember": "Bạn đã là thành viên rồi!",
   "invitation.buttons.cancel": "Hủy",

@@ -3195,6 +3195,8 @@
   "invitation.acceptModal.memberCount": "{{count}} Учасник",
   "invitation.acceptModal.memberCount_plural": "{{count}} Учасників",
   "invitation.acceptModal.noThanks": "Ні, дякую",
+  "invitation.acceptModal.requestSentDesc": "Your request to join this clan is waiting for approval from the clan owner.",
+  "invitation.acceptModal.requestSentTitle": "Join request sent",
   "invitation.acceptModal.title": "Приєднатися до клану",
   "invitation.acceptModal.toast.alreadyMember": "Ви вже учасник!",
   "invitation.buttons.cancel": "Скасувати",

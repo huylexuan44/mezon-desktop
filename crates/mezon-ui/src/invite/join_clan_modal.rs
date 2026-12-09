@@ -52,6 +52,7 @@ pub struct JoinClanModal {
     invite_id: String,
     locale: SharedString,
     joining: bool,
+    join_pending: bool,
     error: Option<SharedString>,
     image_cache: Entity<LruImageCache>,
     frame_cache: Entity<LruImageCache>,
@@ -128,6 +129,7 @@ impl JoinClanModal {
                 invite_id,
                 locale,
                 joining: false,
+                join_pending: false,
                 error: None,
                 image_cache: cx.new(|cx| {
                     LruImageCache::avatar_thumbnail_small(
@@ -150,7 +152,7 @@ impl JoinClanModal {
     }
 
     fn accept(&mut self, cx: &mut Context<Self>) {
-        if self.joining {
+        if self.joining || self.join_pending {
             return;
         }
         let action = invite_click(InviteStore::global(cx).read(cx).state(), |id| {
@@ -179,6 +181,9 @@ impl JoinClanModal {
             let _ = this.update(cx, |this, cx| {
                 this.joining = false;
                 match result {
+                    Ok(accepted) if accepted.join_pending => {
+                        this.join_pending = true;
+                    }
                     Ok(accepted) => {
                         open_clan(accepted.clan_id, accepted.channel_id, cx);
                         Self::close(cx);
@@ -298,14 +303,83 @@ impl Render for JoinClanModal {
         let badge = decorate_avatar(badge, px(LOGO_PX), clan_frame, self.frame_cache.clone());
 
         let loading = matches!(state, InviteState::Loading);
-        let accepting = self.joining;
-        let accept_label: SharedString = if accepting {
-            mezon_i18n::t(&locale, "invitation.acceptModal.joining").into()
-        } else {
-            mezon_i18n::t(&locale, "invitation.acceptModal.acceptInvite").into()
-        };
         let close_hover = theme.bg_hover;
-        let entity = cx.entity();
+        let footer = if self.join_pending {
+            v_flex()
+                .w_full()
+                .gap_3()
+                .pt_2()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.bg_secondary)
+                        .text_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.tokens.text_theme_primary)
+                                .child(mezon_i18n::t(
+                                    &locale,
+                                    "invitation.acceptModal.requestSentTitle",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.tokens.text_secondary)
+                                .child(mezon_i18n::t(
+                                    &locale,
+                                    "invitation.acceptModal.requestSentDesc",
+                                )),
+                        ),
+                )
+                .child(
+                    Button::new("join-clan-pending-close")
+                        .label(mezon_i18n::t(&locale, "common.close"))
+                        .w_full()
+                        .on_click(|_: &ClickEvent, _window, cx| Self::close(cx)),
+                )
+                .into_any_element()
+        } else {
+            let accepting = self.joining;
+            let accept_label: SharedString = if accepting {
+                mezon_i18n::t(&locale, "invitation.acceptModal.joining").into()
+            } else {
+                mezon_i18n::t(&locale, "invitation.acceptModal.acceptInvite").into()
+            };
+            let entity = cx.entity();
+            h_flex()
+                .w_full()
+                .gap_3()
+                .pt_2()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Button::new("join-clan-no-thanks")
+                            .label(mezon_i18n::t(&locale, "invitation.acceptModal.noThanks"))
+                            .w_full()
+                            .on_click(|_: &ClickEvent, _window, cx| Self::close(cx)),
+                    ),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Button::new("join-clan-accept")
+                            .label(accept_label)
+                            .primary()
+                            .w_full()
+                            .disabled(accepting || loading)
+                            .on_click(move |_: &ClickEvent, _window, cx| {
+                                entity.update(cx, |this, cx| this.accept(cx));
+                            }),
+                    ),
+                )
+                .into_any_element()
+        };
 
         div()
             .track_focus(&self.focus_handle)
@@ -386,35 +460,7 @@ impl Render for JoinClanModal {
                     .when_some(self.error.clone(), |el, error| {
                         el.child(div().text_sm().text_color(theme.danger_text).child(error))
                     })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_3()
-                            .pt_2()
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Button::new("join-clan-no-thanks")
-                                        .label(mezon_i18n::t(
-                                            &locale,
-                                            "invitation.acceptModal.noThanks",
-                                        ))
-                                        .w_full()
-                                        .on_click(|_: &ClickEvent, _window, cx| Self::close(cx)),
-                                ),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Button::new("join-clan-accept")
-                                        .label(accept_label)
-                                        .primary()
-                                        .w_full()
-                                        .disabled(accepting || loading)
-                                        .on_click(move |_: &ClickEvent, _window, cx| {
-                                            entity.update(cx, |this, cx| this.accept(cx));
-                                        }),
-                                ),
-                            ),
-                    ),
+                    .child(footer),
             )
     }
 }

@@ -3,7 +3,9 @@ use crate::components::primitives::{Icon, IconName};
 use gpui::{
     AnyElement, App, FontWeight, ObjectFit, SharedString, div, img, prelude::*, px, rgb, rgba,
 };
-use mezon_store::{AcceptInviteError, AcceptInviteResult, ClanId, ClanList, InvitePreview};
+use mezon_store::{
+    AcceptInviteError, AcceptInviteResult, ClanId, ClanList, InvitePreview, Settings,
+};
 
 use super::content::{SelectableSectionCursor, SelectableTextContext, open_message_link};
 use super::context::RowCtx;
@@ -384,6 +386,15 @@ fn accept_invite_link(url: &str, failed_to_join: SharedString, cx: &mut App) {
         store.accept_invite_link(url.to_string(), cx)
     });
     cx.spawn(async move |cx| match task.await {
+        Ok(accept) if accept.join_pending => {
+            cx.update(|cx| {
+                let locale = Settings::try_global(cx)
+                    .map(|settings| settings.read(cx).language.clone())
+                    .unwrap_or_else(|| "en".to_string());
+                let message = mezon_i18n::t(&locale, "invitation.acceptModal.requestSentTitle");
+                Shell::global(cx).update(cx, |shell, cx| shell.info(message, cx));
+            });
+        }
         Ok(accept) => {
             cx.update(|cx| navigate_after_invite_accept(accept, cx));
         }
