@@ -21,6 +21,19 @@ with the patches in `patches/`.
 `webrtc-sys` downloads
 `https://github.com/mezonai/mezon-desktop/releases/download/<WEBRTC_TAG>/webrtc-<os>-<arch>-release.zip`.
 
+Because `mezonai/mezon-desktop` is a private repository, that anonymous download returns `404`.
+Fetch the zip for the pinned `WEBRTC_TAG` with `gh`, unzip it, and point `MEZON_CUSTOM_WEBRTC` at
+the extracted `<os>-<arch>-release` directory (the directory holding `webrtc.ninja`):
+
+```sh
+gh release download <WEBRTC_TAG> -R mezonai/mezon-desktop -p 'webrtc-<os>-<arch>-release.zip'
+unzip webrtc-<os>-<arch>-release.zip
+MEZON_CUSTOM_WEBRTC=$PWD/mac-arm64-release cargo build
+```
+
+On Windows (`cmd.exe`), set `MEZON_CUSTOM_WEBRTC` to the extracted `win-x64-release` directory
+before building, for example `set MEZON_CUSTOM_WEBRTC=...\win-x64-release`.
+
 Changing the pinned commit or the patches needs a new tag and a matching `WEBRTC_TAG`.
 
 ## Building locally
