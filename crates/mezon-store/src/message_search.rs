@@ -654,7 +654,7 @@ fn parse_search_hit_content(
     let rich_layout = build_rich_layout(&spans);
     let ogp = build_ogp_preview(&tokens, cfg);
     let embeds = build_embeds(&tokens, cfg);
-    let poll = build_poll_data(&tokens, &tokens.t, cfg);
+    let poll = build_poll_data(&tokens, cfg);
     let preview = if poll.is_some() {
         String::new()
     } else if tokens.t.is_empty() {
@@ -914,6 +914,17 @@ mod tests {
         assert_eq!(poll.question.as_ref(), "gg");
         assert_eq!(poll.answers.len(), 2);
         assert_eq!(poll.total_votes, 2);
+    }
+
+    #[test]
+    fn search_hit_keeps_poll_shaped_plain_text_as_text() {
+        let raw = r#"{"t":"📊 bug poll phó pho phim\n1. phim hay\n2. phim dở"}"#;
+        let parsed = parse_search_hit_content(raw, "", None);
+        assert!(parsed.poll.is_none());
+        assert_eq!(
+            parsed.preview,
+            "📊 bug poll phó pho phim 1. phim hay 2. phim dở"
+        );
     }
 
     #[test]
