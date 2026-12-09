@@ -115,6 +115,9 @@ const VOICE_JOIN_SOUND_SILENT_FROM_MEMBERS: usize = 20;
 static RAISE_HAND_SOUND: &[u8] = include_bytes!("../assets/audio/raising-hand.mp3");
 static JOIN_VOICE_SOUND: &[u8] = include_bytes!("../assets/audio/joincallsound.mp3");
 static GIVE_FLOWER_SOUND: &[u8] = include_bytes!("../assets/audio/give-flower.mp3");
+static JOIN_REQUEST_SOUND: &[u8] = include_bytes!("../assets/audio/noti-linux.mp3");
+const JOIN_REQUEST_SOUND_VOLUME: f32 = 0.5;
+const VOICE_JOIN_WAITING_ACTION_REMOVED: i32 = 1;
 
 fn parse_raise_token(token: &str) -> Option<bool> {
     if token.starts_with("raising-up:") {
@@ -985,6 +988,8 @@ pub struct VoiceStore {
     join_voice_sound_loading: bool,
     give_flower_player: Option<AudioPlayer>,
     give_flower_sound_loading: bool,
+    join_request_player: Option<AudioPlayer>,
+    join_request_sound_loading: bool,
     join_sound_baseline_set: bool,
     awaiting_room_snapshot: bool,
     last_reaction_send: Option<Instant>,
@@ -1449,6 +1454,8 @@ impl VoiceStore {
             join_voice_sound_loading: false,
             give_flower_player: None,
             give_flower_sound_loading: false,
+            join_request_player: None,
+            join_request_sound_loading: false,
             join_sound_baseline_set: false,
             awaiting_room_snapshot: false,
             last_reaction_send: None,
@@ -1649,7 +1656,14 @@ impl VoiceStore {
         if self.connection.active_channel_id() != Some(channel_id.as_str()) {
             return;
         }
+        let before = self.waiting_users.len();
         self.waiting_users.retain(|u| u.user_id != ev.user_id);
+        if ev.action == VOICE_JOIN_WAITING_ACTION_REMOVED {
+            if self.waiting_users.len() != before {
+                cx.notify();
+            }
+            return;
+        }
         self.waiting_users.push(VoiceWaitingUser {
             user_id: ev.user_id,
             username: ev.username.clone(),
@@ -1657,6 +1671,7 @@ impl VoiceStore {
             avatar: ev.avatar.clone(),
             create_time_seconds: ev.create_time_seconds,
         });
+        self.play_join_request_sound(cx);
         cx.notify();
     }
 
@@ -3459,6 +3474,38 @@ impl VoiceStore {
                 player.set_data(pcm);
                 player.play();
                 this.give_flower_player = Some(player);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn play_join_request_sound(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.join_request_player {
+            player.play();
+            return;
+        }
+        if self.join_request_sound_loading {
+            return;
+        }
+        self.join_request_sound_loading = true;
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move { mezon_audio::decode_audio(JOIN_REQUEST_SOUND.to_vec()) })
+                .await;
+            this.update(cx, |this, _| {
+                this.join_request_sound_loading = false;
+                let Ok(pcm) = decoded else {
+                    return;
+                };
+                let Ok(player) = AudioPlayer::new() else {
+                    return;
+                };
+                player.set_data(pcm);
+                player.set_volume(JOIN_REQUEST_SOUND_VOLUME);
+                player.play();
+                this.join_request_player = Some(player);
             })
             .ok();
         })
@@ -6801,6 +6848,8 @@ impl VoiceStore {
         self.join_voice_sound_loading = false;
         self.give_flower_player = None;
         self.give_flower_sound_loading = false;
+        self.join_request_player = None;
+        self.join_request_sound_loading = false;
         self.join_sound_baseline_set = false;
         self.displayed_reactions.clear();
         self.displayed_flowers.clear();
@@ -8018,6 +8067,84 @@ mod tests {
                     cx,
                 );
                 assert_eq!(voice.displayed_reactions().len(), 1);
+            });
+        });
+    }
+
+    fn join_waiting_event(
+        channel_id: i64,
+        user_id: i64,
+        action: i32,
+    ) -> mezon_client::RealtimeEvent {
+        mezon_client::RealtimeEvent::VoiceJoinWaiting(
+            mezon_proto::realtime::VoiceJoinWaitingEvent {
+                clan_id: 1,
+                channel_id,
+                user_id,
+                username: format!("user{user_id}"),
+                action,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn waiting_ids(voice: &super::VoiceStore) -> Vec<i64> {
+        voice.waiting_users().iter().map(|u| u.user_id).collect()
+    }
+
+    #[gpui::test]
+    fn a_join_request_for_the_room_rings_and_a_withdrawn_one_does_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let voice = init_voice_store(cx);
+            voice.update(cx, |voice, cx| {
+                voice.connection = connected("5");
+
+                voice.handle_voice_join_waiting(&join_waiting_event(6, 9, 0), cx);
+                assert!(voice.waiting_users().is_empty(), "another room");
+                assert!(
+                    !voice.join_request_sound_loading,
+                    "another room stays silent"
+                );
+
+                voice.handle_voice_join_waiting(&join_waiting_event(5, 9, 1), cx);
+                assert!(voice.waiting_users().is_empty());
+                assert!(
+                    !voice.join_request_sound_loading,
+                    "a withdrawn request stays silent"
+                );
+
+                voice.handle_voice_join_waiting(&join_waiting_event(5, 9, 0), cx);
+                assert_eq!(waiting_ids(voice), [9]);
+                assert!(voice.join_request_sound_loading, "a new request rings");
+
+                voice.handle_voice_join_waiting(&join_waiting_event(5, 7, 0), cx);
+                voice.handle_voice_join_waiting(&join_waiting_event(5, 9, 1), cx);
+                assert_eq!(
+                    waiting_ids(voice),
+                    [7],
+                    "the withdrawn request leaves the list"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn the_join_request_chime_decodes() {
+        let pcm = mezon_audio::decode_audio(super::JOIN_REQUEST_SOUND.to_vec())
+            .expect("the bundled join request chime decodes");
+        assert!(pcm.duration_secs() > 1.5, "{}", pcm.duration_secs());
+    }
+
+    #[gpui::test]
+    fn a_join_request_outside_a_call_stays_silent(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let voice = init_voice_store(cx);
+            voice.update(cx, |voice, cx| {
+                voice.handle_voice_join_waiting(&join_waiting_event(5, 9, 0), cx);
+                assert!(voice.waiting_users().is_empty());
+                assert!(!voice.join_request_sound_loading);
             });
         });
     }
