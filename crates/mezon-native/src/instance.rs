@@ -15,7 +15,7 @@ enum Claim {
 /// Ensures only one instance of the app runs at a time.
 ///
 /// Unix (macOS / Linux): Unix domain socket at `$XDG_RUNTIME_DIR/mezon.sock`.
-/// Windows            : Named pipe `\\.\pipe\mezon-single-instance`.
+/// Windows            : Named pipe `\\.\pipe\mezon-single-instance-<user SID>`.
 ///
 /// A second instance can forward a URL to the first by writing it to the
 /// socket / pipe before exiting (used for deep link handling).
@@ -242,72 +242,88 @@ impl SingleInstance {
     // ── Windows ───────────────────────────────────────────────────────────────
 
     #[cfg(windows)]
-    const PIPE_NAME: &'static str = r"\\.\pipe\mezon-single-instance";
+    const PIPE_BASE: &'static str = "mezon-single-instance";
 
     #[cfg(windows)]
     fn try_acquire_windows(forward_url: Option<&str>) -> anyhow::Result<Option<Self>> {
         use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use windows::Win32::Foundation::{GENERIC_WRITE, HANDLE};
+        use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+        let pipe_name = crate::win_pipe::pipe_name(Self::PIPE_BASE)?;
 
         match std::fs::OpenOptions::new()
-            .write(true)
-            .open(Self::PIPE_NAME)
+            .access_mode(GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0)
+            .open(&pipe_name)
         {
             Ok(mut pipe) => {
-                tracing::info!("Another instance is already running (Windows named pipe)");
-                if let Some(url) = forward_url {
-                    let _ = pipe.write_all(url.as_bytes());
-                    let safe = loggable_url(url);
-                    tracing::debug!("Forwarded URL to running instance via named pipe: {safe}");
+                let handle = HANDLE(pipe.as_raw_handle());
+                match crate::win_pipe::ensure_server_is_current_user(handle) {
+                    Ok(()) => {
+                        tracing::info!("Another instance is already running (Windows named pipe)");
+                        if let Some(url) = forward_url {
+                            let _ = pipe.write_all(url.as_bytes());
+                            let safe = loggable_url(url);
+                            tracing::debug!(
+                                "Forwarded URL to running instance via named pipe: {safe}"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Refusing to forward to named pipe owned by another user: {e}"
+                        );
+                    }
                 }
-                return Ok(None);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // No server yet — we become the server.
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 tracing::warn!("Named pipe connect error (treating as no server): {e}");
             }
         }
 
-        let url_rx = Self::create_pipe_server()?;
+        let url_rx = Self::create_pipe_server(&pipe_name)?;
 
         tracing::debug!("Single instance lock acquired (Windows named pipe)");
         Ok(Some(Self {
-            _pipe_name: Self::PIPE_NAME.to_owned(),
+            _pipe_name: pipe_name,
             url_rx: std::sync::Mutex::new(Some(url_rx)),
         }))
     }
 
     #[cfg(windows)]
-    fn create_pipe_server() -> anyhow::Result<std::sync::mpsc::Receiver<String>> {
+    fn create_pipe_server(pipe_name: &str) -> anyhow::Result<std::sync::mpsc::Receiver<String>> {
         use std::time::Duration;
         use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
         use windows::Win32::Storage::FileSystem::{
             FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND,
         };
         use windows::Win32::System::Pipes::{
-            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-            PIPE_WAIT,
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         };
 
         const MIN_BACKOFF: Duration = Duration::from_millis(100);
         const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-        let pipe_name: Vec<u16> = Self::PIPE_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let security = crate::win_pipe::OwnerOnlySecurity::for_current_user()?;
+        let sa = security.security_attributes();
+
+        let pipe_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
 
         let handle = unsafe {
             CreateNamedPipeW(
                 windows::core::PCWSTR(pipe_name.as_ptr()),
                 PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 4096,
                 4096,
                 0,
-                None,
+                Some(&sa),
             )
         };
 

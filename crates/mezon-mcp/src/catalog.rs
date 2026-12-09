@@ -700,7 +700,7 @@ with topic_pick to accept one, then topic_submit to send.
 
 Parameters:
 - text (required)",
-        write: false,
+        write: true,
     },
     ToolSpec {
         name: "topic_pick",
@@ -1490,7 +1490,7 @@ pub fn is_write_tool(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TOOL_SPECS, list_tools_json};
+    use super::{TOOL_SPECS, is_write_tool, list_tools_json};
     use crate::schemas;
 
     #[test]
@@ -1511,5 +1511,47 @@ mod tests {
             .expect("tools array");
         assert_eq!(tools.len(), TOOL_SPECS.len());
         assert!(tools[0].get("inputSchema").is_some());
+    }
+
+    #[test]
+    fn topic_type_is_write_tool_and_hidden_in_read_only_mode() {
+        assert!(is_write_tool("topic_type"));
+        let read_only = list_tools_json(true);
+        let tools = read_only
+            .get("tools")
+            .and_then(|v| v.as_array())
+            .expect("tools array");
+        assert!(
+            !tools
+                .iter()
+                .any(|tool| tool.get("name").and_then(|v| v.as_str()) == Some("topic_type"))
+        );
+    }
+
+    #[test]
+    fn mutating_topic_and_composer_tools_are_marked_write() {
+        let read_only_tools = ["topic_state", "topic_scroll_wheel", "composer_state"];
+        for tool in TOOL_SPECS {
+            if (tool.name.starts_with("topic_") || tool.name.starts_with("composer_"))
+                && !read_only_tools.contains(&tool.name)
+            {
+                assert!(tool.write, "{} must be a write tool", tool.name);
+            }
+        }
+        for name in [
+            "open_topic",
+            "close_topic",
+            "topic_type",
+            "topic_pick",
+            "topic_submit",
+            "topic_drop_paths",
+            "composer_type",
+            "composer_pick",
+            "composer_submit",
+            "composer_panel_send",
+            "composer_drop_paths",
+        ] {
+            assert!(is_write_tool(name), "{name} must be a write tool");
+        }
     }
 }

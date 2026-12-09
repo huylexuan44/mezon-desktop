@@ -111,12 +111,18 @@ impl ControlClient {
     #[cfg(windows)]
     fn send_windows(request: ControlRequest) -> anyhow::Result<ControlResponse> {
         use std::fs::OpenOptions;
+        use std::os::windows::io::AsRawHandle as _;
 
+        let pipe_name = crate::win_pipe::pipe_name(CONTROL_PIPE_BASE)
+            .map_err(|e| anyhow::anyhow!("{APP_NOT_RUNNING_MSG} ({e})"))?;
         let mut pipe = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(PIPE_NAME)
+            .open(&pipe_name)
             .map_err(|_| anyhow::anyhow!(APP_NOT_RUNNING_MSG))?;
+        let handle = windows::Win32::Foundation::HANDLE(pipe.as_raw_handle());
+        crate::win_pipe::ensure_server_is_current_user(handle)
+            .map_err(|e| anyhow::anyhow!("{APP_NOT_RUNNING_MSG} ({e})"))?;
         Self::exchange(&mut pipe, request)
     }
 
@@ -231,15 +237,16 @@ impl ControlServer {
     }
 
     #[cfg(windows)]
-    const PIPE_NAME: &'static str = r"\\.\pipe\mezon-control";
-
-    #[cfg(windows)]
     fn bind_windows(handler: ControlHandler) -> anyhow::Result<Self> {
+        let pipe_name = crate::win_pipe::pipe_name(CONTROL_PIPE_BASE)?;
+        let security = crate::win_pipe::OwnerOnlySecurity::for_current_user()?;
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let handler_for_thread = handler.clone();
         std::thread::Builder::new()
             .name("mezon-control-server".into())
-            .spawn(move || Self::windows_server_loop(handler_for_thread, stop_rx))
+            .spawn(move || {
+                Self::windows_server_loop(pipe_name, security, handler_for_thread, stop_rx)
+            })
             .map_err(|e| anyhow::anyhow!("Failed to spawn control server thread: {e}"))?;
         Ok(Self {
             handler,
@@ -317,7 +324,12 @@ impl ControlServer {
     }
 
     #[cfg(windows)]
-    fn windows_server_loop(handler: ControlHandler, stop_rx: std::sync::mpsc::Receiver<()>) {
+    fn windows_server_loop(
+        pipe_name: String,
+        security: crate::win_pipe::OwnerOnlySecurity,
+        handler: ControlHandler,
+        stop_rx: std::sync::mpsc::Receiver<()>,
+    ) {
         use std::time::Duration;
         use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
         use windows::Win32::Storage::FileSystem::{
@@ -325,29 +337,27 @@ impl ControlServer {
         };
         use windows::Win32::System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         };
 
-        let pipe_name: Vec<u16> = Self::PIPE_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let pipe_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
 
         loop {
             if stop_rx.try_recv().is_ok() {
                 break;
             }
 
+            let sa = security.security_attributes();
             let handle = unsafe {
                 CreateNamedPipeW(
                     windows::core::PCWSTR(pipe_name.as_ptr()),
                     PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     65536,
                     65536,
                     0,
-                    None,
+                    Some(&sa),
                 )
             };
 
@@ -413,7 +423,7 @@ impl ControlServer {
 }
 
 #[cfg(windows)]
-const PIPE_NAME: &str = r"\\.\pipe\mezon-control";
+const CONTROL_PIPE_BASE: &str = "mezon-control";
 
 #[cfg(unix)]
 pub fn control_socket_paths() -> Vec<std::path::PathBuf> {
