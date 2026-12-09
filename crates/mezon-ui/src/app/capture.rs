@@ -1439,6 +1439,16 @@ pub fn join_voice(channel_id: i64, clan_id: i64, cx: &mut App) -> anyhow::Result
             settings.camera_device_id.clone(),
         )
     };
+    let channel_label = mezon_store::ChannelList::try_global(cx)
+        .and_then(|list| {
+            list.read(cx)
+                .channel(
+                    mezon_store::ClanId(clan_id),
+                    mezon_store::ChannelId(channel_id),
+                )
+                .map(|channel| channel.name.clone())
+        })
+        .unwrap_or_default();
     let handle = cx
         .active_window()
         .or_else(|| cx.windows().first().copied())
@@ -1449,7 +1459,7 @@ pub fn join_voice(channel_id: i64, clan_id: i64, cx: &mut App) -> anyhow::Result
                 store.join(
                     channel_id.to_string(),
                     clan_id.to_string(),
-                    String::new(),
+                    channel_label,
                     mezon_store::SfuRole::Speaker,
                     input,
                     output,

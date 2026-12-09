@@ -1149,8 +1149,16 @@ fn parse_route_field(route: &str, kind: &str) -> Option<String> {
     }
 }
 
-fn navigate_path(cx: &mut App, path: &str) -> anyhow::Result<()> {
+fn known_route(path: &str) -> anyhow::Result<mezon_ui::router::Route> {
     let route = mezon_ui::router::Route::from_path(path);
+    if matches!(route, mezon_ui::router::Route::NotFound { .. }) {
+        anyhow::bail!("no in-app page at {path}");
+    }
+    Ok(route)
+}
+
+fn navigate_path(cx: &mut App, path: &str) -> anyhow::Result<()> {
+    let route = known_route(path)?;
     mezon_ui::router::navigate(cx, route);
     Ok(())
 }
@@ -1297,5 +1305,15 @@ mod tests {
         let unsupported = cx.update(|cx| set_setting(cx, &settings, "mcp_enabled", json!(true)));
         assert!(unsupported.is_err());
         settings.read_with(cx, |settings, _| assert_eq!(settings.theme, before));
+    }
+
+    #[test]
+    fn known_route_rejects_a_path_with_no_page() {
+        assert!(known_route("/settings/profiles").is_err());
+        assert_eq!(
+            known_route("/settings/profile").unwrap(),
+            mezon_ui::router::Route::SettingsProfile
+        );
+        assert!(known_route("/settings/advanced").is_ok());
     }
 }
