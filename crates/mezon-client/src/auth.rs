@@ -545,14 +545,6 @@ impl MezonClient {
 
     // ── Public API ───────────────────────────────────────────────────────────
 
-    /// Email + password login.
-    ///
-    /// `POST /v2/account/authenticate/email`
-    pub async fn authenticate_email(&self, email: &str, password: &str) -> Result<Session> {
-        self.authenticate_email_with_captcha(email, password, None)
-            .await
-    }
-
     /// Email + password login with optional `X-Captcha-Token`.
     ///
     /// `POST /v2/account/authenticate/email`
