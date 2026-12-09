@@ -1,7 +1,7 @@
 use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::{
     Avatar, Button as GpuiButton, ButtonVariants, FocusCycle, Icon, IconName, Input, InputEvent,
-    InputState, Label, TextArea, TextAreaEvent, TextAreaField, UnsavedChangesBar, h_flex, v_flex,
+    InputState, Label, TextArea, TextAreaEvent, TextAreaField, h_flex, v_flex,
 };
 use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
@@ -919,6 +919,10 @@ impl ProfilePage {
         cx.notify();
     }
 
+    fn frame_has_changes(&self) -> bool {
+        should_show_frame_save_bar(self.frame_saved, self.frame_draft)
+    }
+
     fn reset_user_frame(&mut self, cx: &mut Context<Self>) {
         if self.frame_saving || self.frame_draft == self.frame_saved {
             return;
@@ -974,11 +978,17 @@ impl ProfilePage {
                 Err(err) => {
                     tracing::error!("save user frame failed: {err}");
                     let error_key = user_frame_save_error_key(&err);
+                    let message = mezon_i18n::t(&locale, error_key);
                     let _ = this.update(cx, |this, cx| {
                         this.frame_saving = false;
-                        this.frame_error = Some(mezon_i18n::t(&locale, error_key).into());
+                        this.frame_error = Some(message.into());
                         cx.notify();
                         this.frame_save_task = None;
+                    });
+                    cx.update(|cx| {
+                        Shell::global(cx).update(cx, |shell, cx| {
+                            shell.error(message.to_string(), cx);
+                        });
                     });
                 }
             }
@@ -1228,9 +1238,6 @@ impl ProfilePage {
                 )
         });
 
-        let show_bar =
-            should_show_frame_save_bar(self.frame_saved, self.frame_draft) || self.frame_saving;
-
         v_flex()
             .image_cache(self.avatar_image_cache.clone())
             .w_full()
@@ -1304,25 +1311,6 @@ impl ProfilePage {
                         .text_color(theme.danger_text)
                         .child(error.clone()),
                 )
-            })
-            .when(show_bar, |el| {
-                el.child(UnsavedChangesBar::new(
-                    mezon_i18n::t(locale, "setting.profile.unsavedWarning"),
-                    GpuiButton::new("user-pro-frame-reset")
-                        .label(mezon_i18n::t(locale, "profileSetting.reset"))
-                        .ghost()
-                        .disabled(self.frame_saving)
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_user_frame(cx))),
-                    GpuiButton::new("user-pro-frame-save")
-                        .label(if self.frame_saving {
-                            mezon_i18n::t(locale, "setting.profile.saving")
-                        } else {
-                            mezon_i18n::t(locale, "setting.profile.saveChanges")
-                        })
-                        .primary()
-                        .disabled(self.frame_saving)
-                        .on_click(cx.listener(|this, _, _, cx| this.save_user_frame(cx))),
-                ))
             })
     }
 }
@@ -1583,8 +1571,8 @@ impl Render for ProfilePage {
                 .unwrap_or((false, false))
         } else {
             (
-                self.is_dirty(),
-                self.profile.as_ref().is_some_and(|profile| profile.saving),
+                self.is_dirty() || self.frame_has_changes(),
+                self.profile.as_ref().is_some_and(|profile| profile.saving) || self.frame_saving,
             )
         };
         let cover_busy = !is_clan && self.cover_task.is_some();
@@ -1632,6 +1620,7 @@ impl Render for ProfilePage {
                         .left_0()
                         .right_0()
                         .bottom(px(12.))
+                        .occlude()
                         .min_h(px(64.))
                         .p_3()
                         .gap_3()
@@ -1651,11 +1640,7 @@ impl Render for ProfilePage {
                         .child(
                             GpuiButton::new("active-profile-reset-btn")
                                 .label(mezon_i18n::t(&locale, "profileSetting.reset"))
-                                .disabled(if is_clan {
-                                    is_saving
-                                } else {
-                                    self.profile.as_ref().is_some_and(|profile| profile.saving)
-                                })
+                                .disabled(is_saving)
                                 .text_color(theme.text_muted)
                                 .ghost()
                                 .on_click({
@@ -1670,7 +1655,10 @@ impl Render for ProfilePage {
                                             }
                                         } else {
                                             profile_entity.update(cx, |page, cx| {
-                                                page.discard_profile_changes(window, cx);
+                                                if page.is_dirty() {
+                                                    page.discard_profile_changes(window, cx);
+                                                }
+                                                page.reset_user_frame(cx);
                                                 cx.notify();
                                             });
                                         }
@@ -1698,7 +1686,10 @@ impl Render for ProfilePage {
                                             }
                                         } else {
                                             profile_entity.update(cx, |page, cx| {
-                                                page.save(window, cx);
+                                                if page.is_dirty() {
+                                                    page.save(window, cx);
+                                                }
+                                                page.save_user_frame(cx);
                                             });
                                         }
                                     }
