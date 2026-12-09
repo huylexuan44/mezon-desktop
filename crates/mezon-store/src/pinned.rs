@@ -1249,7 +1249,7 @@ fn enrich_pin_body(
     } else {
         tokens.t.clone()
     };
-    let poll = build_poll_data(&tokens, &text, cfg);
+    let poll = build_poll_data(&tokens, cfg);
     let text = if poll.is_some() { String::new() } else { text };
     EnrichedPinBody {
         text,
@@ -2184,6 +2184,17 @@ mod tests {
 
         assert_eq!(body.text, "hello");
         assert!(body.poll.is_none());
+    }
+
+    #[test]
+    fn enrich_pin_body_keeps_poll_shaped_plain_text_as_text() {
+        let raw = r#"{"t":"📊 bug poll phó pho phim\n1. phim hay\n2. phim dở"}"#;
+        let body = enrich_pin_body(raw, Vec::new(), None);
+        assert!(body.poll.is_none());
+        assert_eq!(
+            body.text,
+            "📊 bug poll phó pho phim\n1. phim hay\n2. phim dở"
+        );
     }
 
     fn cached_pin(content: &str) -> PinnedMessage {

@@ -10737,7 +10737,7 @@ fn message_from_api(m: ApiMessage, cfg: Option<&AppConfig>, viewer_id: Option<Us
     let (album_layout, viewer_media) = build_media_presentation(&attachments, cfg);
     let ogp = build_ogp_preview(&m.content_tokens, cfg);
     let code = MessageCode::from_raw(m.code);
-    let poll = build_poll_data(&m.content_tokens, &m.content, cfg);
+    let poll = build_poll_data(&m.content_tokens, cfg);
     let call_log = build_call_log(&m.content_tokens);
     let location = build_message_location(code, &m.content)
         .or_else(|| build_message_location(code, &m.content_raw));
@@ -11600,36 +11600,21 @@ fn poll_label_segments(label: &str, cfg: Option<&AppConfig>) -> Vec<PollLabelSeg
 
 pub(crate) fn build_poll_data(
     content: &ApiMessageContent,
-    text: &str,
     cfg: Option<&AppConfig>,
 ) -> Option<Box<PollData>> {
-    let (question, raw_answers, allow_multiple) =
-        if content.question.is_some() || !content.answers.is_empty() {
-            let answers: Vec<(Option<i64>, String)> = content
-                .answers
-                .iter()
-                .map(|a| (a.index, a.label.clone()))
-                .collect();
-            (
-                content.question.clone().unwrap_or_default(),
-                answers,
-                content.poll_type == Some(1),
-            )
-        } else {
-            let parsed = parse_poll_markdown(text)?;
-            let answers = parsed.answers.into_iter().map(|l| (None, l)).collect();
-            (parsed.question, answers, parsed.allow_multiple)
-        };
-    if raw_answers.is_empty() {
+    if content.answers.is_empty() {
         return None;
     }
-    let answers: Vec<PollAnswerView> = raw_answers
-        .into_iter()
+    let question = content.question.clone().unwrap_or_default();
+    let allow_multiple = content.poll_type == Some(1);
+    let answers: Vec<PollAnswerView> = content
+        .answers
+        .iter()
         .enumerate()
-        .map(|(i, (index, label))| PollAnswerView {
-            index: index.map(|v| v as i32).unwrap_or(i as i32),
-            segments: poll_label_segments(&label, cfg),
-            label: label.into(),
+        .map(|(i, answer)| PollAnswerView {
+            index: answer.index.map(|v| v as i32).unwrap_or(i as i32),
+            segments: poll_label_segments(&answer.label, cfg),
+            label: answer.label.clone().into(),
         })
         .collect();
     let answer_counts = normalise_answer_counts(&content.answer_counts, answers.len());
@@ -11666,42 +11651,6 @@ fn poll_percentage(count: i32, total: i32) -> u8 {
         return 0;
     }
     ((count.max(0) as f64 / total as f64) * 100.0).round() as u8
-}
-
-struct ParsedPollMarkdown {
-    question: String,
-    answers: Vec<String>,
-    allow_multiple: bool,
-}
-
-fn parse_poll_markdown(text: &str) -> Option<ParsedPollMarkdown> {
-    if !text.starts_with('📊') {
-        return None;
-    }
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let question = lines
-        .first()
-        .map(|l| l.replace('📊', "").replace("**", "").trim().to_string())
-        .unwrap_or_default();
-    let mut answers = Vec::new();
-    for line in &lines {
-        let trimmed = line.trim_start();
-        if let Some(dot) = trimmed.find('.')
-            && trimmed[..dot].chars().all(|c| c.is_ascii_digit())
-            && dot > 0
-        {
-            let answer = trimmed[dot + 1..].trim();
-            if !answer.is_empty() {
-                answers.push(answer.to_string());
-            }
-        }
-    }
-    let allow_multiple = text.contains("☑️ Multiple answers allowed");
-    Some(ParsedPollMarkdown {
-        question,
-        answers,
-        allow_multiple,
-    })
 }
 
 fn settle_parsed_messages(messages: &mut [Message], emoji_generation: u64, cx: &App) {
@@ -11855,7 +11804,7 @@ fn message_reference_from_api(
         .is_some_and(|c| c.t.is_empty() && !c.embed.is_empty());
     let is_poll = parsed
         .as_ref()
-        .is_some_and(|c| build_poll_data(c, &content, cfg).is_some());
+        .is_some_and(|c| build_poll_data(c, cfg).is_some());
     let sender_avatar = cfg
         .map(|c| c.avatar_proxy(&r.message_sender_avatar))
         .unwrap_or_else(|| r.message_sender_avatar.clone());
@@ -14410,20 +14359,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_poll_markdown_extracts_question_answers_and_multiple_flag() {
-        let text = "📊 **Favourite colour?**\n1. Red\n2. Blue\n☑️ Multiple answers allowed";
-        let parsed = parse_poll_markdown(text).expect("poll markdown");
-        assert_eq!(parsed.question, "Favourite colour?");
-        assert_eq!(parsed.answers, vec!["Red".to_string(), "Blue".to_string()]);
-        assert!(parsed.allow_multiple);
-    }
-
-    #[test]
-    fn parse_poll_markdown_rejects_non_poll_text() {
-        assert!(parse_poll_markdown("just a normal message").is_none());
-    }
-
-    #[test]
     fn build_poll_data_from_structured_content_computes_percentages() {
         let content = ApiMessageContent {
             question: Some("Q?".into()),
@@ -14443,7 +14378,7 @@ mod tests {
             poll_type: Some(1),
             ..Default::default()
         };
-        let poll = build_poll_data(&content, "", None).expect("poll data");
+        let poll = build_poll_data(&content, None).expect("poll data");
         assert_eq!(poll.poll_id, 77);
         assert_eq!(poll.total_votes, 4);
         assert_eq!(poll.percentages, vec![75, 25]);
@@ -14453,18 +14388,52 @@ mod tests {
     }
 
     #[test]
-    fn build_poll_data_falls_back_to_markdown_content() {
-        let text = "📊 Pick one\n1. Yes\n2. No";
-        let poll =
-            build_poll_data(&ApiMessageContent::default(), text, None).expect("markdown poll");
-        assert_eq!(poll.question, "Pick one");
-        assert_eq!(poll.answers.len(), 2);
-        assert!(!poll.allow_multiple);
+    fn build_poll_data_ignores_poll_shaped_plain_text() {
+        let content = ApiMessageContent {
+            t: "📊 bug poll phó pho phim\n1. phim hay\n2. phim dở".into(),
+            ..Default::default()
+        };
+        assert!(build_poll_data(&content, None).is_none());
     }
 
     #[test]
     fn build_poll_data_none_without_answers() {
-        assert!(build_poll_data(&ApiMessageContent::default(), "no poll here", None).is_none());
+        assert!(build_poll_data(&ApiMessageContent::default(), None).is_none());
+    }
+
+    #[test]
+    fn message_reference_from_api_sets_is_poll_only_for_structured_polls() {
+        let plain_poll_shaped = mezon_client::transport::ApiMessageRef {
+            message_ref_id: 1,
+            content: serde_json::to_string(&ApiMessageContent {
+                t: "📊 q\n1. a\n2. b".into(),
+                ..Default::default()
+            })
+            .expect("serialize plain content"),
+            ..Default::default()
+        };
+        assert!(!message_reference_from_api(&plain_poll_shaped, None).is_poll);
+
+        let structured_poll = mezon_client::transport::ApiMessageRef {
+            message_ref_id: 2,
+            content: serde_json::to_string(&ApiMessageContent {
+                question: Some("Q?".into()),
+                answers: vec![
+                    mezon_client::transport::ApiPollAnswer {
+                        index: Some(0),
+                        label: "a".into(),
+                    },
+                    mezon_client::transport::ApiPollAnswer {
+                        index: Some(1),
+                        label: "b".into(),
+                    },
+                ],
+                ..Default::default()
+            })
+            .expect("serialize poll content"),
+            ..Default::default()
+        };
+        assert!(message_reference_from_api(&structured_poll, None).is_poll);
     }
 
     #[test]
