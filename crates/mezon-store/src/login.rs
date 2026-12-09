@@ -67,6 +67,17 @@ impl LoginStore {
         self.client.authenticate_email(email, password).await
     }
 
+    pub async fn authenticate_email_with_captcha(
+        &self,
+        email: &str,
+        password: &str,
+        captcha_token: Option<&str>,
+    ) -> Result<Session> {
+        self.client
+            .authenticate_email_with_captcha(email, password, captcha_token)
+            .await
+    }
+
     pub async fn confirm_oauth_callback(&self, token: &str) -> Result<Session> {
         self.client.authenticate_mezon(token).await
     }
