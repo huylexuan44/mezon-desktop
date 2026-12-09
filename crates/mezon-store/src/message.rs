@@ -835,6 +835,7 @@ pub struct Message {
     pub sender_id: String,
     pub sender_user_id: Option<UserId>,
     pub sender_name: SharedString,
+    pub sender_username: SharedString,
     pub avatar_url: SharedString,
     pub avatar_proxied: SharedString,
     pub anonymous_sender: bool,
@@ -2585,6 +2586,7 @@ impl Message {
             sender_id,
             sender_user_id,
             sender_name: sender_name.into(),
+            sender_username: SharedString::default(),
             avatar_url: SharedString::default(),
             avatar_proxied: SharedString::default(),
             create_time,
@@ -2835,6 +2837,11 @@ impl Message {
 
     pub fn with_avatar(mut self, avatar_url: impl Into<SharedString>) -> Self {
         self.avatar_url = avatar_url.into();
+        self
+    }
+
+    pub fn with_sender_username(mut self, username: SharedString) -> Self {
+        self.sender_username = username;
         self
     }
 

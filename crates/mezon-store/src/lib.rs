@@ -80,6 +80,7 @@ pub mod upload_jobs;
 pub mod user_profile;
 pub mod users_by_user;
 pub mod voice;
+pub mod voice_call_pip_auto_open;
 pub mod wallet;
 mod wallet_persist;
 pub mod webhook;
@@ -312,7 +313,7 @@ pub use ui_state::UiState;
 pub use user_profile::{
     ProfileBadge, ProfileContext, UserProfileView, active_clan_id, cached_username,
     current_user_clan_avatar, resolve_avatar_url, resolve_profile_badges, resolve_profile_banner,
-    resolve_user_profile,
+    resolve_user_profile, resolve_user_profile_or,
 };
 pub use users_by_user::{UsersByUserEvent, UsersByUserStore};
 #[cfg(debug_assertions)]
@@ -332,6 +333,7 @@ pub use voice::{
     screen_tile_id, system_screen_share_pick, upload_sound_bytes, upload_sound_file,
     validate_sound_file,
 };
+pub use voice_call_pip_auto_open::VoiceCallPipAutoOpen;
 pub use wallet::{
     SendTokenRequest, TransactionCursor, WalletDetail, WalletEvent, WalletStore, WalletTransaction,
     WalletTransactionPage,
@@ -645,6 +647,8 @@ pub struct Settings {
     pub quick_reaction_enabled: bool,
     #[serde(default)]
     pub quick_reaction_emoji_id: Option<String>,
+    #[serde(default)]
+    pub voice_call_pip_auto_open: voice_call_pip_auto_open::VoiceCallPipAutoOpen,
 }
 
 impl Default for Settings {
@@ -689,6 +693,7 @@ impl Default for Settings {
             last_download_dir: None,
             quick_reaction_enabled: true,
             quick_reaction_emoji_id: None,
+            voice_call_pip_auto_open: voice_call_pip_auto_open::VoiceCallPipAutoOpen::default(),
         }
     }
 }

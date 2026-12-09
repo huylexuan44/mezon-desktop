@@ -1,5 +1,10 @@
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use gpui::{App, SharedString};
 use mezon_store::{ClanId, ClanList, UserId};
+
+const FRAME_CDN_BASE: &str = "https://cdn.komu.vn/avatar-decorator";
 
 const AUTOMATIC_FRAMES: [&str; 18] = [
     "edu_1",
@@ -23,12 +28,153 @@ const AUTOMATIC_FRAMES: [&str; 18] = [
 ];
 
 pub(crate) struct UserFrameGroup {
+    pub(crate) folder: &'static str,
     pub(crate) label_key: &'static str,
     pub(crate) frames: &'static [(i32, &'static str)],
 }
 
 pub(crate) const USER_FRAME_GROUPS: &[UserFrameGroup] = &[
     UserFrameGroup {
+        folder: "cosmos",
+        label_key: "setting.profile.proFrame.group.cosmos",
+        frames: &[
+            (83, "cosmos_twilight_amethyst"),
+            (84, "cosmos_twilight"),
+            (85, "cosmos_twilight_blue"),
+            (86, "cosmos_twilight_dusk"),
+            (87, "cosmos_twilight_fuchsia"),
+            (88, "cosmos_constellations"),
+            (89, "cosmos_constellations_amethyst"),
+            (90, "cosmos_constellations_beryl"),
+            (91, "cosmos_constellations_fuchsia"),
+            (92, "cosmos_nova_surge"),
+            (93, "cosmos_moon_blood"),
+            (94, "cosmos_moon_dusk"),
+            (95, "cosmos_moon_amethyst"),
+            (96, "cosmos_moon_blue"),
+            (97, "cosmos_planetary_amethyst"),
+            (98, "cosmos_planetary_strawberry"),
+            (99, "cosmos_planetary_blueberry"),
+            (100, "cosmos_comets_blue"),
+            (101, "cosmos_comets_amethyst"),
+            (102, "cosmos_comets_rose"),
+            (103, "cosmos_comets_dusk"),
+            (104, "cosmos_solar_flare"),
+        ],
+    },
+    UserFrameGroup {
+        folder: "tet",
+        label_key: "setting.profile.proFrame.group.tet",
+        frames: &[
+            (105, "tet27_quat_do"),
+            (106, "tet27_ca_chep"),
+            (107, "tet27_kim_duong"),
+            (108, "tet27_hoa_mai"),
+            (109, "tet27_hoa_dao"),
+            (110, "tet27_li_xi"),
+            (111, "tet27_phao_hoa"),
+            (47, "tet_1"),
+            (48, "tet_2"),
+            (49, "tet_3"),
+            (50, "tet_4"),
+            (51, "tet_5"),
+            (52, "tet_6"),
+            (53, "tet_7"),
+            (54, "tet_8"),
+            (55, "tet_9"),
+            (56, "tet_10"),
+            (57, "tet_11"),
+            (58, "tet_12"),
+            (71, "lx_1"),
+            (72, "lx_2"),
+            (73, "lx_3"),
+            (74, "lx_4"),
+        ],
+    },
+    UserFrameGroup {
+        folder: "xmas",
+        label_key: "setting.profile.proFrame.group.xmas",
+        frames: &[
+            (112, "xmas_polar_bear"),
+            (113, "xmas_string_lights"),
+            (114, "xmas_pine_ribbon"),
+            (115, "xmas_santa_sleigh"),
+            (116, "xmas_wreath"),
+            (117, "xmas_snowglobe"),
+            (118, "xmas_aurora"),
+            (119, "xmas_antlers"),
+            (43, "xmas_1"),
+            (44, "xmas_2"),
+            (45, "xmas_3"),
+            (46, "xmas_4"),
+        ],
+    },
+    UserFrameGroup {
+        folder: "avengers_doomsday",
+        label_key: "setting.profile.proFrame.group.avengers_doomsday",
+        frames: &[
+            (120, "doom_ironman"),
+            (121, "doom_thor"),
+            (122, "doom_portal"),
+            (123, "doom_shield"),
+            (124, "doom_spiderweb"),
+            (125, "doom_symbiote"),
+            (126, "doom_torch_nova"),
+            (127, "doom_mask"),
+        ],
+    },
+    UserFrameGroup {
+        folder: "birthday",
+        label_key: "setting.profile.proFrame.group.birthday",
+        frames: &[
+            (128, "bday_gift_ribbon"),
+            (129, "bday_showtime"),
+            (130, "bday_magic_wand"),
+            (131, "bday_sparklers"),
+            (132, "bday_cake"),
+            (133, "bday_confetti"),
+            (134, "bday_balloons"),
+            (135, "bday_crown"),
+        ],
+    },
+    UserFrameGroup {
+        folder: "zodiac",
+        label_key: "setting.profile.proFrame.group.zodiac",
+        frames: &[
+            (136, "zodiac_ty"),
+            (137, "zodiac_suu"),
+            (138, "zodiac_dan"),
+            (139, "zodiac_mao"),
+            (140, "zodiac_thin"),
+            (141, "zodiac_ti"),
+            (142, "zodiac_ngo"),
+            (143, "zodiac_mui"),
+            (144, "zodiac_than"),
+            (145, "zodiac_dau"),
+            (146, "zodiac_tuat"),
+            (147, "zodiac_hoi"),
+        ],
+    },
+    UserFrameGroup {
+        folder: "legend",
+        label_key: "setting.profile.proFrame.group.legend",
+        frames: &[
+            (23, "element_1"),
+            (24, "element_2"),
+            (25, "element_3"),
+            (27, "legend_1"),
+            (30, "legend_4"),
+            (64, "fan_6"),
+            (65, "fan_7"),
+            (68, "mo_2"),
+            (70, "mo_4"),
+            (75, "bv_1"),
+            (77, "bv_3"),
+            (78, "bv_4"),
+        ],
+    },
+    UserFrameGroup {
+        folder: "basic",
         label_key: "setting.profile.proFrame.group.basic",
         frames: &[
             (1, "edu_1"),
@@ -52,59 +198,13 @@ pub(crate) const USER_FRAME_GROUPS: &[UserFrameGroup] = &[
         ],
     },
     UserFrameGroup {
-        label_key: "setting.profile.proFrame.group.tet",
-        frames: &[
-            (47, "tet_1"),
-            (48, "tet_2"),
-            (49, "tet_3"),
-            (50, "tet_4"),
-            (51, "tet_5"),
-            (52, "tet_6"),
-            (53, "tet_7"),
-            (54, "tet_8"),
-            (55, "tet_9"),
-            (56, "tet_10"),
-            (57, "tet_11"),
-            (58, "tet_12"),
-            (71, "lx_1"),
-            (72, "lx_2"),
-            (73, "lx_3"),
-            (74, "lx_4"),
-        ],
-    },
-    UserFrameGroup {
-        label_key: "setting.profile.proFrame.group.xmas",
-        frames: &[
-            (43, "xmas_1"),
-            (44, "xmas_2"),
-            (45, "xmas_3"),
-            (46, "xmas_4"),
-        ],
-    },
-    UserFrameGroup {
-        label_key: "setting.profile.proFrame.group.legend",
-        frames: &[
-            (23, "element_1"),
-            (24, "element_2"),
-            (25, "element_3"),
-            (27, "legend_1"),
-            (30, "legend_4"),
-            (64, "fan_6"),
-            (65, "fan_7"),
-            (68, "mo_2"),
-            (70, "mo_4"),
-            (75, "bv_1"),
-            (77, "bv_3"),
-            (78, "bv_4"),
-        ],
-    },
-    UserFrameGroup {
+        folder: "it",
         label_key: "setting.profile.proFrame.group.it",
         frames: &[(79, "it_hk"), (80, "it_dev"), (81, "it_qa"), (82, "it_ds")],
     },
 ];
 
-pub(crate) const CLAN_FRAMES: [&str; 24] = [
+pub(crate) const CLAN_FRAMES: [&str; 30] = [
     "edu_1",
     "edu_2",
     "fest_1",
@@ -129,7 +229,49 @@ pub(crate) const CLAN_FRAMES: [&str; 24] = [
     "clan_4",
     "clan_5",
     "clan_6",
+    "clan_doomsday_crest",
+    "clan_multiverse_core",
+    "clan_tet27_crest",
+    "clan_tet27_lanterns",
+    "clan_xmas_crest",
+    "clan_bday_crest",
 ];
+
+static USER_FRAME_BY_VALUE: LazyLock<HashMap<i32, &'static str>> = LazyLock::new(|| {
+    USER_FRAME_GROUPS
+        .iter()
+        .flat_map(|group| group.frames.iter().copied())
+        .collect()
+});
+
+struct FrameUrls {
+    png: SharedString,
+    png_small: SharedString,
+    webp: SharedString,
+}
+
+impl FrameUrls {
+    fn new(folder: &str, id: &str) -> Self {
+        Self {
+            png: format!("{FRAME_CDN_BASE}/{folder}/{id}.png").into(),
+            png_small: format!("{FRAME_CDN_BASE}/{folder}/small/{id}.png").into(),
+            webp: format!("{FRAME_CDN_BASE}/{folder}/{id}.webp").into(),
+        }
+    }
+}
+
+static FRAME_URLS: LazyLock<HashMap<&'static str, FrameUrls>> = LazyLock::new(|| {
+    let user_frames = USER_FRAME_GROUPS.iter().flat_map(|group| {
+        group
+            .frames
+            .iter()
+            .map(|&(_, id)| (id, FrameUrls::new(group.folder, id)))
+    });
+    let clan_only_frames = CLAN_FRAMES[AUTOMATIC_FRAMES.len()..]
+        .iter()
+        .map(|&id| (id, FrameUrls::new("clan_vip", id)));
+    user_frames.chain(clan_only_frames).collect()
+});
 
 fn fnv1a32_bytes(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
@@ -192,63 +334,7 @@ pub(crate) fn sync_category_frames<T>(
 }
 
 pub(crate) fn user_frame_by_value(frame: i32) -> Option<&'static str> {
-    match frame {
-        1 => Some("edu_1"),
-        2 => Some("edu_2"),
-        3 => Some("fest_1"),
-        4 => Some("fest_2"),
-        5 => Some("tech_1"),
-        6 => Some("tech_2"),
-        7 => Some("mascot_1"),
-        8 => Some("mascot_2"),
-        9 => Some("nature_1"),
-        10 => Some("nature_2"),
-        11 => Some("love_1"),
-        12 => Some("love_2"),
-        13 => Some("fantasy_1"),
-        14 => Some("fantasy_2"),
-        15 => Some("aesthetic_1"),
-        16 => Some("aesthetic_2"),
-        17 => Some("food_1"),
-        18 => Some("food_2"),
-        43 => Some("xmas_1"),
-        44 => Some("xmas_2"),
-        45 => Some("xmas_3"),
-        46 => Some("xmas_4"),
-        47 => Some("tet_1"),
-        48 => Some("tet_2"),
-        49 => Some("tet_3"),
-        50 => Some("tet_4"),
-        51 => Some("tet_5"),
-        52 => Some("tet_6"),
-        53 => Some("tet_7"),
-        54 => Some("tet_8"),
-        55 => Some("tet_9"),
-        56 => Some("tet_10"),
-        57 => Some("tet_11"),
-        58 => Some("tet_12"),
-        71 => Some("lx_1"),
-        72 => Some("lx_2"),
-        73 => Some("lx_3"),
-        74 => Some("lx_4"),
-        23 => Some("element_1"),
-        24 => Some("element_2"),
-        25 => Some("element_3"),
-        27 => Some("legend_1"),
-        30 => Some("legend_4"),
-        64 => Some("fan_6"),
-        65 => Some("fan_7"),
-        68 => Some("mo_2"),
-        70 => Some("mo_4"),
-        75 => Some("bv_1"),
-        77 => Some("bv_3"),
-        78 => Some("bv_4"),
-        79 => Some("it_hk"),
-        80 => Some("it_dev"),
-        81 => Some("it_qa"),
-        82 => Some("it_ds"),
-        _ => None,
-    }
+    USER_FRAME_BY_VALUE.get(&frame).copied()
 }
 
 pub(crate) fn user_frame_id(pro_plan: bool, frame: i32, user_id: UserId) -> Option<&'static str> {
@@ -259,201 +345,28 @@ pub(crate) fn user_frame_id(pro_plan: bool, frame: i32, user_id: UserId) -> Opti
 }
 
 pub(crate) fn frame_png(id: &str) -> SharedString {
-    match id {
-        "edu_1" => SharedString::new_static("images/avatar_frames/edu_1.png"),
-        "edu_2" => SharedString::new_static("images/avatar_frames/edu_2.png"),
-        "fest_1" => SharedString::new_static("images/avatar_frames/fest_1.png"),
-        "fest_2" => SharedString::new_static("images/avatar_frames/fest_2.png"),
-        "tech_1" => SharedString::new_static("images/avatar_frames/tech_1.png"),
-        "tech_2" => SharedString::new_static("images/avatar_frames/tech_2.png"),
-        "mascot_1" => SharedString::new_static("images/avatar_frames/mascot_1.png"),
-        "mascot_2" => SharedString::new_static("images/avatar_frames/mascot_2.png"),
-        "nature_1" => SharedString::new_static("images/avatar_frames/nature_1.png"),
-        "nature_2" => SharedString::new_static("images/avatar_frames/nature_2.png"),
-        "love_1" => SharedString::new_static("images/avatar_frames/love_1.png"),
-        "love_2" => SharedString::new_static("images/avatar_frames/love_2.png"),
-        "fantasy_1" => SharedString::new_static("images/avatar_frames/fantasy_1.png"),
-        "fantasy_2" => SharedString::new_static("images/avatar_frames/fantasy_2.png"),
-        "aesthetic_1" => SharedString::new_static("images/avatar_frames/aesthetic_1.png"),
-        "aesthetic_2" => SharedString::new_static("images/avatar_frames/aesthetic_2.png"),
-        "food_1" => SharedString::new_static("images/avatar_frames/food_1.png"),
-        "food_2" => SharedString::new_static("images/avatar_frames/food_2.png"),
-        "clan_1" => SharedString::new_static("images/avatar_frames/clan_1.png"),
-        "clan_2" => SharedString::new_static("images/avatar_frames/clan_2.png"),
-        "clan_3" => SharedString::new_static("images/avatar_frames/clan_3.png"),
-        "clan_4" => SharedString::new_static("images/avatar_frames/clan_4.png"),
-        "clan_5" => SharedString::new_static("images/avatar_frames/clan_5.png"),
-        "clan_6" => SharedString::new_static("images/avatar_frames/clan_6.png"),
-        "xmas_1" => SharedString::new_static("images/avatar_frames/xmas_1.png"),
-        "xmas_2" => SharedString::new_static("images/avatar_frames/xmas_2.png"),
-        "xmas_3" => SharedString::new_static("images/avatar_frames/xmas_3.png"),
-        "xmas_4" => SharedString::new_static("images/avatar_frames/xmas_4.png"),
-        "tet_1" => SharedString::new_static("images/avatar_frames/tet_1.png"),
-        "tet_2" => SharedString::new_static("images/avatar_frames/tet_2.png"),
-        "tet_3" => SharedString::new_static("images/avatar_frames/tet_3.png"),
-        "tet_4" => SharedString::new_static("images/avatar_frames/tet_4.png"),
-        "tet_5" => SharedString::new_static("images/avatar_frames/tet_5.png"),
-        "tet_6" => SharedString::new_static("images/avatar_frames/tet_6.png"),
-        "tet_7" => SharedString::new_static("images/avatar_frames/tet_7.png"),
-        "tet_8" => SharedString::new_static("images/avatar_frames/tet_8.png"),
-        "tet_9" => SharedString::new_static("images/avatar_frames/tet_9.png"),
-        "tet_10" => SharedString::new_static("images/avatar_frames/tet_10.png"),
-        "tet_11" => SharedString::new_static("images/avatar_frames/tet_11.png"),
-        "tet_12" => SharedString::new_static("images/avatar_frames/tet_12.png"),
-        "lx_1" => SharedString::new_static("images/avatar_frames/lx_1.png"),
-        "lx_2" => SharedString::new_static("images/avatar_frames/lx_2.png"),
-        "lx_3" => SharedString::new_static("images/avatar_frames/lx_3.png"),
-        "lx_4" => SharedString::new_static("images/avatar_frames/lx_4.png"),
-        "element_1" => SharedString::new_static("images/avatar_frames/element_1.png"),
-        "element_2" => SharedString::new_static("images/avatar_frames/element_2.png"),
-        "element_3" => SharedString::new_static("images/avatar_frames/element_3.png"),
-        "legend_1" => SharedString::new_static("images/avatar_frames/legend_1.png"),
-        "legend_4" => SharedString::new_static("images/avatar_frames/legend_4.png"),
-        "fan_6" => SharedString::new_static("images/avatar_frames/fan_6.png"),
-        "fan_7" => SharedString::new_static("images/avatar_frames/fan_7.png"),
-        "mo_2" => SharedString::new_static("images/avatar_frames/mo_2.png"),
-        "mo_4" => SharedString::new_static("images/avatar_frames/mo_4.png"),
-        "bv_1" => SharedString::new_static("images/avatar_frames/bv_1.png"),
-        "bv_3" => SharedString::new_static("images/avatar_frames/bv_3.png"),
-        "bv_4" => SharedString::new_static("images/avatar_frames/bv_4.png"),
-        "it_hk" => SharedString::new_static("images/avatar_frames/it_hk.png"),
-        "it_dev" => SharedString::new_static("images/avatar_frames/it_dev.png"),
-        "it_qa" => SharedString::new_static("images/avatar_frames/it_qa.png"),
-        "it_ds" => SharedString::new_static("images/avatar_frames/it_ds.png"),
-        _ => SharedString::from(format!("images/avatar_frames/{id}.png")),
-    }
+    FRAME_URLS
+        .get(id)
+        .map(|urls| urls.png.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn frame_png_small(id: &str) -> SharedString {
-    match id {
-        "edu_1" => SharedString::new_static("images/avatar_frames/small/edu_1.png"),
-        "edu_2" => SharedString::new_static("images/avatar_frames/small/edu_2.png"),
-        "fest_1" => SharedString::new_static("images/avatar_frames/small/fest_1.png"),
-        "fest_2" => SharedString::new_static("images/avatar_frames/small/fest_2.png"),
-        "tech_1" => SharedString::new_static("images/avatar_frames/small/tech_1.png"),
-        "tech_2" => SharedString::new_static("images/avatar_frames/small/tech_2.png"),
-        "mascot_1" => SharedString::new_static("images/avatar_frames/small/mascot_1.png"),
-        "mascot_2" => SharedString::new_static("images/avatar_frames/small/mascot_2.png"),
-        "nature_1" => SharedString::new_static("images/avatar_frames/small/nature_1.png"),
-        "nature_2" => SharedString::new_static("images/avatar_frames/small/nature_2.png"),
-        "love_1" => SharedString::new_static("images/avatar_frames/small/love_1.png"),
-        "love_2" => SharedString::new_static("images/avatar_frames/small/love_2.png"),
-        "fantasy_1" => SharedString::new_static("images/avatar_frames/small/fantasy_1.png"),
-        "fantasy_2" => SharedString::new_static("images/avatar_frames/small/fantasy_2.png"),
-        "aesthetic_1" => SharedString::new_static("images/avatar_frames/small/aesthetic_1.png"),
-        "aesthetic_2" => SharedString::new_static("images/avatar_frames/small/aesthetic_2.png"),
-        "food_1" => SharedString::new_static("images/avatar_frames/small/food_1.png"),
-        "food_2" => SharedString::new_static("images/avatar_frames/small/food_2.png"),
-        "clan_1" => SharedString::new_static("images/avatar_frames/small/clan_1.png"),
-        "clan_2" => SharedString::new_static("images/avatar_frames/small/clan_2.png"),
-        "clan_3" => SharedString::new_static("images/avatar_frames/small/clan_3.png"),
-        "clan_4" => SharedString::new_static("images/avatar_frames/small/clan_4.png"),
-        "clan_5" => SharedString::new_static("images/avatar_frames/small/clan_5.png"),
-        "clan_6" => SharedString::new_static("images/avatar_frames/small/clan_6.png"),
-        "xmas_1" => SharedString::new_static("images/avatar_frames/small/xmas_1.png"),
-        "xmas_2" => SharedString::new_static("images/avatar_frames/small/xmas_2.png"),
-        "xmas_3" => SharedString::new_static("images/avatar_frames/small/xmas_3.png"),
-        "xmas_4" => SharedString::new_static("images/avatar_frames/small/xmas_4.png"),
-        "tet_1" => SharedString::new_static("images/avatar_frames/small/tet_1.png"),
-        "tet_2" => SharedString::new_static("images/avatar_frames/small/tet_2.png"),
-        "tet_3" => SharedString::new_static("images/avatar_frames/small/tet_3.png"),
-        "tet_4" => SharedString::new_static("images/avatar_frames/small/tet_4.png"),
-        "tet_5" => SharedString::new_static("images/avatar_frames/small/tet_5.png"),
-        "tet_6" => SharedString::new_static("images/avatar_frames/small/tet_6.png"),
-        "tet_7" => SharedString::new_static("images/avatar_frames/small/tet_7.png"),
-        "tet_8" => SharedString::new_static("images/avatar_frames/small/tet_8.png"),
-        "tet_9" => SharedString::new_static("images/avatar_frames/small/tet_9.png"),
-        "tet_10" => SharedString::new_static("images/avatar_frames/small/tet_10.png"),
-        "tet_11" => SharedString::new_static("images/avatar_frames/small/tet_11.png"),
-        "tet_12" => SharedString::new_static("images/avatar_frames/small/tet_12.png"),
-        "lx_1" => SharedString::new_static("images/avatar_frames/small/lx_1.png"),
-        "lx_2" => SharedString::new_static("images/avatar_frames/small/lx_2.png"),
-        "lx_3" => SharedString::new_static("images/avatar_frames/small/lx_3.png"),
-        "lx_4" => SharedString::new_static("images/avatar_frames/small/lx_4.png"),
-        "element_1" => SharedString::new_static("images/avatar_frames/small/element_1.png"),
-        "element_2" => SharedString::new_static("images/avatar_frames/small/element_2.png"),
-        "element_3" => SharedString::new_static("images/avatar_frames/small/element_3.png"),
-        "legend_1" => SharedString::new_static("images/avatar_frames/small/legend_1.png"),
-        "legend_4" => SharedString::new_static("images/avatar_frames/small/legend_4.png"),
-        "fan_6" => SharedString::new_static("images/avatar_frames/small/fan_6.png"),
-        "fan_7" => SharedString::new_static("images/avatar_frames/small/fan_7.png"),
-        "mo_2" => SharedString::new_static("images/avatar_frames/small/mo_2.png"),
-        "mo_4" => SharedString::new_static("images/avatar_frames/small/mo_4.png"),
-        "bv_1" => SharedString::new_static("images/avatar_frames/small/bv_1.png"),
-        "bv_3" => SharedString::new_static("images/avatar_frames/small/bv_3.png"),
-        "bv_4" => SharedString::new_static("images/avatar_frames/small/bv_4.png"),
-        "it_hk" => SharedString::new_static("images/avatar_frames/small/it_hk.png"),
-        "it_dev" => SharedString::new_static("images/avatar_frames/small/it_dev.png"),
-        "it_qa" => SharedString::new_static("images/avatar_frames/small/it_qa.png"),
-        "it_ds" => SharedString::new_static("images/avatar_frames/small/it_ds.png"),
-        _ => SharedString::from(format!("images/avatar_frames/small/{id}.png")),
-    }
+    FRAME_URLS
+        .get(id)
+        .map(|urls| urls.png_small.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn frame_webp(id: &str) -> SharedString {
-    match id {
-        "edu_1" => SharedString::new_static("images/avatar_frames/edu_1.webp"),
-        "edu_2" => SharedString::new_static("images/avatar_frames/edu_2.webp"),
-        "fest_1" => SharedString::new_static("images/avatar_frames/fest_1.webp"),
-        "fest_2" => SharedString::new_static("images/avatar_frames/fest_2.webp"),
-        "tech_1" => SharedString::new_static("images/avatar_frames/tech_1.webp"),
-        "tech_2" => SharedString::new_static("images/avatar_frames/tech_2.webp"),
-        "mascot_1" => SharedString::new_static("images/avatar_frames/mascot_1.webp"),
-        "mascot_2" => SharedString::new_static("images/avatar_frames/mascot_2.webp"),
-        "nature_1" => SharedString::new_static("images/avatar_frames/nature_1.webp"),
-        "nature_2" => SharedString::new_static("images/avatar_frames/nature_2.webp"),
-        "love_1" => SharedString::new_static("images/avatar_frames/love_1.webp"),
-        "love_2" => SharedString::new_static("images/avatar_frames/love_2.webp"),
-        "fantasy_1" => SharedString::new_static("images/avatar_frames/fantasy_1.webp"),
-        "fantasy_2" => SharedString::new_static("images/avatar_frames/fantasy_2.webp"),
-        "aesthetic_1" => SharedString::new_static("images/avatar_frames/aesthetic_1.webp"),
-        "aesthetic_2" => SharedString::new_static("images/avatar_frames/aesthetic_2.webp"),
-        "food_1" => SharedString::new_static("images/avatar_frames/food_1.webp"),
-        "food_2" => SharedString::new_static("images/avatar_frames/food_2.webp"),
-        "xmas_1" => SharedString::new_static("images/avatar_frames/xmas_1.webp"),
-        "xmas_2" => SharedString::new_static("images/avatar_frames/xmas_2.webp"),
-        "xmas_3" => SharedString::new_static("images/avatar_frames/xmas_3.webp"),
-        "xmas_4" => SharedString::new_static("images/avatar_frames/xmas_4.webp"),
-        "tet_1" => SharedString::new_static("images/avatar_frames/tet_1.webp"),
-        "tet_2" => SharedString::new_static("images/avatar_frames/tet_2.webp"),
-        "tet_3" => SharedString::new_static("images/avatar_frames/tet_3.webp"),
-        "tet_4" => SharedString::new_static("images/avatar_frames/tet_4.webp"),
-        "tet_5" => SharedString::new_static("images/avatar_frames/tet_5.webp"),
-        "tet_6" => SharedString::new_static("images/avatar_frames/tet_6.webp"),
-        "tet_7" => SharedString::new_static("images/avatar_frames/tet_7.webp"),
-        "tet_8" => SharedString::new_static("images/avatar_frames/tet_8.webp"),
-        "tet_9" => SharedString::new_static("images/avatar_frames/tet_9.webp"),
-        "tet_10" => SharedString::new_static("images/avatar_frames/tet_10.webp"),
-        "tet_11" => SharedString::new_static("images/avatar_frames/tet_11.webp"),
-        "tet_12" => SharedString::new_static("images/avatar_frames/tet_12.webp"),
-        "lx_1" => SharedString::new_static("images/avatar_frames/lx_1.webp"),
-        "lx_2" => SharedString::new_static("images/avatar_frames/lx_2.webp"),
-        "lx_3" => SharedString::new_static("images/avatar_frames/lx_3.webp"),
-        "lx_4" => SharedString::new_static("images/avatar_frames/lx_4.webp"),
-        "element_1" => SharedString::new_static("images/avatar_frames/element_1.webp"),
-        "element_2" => SharedString::new_static("images/avatar_frames/element_2.webp"),
-        "element_3" => SharedString::new_static("images/avatar_frames/element_3.webp"),
-        "legend_1" => SharedString::new_static("images/avatar_frames/legend_1.webp"),
-        "legend_4" => SharedString::new_static("images/avatar_frames/legend_4.webp"),
-        "fan_6" => SharedString::new_static("images/avatar_frames/fan_6.webp"),
-        "fan_7" => SharedString::new_static("images/avatar_frames/fan_7.webp"),
-        "mo_2" => SharedString::new_static("images/avatar_frames/mo_2.webp"),
-        "mo_4" => SharedString::new_static("images/avatar_frames/mo_4.webp"),
-        "bv_1" => SharedString::new_static("images/avatar_frames/bv_1.webp"),
-        "bv_3" => SharedString::new_static("images/avatar_frames/bv_3.webp"),
-        "bv_4" => SharedString::new_static("images/avatar_frames/bv_4.webp"),
-        "it_hk" => SharedString::new_static("images/avatar_frames/it_hk.webp"),
-        "it_dev" => SharedString::new_static("images/avatar_frames/it_dev.webp"),
-        "it_qa" => SharedString::new_static("images/avatar_frames/it_qa.webp"),
-        "it_ds" => SharedString::new_static("images/avatar_frames/it_ds.webp"),
-        _ => SharedString::from(format!("images/avatar_frames/{id}.webp")),
-    }
+    FRAME_URLS
+        .get(id)
+        .map(|urls| urls.webp.clone())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui::AssetSource;
-
     use super::*;
 
     #[test]
@@ -482,13 +395,19 @@ mod tests {
         assert_eq!(clan_frame_id(true, 18), Some("food_2"));
         assert_eq!(clan_frame_id(true, 19), Some("clan_1"));
         assert_eq!(clan_frame_id(true, 24), Some("clan_6"));
-        assert_eq!(clan_frame_id(true, 25), None);
+        assert_eq!(clan_frame_id(true, 25), Some("clan_doomsday_crest"));
+        assert_eq!(clan_frame_id(true, 26), Some("clan_multiverse_core"));
+        assert_eq!(clan_frame_id(true, 27), Some("clan_tet27_crest"));
+        assert_eq!(clan_frame_id(true, 28), Some("clan_tet27_lanterns"));
+        assert_eq!(clan_frame_id(true, 29), Some("clan_xmas_crest"));
+        assert_eq!(clan_frame_id(true, 30), Some("clan_bday_crest"));
+        assert_eq!(clan_frame_id(true, 31), None);
         assert_eq!(clan_frame_id(true, -1), None);
     }
 
     #[test]
     fn clan_catalog_starts_with_the_user_catalog() {
-        assert_eq!(CLAN_FRAMES.len(), 24);
+        assert_eq!(CLAN_FRAMES.len(), 30);
         assert_eq!(&CLAN_FRAMES[..AUTOMATIC_FRAMES.len()], &AUTOMATIC_FRAMES);
     }
 
@@ -517,50 +436,65 @@ mod tests {
                 "food_2",
             ]
         );
-        assert_eq!(USER_FRAME_GROUPS.len(), 5);
+        assert_eq!(USER_FRAME_GROUPS.len(), 9);
+        let folders: Vec<&str> = USER_FRAME_GROUPS.iter().map(|g| g.folder).collect();
+        assert_eq!(
+            folders,
+            [
+                "cosmos",
+                "tet",
+                "xmas",
+                "avengers_doomsday",
+                "birthday",
+                "zodiac",
+                "legend",
+                "basic",
+                "it",
+            ]
+        );
         let label_keys: Vec<&str> = USER_FRAME_GROUPS.iter().map(|g| g.label_key).collect();
         assert_eq!(
             label_keys,
             [
-                "setting.profile.proFrame.group.basic",
+                "setting.profile.proFrame.group.cosmos",
                 "setting.profile.proFrame.group.tet",
                 "setting.profile.proFrame.group.xmas",
+                "setting.profile.proFrame.group.avengers_doomsday",
+                "setting.profile.proFrame.group.birthday",
+                "setting.profile.proFrame.group.zodiac",
                 "setting.profile.proFrame.group.legend",
+                "setting.profile.proFrame.group.basic",
                 "setting.profile.proFrame.group.it",
             ]
         );
         let counts: Vec<usize> = USER_FRAME_GROUPS.iter().map(|g| g.frames.len()).collect();
-        assert_eq!(counts, [18, 16, 4, 12, 4]);
+        assert_eq!(counts, [22, 23, 12, 8, 8, 12, 12, 18, 4]);
 
-        let basic_ids: Vec<&str> = USER_FRAME_GROUPS[0]
-            .frames
+        let basic_group = USER_FRAME_GROUPS
             .iter()
-            .map(|&(_, id)| id)
-            .collect();
+            .find(|g| g.folder == "basic")
+            .expect("basic group");
+        let basic_ids: Vec<&str> = basic_group.frames.iter().map(|&(_, id)| id).collect();
         assert_eq!(basic_ids, AUTOMATIC_FRAMES);
-        let basic_values: Vec<i32> = USER_FRAME_GROUPS[0]
-            .frames
-            .iter()
-            .map(|&(v, _)| v)
-            .collect();
+        let basic_values: Vec<i32> = basic_group.frames.iter().map(|&(v, _)| v).collect();
         assert_eq!(basic_values, (1..=18).collect::<Vec<_>>());
 
         let all_frames: Vec<(i32, &str)> = USER_FRAME_GROUPS
             .iter()
             .flat_map(|g| g.frames.iter().copied())
             .collect();
-        assert_eq!(all_frames.len(), 54);
+        assert_eq!(all_frames.len(), 119);
         let unique_ids: std::collections::HashSet<&str> =
             all_frames.iter().map(|&(_, id)| id).collect();
-        assert_eq!(unique_ids.len(), 54);
+        assert_eq!(unique_ids.len(), 119);
         let unique_values: std::collections::HashSet<i32> =
             all_frames.iter().map(|&(v, _)| v).collect();
-        assert_eq!(unique_values.len(), 54);
+        assert_eq!(unique_values.len(), 119);
 
         for &(value, id) in &all_frames {
             assert_eq!(user_frame_by_value(value), Some(id));
         }
-        for value in -10..=100 {
+        for value in -10..=160 {
             if !unique_values.contains(&value) {
                 assert_eq!(user_frame_by_value(value), None);
             }
@@ -580,6 +514,18 @@ mod tests {
             (78, "bv_4"),
             (79, "it_hk"),
             (82, "it_ds"),
+            (83, "cosmos_twilight_amethyst"),
+            (104, "cosmos_solar_flare"),
+            (105, "tet27_quat_do"),
+            (111, "tet27_phao_hoa"),
+            (112, "xmas_polar_bear"),
+            (119, "xmas_antlers"),
+            (120, "doom_ironman"),
+            (127, "doom_mask"),
+            (128, "bday_gift_ribbon"),
+            (135, "bday_crown"),
+            (136, "zodiac_ty"),
+            (147, "zodiac_hoi"),
         ] {
             assert_eq!(user_frame_by_value(value), Some(id));
         }
@@ -608,14 +554,17 @@ mod tests {
             (78, "bv_4"),
             (79, "it_hk"),
             (82, "it_ds"),
+            (83, "cosmos_twilight_amethyst"),
+            (99, "cosmos_planetary_blueberry"),
+            (147, "zodiac_hoi"),
         ] {
             assert_eq!(user_frame_id(true, value, id), Some(expected));
         }
         for retired in [19, 22, 26, 42, 59, 69, 76] {
             assert_eq!(user_frame_id(true, retired, id), Some(default));
         }
-        assert_eq!(user_frame_id(true, 83, id), Some(default));
-        assert_eq!(user_frame_id(true, 99, id), Some(default));
+        assert_eq!(user_frame_id(true, 148, id), Some(default));
+        assert_eq!(user_frame_id(true, 999, id), Some(default));
     }
 
     #[test]
@@ -636,104 +585,62 @@ mod tests {
     }
 
     #[test]
-    fn clan_only_frames_have_png_embedded() {
-        for id in &CLAN_FRAMES[AUTOMATIC_FRAMES.len()..] {
-            let png_path = frame_png(id);
-            let png_bytes = crate::util::assets::Assets
-                .load(png_path.as_ref())
-                .unwrap_or_else(|err| panic!("{png_path}: {err}"))
-                .unwrap_or_else(|| panic!("{png_path} missing"));
-            let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
-                .unwrap_or_else(|err| panic!("{png_path}: {err}"));
+    fn frame_urls_match_cdn_catalog_table() {
+        assert_eq!(
+            frame_png("cosmos_twilight").as_ref(),
+            "https://cdn.komu.vn/avatar-decorator/cosmos/cosmos_twilight.png"
+        );
+        assert_eq!(
+            frame_png_small("edu_1").as_ref(),
+            "https://cdn.komu.vn/avatar-decorator/basic/small/edu_1.png"
+        );
+        assert_eq!(
+            frame_webp("clan_bday_crest").as_ref(),
+            "https://cdn.komu.vn/avatar-decorator/clan_vip/clan_bday_crest.webp"
+        );
+        for group in USER_FRAME_GROUPS {
+            for &(_, id) in group.frames {
+                assert_eq!(
+                    frame_png(id).as_ref(),
+                    format!("{FRAME_CDN_BASE}/{}/{id}.png", group.folder)
+                );
+                assert_eq!(
+                    frame_png_small(id).as_ref(),
+                    format!("{FRAME_CDN_BASE}/{}/small/{id}.png", group.folder)
+                );
+                assert_eq!(
+                    frame_webp(id).as_ref(),
+                    format!("{FRAME_CDN_BASE}/{}/{id}.webp", group.folder)
+                );
+            }
+        }
+        for &id in &CLAN_FRAMES[..AUTOMATIC_FRAMES.len()] {
             assert_eq!(
-                (decoded.width(), decoded.height()),
-                (192, 192),
-                "{png_path}"
+                frame_png(id).as_ref(),
+                format!("{FRAME_CDN_BASE}/basic/{id}.png")
+            );
+            assert_eq!(
+                frame_png_small(id).as_ref(),
+                format!("{FRAME_CDN_BASE}/basic/small/{id}.png")
+            );
+            assert_eq!(
+                frame_webp(id).as_ref(),
+                format!("{FRAME_CDN_BASE}/basic/{id}.webp")
             );
         }
-    }
-
-    #[test]
-    fn every_frame_in_catalog_has_png_and_webp_embedded() {
-        use image::AnimationDecoder as _;
-
-        for &(_, id) in USER_FRAME_GROUPS.iter().flat_map(|g| g.frames.iter()) {
-            let png_path = frame_png(id);
-            let png_bytes = crate::util::assets::Assets
-                .load(png_path.as_ref())
-                .unwrap_or_else(|err| panic!("{png_path}: {err}"))
-                .unwrap_or_else(|| panic!("{png_path} missing"));
-            assert!(!png_bytes.is_empty(), "{png_path} is empty");
+        for &id in &CLAN_FRAMES[AUTOMATIC_FRAMES.len()..] {
             assert_eq!(
-                image::guess_format(&png_bytes).unwrap_or_else(|err| panic!("{png_path}: {err}")),
-                image::ImageFormat::Png,
-                "{png_path} is not PNG"
+                frame_png(id).as_ref(),
+                format!("{FRAME_CDN_BASE}/clan_vip/{id}.png")
             );
-            let decoded_png =
-                image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
-                    .unwrap_or_else(|err| panic!("{png_path}: {err}"));
-            assert!(
-                decoded_png.width() > 0 && decoded_png.height() > 0,
-                "{png_path} has zero dimensions"
-            );
-
-            let webp_path = frame_webp(id);
-            let webp_bytes = crate::util::assets::Assets
-                .load(webp_path.as_ref())
-                .unwrap_or_else(|err| panic!("{webp_path}: {err}"))
-                .unwrap_or_else(|| panic!("{webp_path} missing"));
-            assert!(!webp_bytes.is_empty(), "{webp_path} is empty");
             assert_eq!(
-                image::guess_format(&webp_bytes).unwrap_or_else(|err| panic!("{webp_path}: {err}")),
-                image::ImageFormat::WebP,
-                "{webp_path} is not WebP"
+                frame_png_small(id).as_ref(),
+                format!("{FRAME_CDN_BASE}/clan_vip/small/{id}.png")
             );
-            let mut decoder =
-                image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(webp_bytes.as_ref()))
-                    .unwrap_or_else(|err| panic!("{webp_path}: {err}"));
-            assert!(decoder.has_animation(), "{webp_path} is not animated");
-            decoder
-                .set_background_color(image::Rgba([0, 0, 0, 0]))
-                .unwrap_or_else(|err| panic!("{webp_path}: {err}"));
-            let frames: Vec<image::Frame> = decoder
-                .into_frames()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap_or_else(|err| panic!("{webp_path}: {err}"));
-            assert!(
-                frames.len() > 1,
-                "{webp_path} has {} frames, expected > 1",
-                frames.len()
-            );
-            assert!(
-                frames[0].buffer().width() > 0 && frames[0].buffer().height() > 0,
-                "{webp_path} has zero dimensions"
-            );
-        }
-    }
-
-    #[test]
-    fn every_frame_in_catalog_has_96px_small_png_embedded() {
-        for id in USER_FRAME_GROUPS
-            .iter()
-            .flat_map(|g| g.frames.iter().map(|&(_, id)| id))
-            .chain(CLAN_FRAMES[AUTOMATIC_FRAMES.len()..].iter().copied())
-        {
-            let png_path = frame_png_small(id);
-            let png_bytes = crate::util::assets::Assets
-                .load(png_path.as_ref())
-                .unwrap_or_else(|err| panic!("{png_path}: {err}"))
-                .unwrap_or_else(|| panic!("{png_path} missing"));
-            assert!(!png_bytes.is_empty(), "{png_path} is empty");
             assert_eq!(
-                image::guess_format(&png_bytes).unwrap_or_else(|err| panic!("{png_path}: {err}")),
-                image::ImageFormat::Png,
-                "{png_path} is not PNG"
+                frame_webp(id).as_ref(),
+                format!("{FRAME_CDN_BASE}/clan_vip/{id}.webp")
             );
-            let decoded_png =
-                image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
-                    .unwrap_or_else(|err| panic!("{png_path}: {err}"));
-            assert_eq!(decoded_png.width(), 96, "{png_path} width");
-            assert_eq!(decoded_png.height(), 96, "{png_path} height");
         }
     }
 

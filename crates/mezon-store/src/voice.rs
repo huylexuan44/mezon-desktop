@@ -958,6 +958,9 @@ pub struct VoiceStore {
     screen_draw_editor: Option<(u64, gpui::AnyView)>,
     desktop_draw: Option<Entity<DesktopDraw>>,
     pip: Option<PipWindow>,
+    pip_dismissed: bool,
+    pip_presentation: Option<u64>,
+    tracked_presentation_key: Option<u64>,
     room_name: String,
     participant_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     pending_kick: Option<(String, String)>,
@@ -1082,7 +1085,6 @@ struct VoiceReconnectSnapshot {
 }
 
 struct PipWindow {
-    key: u64,
     handle: gpui::AnyWindowHandle,
 }
 
@@ -1420,6 +1422,9 @@ impl VoiceStore {
             screen_draw_editor: None,
             desktop_draw: None,
             pip: None,
+            pip_dismissed: false,
+            pip_presentation: None,
+            tracked_presentation_key: None,
             room_name: String::new(),
             participant_menu: None,
             pending_kick: None,
@@ -2026,6 +2031,7 @@ impl VoiceStore {
             self.participant_roster_revision = self.participant_roster_revision.wrapping_add(1);
         }
         self.participants = list;
+        self.pip_presentation = next_pip_presentation(self.pip_presentation, &self.participants);
     }
 
     pub fn join_rank(&self, session_id: &str) -> usize {
@@ -4021,7 +4027,7 @@ impl VoiceStore {
             .as_deref()
             .is_some_and(|id| id == screen_tile_id(&local.session_id));
         let fullscreen = self.fullscreen_screen == Some(screen_key);
-        let pip = self.pip.as_ref().is_some_and(|p| p.key == screen_key);
+        let pip = self.pip_key() == Some(screen_key);
         focused || fullscreen || pip
     }
 
@@ -4086,8 +4092,32 @@ impl VoiceStore {
         self.fullscreen_screen
     }
 
+    pub fn pip_open(&self) -> bool {
+        self.pip.is_some()
+    }
+
+    pub fn pip_dismissed(&self) -> bool {
+        self.pip_dismissed
+    }
+
     pub fn pip_key(&self) -> Option<u64> {
-        self.pip.as_ref().map(|p| p.key)
+        self.pip_open().then_some(self.pip_presentation).flatten()
+    }
+
+    pub fn feature_pip_screen(&mut self, tile_id: &str, cx: &mut Context<Self>) {
+        let Some(key) = self
+            .participants
+            .iter()
+            .find(|p| screen_tile_id(&p.session_id) == tile_id)
+            .and_then(|p| p.screenshare)
+        else {
+            return;
+        };
+        if self.pip_presentation != Some(key) {
+            self.pip_presentation = Some(key);
+            self.sync_screen_full_res();
+            cx.notify();
+        }
     }
 
     pub fn primary_screen_key(&self) -> Option<u64> {
@@ -4209,18 +4239,26 @@ impl VoiceStore {
         }
     }
 
-    pub fn set_pip(&mut self, key: u64, handle: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+    pub fn set_pip(&mut self, handle: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
         if let Some(prev) = self.pip.take() {
             let _ = prev
                 .handle
                 .update(cx, |_, window, _| window.remove_window());
         }
-        self.pip = Some(PipWindow { key, handle });
+        self.pip = Some(PipWindow { handle });
+        self.pip_presentation = self.primary_screen_key();
+        self.fullscreen_screen = None;
+        self.pip_dismissed = false;
         self.sync_screen_full_res();
         cx.notify();
     }
 
     pub fn close_pip(&mut self, cx: &mut Context<Self>) {
+        self.pip_dismissed = true;
+        self.remove_pip_window(cx);
+    }
+
+    fn remove_pip_window(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.pip.take() {
             let _ = prev
                 .handle
@@ -4230,12 +4268,43 @@ impl VoiceStore {
         }
     }
 
-    pub fn on_pip_closed(&mut self, key: u64, cx: &mut Context<Self>) {
-        if self.pip.as_ref().is_some_and(|p| p.key == key) {
+    pub fn on_pip_closed(&mut self, window_id: gpui::WindowId, cx: &mut Context<Self>) {
+        if self
+            .pip
+            .as_ref()
+            .is_some_and(|pip| pip.handle.window_id() == window_id)
+        {
             self.pip = None;
+            self.pip_dismissed = true;
             self.sync_screen_full_res();
             cx.notify();
         }
+    }
+
+    pub fn sync_presentation_pip_dismissed(&mut self) {
+        let current = self.primary_screen_key();
+        apply_presentation_pip_dismissed_sync(
+            &mut self.tracked_presentation_key,
+            &mut self.pip_dismissed,
+            current,
+        );
+    }
+
+    pub fn show_pip_full_display_capture_warning(&self) -> bool {
+        self.pip_open() && self.pip_would_be_captured()
+    }
+
+    pub fn pip_would_be_captured(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.screen_share_enabled
+            && self
+                .last_screen_share
+                .as_ref()
+                .is_some_and(|(pick, _)| mezon_voice::pick_is_full_display(pick))
+    }
+
+    pub fn clear_pip_dismissed_on_call_focus(&mut self) {
+        self.pip_dismissed = false;
     }
 
     pub fn participant_menu(&self) -> Option<(&str, gpui::Point<gpui::Pixels>)> {
@@ -4642,16 +4711,11 @@ impl VoiceStore {
         true
     }
 
-    fn prune_screen_targets(&mut self, cx: &mut Context<Self>) {
+    fn prune_screen_targets(&mut self) {
         if let Some(key) = self.fullscreen_screen
             && !self.participants.iter().any(|p| p.screenshare == Some(key))
         {
             self.fullscreen_screen = None;
-        }
-        if let Some(key) = self.pip.as_ref().map(|p| p.key)
-            && !self.participants.iter().any(|p| p.screenshare == Some(key))
-        {
-            self.close_pip(cx);
         }
     }
 
@@ -5285,7 +5349,6 @@ impl VoiceStore {
         let snapshot = current;
         let mic_enabled = snapshot.mic_enabled
             && !MediaPermissionStore::warn_if_denied_global(MediaDevice::Microphone, cx);
-        self.close_pip(cx);
         self.fullscreen_screen = None;
         self.clear_session_handles(None, cx);
         self.call_status = VoiceCallStatus::Reconnecting;
@@ -5564,7 +5627,8 @@ impl VoiceStore {
                 self.sync_screen_auto_focus();
                 self.evict_stale_render_cache();
                 self.flush_texture_drops(None, cx);
-                self.prune_screen_targets(cx);
+                self.prune_screen_targets();
+                self.sync_presentation_pip_dismissed();
                 self.sync_screen_full_res();
             }
             VoiceEvent::Disconnected { reason } => {
@@ -6678,7 +6742,9 @@ impl VoiceStore {
         self.cancel_reconnect_watchdog();
         self.reconnect_attempts = 0;
         self.reconnect_healthy_since = None;
-        self.close_pip(cx);
+        self.remove_pip_window(cx);
+        self.pip_dismissed = false;
+        self.tracked_presentation_key = None;
         self.fullscreen_screen = None;
         self.screen_draw = ScreenDrawState::default();
         self.screen_draw_editor = None;
@@ -6848,6 +6914,24 @@ fn validate_sound_bytes(
         _ => return Err("unsupported_type".into()),
     };
     Ok(filetype)
+}
+
+fn next_pip_presentation(current: Option<u64>, participants: &[VoiceParticipant]) -> Option<u64> {
+    let mut shares = participants.iter().filter_map(|p| p.screenshare);
+    current
+        .filter(|key| shares.clone().any(|share| share == *key))
+        .or_else(|| shares.next())
+}
+
+fn apply_presentation_pip_dismissed_sync(
+    tracked_presentation_key: &mut Option<u64>,
+    pip_dismissed: &mut bool,
+    current: Option<u64>,
+) {
+    if tracked_presentation_key.is_none() && current.is_some() {
+        *pip_dismissed = false;
+    }
+    *tracked_presentation_key = current;
 }
 
 #[cfg(test)]
@@ -8288,6 +8372,18 @@ mod tests {
     }
 
     #[test]
+    fn the_popped_out_share_stays_until_it_ends() {
+        let both = [
+            voice_participant("a", Some(1)),
+            voice_participant("b", Some(2)),
+        ];
+        assert_eq!(super::next_pip_presentation(None, &both), Some(1));
+        assert_eq!(super::next_pip_presentation(Some(2), &both), Some(2));
+        assert_eq!(super::next_pip_presentation(Some(3), &both), Some(1));
+        assert_eq!(super::next_pip_presentation(Some(2), &[]), None);
+    }
+
+    #[test]
     fn focus_tracks_the_device_when_one_account_shares_twice() {
         let mut first = voice_participant("same-account", Some(11));
         first.session_id = "device-1".into();
@@ -8672,6 +8768,33 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presentation_pip_dismissed_clears_when_share_starts() {
+        let mut tracked = None;
+        let mut dismissed = true;
+        super::apply_presentation_pip_dismissed_sync(&mut tracked, &mut dismissed, Some(42));
+        assert!(!dismissed);
+        assert_eq!(tracked, Some(42));
+    }
+
+    #[test]
+    fn presentation_pip_dismissed_unchanged_while_share_continues() {
+        let mut tracked = Some(1);
+        let mut dismissed = true;
+        super::apply_presentation_pip_dismissed_sync(&mut tracked, &mut dismissed, Some(2));
+        assert!(dismissed);
+        assert_eq!(tracked, Some(2));
+    }
+
+    #[test]
+    fn presentation_pip_dismissed_keeps_off_when_no_share() {
+        let mut tracked = None;
+        let mut dismissed = false;
+        super::apply_presentation_pip_dismissed_sync(&mut tracked, &mut dismissed, None);
+        assert!(!dismissed);
+        assert_eq!(tracked, None);
     }
 
     #[gpui::test]

@@ -19,6 +19,7 @@ use pw::{
     properties::properties,
     spa::{
         self,
+        buffer::ChunkFlags,
         param::{
             format::{FormatProperties, MediaSubtype, MediaType},
             video::VideoFormat,
@@ -217,6 +218,9 @@ unsafe fn get_video_crop(buffer: *mut spa_buffer) -> Option<(u32, u32, u32, u32)
 
 fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
+    if buffer.is_null() {
+        return;
+    }
     let frame_result = match process_callback_impl(buffer, user_data) {
         Ok(None) => None,
         Ok(Some(frame)) => Some(Ok(frame)),
@@ -246,9 +250,6 @@ fn process_callback_impl(
     buffer: *mut pipewire::sys::pw_buffer,
     user_data: &mut ListenerUserData,
 ) -> Result<Option<Frame>> {
-    if buffer.is_null() {
-        return Err(anyhow!("Wayland screen capture out of buffers."));
-    }
     let buffer = unsafe { (*buffer).buffer };
     if buffer.is_null() {
         // TODO: This matches the behavior of the original code by not having an error here.
@@ -283,6 +284,12 @@ fn process_callback_impl(
         }
         let src = std::slice::from_raw_parts(data_ptr, (*datas).maxsize as usize);
         let chunk = (*datas).chunk;
+        if !chunk.is_null()
+            && ((*chunk).size == 0
+                || ChunkFlags::from_bits_retain((*chunk).flags).contains(ChunkFlags::CORRUPTED))
+        {
+            return Ok(None);
+        }
         let (offset, stride) = if chunk.is_null() {
             (0usize, 0usize)
         } else {

@@ -811,6 +811,7 @@ fn run_app(lock: SingleInstance, initial_url: Option<String>) {
         };
 
         register_main_window(window_handle, cx);
+        mezon_ui::app::voice_call_pip::install_voice_call_pip_observers(cx);
 
         #[cfg(target_os = "windows")]
         {

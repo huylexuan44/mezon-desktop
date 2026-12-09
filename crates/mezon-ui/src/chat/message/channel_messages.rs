@@ -25,7 +25,7 @@ use mezon_store::{
     PERMISSION_SEND_MESSAGE, PermissionStore, ProfileContext, QUICK_MENU_TYPE_QUICK,
     QuickMenuStore, RolesEvent, RolesStore, Settings, SpriteAtlas, TopicBadgeEvent,
     TopicBadgeStore, TopicsEvent, TopicsStore, TranslateEvent, TranslateStore, UserId,
-    UsersByUserStore,
+    UserProfileView, UsersByUserStore,
     message::{Message, composer_edit_source},
 };
 
@@ -1733,6 +1733,20 @@ impl ChannelMessages {
             cx.notify();
         });
 
+        if let Some(friends) = mezon_store::FriendStore::try_global(cx) {
+            subs.push(cx.observe(&friends, |this, _, cx| {
+                if this.is_topic_box || !MessagesStore::global(cx).read(cx).is_dm() {
+                    return;
+                }
+                if this.refresh_derived_state(cx) {
+                    let welcome_row = usize::from(this.header_shown);
+                    this.list_state
+                        .remeasure_items(welcome_row..welcome_row + 1);
+                    cx.notify();
+                }
+            }));
+        }
+
         let users_by_user = UsersByUserStore::global(cx);
         let users_by_user_observe = cx.observe(&users_by_user, |this, _, cx| {
             if MessagesStore::global(cx).read(cx).is_dm() {
@@ -2785,6 +2799,23 @@ impl ChannelMessages {
                 .viewport_message_by_id(message_id)
                 .cloned()
         }
+    }
+
+    pub(crate) fn sender_profile_fallback(
+        &self,
+        row: MessageRef,
+        cx: &App,
+    ) -> Option<UserProfileView> {
+        let message = if self.is_topic_box {
+            self.topic_messages
+                .iter()
+                .find(|m| m.id == row.id && m.channel_id == row.bucket)
+        } else {
+            MessagesStore::global(cx)
+                .read(cx)
+                .viewport_message_by_id(row.id)
+        };
+        message.and_then(UserProfileView::from_message_sender)
     }
 
     pub(crate) fn profile_popover_open(&self) -> bool {

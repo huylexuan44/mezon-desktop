@@ -104,8 +104,10 @@ impl ClanSettingsPage {
     }
 
     pub fn default_for_permissions(perms: ClanSettingsPermissions) -> Self {
-        if perms.has_manage_clan {
+        if Self::Overview.visible_in_sidebar(perms) {
             Self::Overview
+        } else if perms.has_manage_clan {
+            Self::Roles
         } else {
             Self::Emoji
         }
@@ -118,13 +120,10 @@ impl ClanSettingsPage {
                 perms.has_manage_clan || perms.has_administrator || perms.is_clan_owner
             }
             Self::JoinRequests => perms.is_clan_owner,
-            Self::VoiceAccess => perms.is_clan_owner || perms.has_administrator,
-            Self::ClanPro => perms.is_clan_owner || perms.has_administrator,
-            Self::Overview
-            | Self::Roles
-            | Self::AuditLog
-            | Self::Onboarding
-            | Self::ClanCommunity => perms.has_manage_clan,
+            Self::Overview | Self::ClanPro | Self::VoiceAccess | Self::ClanCommunity => {
+                perms.is_clan_owner || perms.has_administrator
+            }
+            Self::Roles | Self::AuditLog | Self::Onboarding => perms.has_manage_clan,
             Self::CategoryOrder | Self::Emoji | Self::ImageStickers | Self::VoiceStickers => true,
         }
     }
@@ -1181,6 +1180,33 @@ mod tests {
             ClanSettingsPage::from_slug(ClanSettingsPage::ClanPro.slug()),
             Some(ClanSettingsPage::ClanPro)
         );
+    }
+
+    #[test]
+    fn overview_and_community_are_closed_to_manage_clan() {
+        let mut manager = ClanSettingsPermissions::none();
+        manager.has_manage_clan = true;
+        for page in [ClanSettingsPage::Overview, ClanSettingsPage::ClanCommunity] {
+            assert!(!page.visible_in_sidebar(manager));
+            assert_eq!(page.resolve_accessible(manager), ClanSettingsPage::Roles);
+        }
+        assert_eq!(
+            ClanSettingsPage::default_for_permissions(manager),
+            ClanSettingsPage::Roles
+        );
+
+        let mut admin = ClanSettingsPermissions::none();
+        admin.has_administrator = true;
+        let mut owner = ClanSettingsPermissions::none();
+        owner.is_clan_owner = true;
+        for perms in [admin, owner] {
+            assert!(ClanSettingsPage::Overview.visible_in_sidebar(perms));
+            assert!(ClanSettingsPage::ClanCommunity.visible_in_sidebar(perms));
+            assert_eq!(
+                ClanSettingsPage::default_for_permissions(perms),
+                ClanSettingsPage::Overview
+            );
+        }
     }
 
     #[test]

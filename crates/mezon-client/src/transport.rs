@@ -999,13 +999,17 @@ impl MezonTransport {
 
     /// Renew the fallback token through the same single-flight path a send would use, so the
     /// connection store and a concurrent send can never spend the same refresh token twice.
-    pub async fn renew_fallback_token(&self) -> Result<RenewedTokens> {
+    pub async fn renew_fallback_token(&self, seen_token: &str) -> Result<RenewedTokens> {
         let current = self
             .http_fallback
             .read()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no session for the HTTP fallback"))?;
-        let (renewed, id_token) = self.refresh_fallback_token(&current).await?;
+        let seen = HttpFallbackSession {
+            token: seen_token.to_owned(),
+            ..(*current).clone()
+        };
+        let (renewed, id_token) = self.refresh_fallback_token(&seen).await?;
         Ok(RenewedTokens {
             token: renewed.token.clone(),
             refresh_token: renewed.refresh_token.clone(),
@@ -4821,6 +4825,8 @@ pub struct ApiMessage {
     pub code: i32,
     pub sender_id: i64,
     pub sender_name: String,
+    #[serde(default)]
+    pub sender_username: String,
     pub avatar: String,
     pub create_time: i64,
     pub update_time: i64,
@@ -5076,28 +5082,30 @@ impl MezonTransport {
     ) -> Result<(Arc<HttpFallbackSession>, String)> {
         let _guard = self.fallback_refresh_lock.lock().await;
         let current = self.http_fallback.read().clone();
-        if let Some(current) = current
+        if let Some(current) = current.as_ref()
+            && current.token != stale.token
             && !current.token_expired()
         {
-            return Ok((current, String::new()));
+            return Ok((current.clone(), String::new()));
         }
+        let source = current.as_deref().unwrap_or(stale);
 
         let body = api::SessionRefreshRequest {
-            token: stale.refresh_token.clone(),
-            is_remember: stale.is_remember,
+            token: source.refresh_token.clone(),
+            is_remember: source.is_remember,
             vars: std::collections::HashMap::from([("m".to_owned(), "true".to_owned())]),
         }
         .encode_to_vec();
         let url = format!(
             "{}/mezon.api.Mezon/SessionRefresh",
-            stale.base_url.trim_end_matches('/')
+            source.base_url.trim_end_matches('/')
         );
         let auth = {
             use base64::Engine as _;
             format!(
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD
-                    .encode(format!("{}:", stale.server_key).as_bytes())
+                    .encode(format!("{}:", source.server_key).as_bytes())
             )
         };
         let request = http::Request::builder()
@@ -5144,16 +5152,16 @@ impl MezonTransport {
             anyhow::bail!("SessionRefresh returned no token");
         }
         let renewed = Arc::new(HttpFallbackSession {
-            base_url: stale.base_url.clone(),
+            base_url: source.base_url.clone(),
             token: session.token.clone(),
             expires_at: jwt_expiry(&session.token),
             refresh_token: if session.refresh_token.is_empty() {
-                stale.refresh_token.clone()
+                source.refresh_token.clone()
             } else {
                 session.refresh_token.clone()
             },
-            is_remember: stale.is_remember,
-            server_key: stale.server_key.clone(),
+            is_remember: source.is_remember,
+            server_key: source.server_key.clone(),
         });
         *self.http_fallback.write() = Some(renewed.clone());
         self.renewed_tokens.send_replace(Some(RenewedTokens {
@@ -5481,6 +5489,7 @@ impl MezonTransport {
             code: message.code,
             sender_id: message.sender_id,
             sender_name,
+            sender_username: message.username.clone(),
             avatar: prioritize_avatar(&message.clan_avatar, &message.avatar),
             create_time: i64::from(message.create_time_seconds),
             update_time: i64::from(message.update_time_seconds),
@@ -6903,7 +6912,8 @@ impl MezonTransport {
             content_tokens,
             code: flags.message_code,
             sender_id: 0,
-            sender_name: ack.username,
+            sender_name: ack.username.clone(),
+            sender_username: ack.username,
             avatar: String::new(),
             create_time: i64::from(ack.create_time_seconds),
             update_time: 0,
@@ -12469,6 +12479,22 @@ mod tests {
     }
 
     #[test]
+    fn message_from_proto_keeps_username_beside_clan_nick() {
+        let msg = api::ChannelMessage {
+            message_id: 1,
+            sender_id: 42,
+            username: "user1".into(),
+            display_name: "Disp".into(),
+            clan_nick: "Nick".into(),
+            content: r#"{"t":"hi"}"#.into(),
+            ..Default::default()
+        };
+        let parsed = MezonTransport::message_from_proto(&msg);
+        assert_eq!(parsed.sender_name, "Nick");
+        assert_eq!(parsed.sender_username, "user1");
+    }
+
+    #[test]
     fn message_from_proto_falls_back_to_user_avatar() {
         let msg = api::ChannelMessage {
             message_id: 1,
@@ -14463,6 +14489,85 @@ mod tests {
             Some(&1),
             "single-flight must collapse the burst into one refresh"
         );
+    }
+
+    #[tokio::test]
+    async fn renewing_a_live_token_rotates_the_pair() {
+        let (port, hits) = fake_api().await;
+        let t = MezonTransport::new(Box::new(ClosedAdapter), String::new());
+        let mut fallback = expired_fallback(port);
+        fallback.token = fake_jwt_expiring_in(30);
+        fallback.expires_at = crate::server_clock::now_secs() + 30;
+        t.set_http_fallback(Some(fallback.clone()));
+
+        let renewed = t.renew_fallback_token(&fallback.token).await.unwrap();
+
+        assert_eq!(hits.lock().get("/mezon.api.Mezon/SessionRefresh"), Some(&1));
+        assert_eq!(renewed.refresh_token, "new");
+        assert_ne!(renewed.token, fallback.token);
+    }
+
+    #[tokio::test]
+    async fn a_renew_racing_sends_spends_the_refresh_token_once() {
+        let (port, hits) = fake_api().await;
+        let t = Arc::new(MezonTransport::new(Box::new(ClosedAdapter), String::new()));
+        let stale = expired_fallback(port);
+        t.set_http_fallback(Some(stale.clone()));
+
+        let mut sends = Vec::new();
+        for cid in 1..=4u16 {
+            let t = t.clone();
+            sends.push(tokio::spawn(async move {
+                t.send_api_request_with_http_fallback(cid, "SendChannelMessage", Vec::new())
+                    .await
+            }));
+        }
+        let renew = {
+            let t = t.clone();
+            let seen = stale.token.clone();
+            tokio::spawn(async move { t.renew_fallback_token(&seen).await })
+        };
+        for send in sends {
+            send.await.unwrap().expect("every send should go out");
+        }
+        renew.await.unwrap().expect("the renew should succeed");
+
+        assert_eq!(
+            hits.lock().get("/mezon.api.Mezon/SessionRefresh"),
+            Some(&1),
+            "a renew holding the same stale token must reuse the refresh a send already made"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renew_after_a_send_refreshed_reuses_that_token() {
+        let (port, hits) = fake_api().await;
+        let t = MezonTransport::new(Box::new(ClosedAdapter), String::new());
+        let stale = expired_fallback(port);
+        t.set_http_fallback(Some(stale.clone()));
+
+        t.send_api_request_with_http_fallback(1, "SendChannelMessage", Vec::new())
+            .await
+            .unwrap();
+        let renewed = t.renew_fallback_token(&stale.token).await.unwrap();
+
+        assert_eq!(hits.lock().get("/mezon.api.Mezon/SessionRefresh"), Some(&1));
+        let live = t.http_fallback.read().clone().unwrap();
+        assert_eq!(renewed.token, live.token);
+        assert!(!live.token_expired());
+    }
+
+    #[tokio::test]
+    async fn a_newer_but_expired_session_is_refreshed_not_reused() {
+        let (port, hits) = fake_api().await;
+        let t = MezonTransport::new(Box::new(ClosedAdapter), String::new());
+        t.set_http_fallback(Some(expired_fallback(port)));
+
+        let renewed = t.renew_fallback_token("h.older.s").await.unwrap();
+
+        assert_eq!(hits.lock().get("/mezon.api.Mezon/SessionRefresh"), Some(&1));
+        assert_eq!(renewed.refresh_token, "new");
+        assert!(!t.http_fallback.read().clone().unwrap().token_expired());
     }
 
     /// A live token must not trigger a refresh at all.

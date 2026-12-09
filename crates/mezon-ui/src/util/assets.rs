@@ -5,7 +5,8 @@ use gpui::{AssetSource, Result, SharedString};
 use rust_embed::RustEmbed;
 
 pub const AVATAR_GROUP: &str = "images/avatar-group.png";
-pub const MEZON_LOGO: &str = "images/logoflashsceenmezon.png";
+pub const MEZON_LOGO_ON_DARK: &str = "images/mezon-logo-on-dark.png";
+pub const MEZON_LOGO_ON_LIGHT: &str = "images/mezon-logo-on-light.png";
 pub const APP_ICON: &str = "images/mezon-app-icon.png";
 pub const STREAM_THUMBNAIL: &str = "images/flahstream.png";
 pub const MEZON_COMMUNITY: &str = "images/mezon-community.png";
@@ -25,7 +26,6 @@ pub const VTBG_BG5: &str = "images/vtbg/bg5.png";
 #[include = "icons/**/*.svg"]
 #[include = "images/**/*.png"]
 #[include = "images/**/*.svg"]
-#[include = "images/avatar_frames/*.webp"]
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -54,7 +54,8 @@ mod tests {
     fn every_declared_asset_is_embedded() {
         for path in [
             AVATAR_GROUP,
-            MEZON_LOGO,
+            MEZON_LOGO_ON_DARK,
+            MEZON_LOGO_ON_LIGHT,
             APP_ICON,
             STREAM_THUMBNAIL,
             MEZON_COMMUNITY,
@@ -69,8 +70,6 @@ mod tests {
             VTBG_BG4,
             VTBG_BG5,
             "icons/gift.svg",
-            "images/avatar_frames/edu_1.png",
-            "images/avatar_frames/edu_1.webp",
         ] {
             let loaded = Assets
                 .load(path)

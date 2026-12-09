@@ -13,6 +13,7 @@ use mezon_store::{
 
 use super::audio_player::AudioPlayerView;
 use super::channel_messages::ChannelMessages;
+use super::dm_friend_actions::DmFriendActions;
 use super::gif_video::GifVideoView;
 use super::video_player::VideoPlayerView;
 use crate::chat::mention_input::MentionInput;
@@ -48,6 +49,7 @@ pub enum WelcomeContext {
         display_name: SharedString,
         username: SharedString,
         avatar: SharedString,
+        friend_actions: Option<DmFriendActions>,
     },
     Group {
         name: SharedString,
