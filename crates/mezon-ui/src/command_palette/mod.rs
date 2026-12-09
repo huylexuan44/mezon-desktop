@@ -116,6 +116,13 @@ impl CommandPaletteModal {
     }
 
     pub fn open(locale: SharedString, window: &mut Window, cx: &mut App) {
+        let view = Self::build(locale, window, cx);
+        let focus_handle = view.read(cx).search_input.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        Shell::global(cx).update(cx, |shell, cx| shell.show_command_palette(view.into(), cx));
+    }
+
+    fn build(locale: SharedString, window: &mut Window, cx: &mut App) -> Entity<Self> {
         ensure_palette_sources_loaded(cx);
 
         let placeholder: SharedString = mezon_i18n::t(&locale, "common.searchModal.placeholder")
@@ -233,9 +240,7 @@ impl CommandPaletteModal {
             });
         });
 
-        let focus_handle = view.read(cx).search_input.read(cx).focus_handle(cx);
-        window.focus(&focus_handle, cx);
-        Shell::global(cx).update(cx, |shell, cx| shell.show_command_palette(view.into(), cx));
+        view
     }
 
     pub fn close(cx: &mut App) {
@@ -311,6 +316,15 @@ impl CommandPaletteModal {
                 this.request_server_search(cx);
             });
         });
+    }
+
+    fn flush_pending_query(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.search_input.read(cx).value() == self.debounced_query {
+            return false;
+        }
+        self._debounce_task = Task::ready(());
+        self.apply_debounced_query(cx);
+        true
     }
 
     fn apply_debounced_query(&mut self, cx: &mut Context<Self>) {
@@ -476,7 +490,12 @@ impl CommandPaletteModal {
     }
 
     fn select_current(&mut self, cx: &mut Context<Self>) {
-        self.select_visible(self.selected_visible, cx);
+        let query_flushed = self.flush_pending_query(cx);
+        if self.selected_item_id().is_some() {
+            self.select_visible(self.selected_visible, cx);
+        } else if query_flushed {
+            self.request_server_search(cx);
+        }
     }
 
     fn select_visible(&mut self, visible_ix: usize, cx: &mut Context<Self>) {
@@ -849,7 +868,7 @@ fn create_dm_with_user(
     let Some(store) = DirectMessageStore::try_global(cx) else {
         return;
     };
-    let error_message: SharedString = mezon_i18n::t(&locale, "common.searchModal.noResults")
+    let error_message: SharedString = mezon_i18n::t(&locale, "common.searchModal.openDmFailed")
         .to_string()
         .into();
     let task = store.update(cx, |store, cx| {
@@ -925,4 +944,135 @@ fn find_dm_for_user(user_id: UserId, cx: &App) -> Option<(ChannelId, i32)> {
         .iter()
         .find(|dm| dm.kind == DirectKind::Dm && dm.peer_user_id == Some(user_id))
         .map(|dm| (dm.id, dm.kind.channel_type()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{TestAppContext, VisualTestContext};
+    use mezon_store::RealtimeDispatch;
+
+    use super::*;
+
+    const ALPHA: ChannelId = ChannelId(101);
+    const ZETA: ChannelId = ChannelId(202);
+
+    fn palette_filtered_by(query: &str, cx: &mut VisualTestContext) -> Entity<CommandPaletteModal> {
+        let palette = cx.update(|window, cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            ClanList::init(api.clone(), cx);
+            ChannelList::init(api.clone(), cx);
+            DirectMessageStore::init(api.clone(), cx);
+            CtrlKSearchStore::init(api, cx);
+            Router::init(cx);
+            Shell::init(cx);
+            DirectMessageStore::global(cx).update(cx, |store, cx| {
+                for (id, label) in [(ALPHA, "Alpha"), (ZETA, "Zeta")] {
+                    drop(store.reopen_conversation(
+                        id,
+                        DirectKind::Dm,
+                        label.to_string(),
+                        String::new(),
+                        cx,
+                    ));
+                }
+            });
+            CommandPaletteModal::build("en".into(), window, cx)
+        });
+        palette.update_in(cx, |palette, window, cx| {
+            palette
+                .search_input
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+            palette.apply_debounced_query(cx);
+        });
+        palette
+    }
+
+    fn other_visible_item(palette: &CommandPaletteModal) -> (ChannelId, SharedString) {
+        let selected = palette.selected_item_id();
+        palette
+            .display_rows
+            .iter()
+            .filter_map(|row| match row {
+                PaletteDisplayRow::Item { item_index } => palette.items.get(*item_index),
+                PaletteDisplayRow::SectionHeader(_) => None,
+            })
+            .find(|item| palette_item_id(item) != selected)
+            .and_then(|item| Some((item.channel_id?, item.label.clone())))
+            .expect("both conversations match the settled query")
+    }
+
+    fn type_and_press_enter(
+        palette: &Entity<CommandPaletteModal>,
+        text: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        let text = text.to_string();
+        palette.update_in(cx, |palette, window, cx| {
+            palette
+                .search_input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            palette.select_current(cx);
+        });
+    }
+
+    fn current_route(cx: &mut VisualTestContext) -> Route {
+        cx.read(|cx| Router::global(cx).read(cx).route())
+    }
+
+    #[gpui::test]
+    fn enter_before_the_debounce_opens_the_typed_match_instead_of_the_stale_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let palette = palette_filtered_by("a", cx);
+        let (target, label) = palette.read_with(cx, |palette, _| other_visible_item(palette));
+
+        type_and_press_enter(&palette, &label, cx);
+
+        assert!(matches!(
+            current_route(cx),
+            Route::DirectMessage { direct_id, .. } if direct_id == target
+        ));
+    }
+
+    #[gpui::test]
+    fn enter_before_the_debounce_on_a_query_without_matches_searches_the_server(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let palette = palette_filtered_by("a", cx);
+        let route_before = current_route(cx);
+
+        type_and_press_enter(&palette, "qqq", cx);
+
+        assert_eq!(current_route(cx), route_before);
+        assert!(palette.read_with(cx, |palette, _| palette.display_rows.is_empty()));
+        assert!(cx.read(|cx| CtrlKSearchStore::global(cx).read(cx).state().is_searching));
+    }
+
+    #[gpui::test]
+    fn enter_with_an_unchanged_query_keeps_the_arrow_key_selection(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let palette = palette_filtered_by("a", cx);
+        let target = palette.update(cx, |palette, cx| {
+            palette.move_selection(1, cx);
+            match palette.selected_item_id() {
+                Some(PaletteItemId::Direct(id)) => id,
+                other => panic!("expected a conversation to be selected, got {other:?}"),
+            }
+        });
+
+        palette.update(cx, |palette, cx| palette.select_current(cx));
+
+        assert!(matches!(
+            current_route(cx),
+            Route::DirectMessage { direct_id, .. } if direct_id == target
+        ));
+    }
 }

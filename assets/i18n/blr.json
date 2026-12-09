@@ -2221,6 +2221,7 @@
   "common.search": "Пошук",
   "common.searchModal.mentions": "Згадванні",
   "common.searchModal.noResults": "Падобна, не знойдзена тое, што вы шукаеце?",
+  "common.searchModal.openDmFailed": "Не ўдалося адкрыць размову. Паспрабуйце яшчэ раз.",
   "common.searchModal.placeholder": "Куды вы хочаце перайсці?",
   "common.searchModal.previousChannels": "Папярэднія каналы",
   "common.searchModal.protip": "ПАРАДА:",

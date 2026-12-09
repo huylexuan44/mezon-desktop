@@ -2221,6 +2221,7 @@
   "common.search": "Szukaj",
   "common.searchModal.mentions": "Wzmianki",
   "common.searchModal.noResults": "Wygląda na to, że nie znalazłeś tego, czego szukasz?",
+  "common.searchModal.openDmFailed": "Nie udało się otworzyć rozmowy. Spróbuj ponownie.",
   "common.searchModal.placeholder": "Gdzie chcesz iść?",
   "common.searchModal.previousChannels": "Poprzednie kanały",
   "common.searchModal.protip": "DOBRA PORADA:",

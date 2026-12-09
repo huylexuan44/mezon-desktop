@@ -2230,6 +2230,7 @@
   "common.search": "Эзләү",
   "common.searchModal.mentions": "Искәртүләр",
   "common.searchModal.noResults": "Эзләгән әйберегезне таба алмыйсызмы?",
+  "common.searchModal.openDmFailed": "Сөйләшүне ачып булмады. Кабат тырышып карагыз.",
   "common.searchModal.placeholder": "Сез кая күчергез килә?",
   "common.searchModal.previousChannels": "Алдагы каналлар",
   "common.searchModal.protip": "КИҢӘШ:",

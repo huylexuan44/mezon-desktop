@@ -2222,6 +2222,7 @@
   "common.search": "Sök",
   "common.searchModal.mentions": "Nämningar",
   "common.searchModal.noResults": "Verkar som att du inte hittar vad du söker?",
+  "common.searchModal.openDmFailed": "Det gick inte att öppna konversationen. Försök igen.",
   "common.searchModal.placeholder": "Vart vill du gå?",
   "common.searchModal.previousChannels": "Tidigare kanaler",
   "common.searchModal.protip": "PROTIPS:",

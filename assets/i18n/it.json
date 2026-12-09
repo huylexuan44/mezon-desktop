@@ -2222,6 +2222,7 @@
   "common.search": "Cerca",
   "common.searchModal.mentions": "Menzioni",
   "common.searchModal.noResults": "Sembra che non ci sia nulla di ciò che cerchi?",
+  "common.searchModal.openDmFailed": "Impossibile aprire la conversazione. Riprova.",
   "common.searchModal.placeholder": "Dove vuoi andare?",
   "common.searchModal.previousChannels": "Canali precedenti",
   "common.searchModal.protip": "TRUCCO:",

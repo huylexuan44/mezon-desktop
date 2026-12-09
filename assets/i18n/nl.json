@@ -2221,6 +2221,7 @@
   "common.search": "Zoeken",
   "common.searchModal.mentions": "Vermeldingen",
   "common.searchModal.noResults": "Het lijkt erop dat je niet vindt wat je zoekt?",
+  "common.searchModal.openDmFailed": "Kan het gesprek niet openen. Probeer het opnieuw.",
   "common.searchModal.placeholder": "Waarheen wil je gaan?",
   "common.searchModal.previousChannels": "Vorige kanalen",
   "common.searchModal.protip": "HANDIGE TIP:",
