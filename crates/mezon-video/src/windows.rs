@@ -867,11 +867,12 @@ unsafe fn poster_frame(
     unsafe {
         seek_to_poster_time(reader);
         let sample = read_first_frame(reader, stream)?;
+        let delivered = reader.GetCurrentMediaType(stream).ok();
         let buffer = sample.ConvertToContiguousBuffer().ok()?;
         let mut data = std::ptr::null_mut();
         let mut len = 0u32;
         buffer.Lock(&mut data, None, Some(&mut len)).ok()?;
-        let (stride, bottom_up) = row_pitch(decoded, width);
+        let (stride, bottom_up) = row_pitch(delivered.as_ref().unwrap_or(decoded), width);
         let jpeg = if data.is_null() {
             None
         } else {
