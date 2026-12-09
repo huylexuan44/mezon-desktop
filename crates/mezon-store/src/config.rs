@@ -1331,7 +1331,10 @@ mod tests {
 
     #[test]
     fn stored_attachment_urls_use_the_read_cdn() {
-        let cfg = AppConfig::dev_defaults();
+        let cfg = AppConfig {
+            mezon_cdn_url: "https://cdn.mezon.ai".into(),
+            ..AppConfig::dev_defaults()
+        };
         let emoji = cfg.emoji_src("123");
         assert_eq!(
             emoji,
@@ -1410,6 +1413,7 @@ mod tests {
     fn emoji_src_uses_a_stored_source_only_on_a_media_origin() {
         let cfg = AppConfig {
             base_img_url: "https://cdn.komu.vn".into(),
+            mezon_cdn_url: "https://cdn.mezon.ai".into(),
             ..AppConfig::dev_defaults()
         };
         let emoji = |id: &str, src: &str| crate::emoji::Emoji {
