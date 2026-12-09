@@ -68,6 +68,7 @@ pub struct SearchHit {
     pub time_hhmm: SharedString,
     pub local_date: Option<NaiveDate>,
     pub image_attachment: Option<SearchHitImage>,
+    pub hidden_attachment_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -552,7 +553,12 @@ pub fn search_hit_from_document(
     let avatar_proxied = cfg
         .map(|c| c.avatar_proxy(&avatar_url))
         .unwrap_or_else(|| avatar_url.clone());
-    let image_attachment = first_search_media(&doc.attachments, cfg);
+    let attachments: Vec<MessageAttachment> = parse_search_attachment_field(&doc.attachments)
+        .into_iter()
+        .map(|api| MessageAttachment::from_api(api, cfg))
+        .collect();
+    let image_attachment = first_search_media(&attachments);
+    let hidden_attachment_count = attachments.len() - usize::from(image_attachment.is_some());
     let sender_id = raw_to_user_id(&doc.sender_id);
     let parsed = parse_search_hit_content(&doc.content, &doc.mentions, cfg);
 
@@ -578,6 +584,7 @@ pub fn search_hit_from_document(
         time_hhmm,
         local_date,
         image_attachment,
+        hidden_attachment_count,
     })
 }
 
@@ -705,16 +712,15 @@ fn merge_detected_markdown_links(tokens: &mut ApiMessageContent) {
     }
 }
 
-fn first_search_media(raw: &str, cfg: Option<&AppConfig>) -> Option<SearchHitImage> {
-    parse_search_attachment_field(raw)
-        .into_iter()
-        .map(|api| MessageAttachment::from_api(api, cfg))
+fn first_search_media(attachments: &[MessageAttachment]) -> Option<SearchHitImage> {
+    attachments
+        .iter()
         .find(|att| att.is_image() || att.is_video())
         .map(|att| {
             let proxied_src = if att.is_video() && !att.thumbnail_proxied.is_empty() {
                 att.thumbnail_proxied.clone()
             } else {
-                att.proxied_src
+                att.proxied_src.clone()
             };
             let contain =
                 att.filetype == crate::message::STICKER_FILETYPE && att.tenor_mp4.is_none();
@@ -851,6 +857,43 @@ fn content_preview_from_raw(raw: &str) -> String {
 mod tests {
     use super::*;
     use mezon_proto::api::SearchMessageDocument;
+
+    fn hit_with_attachments(attachments: &str) -> SearchHit {
+        let doc = SearchMessageDocument {
+            message_id: "100".into(),
+            channel_id: "200".into(),
+            attachments: attachments.into(),
+            ..Default::default()
+        };
+        search_hit_from_document(&doc, None).expect("hit")
+    }
+
+    #[test]
+    fn search_hit_counts_attachments_beyond_the_previewed_image() {
+        let hit = hit_with_attachments(
+            r#"[{"url":"https://cdn/a.png","filetype":"image/png"},{"url":"https://cdn/b.png","filetype":"image/png"},{"url":"https://cdn/c.pdf","filetype":"application/pdf","filename":"c.pdf"}]"#,
+        );
+        assert!(hit.image_attachment.is_some());
+        assert_eq!(hit.hidden_attachment_count, 2);
+    }
+
+    #[test]
+    fn search_hit_without_a_previewable_image_counts_every_file() {
+        let hit = hit_with_attachments(
+            r#"[{"url":"https://cdn/a.pdf","filetype":"application/pdf","filename":"a.pdf"},{"url":"https://cdn/b.zip","filetype":"application/zip","filename":"b.zip"}]"#,
+        );
+        assert!(hit.image_attachment.is_none());
+        assert_eq!(hit.hidden_attachment_count, 2);
+    }
+
+    #[test]
+    fn search_hit_with_one_or_no_attachment_hides_nothing() {
+        let single =
+            hit_with_attachments(r#"[{"url":"https://cdn/a.png","filetype":"image/png"}]"#);
+        assert!(single.image_attachment.is_some());
+        assert_eq!(single.hidden_attachment_count, 0);
+        assert_eq!(hit_with_attachments("").hidden_attachment_count, 0);
+    }
 
     #[test]
     fn content_preview_reads_json_text_field() {

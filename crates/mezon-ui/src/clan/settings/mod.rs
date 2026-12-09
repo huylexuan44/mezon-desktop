@@ -13,6 +13,7 @@ mod join_requests_setting_page;
 mod onboarding_modal;
 mod onboarding_setting_page;
 mod overview_setting_page;
+mod role_add_members_modal;
 mod role_color_picker;
 mod role_display_tab;
 mod role_icon_picker;

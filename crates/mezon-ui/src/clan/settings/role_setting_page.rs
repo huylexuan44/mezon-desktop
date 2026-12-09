@@ -7,7 +7,7 @@ use gpui::{
 
 use mezon_store::{
     ClanId, ClanMembersStore, ClanRoleDetail, DEFAULT_ROLE_COLOR, PermissionStore, RoleDraft,
-    RoleId, RolesEvent, RolesStore, Settings, UserId, everyone_slug,
+    RoleId, RolesEvent, RolesStore, Settings, everyone_slug,
 };
 
 use crate::components::primitives::{
@@ -77,10 +77,6 @@ pub struct RoleSettingPage {
     list_search_query: String,
     pub(super) permission_search_query: String,
     pub(super) member_search_query: String,
-    pub(super) add_member_search_query: String,
-    pub(super) add_members_popover_open: bool,
-    pub(super) add_members_button_bounds: gpui::Bounds<Pixels>,
-    pub(super) add_member_selection: HashSet<UserId>,
     pub(super) draft_name: String,
     pub(super) draft_color: String,
     pub(super) draft_icon: String,
@@ -92,7 +88,6 @@ pub struct RoleSettingPage {
     list_search_input: Option<Entity<InputState>>,
     pub(super) permission_search_input: Option<Entity<InputState>>,
     pub(super) member_search_input: Option<Entity<InputState>>,
-    pub(super) add_member_search_input: Option<Entity<InputState>>,
     pub(super) name_input: Option<Entity<InputState>>,
     pub(super) custom_color_picker_open: bool,
     pub(super) custom_color_anchor_bounds: gpui::Bounds<Pixels>,
@@ -112,12 +107,10 @@ pub struct RoleSettingPage {
     pub(super) role_sidebar_scroll: UniformListScrollHandle,
     pub(super) role_list_scroll: UniformListScrollHandle,
     pub(super) member_list_scroll: UniformListScrollHandle,
-    pub(super) add_member_list_scroll: UniformListScrollHandle,
     pub(super) _role_icon_emoji_picker_sub: Option<Subscription>,
     _list_search_sub: Option<Subscription>,
     pub(super) _permission_search_sub: Option<Subscription>,
     pub(super) _member_search_sub: Option<Subscription>,
-    pub(super) _add_member_search_sub: Option<Subscription>,
     pub(super) _name_sub: Option<Subscription>,
     pub(super) _rgb_input_subs: Vec<Subscription>,
     pub(super) _icon_upload_task: Option<Task<()>>,
@@ -223,23 +216,13 @@ impl RoleSettingPage {
             let Some(role_id) = this.selected_role_id else {
                 return false;
             };
-            if RolesStore::try_global(cx).is_some_and(|store| {
+            RolesStore::try_global(cx).is_some_and(|store| {
                 store
                     .read(cx)
                     .role_users(role_id)
                     .iter()
                     .any(|user| matches(user.id))
-            }) {
-                return true;
-            }
-            this.add_members_popover_open
-                && ClanMembersStore::try_global(cx).is_some_and(|store| {
-                    store
-                        .read(cx)
-                        .member_ids(this.clan_id)
-                        .iter()
-                        .any(|&id| matches(id))
-                })
+            })
         });
 
         Self {
@@ -253,10 +236,6 @@ impl RoleSettingPage {
             list_search_query: String::new(),
             permission_search_query: String::new(),
             member_search_query: String::new(),
-            add_member_search_query: String::new(),
-            add_members_popover_open: false,
-            add_members_button_bounds: gpui::Bounds::default(),
-            add_member_selection: HashSet::new(),
             draft_name: String::new(),
             draft_color: DEFAULT_ROLE_COLOR.to_string(),
             draft_icon: String::new(),
@@ -268,7 +247,6 @@ impl RoleSettingPage {
             list_search_input: None,
             permission_search_input: None,
             member_search_input: None,
-            add_member_search_input: None,
             name_input: None,
             custom_color_picker_open: false,
             custom_color_anchor_bounds: gpui::Bounds::default(),
@@ -288,12 +266,10 @@ impl RoleSettingPage {
             role_sidebar_scroll: UniformListScrollHandle::new(),
             role_list_scroll: UniformListScrollHandle::new(),
             member_list_scroll: UniformListScrollHandle::new(),
-            add_member_list_scroll: UniformListScrollHandle::new(),
             _role_icon_emoji_picker_sub: None,
             _list_search_sub: None,
             _permission_search_sub: None,
             _member_search_sub: None,
-            _add_member_search_sub: None,
             _name_sub: None,
             _rgb_input_subs: Vec::new(),
             _icon_upload_task: None,
@@ -329,20 +305,16 @@ impl RoleSettingPage {
         self._list_search_sub.take();
         self._permission_search_sub.take();
         self._member_search_sub.take();
-        self._add_member_search_sub.take();
         self._name_sub.take();
         self._rgb_input_subs.clear();
         self.list_search_input = None;
         self.permission_search_input = None;
         self.member_search_input = None;
-        self.add_member_search_input = None;
         self.name_input = None;
         self.rgb_r_input = None;
         self.rgb_g_input = None;
         self.rgb_b_input = None;
         self.custom_color_picker_open = false;
-        self.add_members_popover_open = false;
-        self.add_member_selection.clear();
     }
 
     pub fn is_in_edit_mode(&self) -> bool {
@@ -478,13 +450,10 @@ impl RoleSettingPage {
         self.draft_permission_ids.clear();
         self.saved_permission_ids.clear();
         self.custom_color_picker_open = false;
-        self.add_members_popover_open = false;
-        self.add_member_selection.clear();
         self.role_icon_picker_open = false;
         self.role_icon_emoji_picker = None;
         self._role_icon_emoji_picker_sub = None;
         self.member_search_query.clear();
-        self.add_member_search_query.clear();
     }
 
     fn load_draft_from_role(&mut self, role: &ClanRoleDetail) {

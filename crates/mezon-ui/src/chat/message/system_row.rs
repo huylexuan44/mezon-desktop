@@ -1121,7 +1121,9 @@ fn welcome_avatar(
         .image_cache(ctx.avatar_cache.clone())
         .group_default(is_group && avatar.is_empty());
     if !avatar.is_empty() {
-        av = av.src(avatar.to_string());
+        av = av
+            .src(crate::util::imgproxy::avatar_url(ctx.app, avatar))
+            .fallback_src(avatar.to_string());
     }
     div()
         .w(px(75.))

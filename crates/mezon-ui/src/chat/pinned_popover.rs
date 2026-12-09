@@ -1314,20 +1314,15 @@ fn render_pin_body(
         .map(|att| render_pin_file_attachment(att, theme, cx));
     let shown_attachments = image_preview.is_some() as usize + file_preview.is_some() as usize;
     let hidden_attachments = pin.attachments.len().saturating_sub(shown_attachments);
-    let more_attachments = (hidden_attachments > 0).then(|| {
-        let suffix_key = if hidden_attachments == 1 {
-            "channelTopbar.moreFile"
-        } else {
-            "channelTopbar.moreFiles"
-        };
-        div()
-            .text_xs()
-            .text_color(theme.tokens.text_secondary)
-            .child(SharedString::from(format!(
-                "+ {hidden_attachments} {}",
-                mezon_i18n::t(locale, suffix_key)
-            )))
-    });
+    let more_attachments =
+        crate::chat::message::parts::more_attachments_label(hidden_attachments, locale).map(
+            |label| {
+                div()
+                    .text_xs()
+                    .text_color(theme.tokens.text_secondary)
+                    .child(label)
+            },
+        );
     let ogp = pin
         .ogp
         .as_ref()

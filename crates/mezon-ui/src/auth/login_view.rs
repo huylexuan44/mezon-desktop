@@ -1672,6 +1672,7 @@ impl LoginView {
                                             .images(country_images)
                                             .selected(Some(0))
                                             .open(self.country_open)
+                                            .interactive(LOGIN_COUNTRIES.len() > 1)
                                             .trigger_style(DropdownTriggerStyle::InputPrimary)
                                             .on_toggle({
                                                 let entity = cx.entity().clone();

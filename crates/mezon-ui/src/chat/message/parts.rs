@@ -1033,6 +1033,21 @@ pub(crate) fn observe_cdn_access<T: 'static>(
     mezon_store::CdnAccess::try_global(cx).map(|access| cx.observe(&access, |_, _, cx| cx.notify()))
 }
 
+pub(crate) fn more_attachments_label(hidden: usize, locale: &str) -> Option<SharedString> {
+    if hidden == 0 {
+        return None;
+    }
+    let suffix_key = if hidden == 1 {
+        "channelTopbar.moreFile"
+    } else {
+        "channelTopbar.moreFiles"
+    };
+    Some(SharedString::from(format!(
+        "+ {hidden} {}",
+        mezon_i18n::t(locale, suffix_key)
+    )))
+}
+
 pub(crate) fn render_private_media_tile(theme: &Theme, width: f32, height: f32) -> AnyElement {
     div()
         .flex()
@@ -2805,6 +2820,28 @@ pub fn render_date_divider(theme: &Theme, label: &str) -> AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod more_attachments_label_tests {
+    use super::more_attachments_label;
+
+    #[test]
+    fn nothing_hidden_has_no_label() {
+        assert_eq!(more_attachments_label(0, "en"), None);
+    }
+
+    #[test]
+    fn label_uses_singular_and_plural_suffixes() {
+        assert_eq!(
+            more_attachments_label(1, "en").as_deref(),
+            Some("+ 1 more file")
+        );
+        assert_eq!(
+            more_attachments_label(3, "en").as_deref(),
+            Some("+ 3 more files")
+        );
+    }
 }
 
 #[cfg(test)]
