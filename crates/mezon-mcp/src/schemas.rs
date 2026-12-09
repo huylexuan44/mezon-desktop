@@ -377,7 +377,9 @@ pub fn input_schema(name: &str) -> Arc<Map<String, Value>> {
         )),
         "open_settings" => Arc::new(object(
             json!({
-                "page": string("Settings page slug. Default advanced. Examples: advanced, language, appearance, account."),
+                "page": string(
+                    "Settings page slug. Default advanced. Valid slugs: account, profile, devices, appearance, activity, chat, notifications, language, voice, server, advanced.",
+                ),
             }),
             &[],
         )),

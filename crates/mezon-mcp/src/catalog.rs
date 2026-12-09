@@ -1064,7 +1064,7 @@ Parameters:
 Open an app settings page.
 
 Parameters:
-- page (optional, default advanced). Examples: advanced, language, appearance, account.",
+- page (optional, default advanced). Valid slugs: account, profile, devices, appearance, activity, chat, notifications, language, voice, server, advanced.",
         write: true,
     },
     ToolSpec {
