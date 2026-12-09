@@ -242,6 +242,7 @@ pub struct Clan {
     pub join_mode: i32,
     pub direct_voice_access: bool,
     pub frame: i32,
+    pub total_members: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -616,6 +617,7 @@ impl From<ApiClanDesc> for Clan {
             join_mode: c.join_mode,
             direct_voice_access: c.direct_voice_access,
             frame: c.frame,
+            total_members: u32::try_from(c.total_members).unwrap_or(0),
         }
     }
 }
@@ -2061,6 +2063,7 @@ mod tests {
             join_mode: 0,
             direct_voice_access: true,
             frame: 0,
+            total_members: 0,
         }
     }
 
@@ -2449,6 +2452,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Clan::from(desc).frame, 5);
+    }
+
+    #[test]
+    fn clan_from_api_desc_maps_total_members() {
+        use mezon_client::transport::ApiClanDesc;
+        let desc = ApiClanDesc {
+            clan_id: 7,
+            total_members: 2345,
+            ..Default::default()
+        };
+        assert_eq!(Clan::from(desc).total_members, 2345);
+        let negative = ApiClanDesc {
+            clan_id: 7,
+            total_members: -1,
+            ..Default::default()
+        };
+        assert_eq!(Clan::from(negative).total_members, 0);
     }
 
     #[test]

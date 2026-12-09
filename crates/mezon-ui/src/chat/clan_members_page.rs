@@ -841,6 +841,21 @@ impl ClanMembersPage {
             .into_any_element()
     }
 
+    fn member_total(&self, loaded: usize, has_search_query: bool, cx: &Context<Self>) -> usize {
+        if has_search_query
+            || !ClanMembersStore::global(cx)
+                .read(cx)
+                .roster_capped(self.clan_id)
+        {
+            return loaded;
+        }
+        let server_total = ClanList::global(cx)
+            .read(cx)
+            .clan_by_id(self.clan_id)
+            .map_or(0, |clan| clan.total_members as usize);
+        server_total.max(loaded)
+    }
+
     fn page_size_control(&self, cx: &Context<Self>) -> AnyElement {
         let open = self.page_size_picker_open;
         let locale = &self.settings.read(cx).language;
@@ -1192,7 +1207,12 @@ impl Render for ClanMembersPage {
                     .overflow_hidden()
                     .child(member_list),
             )
-            .child(self.render_footer(total, pages, &locale, cx))
+            .child(self.render_footer(
+                self.member_total(total, has_search_query, cx),
+                pages,
+                &locale,
+                cx,
+            ))
             .into_any_element();
         management_page(tr(&locale, "common.members"), body, theme).when_some(
             self.member_menu_open.clone(),

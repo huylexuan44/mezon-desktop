@@ -1512,6 +1512,8 @@ pub struct ApiClanDesc {
     pub direct_voice_access: bool,
     #[serde(default)]
     pub frame: i32,
+    #[serde(default)]
+    pub total_members: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5465,6 +5467,7 @@ impl MezonTransport {
             join_mode: clan.join_mode,
             direct_voice_access: clan.direct_voice_access.unwrap_or(true),
             frame: clan.frame,
+            total_members: clan.total_members,
         }
     }
 
