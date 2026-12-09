@@ -3195,6 +3195,8 @@
   "invitation.acceptModal.memberCount": "{{count}} Mitglieder",
   "invitation.acceptModal.memberCount_plural": "{{count}} Mitglieder",
   "invitation.acceptModal.noThanks": "Nein, danke",
+  "invitation.acceptModal.requestSentDesc": "Your request to join this clan is waiting for approval from the clan owner.",
+  "invitation.acceptModal.requestSentTitle": "Join request sent",
   "invitation.acceptModal.title": "Clan beitreten",
   "invitation.acceptModal.toast.alreadyMember": "Du bist bereits Mitglied!",
   "invitation.buttons.cancel": "Abbrechen",

@@ -3203,6 +3203,8 @@
   "invitation.acceptModal.memberCount": "{{count}} катнашучы",
   "invitation.acceptModal.memberCount_plural": "{{count}} катнашучы",
   "invitation.acceptModal.noThanks": "Рәхмәт, кирәкми",
+  "invitation.acceptModal.requestSentDesc": "Your request to join this clan is waiting for approval from the clan owner.",
+  "invitation.acceptModal.requestSentTitle": "Join request sent",
   "invitation.acceptModal.title": "Кланга кушылу",
   "invitation.acceptModal.toast.alreadyMember": "Сез инде катнашучысыз!",
   "invitation.buttons.cancel": "Кире кагу",

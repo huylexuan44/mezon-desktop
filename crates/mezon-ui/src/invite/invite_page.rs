@@ -8,13 +8,14 @@ use mezon_store::{
 
 use crate::app::shell::Shell;
 use crate::components::primitives::{Button, ButtonVariants, h_flex, v_flex};
-use crate::router::{Route, Router, replace};
+use crate::router::{Route, Router, go_back, replace};
 use crate::theme::ActiveTheme;
 
 pub struct InvitePage {
     invite_id: String,
     settings: Entity<Settings>,
     joining: bool,
+    join_pending: bool,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -36,6 +37,7 @@ impl InvitePage {
             invite_id: String::new(),
             settings,
             joining: false,
+            join_pending: false,
             error: None,
             _subscriptions: subscriptions,
         };
@@ -45,11 +47,17 @@ impl InvitePage {
 
     fn sync_route(&mut self, cx: &mut Context<Self>) {
         let Route::Invite { invite_id } = Router::global(cx).read(cx).route() else {
+            if self.join_pending {
+                self.invite_id.clear();
+                self.join_pending = false;
+                self.error = None;
+            }
             return;
         };
         if self.invite_id != invite_id {
             self.invite_id = invite_id.clone();
             self.joining = false;
+            self.join_pending = false;
             self.error = None;
             cx.notify();
         }
@@ -73,7 +81,7 @@ impl InvitePage {
     }
 
     fn accept(&mut self, cx: &mut Context<Self>) {
-        if self.joining {
+        if self.joining || self.join_pending {
             return;
         }
         let Some(domain) = AppConfig::try_global(cx).map(|config| config.domain_url.clone()) else {
@@ -85,11 +93,18 @@ impl InvitePage {
         cx.notify();
 
         let task = ClanList::global(cx).update(cx, |store, cx| store.accept_invite_link(url, cx));
+        let accepted_invite_id = self.invite_id.clone();
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.invite_id != accepted_invite_id {
+                    return;
+                }
                 this.joining = false;
                 match result {
+                    Ok(accepted) if accepted.join_pending => {
+                        this.join_pending = true;
+                    }
                     Ok(accepted) => {
                         replace(
                             cx,
@@ -172,11 +187,67 @@ impl Render for InvitePage {
                 .into_any_element(),
         };
 
-        let accepting = self.joining;
-        let button_label: SharedString = if accepting {
-            mezon_i18n::t(&locale, "common.invite.joining").into()
+        let action = if self.join_pending {
+            v_flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.bg_secondary)
+                        .text_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.tokens.text_theme_primary)
+                                .child(mezon_i18n::t(
+                                    &locale,
+                                    "invitation.acceptModal.requestSentTitle",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.tokens.text_secondary)
+                                .child(mezon_i18n::t(
+                                    &locale,
+                                    "invitation.acceptModal.requestSentDesc",
+                                )),
+                        ),
+                )
+                .child(
+                    Button::new("invite-pending-close")
+                        .label(mezon_i18n::t(&locale, "common.close"))
+                        .w_full()
+                        .on_click(|_, _window, cx| {
+                            if Router::global(cx).read(cx).can_go_back() {
+                                go_back(cx);
+                            } else {
+                                replace(cx, Route::Chat);
+                            }
+                        }),
+                )
+                .into_any_element()
         } else {
-            mezon_i18n::t(&locale, "common.invite.acceptInvite").into()
+            let accepting = self.joining;
+            let button_label: SharedString = if accepting {
+                mezon_i18n::t(&locale, "common.invite.joining").into()
+            } else {
+                mezon_i18n::t(&locale, "common.invite.acceptInvite").into()
+            };
+            Button::new("invite-accept")
+                .label(button_label)
+                .primary()
+                .w_full()
+                .disabled(accepting)
+                .on_click(cx.listener(|this, _, _window, cx| this.accept(cx)))
+                .into_any_element()
         };
 
         div()
@@ -222,14 +293,7 @@ impl Render for InvitePage {
                     .when_some(self.error.clone(), |el, error| {
                         el.child(div().text_sm().text_color(theme.danger_text).child(error))
                     })
-                    .child(
-                        Button::new("invite-accept")
-                            .label(button_label)
-                            .primary()
-                            .w_full()
-                            .disabled(accepting)
-                            .on_click(cx.listener(|this, _, _window, cx| this.accept(cx))),
-                    ),
+                    .child(action),
             )
     }
 }

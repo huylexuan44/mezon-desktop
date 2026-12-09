@@ -3195,6 +3195,8 @@
   "invitation.acceptModal.memberCount": "{{count}} メンバー",
   "invitation.acceptModal.memberCount_plural": "{{count}} メンバー",
   "invitation.acceptModal.noThanks": "なし、ありがとう",
+  "invitation.acceptModal.requestSentDesc": "Your request to join this clan is waiting for approval from the clan owner.",
+  "invitation.acceptModal.requestSentTitle": "Join request sent",
   "invitation.acceptModal.title": "クランに参加",
   "invitation.acceptModal.toast.alreadyMember": "すでにメンバーです!",
   "invitation.buttons.cancel": "キャンセル",
