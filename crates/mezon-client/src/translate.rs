@@ -210,7 +210,7 @@ fn build_translate_http_request(
         .uri(endpoint)
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::ACCEPT, "application/json");
-    if let Some(bearer) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(bearer) = auth_token {
         builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {bearer}"));
     }
     Ok(builder.body(AsyncBody::from(body_bytes))?)
@@ -229,7 +229,7 @@ async fn post_json<Req: Serialize, Res: DeserializeOwned + Send + 'static>(
     let body_bytes = serde_json::to_vec(payload)
         .context("failed to serialize translation request")
         .map_err(PostJsonError::Other)?;
-    let auth_token = clean_credential(auth_token);
+    let auth_token = auth_token.map(str::to_owned);
 
     runtime()
         .spawn(async move {
@@ -426,7 +426,7 @@ mod tests {
         let with_auth = build_translate_http_request(
             "https://talk.mezon.vn/api/translate",
             b"{}".to_vec(),
-            Some("  sid-token  "),
+            Some("sid-token"),
         )
         .unwrap();
         assert_eq!(
@@ -440,7 +440,7 @@ mod tests {
         let without_auth = build_translate_http_request(
             "https://talk.mezon.vn/api/translate",
             b"{}".to_vec(),
-            Some("   "),
+            None,
         )
         .unwrap();
         assert!(
