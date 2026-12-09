@@ -77,7 +77,10 @@ pub(crate) fn scap_target_for_pick(pick: PickedScreen) -> Result<Option<Target>,
 }
 
 fn resolve_target(target: &Target) -> Result<Target, String> {
-    let targets = scap::get_all_targets().map_err(|e| e.to_string())?;
+    let targets = scap::get_all_targets().map_err(|e| {
+        tracing::warn!(error = ?e, "failed to resolve screen share target");
+        format!("{e:#}")
+    })?;
     match target {
         Target::Window(window) => targets
             .into_iter()

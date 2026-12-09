@@ -292,10 +292,15 @@ fn log_linux_session_notes() {
         }
         _ => {}
     }
+    let wayland_session = std::env::var("MEZON_WAYLAND_SESSION").is_ok_and(|value| value == "1");
     if wayland_display_set() {
         tracing::info!("Linux compositor: Wayland");
     } else if std::env::var_os("DISPLAY").is_some() {
-        tracing::info!("Linux compositor: X11");
+        if wayland_session {
+            tracing::info!("Linux compositor: X11 (XWayland; Wayland portal screen share)");
+        } else {
+            tracing::info!("Linux compositor: X11");
+        }
     }
 }
 
