@@ -12,9 +12,9 @@ use gpui::{
 use mezon_store::{
     ChannelId, ChannelList, ChannelType, ClanId, MentionSearchStore, MessageId, MessageSearchStore,
     MessageSpan, MessagesStore, RichClick, RichLayout, RichRunKind, SearchDropdownMode, SearchHit,
-    SearchPageToken, UserId, autocomplete_needle, build_rich_layout, has_filter_options,
-    resolve_search_hit_ogp, search_content_highlight_terms, search_dropdown_mode,
-    search_page_count, search_page_numbers, should_show_search_dropdown,
+    SearchHitFile, SearchPageToken, UserId, autocomplete_needle, build_rich_layout,
+    has_filter_options, resolve_search_hit_ogp, search_content_highlight_terms,
+    search_dropdown_mode, search_page_count, search_page_numbers, should_show_search_dropdown,
 };
 use ui::ScrollAxes;
 use ui::Scrollbars;
@@ -1148,8 +1148,148 @@ fn render_search_row(
                                     )
                                 }))
                                 .children(image_preview)
+                                .children(hit.files.iter().enumerate().map(|(index, file)| {
+                                    render_search_file_box(
+                                        hit.message_id,
+                                        index,
+                                        file,
+                                        theme,
+                                        locale,
+                                    )
+                                }))
                                 .children(more_attachments),
                         ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_search_file_box(
+    message_id: MessageId,
+    index: usize,
+    file: &SearchHitFile,
+    theme: &Theme,
+    locale: &SharedString,
+) -> gpui::AnyElement {
+    let filename = if file.filename.is_empty() {
+        SharedString::new_static("Attachment")
+    } else {
+        file.filename.clone()
+    };
+    let clickable = !file.pending && !file.failed && !file.url.is_empty();
+    let status_label = if file.failed {
+        Some(SharedString::from(mezon_i18n::t(
+            locale,
+            "message.failAttachment",
+        )))
+    } else if file.pending {
+        Some(SharedString::from(mezon_i18n::t(
+            locale,
+            "message.attachment.uploading",
+        )))
+    } else {
+        None
+    };
+    let leading = if file.pending {
+        Spinner::new()
+            .with_size(Size::Small)
+            .color(theme.tokens.text_theme_primary.into())
+            .into_any_element()
+    } else if file.failed {
+        Icon::new(IconName::File)
+            .size(px(24.))
+            .text_color(theme.tokens.text_theme_primary)
+            .into_any_element()
+    } else {
+        Icon::new(crate::chat::message::parts::file_icon_for(
+            file.filetype.as_ref(),
+        ))
+        .size(px(24.))
+        .text_color(theme.tokens.text_theme_primary)
+        .into_any_element()
+    };
+    let download_url = file.url.clone();
+    let download_name = filename.clone();
+    let file_id = (message_id.get() as usize)
+        .wrapping_mul(31)
+        .wrapping_add(index);
+
+    div()
+        .id(("search-hit-file", file_id))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .max_w_full()
+        .min_w_0()
+        .mt_1()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .bg(theme.tokens.bg_item_theme_hover)
+        .border_1()
+        .border_color(theme.tokens.border_primary)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(28.))
+                .h(px(32.))
+                .child(leading),
+        )
+        .child(
+            div()
+                .id(("search-hit-file-body", file_id))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .when(clickable, |d| {
+                    d.cursor_pointer().on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::util::download::save_with_progress_toast(
+                            download_url.clone(),
+                            download_name.clone(),
+                            cx,
+                        );
+                    })
+                })
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(14.))
+                        .text_color(if file.failed {
+                            theme.danger_text
+                        } else {
+                            gpui::rgb(crate::chat::message::parts::FILE_NAME_COLOR)
+                        })
+                        .when(clickable, |d| d.hover(|s| s.underline()))
+                        .child(filename),
+                )
+                .when_some(status_label, |d, label| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.tokens.text_theme_primary)
+                            .child(label),
+                    )
+                })
+                .when(
+                    !file.pending && !file.failed && !file.size_label.is_empty(),
+                    |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .text_size(px(12.))
+                                .text_color(theme.tokens.text_theme_primary)
+                                .child("size: ")
+                                .child(file.size_label.clone()),
+                        )
+                    },
                 ),
         )
         .into_any_element()
@@ -2929,6 +3069,7 @@ mod header_search_bar_tests {
             time_hhmm: gpui::SharedString::default(),
             local_date: None,
             image_attachment: None,
+            files: std::sync::Arc::from([]),
             hidden_attachment_count: 0,
         };
 
@@ -3300,6 +3441,7 @@ mod search_suggestion_source_tests {
                 time_hhmm: gpui::SharedString::default(),
                 local_date: None,
                 image_attachment: None,
+                files: std::sync::Arc::from([]),
                 hidden_attachment_count: 0,
             },
         };
