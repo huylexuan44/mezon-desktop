@@ -154,6 +154,7 @@ pub struct MeetingView {
     title_bar: Entity<TitleBar>,
     strip_scroll: ScrollHandle,
     strip_width: Pixels,
+    pane_width: Pixels,
     grid_page: usize,
     grid_wheel_accum: f32,
     grid_size: Size<Pixels>,
@@ -258,6 +259,7 @@ impl MeetingView {
             title_bar,
             strip_scroll: ScrollHandle::new(),
             strip_width: px(0.),
+            pane_width: px(0.),
             grid_page: 0,
             grid_wheel_accum: 0.,
             grid_size: Size::default(),
@@ -495,6 +497,17 @@ impl CallLayoutHost for MeetingView {
         }
     }
 
+    fn voice_pane_width(&self) -> Pixels {
+        self.pane_width
+    }
+
+    fn record_voice_pane_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if (self.pane_width - width).abs() > px(0.5) {
+            self.pane_width = width;
+            cx.notify();
+        }
+    }
+
     fn scroll_voice_grid_page(&mut self, delta: f32, total_pages: usize, cx: &mut Context<Self>) {
         let page = next_voice_grid_page(
             self.grid_page,
@@ -728,6 +741,7 @@ impl Render for MeetingView {
                     &self.settings,
                     self.voice.read(cx),
                     None,
+                    window,
                     cx,
                 )
             })
