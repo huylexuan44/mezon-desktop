@@ -728,6 +728,7 @@ impl Render for MeetingView {
                     &self.settings,
                     self.voice.read(cx),
                     None,
+                    window,
                     cx,
                 )
             })

@@ -2216,6 +2216,7 @@ impl Render for ChatLayout {
                 &self.settings,
                 self.voice_store.read(cx),
                 Some(&chat),
+                window,
                 cx,
             )
         } else if self.stream_store.read(cx).fullscreen() {

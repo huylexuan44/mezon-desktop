@@ -4972,16 +4972,6 @@ impl VoiceStore {
         self.session = None;
         self.awaiting_room_snapshot = true;
         self.current_sfu_url = ws_url.clone();
-        let ice_servers = Self::ice_servers(cx);
-        let local_user_id = AccountStore::try_global(cx)
-            .and_then(|account| {
-                account
-                    .read(cx)
-                    .account
-                    .as_ref()
-                    .map(|me| me.user_id.to_string())
-            })
-            .unwrap_or_default();
         let refresh_clan = self
             .active_connection_ids()
             .map(|(_, clan)| clan)
@@ -5000,20 +4990,15 @@ impl VoiceStore {
         })
         .detach();
         let refresh_source = self.meet_token_source(&channel_id);
-        let session = VoiceSession::connect(VoiceConnectOptions {
-            url: ws_url,
-            token: token.token,
-            room: channel_id.clone(),
-            role: self.role,
-            local_user_id,
+        let options = self.build_connect_options(
+            ws_url,
+            token.token,
+            channel_id,
             mic_enabled,
             input_device_id,
             output_device_id,
             camera_device_id,
-            virtual_background: self.virtual_background.clone(),
-            beauty: self.beauty.clone(),
-            ice_servers,
-            refresh_token: Some(TokenRefresher::new(move || {
+            Some(TokenRefresher::new(move || {
                 let source = refresh_source.clone();
                 let metadata_tx = metadata_tx.clone();
                 async move {
@@ -5029,7 +5014,9 @@ impl VoiceStore {
                     }
                 }
             })),
-        });
+            cx,
+        );
+        let session = VoiceSession::connect(options);
         let stored_volumes = Self::user_volume_gains(cx);
         if !stored_volumes.is_empty() {
             session.set_user_volumes(stored_volumes);
@@ -5088,6 +5075,46 @@ impl VoiceStore {
         });
         self._events_task = Some(task);
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_connect_options(
+        &self,
+        ws_url: String,
+        token: String,
+        channel_id: String,
+        mic_enabled: bool,
+        input_device_id: Option<String>,
+        output_device_id: Option<String>,
+        camera_device_id: Option<String>,
+        refresh_token: Option<TokenRefresher>,
+        cx: &App,
+    ) -> VoiceConnectOptions {
+        let ice_servers = Self::ice_servers(cx);
+        let local_user_id = AccountStore::try_global(cx)
+            .and_then(|account| {
+                account
+                    .read(cx)
+                    .account
+                    .as_ref()
+                    .map(|me| me.user_id.to_string())
+            })
+            .unwrap_or_default();
+        VoiceConnectOptions {
+            url: ws_url,
+            token,
+            room: channel_id,
+            role: self.role,
+            local_user_id,
+            mic_enabled,
+            input_device_id,
+            output_device_id,
+            camera_device_id,
+            virtual_background: self.virtual_background.clone(),
+            beauty: self.beauty.clone(),
+            ice_servers,
+            refresh_token,
+        }
     }
 
     fn ice_servers(cx: &App) -> Vec<IceServerConfig> {
@@ -6515,6 +6542,37 @@ impl VoiceStore {
         self.publish_recording_scene(cx);
         cx.notify();
         self.simulated_participants.len()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn simulate_external_meeting(
+        &mut self,
+        code: String,
+        camera_enabled: bool,
+        fullscreen_screen: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let room_id = mezon_client::meeting_room_id(&code).unwrap_or_else(|| code.clone());
+        self.external_meeting = Some((
+            ExternalMeeting {
+                code,
+                room_id: room_id.clone(),
+            },
+            MeetTokenSource::Channel {
+                api: self.api.clone(),
+                channel_id: room_id.clone(),
+            },
+        ));
+        self.connection = VoiceConnection::Connected {
+            channel_id: room_id,
+            clan_id: String::new(),
+        };
+        self.role = SfuRole::Speaker;
+        self.camera_enabled = camera_enabled;
+        self.fullscreen_screen = fullscreen_screen;
+        self.device_menu = None;
+        self.device_submenu = None;
+        cx.notify();
     }
 
     fn fetch_missing_avatars(&mut self, cx: &mut Context<Self>) {
@@ -8840,6 +8898,147 @@ mod tests {
 
                 store.set_beauty_preset(mezon_voice::BeautyPresetMode::Off, cx);
                 assert!(!store.beauty().is_active());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn external_meeting_matte_connect_options_menu_and_reconnect_follow_voice_store(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let voice = cx.update(|cx| {
+            crate::AppConfig::init_global(Arc::new(crate::AppConfig::default()), cx);
+            init_voice_store(cx)
+        });
+
+        cx.update(|cx| {
+            voice.update(cx, |store, cx| {
+                store.external_meeting = Some(meeting(store));
+                store.connection = VoiceConnection::Connected {
+                    channel_id: "5".into(),
+                    clan_id: String::new(),
+                };
+                store.role = super::SfuRole::Speaker;
+                store.camera_enabled = true;
+
+                store.set_virtual_background(mezon_voice::VirtualBackgroundMode::Bg2, cx);
+                store.set_beauty_preset(mezon_voice::BeautyPresetMode::GlassSkin, cx);
+                store.set_beauty_filter(mezon_voice::BeautyFilterMode::RosePeach, cx);
+                store.set_beauty_intensity(1.25, cx);
+
+                assert!(store.external_meeting().is_some());
+                assert_eq!(
+                    store.virtual_background(),
+                    &mezon_voice::VirtualBackgroundMode::Bg2
+                );
+                assert_eq!(
+                    store.beauty().preset,
+                    mezon_voice::BeautyPresetMode::GlassSkin
+                );
+                assert_eq!(
+                    store.beauty().color_filter,
+                    Some(mezon_voice::BeautyFilterMode::RosePeach)
+                );
+                assert!((store.beauty().intensity - 1.25).abs() < 1e-5);
+
+                let connect = store.build_connect_options(
+                    "wss://sfu.test/ws".into(),
+                    "jwt".into(),
+                    "5".into(),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    cx,
+                );
+                assert_eq!(
+                    connect.virtual_background,
+                    mezon_voice::VirtualBackgroundMode::Bg2
+                );
+                assert_eq!(connect.beauty, *store.beauty());
+
+                let snapshot = store
+                    .reconnect_snapshot(cx)
+                    .expect("external meeting reconnect snapshot");
+                assert_eq!(
+                    snapshot.virtual_background,
+                    mezon_voice::VirtualBackgroundMode::Bg2
+                );
+                assert_eq!(snapshot.beauty, *store.beauty());
+                assert!(snapshot.camera_enabled);
+
+                store.toggle_device_menu(super::DeviceMenuKind::VirtualBackground, cx);
+                assert_eq!(
+                    store.device_menu(),
+                    Some(super::DeviceMenuKind::VirtualBackground)
+                );
+
+                store.toggle_device_menu(super::DeviceMenuKind::VirtualBackground, cx);
+                assert_eq!(store.device_menu(), None);
+
+                store.toggle_device_menu(super::DeviceMenuKind::VirtualBackground, cx);
+                assert_eq!(
+                    store.device_menu(),
+                    Some(super::DeviceMenuKind::VirtualBackground)
+                );
+                store.set_camera_enabled(false, cx);
+                assert_eq!(store.device_menu(), None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn switching_from_voice_channel_to_external_meeting_preserves_matte_settings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let voice = cx.update(|cx| {
+            crate::AppConfig::init_global(Arc::new(crate::AppConfig::default()), cx);
+            init_voice_store(cx)
+        });
+
+        cx.update(|cx| {
+            voice.update(cx, |store, cx| {
+                store.connection = connected("100");
+                store.role = super::SfuRole::Speaker;
+                store.camera_enabled = true;
+                store.set_virtual_background(mezon_voice::VirtualBackgroundMode::Blur, cx);
+                store.set_beauty_preset(mezon_voice::BeautyPresetMode::Natural, cx);
+                store.set_beauty_filter(mezon_voice::BeautyFilterMode::GoldenHour, cx);
+                store.set_beauty_intensity(0.75, cx);
+                let expected_beauty = store.beauty().clone();
+
+                // Leaving a voice channel (as begin_join does before joining an external meeting)
+                // must keep the user's selected Mezon Matte settings.
+                store.teardown(None, cx);
+                assert!(store.external_meeting().is_none());
+                assert_eq!(
+                    store.virtual_background(),
+                    &mezon_voice::VirtualBackgroundMode::Blur
+                );
+                assert_eq!(store.beauty(), &expected_beauty);
+
+                store.external_meeting = Some(meeting(store));
+                store.connection = VoiceConnection::Connected {
+                    channel_id: "5".into(),
+                    clan_id: String::new(),
+                };
+                let connect = store.build_connect_options(
+                    "wss://sfu.test/ws".into(),
+                    "jwt".into(),
+                    "5".into(),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    cx,
+                );
+                assert_eq!(
+                    connect.virtual_background,
+                    mezon_voice::VirtualBackgroundMode::Blur
+                );
+                assert_eq!(connect.beauty, expected_beauty);
             });
         });
     }

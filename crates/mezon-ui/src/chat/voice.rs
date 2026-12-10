@@ -6,7 +6,7 @@ use gpui::{
     CursorStyle, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable, FontFeatures,
     FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Pixels, RenderOnce,
     Rgba, ScrollHandle, SharedString, Stateful, StyledImage, Subscription, WeakEntity, Window,
-    canvas, deferred, div, img, point, prelude::*, px, relative, rems, svg,
+    anchored, canvas, deferred, div, img, point, prelude::*, px, relative, rems, svg,
 };
 use mezon_store::{
     AppConfig, AudioStore, Channel, ChannelId, ChannelList, ClanId, DeviceKind, DeviceMenuKind,
@@ -261,6 +261,7 @@ pub fn render_voice_channel(
         window_width,
         show_chat,
         &chat,
+        window.viewport_size(),
         cx,
     )
 }
@@ -342,6 +343,7 @@ pub(crate) fn render_external_meeting<H: CallLayoutHost>(
         output_device_id,
         camera_device_id,
         error,
+        window.viewport_size(),
         cx,
     )
 }
@@ -382,6 +384,7 @@ fn render_meeting_pre_join(
     output_device_id: Option<String>,
     camera_device_id: Option<String>,
     error: Option<String>,
+    viewport_size: gpui::Size<Pixels>,
     cx: &App,
 ) -> AnyElement {
     let (local_uid, name, avatar_url, avatar_raw) = local_voice_identity(cx);
@@ -507,6 +510,8 @@ fn render_meeting_pre_join(
             ClanId(0),
             false,
             None,
+            false,
+            viewport_size,
             cx,
         ))
         .child(body)
@@ -934,6 +939,65 @@ fn voice_header_icon_shell(
         .hover(move |s| s.bg(bg_hover))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VtbgFlyoutPlacement {
+    BelowHeader,
+    AboveControlBar,
+}
+
+const VTBG_FLYOUT_WIDTH: f32 = 316.;
+const VTBG_FLYOUT_MIN_WIDTH: f32 = 240.;
+const VTBG_FLYOUT_VIEWPORT_MARGIN: f32 = 8.;
+const VTBG_FLYOUT_LIST_MAX_HEIGHT: f32 = 460.;
+const VTBG_FLYOUT_LIST_MIN_HEIGHT: f32 = 140.;
+const VTBG_FLYOUT_HEADER_RESERVE_HEIGHT: f32 = 176.;
+const VTBG_FLYOUT_CONTROL_BAR_RESERVE_HEIGHT: f32 = 216.;
+const VOICE_HEADER_COMPACT_MAX_WIDTH: f32 = 460.;
+const MEETING_CHAT_PANEL_WIDTH: f32 = 340.;
+
+fn vtbg_flyout_width(viewport_width: f32) -> f32 {
+    let available = (viewport_width - 2. * VTBG_FLYOUT_VIEWPORT_MARGIN).max(0.);
+    if available <= VTBG_FLYOUT_MIN_WIDTH {
+        available
+    } else {
+        available.min(VTBG_FLYOUT_WIDTH)
+    }
+}
+
+fn vtbg_flyout_list_max_height(viewport_height: f32, placement: VtbgFlyoutPlacement) -> f32 {
+    let reserve = match placement {
+        VtbgFlyoutPlacement::BelowHeader => VTBG_FLYOUT_HEADER_RESERVE_HEIGHT,
+        VtbgFlyoutPlacement::AboveControlBar => VTBG_FLYOUT_CONTROL_BAR_RESERVE_HEIGHT,
+    };
+    (viewport_height - reserve).clamp(VTBG_FLYOUT_LIST_MIN_HEIGHT, VTBG_FLYOUT_LIST_MAX_HEIGHT)
+}
+
+fn voice_header_is_compact(viewport_width: f32, grid_width: f32, show_chat: bool) -> bool {
+    let pane_width = if grid_width > 0. {
+        grid_width
+    } else if show_chat {
+        (viewport_width - MEETING_CHAT_PANEL_WIDTH).max(0.)
+    } else {
+        viewport_width
+    };
+    pane_width < VOICE_HEADER_COMPACT_MAX_WIDTH
+}
+
+fn can_open_vtbg_flyout(store: &VoiceStore) -> bool {
+    store.camera_enabled() && !store.is_audience()
+}
+
+fn should_render_camera_vtbg_flyout(
+    menu_kind: DeviceMenuKind,
+    in_fullscreen: bool,
+    store: &VoiceStore,
+) -> bool {
+    in_fullscreen
+        && menu_kind == DeviceMenuKind::Camera
+        && store.device_menu() == Some(DeviceMenuKind::VirtualBackground)
+        && can_open_vtbg_flyout(store)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn voice_header<H: CallLayoutHost>(
     theme: &Theme,
@@ -947,6 +1011,8 @@ fn voice_header<H: CallLayoutHost>(
     clan_id: ClanId,
     show_inbox: bool,
     host: Option<&Entity<H>>,
+    compact: bool,
+    viewport_size: gpui::Size<Pixels>,
     cx: &App,
 ) -> AnyElement {
     let right = (voice.is_some() || host.is_some()).then(|| {
@@ -958,12 +1024,13 @@ fn voice_header<H: CallLayoutHost>(
         div()
             .flex()
             .flex_row()
+            .flex_none()
             .items_center()
-            .gap_4()
+            .when(compact, |row| row.gap_2())
+            .when(!compact, |row| row.gap_4())
             .when_some(voice.cloned(), |row, voice| {
                 let store = voice.read(cx);
-                let camera_enabled = store.camera_enabled() && !store.is_audience();
-                if !camera_enabled {
+                if !can_open_vtbg_flyout(store) {
                     return row;
                 }
                 let effects_active =
@@ -980,9 +1047,12 @@ fn voice_header<H: CallLayoutHost>(
                     )
                 };
                 let hover_bg = theme.bg_hover;
+                let trigger_bounds = TriggerBounds::new();
 
                 let btn = div()
                     .id("voice-header-vtbg-btn")
+                    .debug_selector(|| "voice-header-vtbg-btn".into())
+                    .relative()
                     .occlude()
                     .flex()
                     .flex_row()
@@ -997,6 +1067,7 @@ fn voice_header<H: CallLayoutHost>(
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .tooltip(Tooltip::text("Backgrounds & Beauty"))
+                    .when(is_vtbg_open, |el| el.child(trigger_bounds.tracker()))
                     .on_click({
                         let voice = voice.clone();
                         move |_, _, cx| {
@@ -1018,8 +1089,17 @@ fn voice_header<H: CallLayoutHost>(
                             .child("Effects"),
                     );
 
-                let flyout =
-                    is_vtbg_open.then(|| virtual_background_flyout(theme, locale, &voice, store));
+                let flyout = is_vtbg_open.then(|| {
+                    virtual_background_flyout(
+                        theme,
+                        locale,
+                        &voice,
+                        store,
+                        VtbgFlyoutPlacement::BelowHeader,
+                        viewport_size,
+                        trigger_bounds,
+                    )
+                });
 
                 row.child(div().relative().child(btn).children(flyout))
             })
@@ -1090,7 +1170,9 @@ fn voice_header<H: CallLayoutHost>(
         .flex_row()
         .items_center()
         .justify_between()
-        .px_4()
+        .gap_2()
+        .when(compact, |el| el.px_3())
+        .when(!compact, |el| el.px_4())
         .py_2()
         .h(px(50.))
         .border_b_1()
@@ -1100,11 +1182,20 @@ fn voice_header<H: CallLayoutHost>(
             div()
                 .flex()
                 .flex_row()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .gap_2()
-                .child(Icon::new(icon).size(px(20.0)).text_color(theme.text_muted))
                 .child(
                     div()
+                        .flex_none()
+                        .child(Icon::new(icon).size(px(20.0)).text_color(theme.text_muted)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
@@ -1286,6 +1377,7 @@ fn render_pre_join(
     window_width: Pixels,
     show_chat: bool,
     chat: &Entity<ChatLayout>,
+    viewport_size: gpui::Size<Pixels>,
     cx: &App,
 ) -> AnyElement {
     let members = &channel.voice_members;
@@ -1510,6 +1602,8 @@ fn render_pre_join(
             channel.clan_id,
             false,
             Some(chat),
+            false,
+            viewport_size,
             cx,
         ))
         .child(body)
@@ -2650,26 +2744,37 @@ fn render_in_call<H: CallLayoutHost>(
         })
         .flatten();
 
+    let viewport_size = window.viewport_size();
+    let compact_header = voice_header_is_compact(
+        f32::from(viewport_size.width),
+        f32::from(grid_size.width),
+        show_chat,
+    );
+
     div()
         .relative()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .child(voice_header(
-            theme,
-            locale,
-            room.name,
-            room.header_icon,
-            Some(voice),
-            show_chat,
-            chat_unread,
-            inbox_handle,
-            room.clan_id,
-            chat.is_some(),
-            Some(host),
-            cx,
-        ))
+        .when(!fullscreen_active, |this| {
+            this.child(voice_header(
+                theme,
+                locale,
+                room.name,
+                room.header_icon,
+                Some(voice),
+                show_chat,
+                chat_unread,
+                inbox_handle,
+                room.clan_id,
+                chat.is_some(),
+                Some(host),
+                compact_header,
+                viewport_size,
+                cx,
+            ))
+        })
         .children(body)
         .children(comment_input_row)
         .when(!fullscreen_active, |this| {
@@ -2681,6 +2786,8 @@ fn render_in_call<H: CallLayoutHost>(
                 voice.read(cx),
                 chat,
                 Some(comment_input.is_some()),
+                false,
+                viewport_size,
                 cx,
             ))
         })
@@ -2709,6 +2816,7 @@ fn render_in_call<H: CallLayoutHost>(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_screen_fullscreen_overlay(
     theme: &Theme,
     locale: &str,
@@ -2716,6 +2824,7 @@ pub(crate) fn render_screen_fullscreen_overlay(
     settings: &Entity<Settings>,
     store: &VoiceStore,
     chat: Option<&Entity<ChatLayout>>,
+    window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
     let key = store.fullscreen_screen()?;
@@ -2799,7 +2908,16 @@ pub(crate) fn render_screen_fullscreen_overlay(
                     .justify_center()
                     .py_4()
                     .child(control_bar(
-                        theme, locale, voice, settings, store, chat, None, cx,
+                        theme,
+                        locale,
+                        voice,
+                        settings,
+                        store,
+                        chat,
+                        None,
+                        true,
+                        window.viewport_size(),
+                        cx,
                     )),
             )
             .into_any_element(),
@@ -4143,6 +4261,8 @@ fn control_bar(
     store: &VoiceStore,
     chat: Option<&Entity<ChatLayout>>,
     comment: Option<bool>,
+    in_fullscreen: bool,
+    viewport_size: gpui::Size<Pixels>,
     cx: &App,
 ) -> AnyElement {
     let mic_enabled = store.mic_enabled();
@@ -4233,6 +4353,8 @@ fn control_bar(
         settings,
         store,
         DeviceMenuKind::Microphone,
+        in_fullscreen,
+        viewport_size,
         cx,
     );
     let mic_button = div()
@@ -4249,6 +4371,8 @@ fn control_bar(
         settings,
         store,
         DeviceMenuKind::Camera,
+        in_fullscreen,
+        viewport_size,
         cx,
     );
 
@@ -4298,6 +4422,8 @@ fn control_bar(
         settings,
         store,
         DeviceMenuKind::ScreenShare,
+        in_fullscreen,
+        viewport_size,
         cx,
     );
 
@@ -4328,6 +4454,8 @@ fn control_bar(
             settings,
             store,
             DeviceMenuKind::Microphone,
+            in_fullscreen,
+            viewport_size,
             cx,
         );
         let callout = if show_network_warning {
@@ -5390,9 +5518,12 @@ fn device_control(
     settings: &Entity<Settings>,
     store: &VoiceStore,
     menu_kind: DeviceMenuKind,
+    in_fullscreen: bool,
+    viewport_size: gpui::Size<Pixels>,
     cx: &App,
 ) -> AnyElement {
-    let is_open = store.device_menu() == Some(menu_kind);
+    let is_vtbg_open = should_render_camera_vtbg_flyout(menu_kind, in_fullscreen, store);
+    let is_open = store.device_menu() == Some(menu_kind) || is_vtbg_open;
     let arrow_id = match menu_kind {
         DeviceMenuKind::Microphone => "voice-mic-devices-btn",
         DeviceMenuKind::Camera => "voice-camera-devices-btn",
@@ -5400,10 +5531,12 @@ fn device_control(
         DeviceMenuKind::VirtualBackground => "voice-vtbg-devices-btn",
     };
     let arrow_hover = theme.bg_hover;
+    let trigger_bounds = TriggerBounds::new();
     let arrow = {
         let voice = voice.clone();
         div()
             .id(arrow_id)
+            .debug_selector(move || arrow_id.into())
             .absolute()
             .bottom(px(0.))
             .left(px(28.))
@@ -5417,6 +5550,7 @@ fn device_control(
             .bg(theme.bg_secondary)
             .cursor_pointer()
             .hover(move |s| s.bg(arrow_hover))
+            .when(is_open, |el| el.child(trigger_bounds.tracker()))
             .child(
                 Icon::new(if is_open {
                     IconName::ChevronUp
@@ -5428,11 +5562,39 @@ fn device_control(
             )
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                voice.update(cx, |store, cx| store.toggle_device_menu(menu_kind, cx));
+                voice.update(cx, |store, cx| {
+                    if is_vtbg_open {
+                        store.close_device_menu(cx);
+                    } else {
+                        store.toggle_device_menu(menu_kind, cx);
+                    }
+                });
             })
     };
-    let flyout =
-        is_open.then(|| device_flyout(theme, locale, voice, settings, store, menu_kind, cx));
+    let flyout = if is_vtbg_open {
+        Some(virtual_background_flyout(
+            theme,
+            locale,
+            voice,
+            store,
+            VtbgFlyoutPlacement::AboveControlBar,
+            viewport_size,
+            trigger_bounds,
+        ))
+    } else if is_open {
+        Some(device_flyout(
+            theme,
+            locale,
+            voice,
+            settings,
+            store,
+            menu_kind,
+            trigger_bounds,
+            cx,
+        ))
+    } else {
+        None
+    };
     let permission_device = match menu_kind {
         DeviceMenuKind::Microphone => Some(MediaDevice::Microphone),
         DeviceMenuKind::Camera => Some(MediaDevice::Camera),
@@ -5474,6 +5636,7 @@ fn media_button_tooltip(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn device_flyout(
     theme: &Theme,
     locale: &str,
@@ -5481,13 +5644,11 @@ fn device_flyout(
     settings: &Entity<Settings>,
     store: &VoiceStore,
     menu_kind: DeviceMenuKind,
+    trigger_bounds: TriggerBounds,
     cx: &App,
 ) -> AnyElement {
     if menu_kind == DeviceMenuKind::ScreenShare {
-        return screen_mode_flyout(theme, locale, voice, store);
-    }
-    if menu_kind == DeviceMenuKind::VirtualBackground {
-        return virtual_background_flyout(theme, locale, voice, store);
+        return screen_mode_flyout(theme, locale, voice, store, trigger_bounds);
     }
     let kinds: &[DeviceKind] = match menu_kind {
         DeviceMenuKind::Microphone => &[DeviceKind::AudioInput, DeviceKind::AudioOutput],
@@ -5520,51 +5681,52 @@ fn device_flyout(
     });
 
     let vtbg_shortcut =
-        (menu_kind == DeviceMenuKind::Camera && store.camera_enabled() && !store.is_audience())
-            .then(|| {
-                let voice = voice.clone();
-                let hover_bg = theme.bg_hover;
-                div()
-                    .id("camera-flyout-vtbg-btn")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.))
-                    .bg(theme.bg_secondary)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(move |_, _, cx| {
-                        voice.update(cx, |store, cx| {
-                            store.toggle_device_menu(DeviceMenuKind::VirtualBackground, cx);
-                        });
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::Sparkles)
-                                    .size(px(14.))
-                                    .text_color(theme.text_primary),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.text_primary)
-                                    .child("Backgrounds & Beauty..."),
-                            ),
-                    )
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .size(px(12.))
-                            .text_color(theme.text_secondary),
-                    )
-            });
+        (menu_kind == DeviceMenuKind::Camera && can_open_vtbg_flyout(store)).then(|| {
+            let voice = voice.clone();
+            let hover_bg = theme.bg_hover;
+            div()
+                .id("camera-flyout-vtbg-btn")
+                .debug_selector(|| "camera-flyout-vtbg-btn".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_2()
+                .rounded(px(6.))
+                .bg(theme.bg_secondary)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    voice.update(cx, |store, cx| {
+                        store.toggle_device_menu(DeviceMenuKind::VirtualBackground, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Sparkles)
+                                .size(px(14.))
+                                .text_color(theme.text_primary),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.text_primary)
+                                .child("Backgrounds & Beauty..."),
+                        ),
+                )
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .size(px(12.))
+                        .text_color(theme.text_secondary),
+                )
+        });
 
     let rows_panel = div()
         .flex()
@@ -5607,9 +5769,9 @@ fn device_flyout(
             })
             .on_mouse_down_out({
                 let voice = voice.clone();
-                move |_: &MouseDownEvent, _, cx: &mut App| {
+                trigger_bounds.dismiss_outside(move |_: &MouseDownEvent, _, cx: &mut App| {
                     voice.update(cx, |store, cx| store.close_device_menu(cx));
-                }
+                })
             })
             .child(rows_panel)
             .children(list_panel),
@@ -5622,6 +5784,7 @@ fn screen_mode_flyout(
     locale: &str,
     voice: &Entity<VoiceStore>,
     store: &VoiceStore,
+    trigger_bounds: TriggerBounds,
 ) -> AnyElement {
     let active = store.screen_share_mode();
     let rows = [
@@ -5660,9 +5823,9 @@ fn screen_mode_flyout(
             .occlude()
             .on_mouse_down_out({
                 let voice = voice.clone();
-                move |_: &MouseDownEvent, _, cx: &mut App| {
+                trigger_bounds.dismiss_outside(move |_: &MouseDownEvent, _, cx: &mut App| {
                     voice.update(cx, |store, cx| store.close_device_menu(cx));
-                }
+                })
             })
             .child(
                 div()
@@ -5752,11 +5915,15 @@ fn screen_mode_row(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn virtual_background_flyout(
     theme: &Theme,
     _locale: &str,
     voice: &Entity<VoiceStore>,
     store: &VoiceStore,
+    placement: VtbgFlyoutPlacement,
+    viewport_size: gpui::Size<Pixels>,
+    trigger_bounds: TriggerBounds,
 ) -> AnyElement {
     let current_mode = store.virtual_background().clone();
     let current_beauty = store.beauty().clone();
@@ -6245,95 +6412,112 @@ fn virtual_background_flyout(
             )
     };
 
-    deferred(
-        div()
-            .id("voice-vtbg-flyout")
-            .absolute()
-            .top(px(36.))
-            .right(px(0.))
-            .occlude()
-            .on_mouse_down_out({
-                let voice = voice.clone();
-                move |_: &MouseDownEvent, _, cx: &mut App| {
-                    voice.update(cx, |store, cx| store.close_device_menu(cx));
-                }
+    let flyout_w = vtbg_flyout_width(f32::from(viewport_size.width));
+    let list_max_h = vtbg_flyout_list_max_height(f32::from(viewport_size.height), placement);
+
+    let flyout_card = div()
+        .id("voice-vtbg-flyout")
+        .debug_selector(|| "voice-vtbg-flyout".into())
+        .occlude()
+        .on_mouse_down_out({
+            let voice = voice.clone();
+            trigger_bounds.dismiss_outside(move |_: &MouseDownEvent, _, cx: &mut App| {
+                voice.update(cx, |store, cx| store.close_device_menu(cx));
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w(px(316.))
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme.tokens.bg_theme_contexify)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .id("voice-vtbg-list")
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .max_h(px(460.))
-                            .overflow_y_scroll()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.text_secondary)
-                                    .child("STUDIO BEAUTY"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .px_1()
-                                    .children(beauty_pills),
-                            )
-                            .children(intensity_row)
-                            .child(div().h(px(1.)).my_1().bg(theme.border))
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.text_secondary)
-                                    .child("COLOR FILTER"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .px_1()
-                                    .children(filter_pills),
-                            )
-                            .child(div().h(px(1.)).my_1().bg(theme.border))
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.text_secondary)
-                                    .child("VIRTUAL BACKGROUND"),
-                            )
-                            .children(builtin_rows)
-                            .children(custom_rows),
-                    )
-                    .child(div().h(px(1.)).my_1().bg(theme.border))
-                    .child(upload_btn),
-            ),
-    )
-    .into_any_element()
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w(px(flyout_w))
+                .p_2()
+                .rounded_md()
+                .bg(theme.tokens.bg_theme_contexify)
+                .border_1()
+                .border_color(theme.border)
+                .shadow_lg()
+                .child(
+                    div()
+                        .id("voice-vtbg-list")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .max_h(px(list_max_h))
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_secondary)
+                                .child("STUDIO BEAUTY"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .px_1()
+                                .children(beauty_pills),
+                        )
+                        .children(intensity_row)
+                        .child(div().h(px(1.)).my_1().bg(theme.border))
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_secondary)
+                                .child("COLOR FILTER"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1()
+                                .px_1()
+                                .children(filter_pills),
+                        )
+                        .child(div().h(px(1.)).my_1().bg(theme.border))
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_secondary)
+                                .child("VIRTUAL BACKGROUND"),
+                        )
+                        .children(builtin_rows)
+                        .children(custom_rows),
+                )
+                .child(div().h(px(1.)).my_1().bg(theme.border))
+                .child(upload_btn),
+        );
+
+    let (anchor_box, corner) = match placement {
+        VtbgFlyoutPlacement::BelowHeader => {
+            (div().absolute().top(px(36.)).right_0(), Anchor::TopRight)
+        }
+        VtbgFlyoutPlacement::AboveControlBar => (
+            div().absolute().bottom(px(56.)).left(px(-6.)),
+            Anchor::BottomLeft,
+        ),
+    };
+
+    anchor_box
+        .child(deferred(
+            anchored()
+                .anchor(corner)
+                .snap_to_window_with_margin(px(VTBG_FLYOUT_VIEWPORT_MARGIN))
+                .child(flyout_card),
+        ))
+        .into_any_element()
 }
 
 fn device_row(
@@ -7325,5 +7509,346 @@ mod visual_order_tests {
         guest.identity = "guest-abc".into();
         let guest_cell = VideoCell::camera(&guest, "Guest".into(), String::new(), String::new());
         assert_eq!(guest_cell.user_id, None);
+    }
+}
+
+#[cfg(test)]
+mod effects_ui_tests {
+    use super::{
+        VtbgFlyoutPlacement, voice_header_is_compact, vtbg_flyout_list_max_height,
+        vtbg_flyout_width,
+    };
+
+    #[test]
+    fn vtbg_flyout_dimensions_clamp_for_narrow_and_short_windows() {
+        assert_eq!(vtbg_flyout_width(1100.), 316.);
+        assert_eq!(vtbg_flyout_width(640.), 316.);
+        assert_eq!(vtbg_flyout_width(300.), 284.);
+        assert_eq!(vtbg_flyout_width(200.), 184.);
+
+        assert_eq!(
+            vtbg_flyout_list_max_height(720., VtbgFlyoutPlacement::BelowHeader),
+            460.
+        );
+        assert_eq!(
+            vtbg_flyout_list_max_height(480., VtbgFlyoutPlacement::BelowHeader),
+            304.
+        );
+        assert_eq!(
+            vtbg_flyout_list_max_height(720., VtbgFlyoutPlacement::AboveControlBar),
+            460.
+        );
+        assert_eq!(
+            vtbg_flyout_list_max_height(480., VtbgFlyoutPlacement::AboveControlBar),
+            264.
+        );
+        assert_eq!(
+            vtbg_flyout_list_max_height(200., VtbgFlyoutPlacement::AboveControlBar),
+            140.
+        );
+    }
+
+    #[test]
+    fn voice_header_uses_compact_layout_in_narrow_meeting_pane() {
+        assert!(!voice_header_is_compact(1100., 0., false));
+        assert!(!voice_header_is_compact(1100., 0., true));
+        assert!(!voice_header_is_compact(640., 0., false));
+        assert!(voice_header_is_compact(640., 0., true));
+        assert!(voice_header_is_compact(1100., 400., false));
+        assert!(!voice_header_is_compact(640., 500., true));
+    }
+
+    #[cfg(debug_assertions)]
+    mod visual {
+        use std::sync::Arc;
+
+        use gpui::{
+            AppContext as _, Context, Entity, Modifiers, MouseButton, Pixels, Point, Render,
+            ScrollHandle, Subscription, TestAppContext, VisualTestContext, Window, div, point,
+            prelude::*, px, size,
+        };
+        use mezon_store::{
+            AppConfig, AuthState, BadgeService, DeviceMenuKind, Settings, VoiceStore,
+        };
+
+        use crate::chat::voice::{
+            CallLayoutHost, MEETING_CHAT_PANEL_WIDTH, VoiceVisualState, render_external_meeting,
+            render_screen_fullscreen_overlay,
+        };
+        use crate::theme::ActiveTheme;
+
+        const MEETING_CODE: &str = "MTc2MDQzMjcxOTAwMDAwMDAwMDoxOTc3NTY0MTg3MzY0ODk2NzY4.c2ln";
+
+        struct ExternalMeetingHarness {
+            code: String,
+            voice: Entity<VoiceStore>,
+            settings: Entity<Settings>,
+            strip_scroll: ScrollHandle,
+            grid_size: gpui::Size<Pixels>,
+            show_chat: bool,
+            visual: VoiceVisualState,
+            _voice_sub: Subscription,
+        }
+
+        impl ExternalMeetingHarness {
+            fn new(
+                voice: Entity<VoiceStore>,
+                settings: Entity<Settings>,
+                show_chat: bool,
+                cx: &mut Context<Self>,
+            ) -> Self {
+                let voice_sub = cx.observe(&voice, |_, _, cx| cx.notify());
+                Self {
+                    code: MEETING_CODE.to_string(),
+                    voice,
+                    settings,
+                    strip_scroll: ScrollHandle::new(),
+                    grid_size: gpui::Size::default(),
+                    show_chat,
+                    visual: VoiceVisualState::default(),
+                    _voice_sub: voice_sub,
+                }
+            }
+        }
+
+        impl CallLayoutHost for ExternalMeetingHarness {
+            fn record_voice_grid_size(
+                &mut self,
+                grid_size: gpui::Size<Pixels>,
+                cx: &mut Context<Self>,
+            ) {
+                if self.grid_size != grid_size {
+                    self.grid_size = grid_size;
+                    cx.notify();
+                }
+            }
+
+            fn scroll_voice_grid_page(&mut self, _: f32, _: usize, _: &mut Context<Self>) {}
+
+            fn record_voice_strip_width(&mut self, _: Pixels, _: &mut Context<Self>) {}
+
+            fn toggle_voice_member_strip(&mut self, _: &mut Context<Self>) {}
+
+            fn toggle_voice_chat(&mut self, cx: &mut Context<Self>) {
+                self.show_chat = !self.show_chat;
+                cx.notify();
+            }
+        }
+
+        impl Render for ExternalMeetingHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let host = cx.entity();
+                let theme = cx.theme().clone();
+                let content = render_external_meeting(
+                    "en",
+                    &self.code,
+                    &self.voice,
+                    &self.settings,
+                    None,
+                    None,
+                    None,
+                    &host,
+                    &self.strip_scroll,
+                    px(0.),
+                    0,
+                    self.grid_size,
+                    true,
+                    self.show_chat,
+                    0,
+                    &mut self.visual,
+                    window,
+                    cx,
+                );
+                let fullscreen = render_screen_fullscreen_overlay(
+                    &theme,
+                    "en",
+                    &self.voice,
+                    &self.settings,
+                    self.voice.read(cx),
+                    None,
+                    window,
+                    cx,
+                );
+                div()
+                    .flex()
+                    .flex_row()
+                    .size_full()
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(content)
+                            .children(fullscreen),
+                    )
+                    .when(self.show_chat, |row| {
+                        row.child(div().flex_none().w(px(MEETING_CHAT_PANEL_WIDTH)).h_full())
+                    })
+            }
+        }
+
+        fn open_meeting_harness(
+            cx: &mut TestAppContext,
+            width: f32,
+            height: f32,
+            show_chat: bool,
+            fullscreen_screen: Option<u64>,
+        ) -> (Entity<VoiceStore>, VisualTestContext) {
+            let (voice, settings) = cx.update(|cx| {
+                mezon_theme::set_theme(mezon_theme::resolve_theme("dark"), cx);
+                AppConfig::init_global(Arc::new(AppConfig::default()), cx);
+                let api = Arc::new(mezon_client::AppApi::new(
+                    Arc::new(mezon_client::TransportClient::new(String::new())),
+                    String::new(),
+                ));
+                mezon_store::RealtimeDispatch::init(api.clone(), cx);
+                let auth_state = cx.new(|_| {
+                    AuthState::Authenticated(mezon_client::Session {
+                        user_id: "42".into(),
+                        ..Default::default()
+                    })
+                });
+                BadgeService::init(auth_state, cx);
+                let voice = VoiceStore::init(api, cx);
+                voice.update(cx, |store, cx| {
+                    store.simulate_external_meeting(
+                        MEETING_CODE.to_string(),
+                        true,
+                        fullscreen_screen,
+                        cx,
+                    );
+                });
+                let settings = cx.new(|_| Settings::default());
+                (voice, settings)
+            });
+            let host_voice = voice.clone();
+            let window = cx.open_window(size(px(width), px(height)), |_, cx| {
+                ExternalMeetingHarness::new(host_voice, settings, show_chat, cx)
+            });
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            draw(&mut visual);
+            (voice, visual)
+        }
+
+        fn draw(cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+
+        fn click(cx: &mut VisualTestContext, position: Point<Pixels>) {
+            cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+            draw(cx);
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+            draw(cx);
+        }
+
+        #[gpui::test]
+        fn external_meeting_header_effects_button_toggles_flyout_open_and_closed(
+            cx: &mut TestAppContext,
+        ) {
+            let (voice, mut cx) = open_meeting_harness(cx, 1100., 720., false, None);
+
+            let trigger = cx
+                .debug_bounds("voice-header-vtbg-btn")
+                .expect("Effects button should render in external meeting header");
+            assert!(cx.debug_bounds("voice-vtbg-flyout").is_none());
+
+            // Clicking Effects opens the flyout.
+            click(&mut cx, trigger.center());
+            assert_eq!(
+                voice.read_with(&cx, |store, _| store.device_menu()),
+                Some(DeviceMenuKind::VirtualBackground)
+            );
+            assert!(cx.debug_bounds("voice-vtbg-flyout").is_some());
+
+            // Clicking Effects again closes the flyout instead of bouncing back open.
+            click(&mut cx, trigger.center());
+            assert_eq!(voice.read_with(&cx, |store, _| store.device_menu()), None);
+            assert!(cx.debug_bounds("voice-vtbg-flyout").is_none());
+
+            // Opening again and clicking outside dismisses the flyout.
+            click(&mut cx, trigger.center());
+            assert!(cx.debug_bounds("voice-vtbg-flyout").is_some());
+            click(&mut cx, point(px(24.), px(400.)));
+            assert_eq!(voice.read_with(&cx, |store, _| store.device_menu()), None);
+            assert!(cx.debug_bounds("voice-vtbg-flyout").is_none());
+        }
+
+        #[gpui::test]
+        fn external_meeting_fullscreen_opens_vtbg_flyout_from_camera_menu(cx: &mut TestAppContext) {
+            let (voice, mut cx) = open_meeting_harness(cx, 1100., 720., false, Some(1));
+
+            // Fullscreen screen share hides the header so it cannot mount a duplicate flyout.
+            assert!(cx.debug_bounds("voice-header-vtbg-btn").is_none());
+
+            let camera_arrow = cx
+                .debug_bounds("voice-camera-devices-btn")
+                .expect("camera device chevron should render in fullscreen control bar");
+            click(&mut cx, camera_arrow.center());
+            assert_eq!(
+                voice.read_with(&cx, |store, _| store.device_menu()),
+                Some(DeviceMenuKind::Camera)
+            );
+
+            let shortcut = cx
+                .debug_bounds("camera-flyout-vtbg-btn")
+                .expect("Backgrounds & Beauty shortcut should render in camera flyout");
+            click(&mut cx, shortcut.center());
+            assert_eq!(
+                voice.read_with(&cx, |store, _| store.device_menu()),
+                Some(DeviceMenuKind::VirtualBackground)
+            );
+            assert!(cx.debug_bounds("voice-header-vtbg-btn").is_none());
+
+            let flyout = cx
+                .debug_bounds("voice-vtbg-flyout")
+                .expect("Effects flyout should open above fullscreen control bar");
+            assert!(flyout.left() >= px(0.));
+            assert!(flyout.right() <= px(1100.));
+            assert!(flyout.top() >= px(0.));
+            assert!(flyout.bottom() <= camera_arrow.top());
+
+            // Clicking the camera chevron again closes the fullscreen Effects flyout.
+            click(&mut cx, camera_arrow.center());
+            assert_eq!(voice.read_with(&cx, |store, _| store.device_menu()), None);
+            assert!(cx.debug_bounds("voice-vtbg-flyout").is_none());
+        }
+
+        #[gpui::test]
+        fn external_meeting_narrow_window_keeps_header_effects_and_flyout_in_bounds(
+            cx: &mut TestAppContext,
+        ) {
+            let (voice, mut cx) = open_meeting_harness(cx, 640., 480., true, None);
+            let call_pane_width = px(640. - MEETING_CHAT_PANEL_WIDTH);
+
+            let trigger = cx
+                .debug_bounds("voice-header-vtbg-btn")
+                .expect("Effects button should stay visible in narrow meeting window");
+            assert!(trigger.left() >= px(0.));
+            assert!(trigger.right() <= call_pane_width);
+
+            click(&mut cx, trigger.center());
+            assert_eq!(
+                voice.read_with(&cx, |store, _| store.device_menu()),
+                Some(DeviceMenuKind::VirtualBackground)
+            );
+
+            let flyout = cx
+                .debug_bounds("voice-vtbg-flyout")
+                .expect("Effects flyout should render in narrow meeting window");
+            assert!(flyout.left() >= px(0.));
+            assert!(flyout.right() <= px(640.));
+            assert!(flyout.top() >= px(0.));
+            assert!(flyout.bottom() <= px(480.));
+
+            click(&mut cx, trigger.center());
+            assert_eq!(voice.read_with(&cx, |store, _| store.device_menu()), None);
+        }
     }
 }
