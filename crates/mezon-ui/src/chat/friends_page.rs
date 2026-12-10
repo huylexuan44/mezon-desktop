@@ -900,8 +900,11 @@ impl FriendsPage {
                 FriendState::InviteSent => {
                     self.set_add_error("friendsPage.addFriendModal.waitAccept", cx);
                 }
-                FriendState::Friend | FriendState::Blocked => {
+                FriendState::Friend => {
                     self.set_add_error("friendsPage.addFriendModal.alreadyFriends", cx);
+                }
+                FriendState::Blocked => {
+                    self.set_add_error("friendsPage.addFriendModal.blockedUser", cx);
                 }
             }
             return;
@@ -915,7 +918,7 @@ impl FriendsPage {
         let Some(input) = self.add_input.clone() else {
             return;
         };
-        let value = input.read(cx).value().to_string();
+        let value = input.read(cx).value().trim().to_string();
         let key = if value.is_empty() {
             None
         } else if !is_valid_username(&value) {
