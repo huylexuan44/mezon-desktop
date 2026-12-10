@@ -65,6 +65,7 @@ pub struct ChatLayout {
     live_store: Entity<LiveStore>,
     voice_strip_scroll: ScrollHandle,
     voice_strip_width: Pixels,
+    voice_pane_width: Pixels,
     voice_grid_page: usize,
     voice_grid_wheel_accum: f32,
     voice_grid_size: Size<Pixels>,
@@ -657,6 +658,7 @@ impl ChatLayout {
             live_store,
             voice_strip_scroll: ScrollHandle::new(),
             voice_strip_width: px(0.),
+            voice_pane_width: px(0.),
             voice_grid_page: 0,
             voice_grid_wheel_accum: 0.,
             voice_grid_size: Size::default(),
@@ -1962,6 +1964,17 @@ impl crate::chat::voice::CallLayoutHost for ChatLayout {
     fn record_voice_grid_size(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) {
         if self.voice_grid_size != size {
             self.voice_grid_size = size;
+            cx.notify();
+        }
+    }
+
+    fn voice_pane_width(&self) -> Pixels {
+        self.voice_pane_width
+    }
+
+    fn record_voice_pane_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if (self.voice_pane_width - width).abs() > px(0.5) {
+            self.voice_pane_width = width;
             cx.notify();
         }
     }

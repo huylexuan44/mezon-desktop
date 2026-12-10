@@ -117,6 +117,8 @@ pub(crate) fn guest_avatar_url(cx: &App, avatar: &str, size: u32) -> String {
 
 pub(crate) trait CallLayoutHost: Sized + 'static {
     fn record_voice_grid_size(&mut self, size: gpui::Size<Pixels>, cx: &mut Context<Self>);
+    fn voice_pane_width(&self) -> Pixels;
+    fn record_voice_pane_width(&mut self, width: Pixels, cx: &mut Context<Self>);
     fn scroll_voice_grid_page(&mut self, delta: f32, total_pages: usize, cx: &mut Context<Self>);
     fn record_voice_strip_width(&mut self, width: Pixels, cx: &mut Context<Self>);
     fn toggle_voice_member_strip(&mut self, cx: &mut Context<Self>);
@@ -972,9 +974,9 @@ fn vtbg_flyout_list_max_height(viewport_height: f32, placement: VtbgFlyoutPlacem
     (viewport_height - reserve).clamp(VTBG_FLYOUT_LIST_MIN_HEIGHT, VTBG_FLYOUT_LIST_MAX_HEIGHT)
 }
 
-fn voice_header_is_compact(viewport_width: f32, grid_width: f32, show_chat: bool) -> bool {
-    let pane_width = if grid_width > 0. {
-        grid_width
+fn voice_header_is_compact(viewport_width: f32, measured_pane_width: f32, show_chat: bool) -> bool {
+    let pane_width = if measured_pane_width > 0. {
+        measured_pane_width
     } else if show_chat {
         (viewport_width - MEETING_CHAT_PANEL_WIDTH).max(0.)
     } else {
@@ -2747,9 +2749,22 @@ fn render_in_call<H: CallLayoutHost>(
     let viewport_size = window.viewport_size();
     let compact_header = voice_header_is_compact(
         f32::from(viewport_size.width),
-        f32::from(grid_size.width),
+        f32::from(host.read(cx).voice_pane_width()),
         show_chat,
     );
+    let pane_probe = {
+        let host = host.clone();
+        canvas(
+            move |bounds, _, cx| {
+                host.update(cx, |layout, cx| {
+                    layout.record_voice_pane_width(bounds.size.width, cx)
+                })
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    };
 
     div()
         .relative()
@@ -2757,6 +2772,7 @@ fn render_in_call<H: CallLayoutHost>(
         .flex_col()
         .flex_1()
         .min_h_0()
+        .child(pane_probe)
         .when(!fullscreen_active, |this| {
             this.child(voice_header(
                 theme,
@@ -7585,6 +7601,7 @@ mod effects_ui_tests {
             settings: Entity<Settings>,
             strip_scroll: ScrollHandle,
             grid_size: gpui::Size<Pixels>,
+            pane_width: Pixels,
             show_chat: bool,
             visual: VoiceVisualState,
             _voice_sub: Subscription,
@@ -7604,6 +7621,7 @@ mod effects_ui_tests {
                     settings,
                     strip_scroll: ScrollHandle::new(),
                     grid_size: gpui::Size::default(),
+                    pane_width: px(0.),
                     show_chat,
                     visual: VoiceVisualState::default(),
                     _voice_sub: voice_sub,
@@ -7619,6 +7637,17 @@ mod effects_ui_tests {
             ) {
                 if self.grid_size != grid_size {
                     self.grid_size = grid_size;
+                    cx.notify();
+                }
+            }
+
+            fn voice_pane_width(&self) -> Pixels {
+                self.pane_width
+            }
+
+            fn record_voice_pane_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+                if (self.pane_width - width).abs() > px(0.5) {
+                    self.pane_width = width;
                     cx.notify();
                 }
             }
@@ -7705,6 +7734,7 @@ mod effects_ui_tests {
                     String::new(),
                 ));
                 mezon_store::RealtimeDispatch::init(api.clone(), cx);
+                mezon_store::ClanMembersStore::init(api.clone(), cx);
                 let auth_state = cx.new(|_| {
                     AuthState::Authenticated(mezon_client::Session {
                         user_id: "42".into(),
