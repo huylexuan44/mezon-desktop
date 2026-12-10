@@ -1194,6 +1194,7 @@ fn open_main_window(
                     );
                     match notification_route(&target) {
                         Some(route) => {
+                            let route = resolve_direct_message_type(route, cx);
                             let topic_reply = notification_topic_reply(&target, &route);
                             mezon_ui::app::shell::Shell::navigate_from_external_trigger(cx, route);
                             if let Some((channel_id, topic_id, reply_id)) = topic_reply {
@@ -1455,7 +1456,11 @@ fn notification_route(
             .map(|(_, rest)| rest.find('/').map_or("/", |i| &rest[i..]))
             .unwrap_or(link);
         let route = mezon_ui::Route::from_path(path);
-        if !matches!(route, mezon_ui::Route::NotFound { .. }) {
+        if !matches!(route, mezon_ui::Route::NotFound { .. })
+            && route
+                .clan_id()
+                .is_none_or(mezon_store::ClanId::is_real_clan)
+        {
             return Some(route);
         }
     }
@@ -1474,6 +1479,26 @@ fn notification_route(
             direct_id: channel_id,
             message_type: "3".into(),
         }),
+    }
+}
+
+fn resolve_direct_message_type(route: mezon_ui::Route, cx: &App) -> mezon_ui::Route {
+    match route {
+        mezon_ui::Route::DirectMessage {
+            direct_id,
+            message_type,
+        } => {
+            let message_type = mezon_store::DirectMessageStore::global(cx)
+                .read(cx)
+                .find(direct_id)
+                .map(|dm| dm.kind.channel_type().to_string())
+                .unwrap_or(message_type);
+            mezon_ui::Route::DirectMessage {
+                direct_id,
+                message_type,
+            }
+        }
+        other => other,
     }
 }
 
@@ -1651,6 +1676,77 @@ mod tests {
         };
         assert_eq!(notification_meeting_code(&stale), None);
         assert!(notification_route(&stale).is_none());
+    }
+
+    #[test]
+    fn a_dm_notification_whose_link_names_a_negative_clan_opens_the_dm() {
+        let target = NotificationTarget {
+            clan_id: None,
+            channel_id: "2130542213476651008".into(),
+            link: Some(
+                "https://mezon.ai/chat/clans/-937776389620069826/channels/2130542213476651008"
+                    .into(),
+            ),
+            topic_reply: None,
+        };
+        assert_eq!(
+            notification_route(&target),
+            Some(mezon_ui::Route::DirectMessage {
+                direct_id: mezon_store::ChannelId(2130542213476651008),
+                message_type: "3".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_notification_link_with_clan_zero_opens_the_dm() {
+        let target = NotificationTarget {
+            clan_id: None,
+            channel_id: "7".into(),
+            link: Some("/chat/clans/0/channels/7".into()),
+            topic_reply: None,
+        };
+        assert_eq!(
+            notification_route(&target),
+            Some(mezon_ui::Route::DirectMessage {
+                direct_id: mezon_store::ChannelId(7),
+                message_type: "3".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_thread_link_with_a_negative_clan_is_not_used() {
+        let target = NotificationTarget {
+            clan_id: None,
+            channel_id: "7".into(),
+            link: Some("/chat/clans/-5/channels/6/threads/7".into()),
+            topic_reply: None,
+        };
+        assert_eq!(
+            notification_route(&target),
+            Some(mezon_ui::Route::DirectMessage {
+                direct_id: mezon_store::ChannelId(7),
+                message_type: "3".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_clan_page_link_with_a_negative_clan_is_not_used() {
+        let target = NotificationTarget {
+            clan_id: None,
+            channel_id: "7".into(),
+            link: Some("/chat/clans/-5/members".into()),
+            topic_reply: None,
+        };
+        assert_eq!(
+            notification_route(&target),
+            Some(mezon_ui::Route::DirectMessage {
+                direct_id: mezon_store::ChannelId(7),
+                message_type: "3".into(),
+            })
+        );
     }
 
     #[test]
