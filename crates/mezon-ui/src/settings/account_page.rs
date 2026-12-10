@@ -483,10 +483,10 @@ impl Render for AccountPage {
 
 fn mask_email(email: &str) -> String {
     let at = email.find('@').unwrap_or(email.len());
-    if at > 1 {
-        format!("{}***{}", &email[..1], &email[at..])
-    } else {
-        email.to_string()
+    let mut local = email[..at].chars();
+    match (local.next(), local.next()) {
+        (Some(first), Some(_)) => format!("{first}***{}", &email[at..]),
+        _ => email.to_string(),
     }
 }
 
@@ -556,5 +556,23 @@ mod tests {
                 .unwrap()
                 .width();
         assert!(qr.render.size(0).width.0 as usize >= module_width * 2);
+    }
+
+    #[test]
+    fn mask_email_keeps_only_the_first_character_of_the_local_part() {
+        assert_eq!(mask_email("abc@gmail.com"), "a***@gmail.com");
+        assert_eq!(mask_email("ab@gmail.com"), "a***@gmail.com");
+        assert_eq!(mask_email("a@gmail.com"), "a@gmail.com");
+        assert_eq!(mask_email("@gmail.com"), "@gmail.com");
+        assert_eq!(mask_email("abcdef"), "a***");
+        assert_eq!(mask_email(""), "");
+    }
+
+    #[test]
+    fn mask_email_does_not_split_a_multi_byte_first_character() {
+        assert_eq!(mask_email("ñam@gmail.com"), "ñ***@gmail.com");
+        assert_eq!(mask_email("đức@mezon.ai"), "đ***@mezon.ai");
+        assert_eq!(mask_email("é@x.com"), "é@x.com");
+        assert_eq!(mask_email("名前@例え.jp"), "名***@例え.jp");
     }
 }
