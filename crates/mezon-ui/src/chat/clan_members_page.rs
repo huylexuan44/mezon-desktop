@@ -126,11 +126,13 @@ impl ClanMembersPage {
         })
         .detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
-        let clan_sub = cx.subscribe(&ClanList::global(cx), |this, _, event, cx| {
-            if matches!(event, ClanEvent::OwnerChanged { .. }) {
+        let clan_sub = cx.subscribe(&ClanList::global(cx), |this, _, event, cx| match event {
+            ClanEvent::OwnerChanged { .. } => {
                 this.role_options_dirty = true;
                 cx.notify();
             }
+            ClanEvent::MemberCountChanged(clan_id) if *clan_id == this.clan_id => cx.notify(),
+            _ => {}
         });
         let permission_sub = PermissionStore::try_global(cx).map(|store| {
             cx.observe(&store, |this: &mut Self, _, cx| {

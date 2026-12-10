@@ -588,6 +588,10 @@ fn bool_flag(value: bool) -> String {
     if value { "1" } else { "0" }.to_string()
 }
 
+fn shifted_member_count(current: u32, delta: i64) -> u32 {
+    u32::try_from(i64::from(current).saturating_add(delta).max(0)).unwrap_or(u32::MAX)
+}
+
 impl From<ApiClanDesc> for Clan {
     fn from(c: ApiClanDesc) -> Self {
         let avatar_url = (!c.logo.is_empty()).then_some(c.logo);
@@ -645,6 +649,7 @@ pub enum ClanEvent {
     Deleted(ClanId),
     Joined(ClanId),
     Updated(ClanId),
+    MemberCountChanged(ClanId),
     OwnerChanged {
         clan_id: ClanId,
         new_owner_id: UserId,
@@ -917,7 +922,7 @@ impl ClanList {
             }
             RealtimeEvent::AddClanUser(e) => {
                 let id = ClanId(e.clan_id);
-                if !self.clans.iter().any(|c| c.id == id) {
+                if !self.change_total_members(id, 1, cx) {
                     self.reload(cx);
                 }
             }
@@ -925,13 +930,32 @@ impl ClanList {
                 let id = ClanId(e.clan_id);
                 let me = crate::badge::BadgeService::try_global(cx)
                     .and_then(|badges| badges.read(cx).current_user_id(cx));
-                if !crate::event_targets_user(&e.user_ids, me) {
-                    return;
+                if crate::event_targets_user(&e.user_ids, me) {
+                    self.drop_clan(id, cx);
+                } else {
+                    let removed = i64::try_from(e.user_ids.len()).unwrap_or(i64::MAX);
+                    self.change_total_members(id, -removed, cx);
                 }
-                self.drop_clan(id, cx);
             }
             _ => {}
         }
+    }
+
+    fn change_total_members(
+        &mut self,
+        clan_id: ClanId,
+        delta: i64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(clan) = self.clans.iter_mut().find(|c| c.id == clan_id) else {
+            return false;
+        };
+        let total = shifted_member_count(clan.total_members, delta);
+        if total != clan.total_members {
+            clan.total_members = total;
+            cx.emit(ClanEvent::MemberCountChanged(clan_id));
+        }
+        true
     }
 
     fn drop_clan(&mut self, clan_id: ClanId, cx: &mut Context<Self>) {
@@ -3115,6 +3139,52 @@ mod tests {
                 assert!(list.clan_by_id(ClanId(2)).is_some());
             });
         });
+    }
+
+    #[gpui::test]
+    fn live_joins_and_kicks_shift_the_clan_total_members(cx: &mut gpui::TestAppContext) {
+        let count_changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (clan_list, _sub) = cx.update(|cx| {
+            let list = init_clan_list(cx);
+            let seen = count_changes.clone();
+            let sub = cx.subscribe(&list, move |_, event: &ClanEvent, _| {
+                if let ClanEvent::MemberCountChanged(id) = event {
+                    seen.lock().unwrap().push(*id);
+                }
+            });
+            (list, sub)
+        });
+        cx.update(|cx| {
+            clan_list.update(cx, |list, cx| {
+                list.update_clans(
+                    vec![Clan {
+                        total_members: 1718,
+                        ..make_clan(1, "One", None)
+                    }],
+                    cx,
+                );
+                list.handle_event(
+                    &RealtimeEvent::AddClanUser(mezon_proto::realtime::AddClanUserEvent {
+                        clan_id: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert_eq!(list.clan_by_id(ClanId(1)).unwrap().total_members, 1719);
+                list.handle_event(&removed_event(1, &[TEST_OTHER, 78]), cx);
+                assert_eq!(list.clan_by_id(ClanId(1)).unwrap().total_members, 1717);
+                list.handle_event(&removed_event(1, &[]), cx);
+                assert_eq!(list.clan_by_id(ClanId(1)).unwrap().total_members, 1717);
+            });
+        });
+        assert_eq!(*count_changes.lock().unwrap(), vec![ClanId(1), ClanId(1)]);
+    }
+
+    #[test]
+    fn shifted_member_count_never_underflows() {
+        assert_eq!(shifted_member_count(2, -5), 0);
+        assert_eq!(shifted_member_count(u32::MAX, 1), u32::MAX);
+        assert_eq!(shifted_member_count(10, 3), 13);
     }
 
     #[gpui::test]
