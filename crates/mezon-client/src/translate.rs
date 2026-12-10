@@ -14,6 +14,42 @@ const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSLATE_MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const ERROR_PREVIEW_MAX_CHARS: usize = 240;
 
+fn clean_credential(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TranslateAuth {
+    session_id: Option<String>,
+    jwt: Option<String>,
+}
+
+impl TranslateAuth {
+    pub fn new(session_id: Option<&str>, jwt: Option<&str>) -> Self {
+        Self {
+            session_id: clean_credential(session_id),
+            jwt: clean_credential(jwt),
+        }
+    }
+
+    pub fn from_session(session: &crate::Session) -> Self {
+        Self::new(Some(&session.session_id), Some(&session.token))
+    }
+
+    /// Primary Bearer credential: prefer `session_id` (SID), fall back to JWT.
+    pub fn primary_bearer(&self) -> Option<&str> {
+        self.session_id.as_deref().or(self.jwt.as_deref())
+    }
+
+    /// Secondary Bearer credential tried once if `session_id` receives HTTP 401.
+    pub fn fallback_bearer(&self) -> Option<&str> {
+        let sid = self.session_id.as_deref()?;
+        self.jwt.as_deref().filter(|jwt| *jwt != sid)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TranslateRequest {
     pub text: String,
@@ -118,70 +154,129 @@ pub async fn translate_text(
     api_url: &str,
     text: &str,
     target_lang: &str,
+    auth: Option<&TranslateAuth>,
 ) -> Result<TranslateResponse> {
     let request = TranslateRequest::new(text, target_lang);
-    translate_request(api_url, request).await
+    translate_request(api_url, request, auth).await
 }
 
 pub async fn translate_request(
     api_url: &str,
     request: TranslateRequest,
+    auth: Option<&TranslateAuth>,
 ) -> Result<TranslateResponse> {
     validate_translate_text(&request.text)?;
     validate_target_lang(&request.target_lang)?;
     let endpoint = normalize_translate_url(api_url);
-    post_json(endpoint, &request).await
+    let primary = auth.and_then(TranslateAuth::primary_bearer);
+    let fallback = auth.and_then(TranslateAuth::fallback_bearer);
+
+    match post_json(endpoint.clone(), &request, primary).await {
+        Ok(parsed) => Ok(parsed),
+        Err(PostJsonError::Http {
+            status: http::StatusCode::UNAUTHORIZED,
+            ..
+        }) if fallback.is_some() => post_json(endpoint, &request, fallback)
+            .await
+            .map_err(PostJsonError::into_anyhow),
+        Err(err) => Err(err.into_anyhow()),
+    }
+}
+
+enum PostJsonError {
+    Http {
+        status: http::StatusCode,
+        detail: String,
+    },
+    Other(anyhow::Error),
+}
+
+impl PostJsonError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Http { detail, .. } => anyhow::anyhow!("{detail}"),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+fn build_translate_http_request(
+    endpoint: &str,
+    body_bytes: Vec<u8>,
+    auth_token: Option<&str>,
+) -> Result<http::Request<AsyncBody>> {
+    let mut builder = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(endpoint)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::ACCEPT, "application/json");
+    if let Some(bearer) = auth_token {
+        builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    Ok(builder.body(AsyncBody::from(body_bytes))?)
 }
 
 async fn post_json<Req: Serialize, Res: DeserializeOwned + Send + 'static>(
     endpoint: String,
     payload: &Req,
-) -> Result<Res> {
+    auth_token: Option<&str>,
+) -> std::result::Result<Res, PostJsonError> {
     if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-        anyhow::bail!("unsupported translate url scheme");
+        return Err(PostJsonError::Other(anyhow::anyhow!(
+            "unsupported translate url scheme"
+        )));
     }
-    let body_bytes =
-        serde_json::to_vec(payload).context("failed to serialize translation request")?;
+    let body_bytes = serde_json::to_vec(payload)
+        .context("failed to serialize translation request")
+        .map_err(PostJsonError::Other)?;
+    let auth_token = auth_token.map(str::to_owned);
 
     runtime()
         .spawn(async move {
-            let request = http::Request::builder()
-                .method(http::Method::POST)
-                .uri(&endpoint)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .header(http::header::ACCEPT, "application/json")
-                .body(AsyncBody::from(body_bytes))?;
+            let request =
+                build_translate_http_request(&endpoint, body_bytes, auth_token.as_deref())
+                    .map_err(PostJsonError::Other)?;
             let outcome = tokio::time::timeout(TRANSLATE_TIMEOUT, async move {
-                let mut response = http_client().send(request).await?;
+                let mut response = http_client()
+                    .send(request)
+                    .await
+                    .map_err(PostJsonError::Other)?;
                 let status = response.status();
                 let mut bytes = Vec::new();
                 let mut limited = response
                     .body_mut()
                     .take((TRANSLATE_MAX_RESPONSE_BYTES + 1) as u64);
-                limited.read_to_end(&mut bytes).await?;
+                limited
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|e| PostJsonError::Other(e.into()))?;
                 if bytes.len() > TRANSLATE_MAX_RESPONSE_BYTES {
-                    anyhow::bail!(
+                    return Err(PostJsonError::Other(anyhow::anyhow!(
                         "translation response exceeded {TRANSLATE_MAX_RESPONSE_BYTES} bytes"
-                    );
+                    )));
                 }
                 if !status.is_success() {
-                    anyhow::bail!("{}", extract_error_detail(status, &bytes));
+                    return Err(PostJsonError::Http {
+                        status,
+                        detail: extract_error_detail(status, &bytes),
+                    });
                 }
                 let parsed: Res = serde_json::from_slice(&bytes)
-                    .context("failed to parse translation response")?;
+                    .context("failed to parse translation response")
+                    .map_err(PostJsonError::Other)?;
                 Ok(parsed)
             })
             .await;
             match outcome {
                 Ok(inner) => inner,
-                Err(_) => anyhow::bail!(
+                Err(_) => Err(PostJsonError::Other(anyhow::anyhow!(
                     "translation request timed out after {}s",
                     TRANSLATE_TIMEOUT.as_secs()
-                ),
+                ))),
             }
         })
         .await
-        .map_err(|e| anyhow::anyhow!("translation task failed: {e}"))?
+        .map_err(|e| PostJsonError::Other(anyhow::anyhow!("translation task failed: {e}")))?
 }
 
 #[cfg(test)]
@@ -296,5 +391,133 @@ mod tests {
         assert!(validate_target_lang("AUTO").is_err());
         assert!(validate_target_lang("vi").is_ok());
         assert!(validate_target_lang("Ukrainian").is_ok());
+    }
+
+    #[test]
+    fn resolves_translate_auth_preferring_sid_with_jwt_fallback() {
+        let both = TranslateAuth::new(Some("  sid-123  "), Some("  jwt-456  "));
+        assert_eq!(both.primary_bearer(), Some("sid-123"));
+        assert_eq!(both.fallback_bearer(), Some("jwt-456"));
+
+        let jwt_only = TranslateAuth::new(Some("   "), Some("jwt-only"));
+        assert_eq!(jwt_only.primary_bearer(), Some("jwt-only"));
+        assert_eq!(jwt_only.fallback_bearer(), None);
+
+        let same = TranslateAuth::new(Some("dup"), Some("dup"));
+        assert_eq!(same.primary_bearer(), Some("dup"));
+        assert_eq!(same.fallback_bearer(), None);
+
+        let empty = TranslateAuth::new(None, Some("   "));
+        assert_eq!(empty.primary_bearer(), None);
+        assert_eq!(empty.fallback_bearer(), None);
+
+        let session = crate::Session {
+            session_id: "sid-from-session".into(),
+            token: "jwt-from-session".into(),
+            ..Default::default()
+        };
+        let from_session = TranslateAuth::from_session(&session);
+        assert_eq!(from_session.primary_bearer(), Some("sid-from-session"));
+        assert_eq!(from_session.fallback_bearer(), Some("jwt-from-session"));
+    }
+
+    #[test]
+    fn builds_http_request_with_optional_bearer_header() {
+        let with_auth = build_translate_http_request(
+            "https://talk.mezon.vn/api/translate",
+            b"{}".to_vec(),
+            Some("sid-token"),
+        )
+        .unwrap();
+        assert_eq!(
+            with_auth
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer sid-token")
+        );
+
+        let without_auth = build_translate_http_request(
+            "https://talk.mezon.vn/api/translate",
+            b"{}".to_vec(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            without_auth
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn retries_with_jwt_fallback_when_sid_gets_401() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let mut seen_auth = Vec::new();
+                for attempt in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    let req_text = String::from_utf8_lossy(&raw);
+                    let auth_line = req_text
+                        .lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|line| line.split_once(':').unwrap().1.trim().to_string());
+                    seen_auth.push(auth_line);
+
+                    let response = if attempt == 0 {
+                        let body = r#"{"detail":"Session expired"}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"translated_text":"Xin chào","source_lang":"auto","target_lang":"Vietnamese","model":"qwen4","latency_ms":10.0}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                seen_auth
+            });
+
+            let auth = TranslateAuth::new(Some("stale-sid"), Some("valid-jwt"));
+            let resp = translate_text(
+                &format!("http://{addr}/api/translate"),
+                "Hello",
+                "vi",
+                Some(&auth),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.translated_text, "Xin chào");
+
+            let seen_auth = server.await.unwrap();
+            assert_eq!(
+                seen_auth,
+                vec![
+                    Some("Bearer stale-sid".to_string()),
+                    Some("Bearer valid-jwt".to_string()),
+                ]
+            );
+        });
     }
 }

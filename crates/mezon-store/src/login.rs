@@ -63,10 +63,6 @@ impl LoginStore {
         self.client.confirm_otp(req_id, otp_code).await
     }
 
-    pub async fn authenticate_email(&self, email: &str, password: &str) -> Result<Session> {
-        self.client.authenticate_email(email, password).await
-    }
-
     pub async fn confirm_oauth_callback(&self, token: &str) -> Result<Session> {
         self.client.authenticate_mezon(token).await
     }

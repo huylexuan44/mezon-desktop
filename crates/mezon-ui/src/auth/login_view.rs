@@ -79,9 +79,23 @@ struct CaptchaSpoilerState {
     _slider_sub: Subscription,
 }
 
+#[derive(Clone)]
+enum CaptchaPendingAction {
+    Otp { kind: OtpKind, target: String },
+    Password { email: String, password: String },
+}
+
+impl CaptchaPendingAction {
+    fn captcha_action(&self) -> &'static str {
+        match self {
+            Self::Otp { kind, .. } => kind.captcha_action(),
+            Self::Password { .. } => "login",
+        }
+    }
+}
+
 struct CaptchaModalState {
-    kind: OtpKind,
-    target: String,
+    action: CaptchaPendingAction,
     challenge_id: String,
     pow_salt: String,
     pow_difficulty: u8,
@@ -489,7 +503,14 @@ impl LoginView {
         }
 
         if entity.read(cx).otp_step == 0 {
-            Self::start_otp_with_captcha(entity, OtpKind::Email, email, cx);
+            Self::start_auth_with_captcha(
+                entity,
+                CaptchaPendingAction::Otp {
+                    kind: OtpKind::Email,
+                    target: email,
+                },
+                cx,
+            );
         } else {
             Self::dispatch_otp_request(entity, OtpKind::Email, email, None, cx);
         }
@@ -519,7 +540,14 @@ impl LoginView {
         }
 
         if entity.read(cx).otp_step == 0 {
-            Self::start_otp_with_captcha(entity, OtpKind::Sms, full_phone, cx);
+            Self::start_auth_with_captcha(
+                entity,
+                CaptchaPendingAction::Otp {
+                    kind: OtpKind::Sms,
+                    target: full_phone,
+                },
+                cx,
+            );
         } else {
             Self::dispatch_otp_request(entity, OtpKind::Sms, full_phone, None, cx);
         }
@@ -531,14 +559,13 @@ impl LoginView {
         client.is_configured().then_some(client)
     }
 
-    fn start_otp_with_captcha(
+    fn start_auth_with_captcha(
         entity: &Entity<LoginView>,
-        kind: OtpKind,
-        target: String,
+        action: CaptchaPendingAction,
         cx: &mut App,
     ) {
         let Some(captcha_client) = Self::captcha_client(cx) else {
-            Self::dispatch_otp_request(entity, kind, target, None, cx);
+            Self::dispatch_captcha_action(entity, action, None, cx);
             return;
         };
 
@@ -548,11 +575,10 @@ impl LoginView {
         });
 
         let entity_clone = entity.clone();
-        let target_clone = target.clone();
         let locale_clone = locale.clone();
         let task = cx.spawn(async move |cx| {
             let challenge_res = captcha_client
-                .request_challenge(kind.captcha_action(), "dark", &locale_clone)
+                .request_challenge(action.captcha_action(), "dark", &locale_clone)
                 .await;
 
             match challenge_res {
@@ -569,10 +595,9 @@ impl LoginView {
                     match solve_res {
                         Ok(solved) => {
                             cx.update(|cx| {
-                                Self::dispatch_otp_request(
+                                Self::dispatch_captcha_action(
                                     &entity_clone,
-                                    kind,
-                                    target_clone,
+                                    action,
                                     Some(solved.pass_token),
                                     cx,
                                 );
@@ -580,16 +605,10 @@ impl LoginView {
                         }
                         Err(err) if captcha_should_fail_open(&err) => {
                             tracing::warn!(
-                                "CAPTCHA solve unavailable ({err}); sending OTP without token"
+                                "CAPTCHA solve unavailable ({err}); continuing auth without token"
                             );
                             cx.update(|cx| {
-                                Self::dispatch_otp_request(
-                                    &entity_clone,
-                                    kind,
-                                    target_clone,
-                                    None,
-                                    cx,
-                                );
+                                Self::dispatch_captcha_action(&entity_clone, action, None, cx);
                             });
                         }
                         Err(err) => {
@@ -610,7 +629,7 @@ impl LoginView {
                         this.end_loading(cx);
                         match decoded {
                             Some(chat) => {
-                                this.open_captcha_modal(kind, target_clone, chat, None, cx);
+                                this.open_captcha_modal(action, chat, None, cx);
                             }
                             None => {
                                 this.error = Some(captcha_generic_message(&locale_clone));
@@ -621,10 +640,10 @@ impl LoginView {
                 }
                 Err(err) if captcha_should_fail_open(&err) => {
                     tracing::warn!(
-                        "CAPTCHA challenge unavailable ({err}); sending OTP without token"
+                        "CAPTCHA challenge unavailable ({err}); continuing auth without token"
                     );
                     cx.update(|cx| {
-                        Self::dispatch_otp_request(&entity_clone, kind, target_clone, None, cx);
+                        Self::dispatch_captcha_action(&entity_clone, action, None, cx);
                     });
                 }
                 Err(err) => {
@@ -644,8 +663,7 @@ impl LoginView {
 
     fn open_captcha_modal(
         &mut self,
-        kind: OtpKind,
-        target: String,
+        action: CaptchaPendingAction,
         chat: DecodedChatCaptcha,
         hint_error: Option<String>,
         cx: &mut Context<Self>,
@@ -707,8 +725,7 @@ impl LoginView {
         });
 
         self.captcha_modal = Some(CaptchaModalState {
-            kind,
-            target,
+            action,
             challenge_id: chat.challenge_id,
             pow_salt: chat.pow_salt,
             pow_difficulty: chat.pow_difficulty,
@@ -754,8 +771,7 @@ impl LoginView {
             modal.verifying = true;
             modal.hint_error = None;
             let info = (
-                modal.kind,
-                modal.target.clone(),
+                modal.action.clone(),
                 modal.challenge_id.clone(),
                 modal.pow_salt.clone(),
                 modal.pow_difficulty,
@@ -765,7 +781,7 @@ impl LoginView {
             Some(info)
         });
 
-        let Some((kind, target, challenge_id, salt, difficulty, cached_nonce)) = snapshot else {
+        let Some((action, challenge_id, salt, difficulty, cached_nonce)) = snapshot else {
             return;
         };
 
@@ -787,25 +803,20 @@ impl LoginView {
             match solve_res {
                 Ok(solved) => {
                     cx.update(|cx| {
-                        Self::finish_captcha_modal_and_dispatch_otp(
+                        Self::finish_captcha_modal_and_dispatch(
                             &entity_clone,
-                            kind,
-                            target,
+                            action,
                             Some(solved.pass_token),
                             cx,
                         );
                     });
                 }
                 Err(err) if captcha_should_fail_open(&err) => {
-                    tracing::warn!("CAPTCHA solve unavailable ({err}); sending OTP without token");
+                    tracing::warn!(
+                        "CAPTCHA solve unavailable ({err}); continuing auth without token"
+                    );
                     cx.update(|cx| {
-                        Self::finish_captcha_modal_and_dispatch_otp(
-                            &entity_clone,
-                            kind,
-                            target,
-                            None,
-                            cx,
-                        );
+                        Self::finish_captcha_modal_and_dispatch(&entity_clone, action, None, cx);
                     });
                 }
                 Err(err) => {
@@ -821,7 +832,7 @@ impl LoginView {
 
                     if retryable {
                         let next_res = captcha_client
-                            .request_challenge(kind.captcha_action(), "dark", &locale)
+                            .request_challenge(action.captcha_action(), "dark", &locale)
                             .await;
                         match next_res {
                             Ok(next_ch) if next_ch.mode == CaptchaChallengeMode::ChatReaction => {
@@ -836,7 +847,7 @@ impl LoginView {
                                         } else {
                                             "Not a match — try this new sticker!".to_string()
                                         };
-                                        this.open_captcha_modal(kind, target, chat, Some(hint), cx);
+                                        this.open_captcha_modal(action, chat, Some(hint), cx);
                                     } else {
                                         this.captcha_modal = None;
                                         this.error = Some(captcha_generic_message(&locale));
@@ -858,10 +869,9 @@ impl LoginView {
                                 {
                                     Ok(solved) => {
                                         cx.update(|cx| {
-                                            Self::finish_captcha_modal_and_dispatch_otp(
+                                            Self::finish_captcha_modal_and_dispatch(
                                                 &entity_clone,
-                                                kind,
-                                                target,
+                                                action,
                                                 Some(solved.pass_token),
                                                 cx,
                                             );
@@ -870,13 +880,12 @@ impl LoginView {
                                     }
                                     Err(solve_err) if captcha_should_fail_open(&solve_err) => {
                                         tracing::warn!(
-                                            "CAPTCHA retry solve unavailable ({solve_err}); sending OTP without token"
+                                            "CAPTCHA retry solve unavailable ({solve_err}); continuing auth without token"
                                         );
                                         cx.update(|cx| {
-                                            Self::finish_captcha_modal_and_dispatch_otp(
+                                            Self::finish_captcha_modal_and_dispatch(
                                                 &entity_clone,
-                                                kind,
-                                                target,
+                                                action,
                                                 None,
                                                 cx,
                                             );
@@ -888,13 +897,12 @@ impl LoginView {
                             }
                             Err(next_err) if captcha_should_fail_open(&next_err) => {
                                 tracing::warn!(
-                                    "CAPTCHA retry challenge unavailable ({next_err}); sending OTP without token"
+                                    "CAPTCHA retry challenge unavailable ({next_err}); continuing auth without token"
                                 );
                                 cx.update(|cx| {
-                                    Self::finish_captcha_modal_and_dispatch_otp(
+                                    Self::finish_captcha_modal_and_dispatch(
                                         &entity_clone,
-                                        kind,
-                                        target,
+                                        action,
                                         None,
                                         cx,
                                     );
@@ -919,10 +927,9 @@ impl LoginView {
         });
     }
 
-    fn finish_captcha_modal_and_dispatch_otp(
+    fn finish_captcha_modal_and_dispatch(
         entity: &Entity<LoginView>,
-        kind: OtpKind,
-        target: String,
+        action: CaptchaPendingAction,
         captcha_token: Option<String>,
         cx: &mut App,
     ) {
@@ -930,7 +937,23 @@ impl LoginView {
             this.captcha_modal = None;
             cx.notify();
         });
-        Self::dispatch_otp_request(entity, kind, target, captcha_token, cx);
+        Self::dispatch_captcha_action(entity, action, captcha_token, cx);
+    }
+
+    fn dispatch_captcha_action(
+        entity: &Entity<LoginView>,
+        action: CaptchaPendingAction,
+        captcha_token: Option<String>,
+        cx: &mut App,
+    ) {
+        match action {
+            CaptchaPendingAction::Otp { kind, target } => {
+                Self::dispatch_otp_request(entity, kind, target, captcha_token, cx);
+            }
+            CaptchaPendingAction::Password { email, password } => {
+                Self::dispatch_password_login(entity, email, password, captcha_token, cx);
+            }
+        }
     }
 
     fn dispatch_otp_request(
@@ -1468,12 +1491,31 @@ impl LoginView {
             return;
         }
 
-        if entity.read(cx).loading {
+        if entity.read(cx).loading || entity.read(cx).captcha_modal.is_some() {
             return;
         }
 
+        Self::start_auth_with_captcha(
+            entity,
+            CaptchaPendingAction::Password {
+                email: email.trim().to_string(),
+                password,
+            },
+            cx,
+        );
+    }
+
+    fn dispatch_password_login(
+        entity: &Entity<LoginView>,
+        email: String,
+        password: String,
+        captcha_token: Option<String>,
+        cx: &mut App,
+    ) {
         entity.update(cx, |this, cx| {
-            this.begin_loading(cx);
+            if !this.loading {
+                this.begin_loading(cx);
+            }
         });
 
         let client = LoginStore::global(cx).read(cx).client();
@@ -1481,7 +1523,9 @@ impl LoginView {
         let entity_clone = entity.clone();
 
         cx.spawn(async move |cx| {
-            let result = client.authenticate_email(&email, &password).await;
+            let result = client
+                .authenticate_email_with_captcha(&email, &password, captcha_token.as_deref())
+                .await;
             entity_clone.update(cx, |this, cx| {
                 this.end_loading(cx);
                 match result {
@@ -2765,5 +2809,33 @@ mod tests {
 
         let other = anyhow::anyhow!("Failed to parse JSON response");
         assert!(!captcha_should_fail_open(&other));
+    }
+
+    #[test]
+    fn captcha_pending_action_maps_expected_action_names() {
+        assert_eq!(
+            CaptchaPendingAction::Otp {
+                kind: OtpKind::Email,
+                target: "user@example.com".into(),
+            }
+            .captcha_action(),
+            "email_otp"
+        );
+        assert_eq!(
+            CaptchaPendingAction::Otp {
+                kind: OtpKind::Sms,
+                target: "+84912345678".into(),
+            }
+            .captcha_action(),
+            "sms_otp"
+        );
+        assert_eq!(
+            CaptchaPendingAction::Password {
+                email: "user@example.com".into(),
+                password: "secret".into(),
+            }
+            .captcha_action(),
+            "login"
+        );
     }
 }

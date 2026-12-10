@@ -545,16 +545,22 @@ impl MezonClient {
 
     // ── Public API ───────────────────────────────────────────────────────────
 
-    /// Email + password login.
+    /// Email + password login with optional `X-Captcha-Token`.
     ///
     /// `POST /v2/account/authenticate/email`
-    pub async fn authenticate_email(&self, email: &str, password: &str) -> Result<Session> {
+    pub async fn authenticate_email_with_captcha(
+        &self,
+        email: &str,
+        password: &str,
+        captcha_token: Option<&str>,
+    ) -> Result<Session> {
         let body = EmailAuthBody {
             account: EmailAccount { email, password },
             username: None,
         };
+        let extra = captcha_headers(captcha_token);
         let api: ApiSession = self
-            .post_json("/v2/account/authenticate/email", &body)
+            .post_json_with_headers("/v2/account/authenticate/email", &body, &extra)
             .await?;
         Ok(self.parse_session(api))
     }
@@ -580,10 +586,7 @@ impl MezonClient {
             account: OtpAccount { email },
             username: None,
         };
-        let extra: Vec<(&str, &str)> = captcha_token
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| vec![("X-Captcha-Token", t.trim())])
-            .unwrap_or_default();
+        let extra = captcha_headers(captcha_token);
         let resp: OtpRequestResponse = self
             .post_json_with_headers("/v2/account/authenticate/emailotp", &body, &extra)
             .await?;
@@ -627,10 +630,7 @@ impl MezonClient {
         let body = SmsOtpRequestBody {
             account: SmsAccount { phoneno: phone },
         };
-        let extra: Vec<(&str, &str)> = captcha_token
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| vec![("X-Captcha-Token", t.trim())])
-            .unwrap_or_default();
+        let extra = captcha_headers(captcha_token);
         let resp: OtpConfirmResponse = self
             .post_json_with_headers("/v2/account/authenticate/smsotp", &body, &extra)
             .await?;
@@ -1012,6 +1012,14 @@ fn healthy_endpoint_url(
     Ok(url)
 }
 
+fn captcha_headers(captcha_token: Option<&str>) -> Vec<(&'static str, &str)> {
+    captcha_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| vec![("X-Captcha-Token", t)])
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,5 +1305,16 @@ mod tests {
             .expect("valid protobuf");
         assert_eq!(decoded.username, "nguyenvana");
         assert_eq!(decoded.display_name, "Nguyễn Văn A");
+    }
+
+    #[test]
+    fn captcha_headers_omits_missing_or_blank_and_trims_valid_token() {
+        assert!(captcha_headers(None).is_empty());
+        assert!(captcha_headers(Some("")).is_empty());
+        assert!(captcha_headers(Some("   \t\n ")).is_empty());
+        assert_eq!(
+            captcha_headers(Some("  mzp_token123  ")),
+            vec![("X-Captcha-Token", "mzp_token123")]
+        );
     }
 }

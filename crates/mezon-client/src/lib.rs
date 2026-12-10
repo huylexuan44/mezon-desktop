@@ -88,8 +88,8 @@ pub use search_message::{
 pub use server_clock::{now_secs as server_now_secs, observe_http_date};
 pub use session::{HealthyEndpointReason, HealthyEndpointSession, Session, jwt_expires_at};
 pub use translate::{
-    DEFAULT_TRANSLATE_API_URL, MAX_TRANSLATE_TEXT_LENGTH, TranslateRequest, TranslateResponse,
-    normalize_translate_url, translate_request, translate_text,
+    DEFAULT_TRANSLATE_API_URL, MAX_TRANSLATE_TEXT_LENGTH, TranslateAuth, TranslateRequest,
+    TranslateResponse, normalize_translate_url, translate_request, translate_text,
 };
 pub use transport::MezonTransport;
 pub use transport::RealtimeEvent;
