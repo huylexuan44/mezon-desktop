@@ -963,6 +963,21 @@ mod tests {
     }
 
     #[test]
+    fn spaced_picked_sender_needs_its_pick_to_keep_sender_id() {
+        let picked = [pick('>', "Hà ánh sao", "42")];
+        let with_pick = expand_user_name_tokens("from:Hà ánh sao", &picked, |_| None);
+        assert_eq!(with_pick, ">[Hà ánh sao](42)");
+        assert_eq!(filter_pairs(&with_pick), vec![pair("sender_id", "42")]);
+
+        let without_pick = expand_user_name_tokens("from:Hà ánh sao", &[], |_| None);
+        assert_eq!(without_pick, "from:Hà ánh sao");
+        assert_eq!(
+            filter_pairs(&without_pick),
+            vec![pair("username", "Hà"), pair("content", "ánh sao")]
+        );
+    }
+
+    #[test]
     fn picked_name_with_brackets_still_parses() {
         let picked = [pick('>', "[QA] Linh", "5")];
         let expanded = expand_user_name_tokens("from:[QA] Linh ", &picked, |_| None);

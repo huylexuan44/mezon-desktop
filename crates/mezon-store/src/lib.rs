@@ -215,8 +215,8 @@ pub use message::{
     recompute_message_grouping, same_message_sender, should_show_message_head,
 };
 pub use message_search::{
-    ChannelSearchState, MessageSearchEvent, MessageSearchStore, SearchHit, SearchHitImage,
-    enrich_search_results_ogp, resolve_search_hit_ogp, search_hit_from_document,
+    ChannelSearchState, MessageSearchEvent, MessageSearchStore, SearchHit, SearchHitFile,
+    SearchHitImage, enrich_search_results_ogp, resolve_search_hit_ogp, search_hit_from_document,
 };
 pub use messages::*;
 pub use mezon_client::meeting_room_id;

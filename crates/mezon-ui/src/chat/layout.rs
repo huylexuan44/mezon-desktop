@@ -99,6 +99,7 @@ pub struct ChatLayout {
     search_dropdown_scroll: UniformListScrollHandle,
     search_suggestions: crate::chat::message_search::SearchSuggestions,
     search_picked_users: Vec<PickedSearchUser>,
+    search_picked_scope: Option<SearchPickScope>,
     _message_search_input_sub: Option<Subscription>,
     inbox_handle: PopoverMenuHandle<InboxPopoverPanel>,
     pub(crate) thread_popover_handle: PopoverMenuHandle<ThreadsPopoverPanel>,
@@ -691,6 +692,7 @@ impl ChatLayout {
             search_dropdown_scroll: UniformListScrollHandle::new(),
             search_suggestions: Default::default(),
             search_picked_users: Vec::new(),
+            search_picked_scope: None,
             _message_search_input_sub: None,
             inbox_handle: PopoverMenuHandle::default(),
             thread_popover_handle: PopoverMenuHandle::default(),
@@ -1029,6 +1031,12 @@ impl ChatLayout {
         if query.trim().is_empty() {
             return;
         }
+        let scope = search_pick_scope(channel_id, clan_id, is_direct);
+        retain_picks_for_scope(
+            &mut self.search_picked_users,
+            &mut self.search_picked_scope,
+            scope,
+        );
         let members = mention_member_pool(cx);
         let query = expand_user_name_tokens(&query, &self.search_picked_users, |name| {
             resolve_member_name_to_user_id(&members, name)
@@ -1084,8 +1092,23 @@ impl ChatLayout {
         }
         self.message_search_panel = None;
         self.message_search_context = None;
-        self.search_picked_users.clear();
         cx.notify();
+    }
+
+    pub(crate) fn clear_message_search(&mut self, cx: &mut Context<Self>) {
+        let mut changed =
+            !self.search_picked_users.is_empty() || self.search_picked_scope.is_some();
+        self.search_picked_users.clear();
+        self.search_picked_scope = None;
+        if let Some(input) = self.message_search_input.clone()
+            && !input.read(cx).value().is_empty()
+        {
+            input.update(cx, |input, cx| input.clear(cx));
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     fn blur_message_search(&self, window: &mut Window, cx: &App) {
@@ -1135,6 +1158,16 @@ impl ChatLayout {
             return;
         };
         if matches!(trigger, '~' | '>') && !display.is_empty() && !id.is_empty() {
+            let scope = self
+                .message_search_context
+                .or_else(|| crate::chat::message_search::message_search_available(cx))
+                .map(|(channel_id, clan_id, is_direct)| {
+                    search_pick_scope(channel_id, clan_id, is_direct)
+                });
+            if self.search_picked_scope != scope {
+                self.search_picked_users.clear();
+                self.search_picked_scope = scope;
+            }
             self.search_picked_users
                 .retain(|pick| pick.trigger != trigger || pick.display != display);
             self.search_picked_users.push(PickedSearchUser {
@@ -1158,6 +1191,7 @@ impl ChatLayout {
 
     pub(crate) fn on_search_input_cleared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_picked_users.clear();
+        self.search_picked_scope = None;
         if self.show_results_panel {
             self.close_results_panel(cx);
             self.message_search_expanded = false;
@@ -1205,6 +1239,9 @@ impl ChatLayout {
                 InputEvent::Change => {
                     let query = input_for_sub.read(cx).value().to_string();
                     retain_picked_search_users(&mut this.search_picked_users, &query);
+                    if this.search_picked_users.is_empty() {
+                        this.search_picked_scope = None;
+                    }
                     this.show_search_options = this.message_search_expanded
                         && crate::chat::message_search::should_show_message_search_dropdown(&query);
                     this.reset_search_dropdown_index(cx);
@@ -3898,6 +3935,31 @@ impl ChatLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchPickScope {
+    Direct(ChannelId),
+    Clan(ClanId),
+}
+
+fn search_pick_scope(channel_id: ChannelId, clan_id: ClanId, is_direct: bool) -> SearchPickScope {
+    if is_direct {
+        SearchPickScope::Direct(channel_id)
+    } else {
+        SearchPickScope::Clan(clan_id)
+    }
+}
+
+fn retain_picks_for_scope(
+    picks: &mut Vec<PickedSearchUser>,
+    picked_scope: &mut Option<SearchPickScope>,
+    current_scope: SearchPickScope,
+) {
+    if *picked_scope != Some(current_scope) {
+        picks.clear();
+        *picked_scope = None;
+    }
+}
+
 fn resolve_member_name_to_user_id(members: &[MentionMemberRaw], name: &str) -> Option<String> {
     let needle = name.to_lowercase();
     members
@@ -3905,4 +3967,61 @@ fn resolve_member_name_to_user_id(members: &[MentionMemberRaw], name: &str) -> O
         .find(|member| member.username.eq_ignore_ascii_case(name))
         .or_else(|| members.iter().find(|member| member.display_lc == needle))
         .map(|member| member.user_id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pick(display: &str, user_id: &str) -> PickedSearchUser {
+        PickedSearchUser {
+            trigger: '>',
+            display: display.to_string(),
+            user_id: user_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn search_pick_scope_scopes_clans_by_clan_and_directs_by_channel() {
+        assert_eq!(
+            search_pick_scope(ChannelId(10), ClanId(1), false),
+            search_pick_scope(ChannelId(20), ClanId(1), false)
+        );
+        assert_ne!(
+            search_pick_scope(ChannelId(10), ClanId(1), false),
+            search_pick_scope(ChannelId(10), ClanId(2), false)
+        );
+        assert_ne!(
+            search_pick_scope(ChannelId(10), ClanId(0), true),
+            search_pick_scope(ChannelId(20), ClanId(0), true)
+        );
+        assert_ne!(
+            search_pick_scope(ChannelId(10), ClanId(10), true),
+            search_pick_scope(ChannelId(10), ClanId(10), false)
+        );
+    }
+
+    #[test]
+    fn retain_picks_for_scope_keeps_matching_scope_and_drops_mismatched_scope() {
+        let clan_a = search_pick_scope(ChannelId(10), ClanId(1), false);
+        let clan_a_other_channel = search_pick_scope(ChannelId(20), ClanId(1), false);
+        let clan_b = search_pick_scope(ChannelId(30), ClanId(2), false);
+        let dm = search_pick_scope(ChannelId(40), ClanId(0), true);
+
+        let mut picks = vec![pick("Minh", "111")];
+        let mut scope = Some(clan_a);
+        retain_picks_for_scope(&mut picks, &mut scope, clan_a_other_channel);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(scope, Some(clan_a));
+
+        retain_picks_for_scope(&mut picks, &mut scope, clan_b);
+        assert!(picks.is_empty());
+        assert_eq!(scope, None);
+
+        let mut dm_picks = vec![pick("Minh", "222")];
+        let mut dm_scope = None;
+        retain_picks_for_scope(&mut dm_picks, &mut dm_scope, dm);
+        assert!(dm_picks.is_empty());
+        assert_eq!(dm_scope, None);
+    }
 }

@@ -293,6 +293,8 @@ impl RootView {
                 crate::chat::media_channel::close_media_image_modal(cx);
                 crate::image_cache::clear_all_image_caches(cx);
                 mezon_canvas::reset_canvas_image_caches(cx);
+                this.chat_layout
+                    .update(cx, |layout, cx| layout.clear_message_search(cx));
                 Router::global(cx).update(cx, |router, cx| {
                     router.reset();
                     cx.notify();

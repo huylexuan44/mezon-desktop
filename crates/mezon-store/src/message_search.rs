@@ -45,6 +45,16 @@ pub struct SearchHitImage {
     pub unmeasured: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHitFile {
+    pub filename: SharedString,
+    pub url: SharedString,
+    pub size_label: SharedString,
+    pub filetype: SharedString,
+    pub pending: bool,
+    pub failed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub message_id: MessageId,
@@ -68,6 +78,7 @@ pub struct SearchHit {
     pub time_hhmm: SharedString,
     pub local_date: Option<NaiveDate>,
     pub image_attachment: Option<SearchHitImage>,
+    pub files: Arc<[SearchHitFile]>,
     pub hidden_attachment_count: usize,
 }
 
@@ -382,6 +393,7 @@ impl MessageSearchStore {
                         state.is_searching = false;
                         state.results = results;
                         enrich_search_results_ogp(&mut state.results, cx);
+                        enrich_search_results_attachments(&mut state.results, cx);
                         state
                             .results
                             .iter()
@@ -557,8 +569,7 @@ pub fn search_hit_from_document(
         .into_iter()
         .map(|api| MessageAttachment::from_api(api, cfg))
         .collect();
-    let image_attachment = first_search_media(&attachments);
-    let hidden_attachment_count = attachments.len() - usize::from(image_attachment.is_some());
+    let (image_attachment, files, hidden_attachment_count) = split_search_attachments(attachments);
     let sender_id = raw_to_user_id(&doc.sender_id);
     let parsed = parse_search_hit_content(&doc.content, &doc.mentions, cfg);
 
@@ -584,6 +595,7 @@ pub fn search_hit_from_document(
         time_hhmm,
         local_date,
         image_attachment,
+        files,
         hidden_attachment_count,
     })
 }
@@ -603,6 +615,53 @@ pub fn enrich_search_results_ogp(results: &mut [SearchHit], cx: &App) {
         {
             hit.ogp = Some(ogp);
         }
+    }
+}
+
+fn split_search_attachments(
+    attachments: Vec<MessageAttachment>,
+) -> (Option<SearchHitImage>, Arc<[SearchHitFile]>, usize) {
+    let image_attachment = first_search_media(&attachments);
+    let total_attachments = attachments.len();
+    let files: Arc<[SearchHitFile]> = attachments
+        .into_iter()
+        .filter(|att| att.upload_failed || (!att.is_visual_media() && !att.is_audio()))
+        .map(|att| {
+            let failed = att.upload_failed;
+            let pending = !failed && (att.uploading || att.presign_pending);
+            SearchHitFile {
+                filename: SharedString::from(att.filename),
+                url: SharedString::from(att.url),
+                size_label: att.size_label,
+                filetype: SharedString::from(att.filetype),
+                pending,
+                failed,
+            }
+        })
+        .collect();
+    let hidden_attachment_count = total_attachments
+        .saturating_sub(files.len())
+        .saturating_sub(usize::from(image_attachment.is_some()));
+    (image_attachment, files, hidden_attachment_count)
+}
+
+pub fn enrich_search_results_attachments(results: &mut [SearchHit], cx: &App) {
+    let Some(messages) = MessagesStore::try_global(cx) else {
+        return;
+    };
+    let messages = messages.read(cx);
+    for hit in results.iter_mut() {
+        let Some(msg) = messages.message_in_channel(hit.channel_id, hit.message_id) else {
+            continue;
+        };
+        if msg.attachments.is_empty() {
+            continue;
+        }
+        let (image_attachment, files, hidden_attachment_count) =
+            split_search_attachments(msg.attachments.clone());
+        hit.image_attachment = image_attachment;
+        hit.files = files;
+        hit.hidden_attachment_count = hidden_attachment_count;
     }
 }
 
@@ -715,7 +774,9 @@ fn merge_detected_markdown_links(tokens: &mut ApiMessageContent) {
 fn first_search_media(attachments: &[MessageAttachment]) -> Option<SearchHitImage> {
     attachments
         .iter()
-        .find(|att| att.is_image() || att.is_video())
+        .find(|att| {
+            att.is_visual_media() && !att.presign_pending && !att.uploading && !att.upload_failed
+        })
         .map(|att| {
             let proxied_src = if att.is_video() && !att.thumbnail_proxied.is_empty() {
                 att.thumbnail_proxied.clone()
@@ -874,16 +935,48 @@ mod tests {
             r#"[{"url":"https://cdn/a.png","filetype":"image/png"},{"url":"https://cdn/b.png","filetype":"image/png"},{"url":"https://cdn/c.pdf","filetype":"application/pdf","filename":"c.pdf"}]"#,
         );
         assert!(hit.image_attachment.is_some());
-        assert_eq!(hit.hidden_attachment_count, 2);
+        assert_eq!(hit.hidden_attachment_count, 1);
+        assert_eq!(hit.files.len(), 1);
+        assert_eq!(hit.files[0].filename.as_ref(), "c.pdf");
     }
 
     #[test]
-    fn search_hit_without_a_previewable_image_counts_every_file() {
+    fn search_hit_without_a_previewable_image_lists_every_file() {
         let hit = hit_with_attachments(
             r#"[{"url":"https://cdn/a.pdf","filetype":"application/pdf","filename":"a.pdf"},{"url":"https://cdn/b.zip","filetype":"application/zip","filename":"b.zip"}]"#,
         );
         assert!(hit.image_attachment.is_none());
-        assert_eq!(hit.hidden_attachment_count, 2);
+        assert_eq!(hit.hidden_attachment_count, 0);
+        assert_eq!(hit.files.len(), 2);
+        assert_eq!(hit.files[0].filename.as_ref(), "a.pdf");
+        assert_eq!(hit.files[1].filename.as_ref(), "b.zip");
+    }
+
+    #[test]
+    fn search_hit_preserves_file_names_urls_types_and_size_labels_in_order() {
+        let hit = hit_with_attachments(
+            r#"[{"url":"https://cdn/1.docx","filetype":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","filename":"Italic rich text.docx","size":119900},{"url":"https://cdn/2.docx","filetype":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","filename":"Tong_hop_tinh_nang_Zoom_Webinar.docx","size":211600}]"#,
+        );
+        assert!(hit.image_attachment.is_none());
+        assert_eq!(hit.hidden_attachment_count, 0);
+        assert_eq!(hit.files.len(), 2);
+        assert_eq!(hit.files[0].filename.as_ref(), "Italic rich text.docx");
+        assert_eq!(hit.files[0].url.as_ref(), "https://cdn/1.docx");
+        assert_eq!(
+            hit.files[0].filetype.as_ref(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(hit.files[0].size_label.as_ref(), "119.9 kB");
+        assert_eq!(
+            hit.files[1].filename.as_ref(),
+            "Tong_hop_tinh_nang_Zoom_Webinar.docx"
+        );
+        assert_eq!(hit.files[1].url.as_ref(), "https://cdn/2.docx");
+        assert_eq!(
+            hit.files[1].filetype.as_ref(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(hit.files[1].size_label.as_ref(), "211.6 kB");
     }
 
     #[test]
@@ -1386,5 +1479,102 @@ mod tests {
             ..Default::default()
         };
         assert!(!search_response_matches(&state, 3, "hello", 1));
+    }
+
+    #[test]
+    fn search_hit_treats_unsupported_media_as_files() {
+        let hit = hit_with_attachments(
+            r#"[{"url":"https://cdn/photo.bmp","filetype":"image/bmp","filename":"photo.bmp"},{"url":"https://cdn/clip.wmv","filetype":"video/x-ms-wmv","filename":"clip.wmv"}]"#,
+        );
+        assert!(hit.image_attachment.is_none());
+        assert_eq!(hit.hidden_attachment_count, 0);
+        assert_eq!(hit.files.len(), 2);
+        assert_eq!(hit.files[0].filename.as_ref(), "photo.bmp");
+        assert_eq!(hit.files[1].filename.as_ref(), "clip.wmv");
+    }
+
+    #[test]
+    fn search_hit_counts_audio_as_hidden_not_as_file_box() {
+        let single_audio = hit_with_attachments(
+            r#"[{"url":"https://cdn/voice.mp3","filetype":"audio/mpeg","filename":"voice.mp3"}]"#,
+        );
+        assert!(single_audio.image_attachment.is_none());
+        assert_eq!(single_audio.hidden_attachment_count, 1);
+        assert!(single_audio.files.is_empty());
+
+        let mixed = hit_with_attachments(
+            r#"[{"url":"https://cdn/a.png","filetype":"image/png"},{"url":"https://cdn/voice.ogg","filetype":"audio/ogg","filename":"voice.ogg"},{"url":"https://cdn/doc.pdf","filetype":"application/pdf","filename":"doc.pdf"}]"#,
+        );
+        assert!(mixed.image_attachment.is_some());
+        assert_eq!(mixed.hidden_attachment_count, 1);
+        assert_eq!(mixed.files.len(), 1);
+        assert_eq!(mixed.files[0].filename.as_ref(), "doc.pdf");
+    }
+
+    #[test]
+    fn search_hit_does_not_gate_recent_index_doc_with_empty_presign_finish() {
+        let doc = SearchMessageDocument {
+            message_id: "101".into(),
+            channel_id: "200".into(),
+            content: r#"{"t":"","presign_finish":[]}"#.into(),
+            create_time: crate::message_time::unix_now_seconds().to_string(),
+            attachments: r#"[{"url":"https://cdn.mezon.ai/u/2107310745128538112_a.docx","filetype":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","filename":"a.docx"},{"url":"https://cdn.mezon.ai/u/2107310745128538113_b.pdf","filetype":"application/pdf","filename":"b.pdf"},{"url":"https://cdn.mezon.ai/u/2107310745128538114_photo.png","filetype":"image/png","filename":"photo.png"}]"#.into(),
+            ..Default::default()
+        };
+        let hit = search_hit_from_document(&doc, None).expect("hit");
+        assert!(hit.image_attachment.is_some());
+        assert_eq!(hit.files.len(), 2);
+        assert_eq!(hit.files[0].filename.as_ref(), "a.docx");
+        assert!(!hit.files[0].pending && !hit.files[0].failed && !hit.files[0].url.is_empty());
+        assert_eq!(hit.files[1].filename.as_ref(), "b.pdf");
+        assert!(!hit.files[1].pending && !hit.files[1].failed && !hit.files[1].url.is_empty());
+        assert_eq!(hit.hidden_attachment_count, 0);
+    }
+
+    #[test]
+    fn split_search_attachments_reflects_live_upload_states() {
+        let attachments = vec![
+            MessageAttachment {
+                url: "https://cdn/doc.pdf".into(),
+                filename: "doc.pdf".into(),
+                filetype: "application/pdf".into(),
+                size_label: "12.0 kB".into(),
+                presign_pending: true,
+                ..MessageAttachment::default()
+            },
+            MessageAttachment {
+                url: "https://cdn/broken.png".into(),
+                filename: "broken.png".into(),
+                filetype: "image/png".into(),
+                upload_failed: true,
+                ..MessageAttachment::default()
+            },
+            MessageAttachment {
+                url: "https://cdn/ok.png".into(),
+                filename: "ok.png".into(),
+                filetype: "image/png".into(),
+                proxied_src: "https://cdn/ok.png".into(),
+                width: 400,
+                height: 300,
+                display_width: 400.,
+                display_height: 300.,
+                ..MessageAttachment::default()
+            },
+            MessageAttachment {
+                url: "https://cdn/voice.mp3".into(),
+                filename: "voice.mp3".into(),
+                filetype: "audio/mpeg".into(),
+                ..MessageAttachment::default()
+            },
+        ];
+        let (image, files, hidden) = split_search_attachments(attachments);
+        let image = image.expect("finished png preview");
+        assert_eq!(image.proxied_src.as_ref(), "https://cdn/ok.png");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].filename.as_ref(), "doc.pdf");
+        assert!(files[0].pending && !files[0].failed);
+        assert_eq!(files[1].filename.as_ref(), "broken.png");
+        assert!(!files[1].pending && files[1].failed);
+        assert_eq!(hidden, 1);
     }
 }

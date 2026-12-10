@@ -1930,7 +1930,7 @@ fn render_video_poster(
         .into_any_element()
 }
 
-fn file_icon_for(filetype: &str) -> IconName {
+pub(crate) fn file_icon_for(filetype: &str) -> IconName {
     if filetype.starts_with("image/") {
         IconName::FileImage
     } else {
