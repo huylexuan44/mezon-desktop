@@ -394,6 +394,12 @@ pub fn start_screen(
                                 }
                                 break;
                             }
+                            if capturer.stopped_by_user() {
+                                tracing::info!(
+                                    "screen capture stopped from the macOS screen sharing menu"
+                                );
+                                break;
+                            }
                             drop(capturer);
                             if produced {
                                 restart_attempts = 0;

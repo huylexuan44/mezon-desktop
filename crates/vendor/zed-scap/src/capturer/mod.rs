@@ -177,6 +177,11 @@ impl Capturer {
         self.engine.target()
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn stopped_by_user(&self) -> bool {
+        self.engine.stopped_by_user()
+    }
+
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn monitor_area(&self) -> Option<Area> {
         self.engine.monitor_area()

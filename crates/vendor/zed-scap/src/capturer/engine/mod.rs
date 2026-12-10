@@ -51,6 +51,8 @@ pub struct Engine {
     mac: screencapturekit::sc_stream::SCStream,
     #[cfg(target_os = "macos")]
     error_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "macos")]
+    user_stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
     #[cfg(target_os = "windows")]
     win: win::WCStream,
@@ -64,11 +66,14 @@ impl Engine {
         #[cfg(target_os = "macos")]
         {
             let error_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (mac, target) = mac::create_capturer(options, tx, error_flag.clone());
+            let user_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (mac, target) =
+                mac::create_capturer(options, tx, error_flag.clone(), user_stopped.clone());
 
             Ok(Engine {
                 mac,
                 error_flag,
+                user_stopped,
                 options: (*options).clone(),
                 target: Some(target),
             })
@@ -145,6 +150,12 @@ impl Engine {
     }
     pub fn target(&self) -> Option<&Target> {
         self.target.as_ref()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn stopped_by_user(&self) -> bool {
+        self.user_stopped
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

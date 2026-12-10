@@ -40,6 +40,7 @@ use libwebrtc::peer_connection_factory::PeerConnectionFactory;
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt as _;
 use libwebrtc::prelude::{AudioFrame, AudioSourceOptions, VideoBuffer};
 use libwebrtc::video_frame::I420Buffer;
+use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_stream::native::NativeVideoStream;
 use libwebrtc::video_track::{ContentHint, RtcVideoTrack};
 use parking_lot::{Condvar, Mutex};
@@ -214,6 +215,7 @@ pub enum VoiceEvent {
         generation: u64,
         result: std::result::Result<(), String>,
     },
+    ScreenShareEnded,
     Error(String),
 }
 
@@ -470,6 +472,7 @@ struct ScreenSession {
     track: sfu::ScreenTrack,
     stopper: ScreenStopper,
     audio: Option<ScreenAudioSession>,
+    capture_rx: flume::Receiver<std::result::Result<(NativeVideoSource, u32, u32), String>>,
 }
 
 struct ScreenAudioSession {
@@ -1044,6 +1047,19 @@ async fn session_main(
             }
             _ = recv_screen_audio_audible(&screen_session) => {
                 engine.set_screen_audio(true);
+            }
+            _ = recv_screen_capture_ended(&screen_session) => {
+                tracing::info!("screen capture ended; stopping the screen share");
+                if let Some(session) = screen_session.take() {
+                    session.stop();
+                    engine.set_local_screen(None);
+                    engine.set_screen_audio(false);
+                    engine.set_screen_active(false);
+                    screen_audio_bus.lock().clear();
+                    frame_store.remove(local_screen_key(&local_user_id));
+                }
+                let _ = evt_tx.send(VoiceEvent::ScreenShareEnded);
+                emit!();
             }
             ready = recv_audio_ready(&audio_ready_rx) => {
                 audio_ready_rx = None;
@@ -1660,6 +1676,7 @@ async fn start_screen_track(
         track,
         stopper,
         audio,
+        capture_rx: source_rx,
     })
 }
 
@@ -1787,6 +1804,13 @@ fn spawn_playback(
         }
     });
     PlaybackTask { handle, health }
+}
+
+async fn recv_screen_capture_ended(session: &Option<ScreenSession>) {
+    let Some(session) = session else {
+        return std::future::pending().await;
+    };
+    while session.capture_rx.recv_async().await.is_ok() {}
 }
 
 async fn recv_screen_audio_audible(session: &Option<ScreenSession>) {

@@ -5657,6 +5657,12 @@ impl VoiceStore {
                     };
                 }
             }
+            VoiceEvent::ScreenShareEnded => {
+                self.screen_share_enabled = false;
+                self.last_screen_share = None;
+                self.sync_presentation_pip_dismissed();
+                self.end_desktop_draw(cx);
+            }
             VoiceEvent::Error(message) => {
                 tracing::warn!("voice error: {message}");
                 if message.starts_with("camera:") {
