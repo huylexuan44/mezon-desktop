@@ -9,16 +9,17 @@ use gpui::{
 };
 use mezon_store::{
     ChannelDocument, ChannelId, ClanId, ClanMembersStore, DirectKind, DirectMessageStore,
-    FilesStore, GroupMembersStore, Settings, filename_matches_query,
+    FilesStore, GroupMembersStore, MessageId, MessagesStore, Settings, filename_matches_query,
 };
-use ui::{PopoverMenuHandle, ScrollAxes, Scrollbars, WithScrollbar};
+use ui::{PopoverMenuHandle, ScrollAxes, Scrollbars, Tooltip, WithScrollbar};
 
 use crate::chat::file_type_icon::file_type_icon_for;
+use crate::chat::layout::ChatLayout;
 use crate::components::primitives::{
     Button, ButtonVariants, Icon, IconName, Input, InputEvent, InputState, Sizable, Size, Spinner,
     h_flex, v_flex,
 };
-use crate::router::Router;
+use crate::router::{Route, Router};
 use crate::theme::{ActiveTheme, Theme};
 use crate::util::download::save_with_progress_toast;
 
@@ -62,6 +63,7 @@ fn file_member_source(clan_id: ClanId, channel_id: ChannelId, cx: &App) -> FileM
 #[derive(Clone)]
 struct FileRowVm {
     id: i64,
+    message_id: Option<MessageId>,
     url: SharedString,
     filename: SharedString,
     shared_by: SharedString,
@@ -91,6 +93,7 @@ impl FileRowVm {
         let filetype = doc.filetype.to_ascii_lowercase();
         Self {
             id: doc.id,
+            message_id: jumpable_message_id(doc.message_id),
             url: doc.url.clone().into(),
             filename: doc.filename.clone().into(),
             shared_by: shared_by.into(),
@@ -104,6 +107,7 @@ impl FileRowVm {
 
 pub struct FilesPopoverPanel {
     settings: Entity<Settings>,
+    layout: WeakEntity<ChatLayout>,
     channel_id: ChannelId,
     clan_id: ClanId,
     search_input: Entity<InputState>,
@@ -122,9 +126,43 @@ pub struct FilesPopoverPanel {
     _subs: Vec<gpui::Subscription>,
 }
 
+fn jumpable_message_id(message_id: MessageId) -> Option<MessageId> {
+    (message_id.0 > 0 && !message_id.is_optimistic()).then_some(message_id)
+}
+
+fn route_before_message_jump(route: &Route) -> Option<Route> {
+    match route {
+        Route::Canvas {
+            clan_id,
+            channel_id,
+            ..
+        } => Some(Route::Channel {
+            clan_id: *clan_id,
+            channel_id: *channel_id,
+        }),
+        _ => None,
+    }
+}
+
 impl FilesPopoverPanel {
+    fn jump_to_message(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+        let current_route = Router::global(cx).read(cx).route();
+        if let Some(route) = route_before_message_jump(&current_route) {
+            crate::router::navigate(cx, route);
+        }
+        self.layout
+            .update(cx, |layout, cx| layout.leave_media_channel_view(cx))
+            .ok();
+        let channel_id = self.channel_id;
+        MessagesStore::global(cx).update(cx, |store, cx| {
+            store.request_jump(channel_id, message_id, cx);
+        });
+        cx.emit(DismissEvent);
+    }
+
     pub fn new(
         settings: Entity<Settings>,
+        layout: WeakEntity<ChatLayout>,
         clan_id: ClanId,
         channel_id: ChannelId,
         _popover_handle: PopoverMenuHandle<FilesPopoverPanel>,
@@ -192,6 +230,7 @@ impl FilesPopoverPanel {
 
         let mut this = Self {
             settings,
+            layout,
             channel_id,
             clan_id,
             search_input,
@@ -863,6 +902,38 @@ fn file_row(
     let filename = vm.filename.clone();
     let download_url = url.clone();
     let download_name = filename.clone();
+    let jump_panel = panel.clone();
+    let jump_button = vm.message_id.map(|message_id| {
+        let jump_tooltip = SharedString::from(mezon_i18n::t(locale, "common.jumpToMessage"));
+        div()
+            .id(("file-jump", index))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(32.))
+            .rounded_md()
+            .border_1()
+            .border_color(tokens.border_theme_primary)
+            .bg(tokens.theme_input)
+            .cursor_pointer()
+            .tooltip(Tooltip::text(jump_tooltip))
+            .on_click(move |_: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                jump_panel
+                    .update(cx, |panel, cx| panel.jump_to_message(message_id, cx))
+                    .ok();
+            })
+            .child(
+                Icon::new(IconName::ArrowUpRight)
+                    .size(px(16.))
+                    .text_color(tokens.text_theme_primary),
+            )
+    });
+    let text_reserve = if jump_button.is_some() {
+        px(80.)
+    } else {
+        px(40.)
+    };
     let thumb = if vm.is_audio {
         file_audio_thumb(
             index,
@@ -911,7 +982,7 @@ fn file_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .pr(px(40.))
+                .pr(text_reserve)
                 .gap_1()
                 .child(
                     div()
@@ -961,8 +1032,10 @@ fn file_row(
                 .bottom_0()
                 .flex()
                 .items_center()
+                .gap_1()
                 .opacity(0.)
                 .group_hover(group_name, |s| s.opacity(1.))
+                .children(jump_button)
                 .child(
                     div()
                         .id(("file-dl", index))
@@ -1100,4 +1173,47 @@ pub fn files_popover_on_open() -> Rc<dyn Fn(&mut Window, &mut App)> {
             FileMemberSource::Direct => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jumpable_message_id_rejects_missing_and_optimistic_ids() {
+        assert_eq!(jumpable_message_id(MessageId(0)), None);
+        assert_eq!(jumpable_message_id(MessageId(-1)), None);
+        assert_eq!(jumpable_message_id(MessageId::next_optimistic()), None);
+        assert_eq!(
+            jumpable_message_id(MessageId(1_234)),
+            Some(MessageId(1_234))
+        );
+    }
+
+    #[test]
+    fn route_before_message_jump_leaves_canvas_for_its_channel() {
+        let canvas = Route::Canvas {
+            clan_id: ClanId(7),
+            channel_id: ChannelId(11),
+            canvas_id: ChannelId(13),
+        };
+        assert_eq!(
+            route_before_message_jump(&canvas),
+            Some(Route::Channel {
+                clan_id: ClanId(7),
+                channel_id: ChannelId(11),
+            })
+        );
+        let channel = Route::Channel {
+            clan_id: ClanId(7),
+            channel_id: ChannelId(11),
+        };
+        assert_eq!(route_before_message_jump(&channel), None);
+        let thread = Route::Thread {
+            clan_id: ClanId(7),
+            channel_id: ChannelId(11),
+            thread_id: ChannelId(12),
+        };
+        assert_eq!(route_before_message_jump(&thread), None);
+    }
 }

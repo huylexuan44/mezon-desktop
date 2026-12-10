@@ -1685,12 +1685,14 @@ impl Render for ChatHeader {
             .on_open(files_popover_on_open())
             .menu({
                 let settings = settings.clone();
+                let layout = self.layout.clone();
                 move |window, cx| {
                     let (clan_id, channel_id) =
                         crate::chat::files_popover::active_files_channel(cx)?;
                     Some(cx.new(|cx| {
                         FilesPopoverPanel::new(
                             settings.clone(),
+                            layout.clone(),
                             clan_id,
                             channel_id,
                             PopoverMenuHandle::default(),
