@@ -1,9 +1,12 @@
+use std::cell::Cell;
 use std::pin::pin;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Div, Entity, FontWeight, ObjectFit, Pixels, Stateful, Subscription, Window,
-    deferred, div, img, prelude::*, px, rgb, rgba,
+    Anchor, App, Bounds, Context, Div, DragMoveEvent, Empty, Entity, EntityId, FontWeight,
+    MouseButton, MouseDownEvent, ObjectFit, Pixels, SharedString, Stateful, Subscription, Window,
+    anchored, canvas, deferred, div, img, point, prelude::*, px, rgb, rgba,
 };
 use mezon_store::{
     AccountStore, AudioDeviceInfo, AudioStore, BadgeService, CallPeer, CallPhase, CallStore,
@@ -29,10 +32,170 @@ const TILE_BG: u32 = 0x1e1f22;
 const PANEL_HEIGHT_AUDIO: f32 = 200.;
 const PANEL_HEIGHT_GRID: f32 = 380.;
 const PANEL_HEIGHT_ENLARGED: f32 = 480.;
-const GRID_TILE_HEIGHT: f32 = 270.;
-const GRID_TILE_MAX_WIDTH: f32 = 480.;
+const PANEL_MIN_HEIGHT_AUDIO: f32 = 156.;
+const PANEL_MIN_HEIGHT_VIDEO: f32 = 200.;
+const DM_CHAT_MIN_VISIBLE_HEIGHT: f32 = 180.;
+const PANEL_CHROME_HEIGHT: f32 = 92.;
+const PANEL_RESIZE_HANDLE_HEIGHT: f32 = 12.;
+const PANEL_FALLBACK_TOP: f32 = 40.;
 const PIP_TILE_WIDTH: f32 = 200.;
 const PIP_TILE_HEIGHT: f32 = 112.;
+const DEVICE_MENU_ROOT_WIDTH: f32 = 240.;
+const DEVICE_MENU_LIST_WIDTH: f32 = 300.;
+const DEVICE_MENU_GAP: f32 = 6.;
+const DEVICE_MENU_WINDOW_MARGIN: f32 = 8.;
+const DEVICE_MENU_LIST_MAX_HEIGHT: f32 = 260.;
+const DEVICE_MENU_MIN_BELOW: f32 = 200.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallDeviceKind {
+    Input,
+    Output,
+}
+
+#[derive(Clone)]
+struct DragCallPanelResize(EntityId);
+
+impl Render for DragCallPanelResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DeviceMenuPlacement {
+    anchor_x: f32,
+    anchor_y: f32,
+    open_above: bool,
+    submenu_left: bool,
+    max_list_height: f32,
+}
+
+fn default_panel_height(two_tile: bool, enlarged: Option<CallTile>) -> f32 {
+    if !two_tile {
+        PANEL_HEIGHT_AUDIO
+    } else if enlarged.is_some() {
+        PANEL_HEIGHT_ENLARGED
+    } else {
+        PANEL_HEIGHT_GRID
+    }
+}
+
+fn panel_height_bounds(two_tile: bool, panel_top: f32, viewport_height: f32) -> (f32, f32) {
+    let min_h = if two_tile {
+        PANEL_MIN_HEIGHT_VIDEO
+    } else {
+        PANEL_MIN_HEIGHT_AUDIO
+    };
+    let max_h = (viewport_height - panel_top - DM_CHAT_MIN_VISIBLE_HEIGHT).max(min_h);
+    (min_h, max_h)
+}
+
+fn resolve_panel_height(
+    custom_height: Option<f32>,
+    two_tile: bool,
+    enlarged: Option<CallTile>,
+    panel_top: f32,
+    viewport_height: f32,
+) -> f32 {
+    let (min_h, max_h) = panel_height_bounds(two_tile, panel_top, viewport_height);
+    let desired = custom_height.unwrap_or_else(|| default_panel_height(two_tile, enlarged));
+    desired.clamp(min_h, max_h)
+}
+
+fn compute_device_menu_placement(
+    btn_bounds: Bounds<Pixels>,
+    viewport: gpui::Size<Pixels>,
+) -> DeviceMenuPlacement {
+    let vw =
+        f32::from(viewport.width).max(DEVICE_MENU_ROOT_WIDTH + 2.0 * DEVICE_MENU_WINDOW_MARGIN);
+    let vh = f32::from(viewport.height).max(160.0);
+
+    let (btn_right, btn_top, btn_bottom) = if f32::from(btn_bounds.size.width) > 0.0 {
+        (
+            f32::from(btn_bounds.right()),
+            f32::from(btn_bounds.top()),
+            f32::from(btn_bounds.bottom()),
+        )
+    } else {
+        let top = (vh - 52.0) * 0.5;
+        ((vw + DEVICE_MENU_ROOT_WIDTH) * 0.5, top, top + 52.0)
+    };
+
+    let space_below = (vh - btn_bottom - DEVICE_MENU_GAP - DEVICE_MENU_WINDOW_MARGIN).max(0.0);
+    let space_above = (btn_top - DEVICE_MENU_GAP - DEVICE_MENU_WINDOW_MARGIN).max(0.0);
+    let open_above = space_below < DEVICE_MENU_MIN_BELOW && space_above > space_below;
+    let available_h = if open_above { space_above } else { space_below };
+    let viewport_cap = (vh - 2.0 * DEVICE_MENU_WINDOW_MARGIN).max(80.0);
+    let max_list_height = available_h.clamp(80.0, DEVICE_MENU_LIST_MAX_HEIGHT.min(viewport_cap));
+    let anchor_y = if open_above {
+        btn_top - DEVICE_MENU_GAP
+    } else {
+        btn_bottom + DEVICE_MENU_GAP
+    };
+
+    let max_root_left =
+        (vw - DEVICE_MENU_ROOT_WIDTH - DEVICE_MENU_WINDOW_MARGIN).max(DEVICE_MENU_WINDOW_MARGIN);
+    let root_left =
+        (btn_right - DEVICE_MENU_ROOT_WIDTH).clamp(DEVICE_MENU_WINDOW_MARGIN, max_root_left);
+    let root_right = root_left + DEVICE_MENU_ROOT_WIDTH;
+    let space_right = (vw - root_right - DEVICE_MENU_GAP - DEVICE_MENU_WINDOW_MARGIN).max(0.0);
+    let space_left = (root_left - DEVICE_MENU_GAP - DEVICE_MENU_WINDOW_MARGIN).max(0.0);
+    let submenu_left = space_right < DEVICE_MENU_LIST_WIDTH && space_left > space_right;
+    let anchor_x = if submenu_left { root_right } else { root_left };
+
+    DeviceMenuPlacement {
+        anchor_x,
+        anchor_y,
+        open_above,
+        submenu_left,
+        max_list_height,
+    }
+}
+
+fn device_entries(
+    devices: &[AudioDeviceInfo],
+    default_name: Option<&str>,
+    system_default: &str,
+) -> Vec<(Option<String>, String)> {
+    let default_label = match default_name {
+        Some(name) if !name.is_empty() => format!("Default - {name}"),
+        _ => system_default.to_string(),
+    };
+    let mut entries = Vec::with_capacity(devices.len() + 1);
+    entries.push((None, default_label));
+    for device in devices {
+        entries.push((Some(device.id.clone()), device.name.clone()));
+    }
+    entries
+}
+
+fn effective_device_id(
+    entries: &[(Option<String>, String)],
+    selected: Option<&str>,
+) -> Option<String> {
+    selected.and_then(|target| {
+        entries
+            .iter()
+            .find(|(id, _)| id.as_deref() == Some(target))
+            .and_then(|(id, _)| id.clone())
+    })
+}
+
+fn active_device_label(entries: &[(Option<String>, String)], effective_id: Option<&str>) -> String {
+    entries
+        .iter()
+        .find(|(id, _)| id.as_deref() == effective_id)
+        .or_else(|| entries.first())
+        .map(|(_, name)| name.clone())
+        .unwrap_or_default()
+}
+
+fn pip_dimensions(stage_height: f32) -> (f32, f32) {
+    let height = (stage_height * 0.34).clamp(60.0, PIP_TILE_HEIGHT);
+    let width = (height * (PIP_TILE_WIDTH / PIP_TILE_HEIGHT)).round();
+    (width, height)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallTile {
@@ -271,7 +434,13 @@ pub struct CallPanelView {
     default_input: Option<String>,
     default_output: Option<String>,
     device_menu_open: bool,
+    device_submenu: Option<CallDeviceKind>,
     enlarged: Option<CallTile>,
+    custom_video_height: Option<f32>,
+    custom_audio_height: Option<f32>,
+    resize_drag: Option<(f32, f32)>,
+    panel_bounds: Rc<Cell<Bounds<Pixels>>>,
+    settings_btn_bounds: Rc<Cell<Bounds<Pixels>>>,
     _frame_pump: Option<gpui::Task<()>>,
     _audio_sub: Option<Subscription>,
     _decor_subs: Vec<Subscription>,
@@ -292,7 +461,14 @@ impl CallPanelView {
                     two_tile_layout(store),
                 )
             };
-            if !active || !two_tile {
+            if !active {
+                this.enlarged = None;
+                this.device_menu_open = false;
+                this.device_submenu = None;
+                this.custom_video_height = None;
+                this.custom_audio_height = None;
+                this.resize_drag = None;
+            } else if !two_tile {
                 this.enlarged = None;
             }
             if active {
@@ -346,7 +522,13 @@ impl CallPanelView {
             default_input,
             default_output,
             device_menu_open: false,
+            device_submenu: None,
             enlarged: None,
+            custom_video_height: None,
+            custom_audio_height: None,
+            resize_drag: None,
+            panel_bounds: Rc::new(Cell::new(Bounds::default())),
+            settings_btn_bounds: Rc::new(Cell::new(Bounds::default())),
             _frame_pump: None,
             _audio_sub: audio_sub,
             _decor_subs: decor_subs,
@@ -422,6 +604,26 @@ impl CallPanelView {
 
         let self_avatar_opt = (!self_avatar.is_empty()).then_some(self_avatar.as_str());
         let enlarged = if two_tile { self.enlarged } else { None };
+        let measured_bounds = self.panel_bounds.get();
+        let panel_top = if f32::from(measured_bounds.size.height) > 0.0 {
+            f32::from(measured_bounds.top())
+        } else {
+            PANEL_FALLBACK_TOP
+        };
+        let viewport_height = f32::from(window.viewport_size().height);
+        let custom_height = if two_tile {
+            self.custom_video_height
+        } else {
+            self.custom_audio_height
+        };
+        let panel_height = resolve_panel_height(
+            custom_height,
+            two_tile,
+            enlarged,
+            panel_top,
+            viewport_height,
+        );
+        let stage_height = (panel_height - PANEL_CHROME_HEIGHT).max(60.0);
         let peer_decor = resolve_user_decor(UserId(peer.user_id), cx);
         let local_decor = current_user_id(cx)
             .map(|id| resolve_user_decor(id, cx))
@@ -441,6 +643,7 @@ impl CallPanelView {
                 peer_decor,
                 remote.mic_on,
                 tile_layout(enlarged, CallTile::Remote),
+                stage_height,
                 &locale,
                 &self.avatar_image_cache,
                 &self.small_avatar_image_cache,
@@ -455,6 +658,7 @@ impl CallPanelView {
                 local_decor,
                 local.mic_on,
                 tile_layout(enlarged, CallTile::Local),
+                stage_height,
                 &locale,
                 &self.avatar_image_cache,
                 &self.small_avatar_image_cache,
@@ -474,15 +678,17 @@ impl CallPanelView {
                 Some(CallTile::Local) => stage.relative().child(local_tile).child(remote_tile),
             }
         } else {
+            let audio_avatar_size = (stage_height - 16.0).clamp(44.0, 72.0);
             div()
                 .relative()
                 .flex_1()
+                .min_h(px(0.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(avatar_element(
                     avatar.as_deref(),
-                    px(72.),
+                    px(audio_avatar_size),
                     peer_decor.frame,
                     self.avatar_image_cache.clone(),
                 ))
@@ -507,7 +713,9 @@ impl CallPanelView {
                 )
         };
 
-        let controls = self.render_controls(phase, local, surface, cx);
+        let controls = self.render_controls(phase, local, surface, window, cx);
+        let resize_handle = self.render_resize_handle(two_tile, panel_height, cx);
+        let panel_bounds = self.panel_bounds.clone();
 
         div()
             .relative()
@@ -516,20 +724,125 @@ impl CallPanelView {
             .items_center()
             .w_full()
             .flex_none()
-            .h(px(if !two_tile {
-                PANEL_HEIGHT_AUDIO
-            } else if enlarged.is_some() {
-                PANEL_HEIGHT_ENLARGED
-            } else {
-                PANEL_HEIGHT_GRID
-            }))
-            .p_3()
-            .gap_3()
+            .h(px(panel_height))
             .border_b_1()
             .border_color(border)
             .bg(surface)
-            .child(content)
-            .child(controls)
+            .child(
+                canvas(
+                    move |bounds, _, _| panel_bounds.set(bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.))
+                    .pt_3()
+                    .px_3()
+                    .pb_1()
+                    .gap_3()
+                    .child(content)
+                    .child(controls),
+            )
+            .child(resize_handle)
+            .into_any_element()
+    }
+
+    fn render_resize_handle(
+        &self,
+        two_tile: bool,
+        current_height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let entity_id = cx.entity_id();
+        let theme = cx.theme();
+        let grip_color = theme.text_muted;
+        let grip_hover_color = theme.brand;
+        let bar_hover_bg = theme.bg_hover;
+
+        div()
+            .id("call-panel-resize-handle")
+            .group("call-panel-resize")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .h(px(PANEL_RESIZE_HANDLE_HEIGHT))
+            .flex_none()
+            .cursor_row_resize()
+            .hover(move |s| s.bg(bar_hover_bg))
+            .child(
+                div()
+                    .w(px(36.))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(grip_color)
+                    .opacity(0.45)
+                    .group_hover("call-panel-resize", move |s| {
+                        s.bg(grip_hover_color).opacity(1.0)
+                    }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let closed_menu = this.device_menu_open || this.device_submenu.is_some();
+                    this.device_menu_open = false;
+                    this.device_submenu = None;
+                    if event.click_count >= 2 {
+                        if two_tile {
+                            this.custom_video_height = None;
+                        } else {
+                            this.custom_audio_height = None;
+                        }
+                        this.resize_drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    this.resize_drag = Some((f32::from(event.position.y), current_height));
+                    if closed_menu {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drag(DragCallPanelResize(entity_id), |drag, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| drag.clone())
+            })
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<DragCallPanelResize>, window, cx| {
+                    if event.drag(cx).0 != entity_id {
+                        return;
+                    }
+                    let measured = this.panel_bounds.get();
+                    let panel_top = if f32::from(measured.size.height) > 0.0 {
+                        f32::from(measured.top())
+                    } else {
+                        PANEL_FALLBACK_TOP
+                    };
+                    let viewport_h = f32::from(window.viewport_size().height);
+                    let mouse_y = f32::from(event.event.position.y);
+                    let desired = match this.resize_drag {
+                        Some((start_y, start_h)) => start_h + (mouse_y - start_y),
+                        None => mouse_y - panel_top,
+                    };
+                    let (min_h, max_h) = panel_height_bounds(two_tile, panel_top, viewport_h);
+                    let clamped = desired.clamp(min_h, max_h);
+                    if two_tile {
+                        this.custom_video_height = Some(clamped);
+                    } else {
+                        this.custom_audio_height = Some(clamped);
+                    }
+                    cx.notify();
+                },
+            ))
             .into_any_element()
     }
 
@@ -538,6 +851,7 @@ impl CallPanelView {
         phase: CallPhase,
         local: MediaFlags,
         surface: gpui::Rgba,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let call = self.call.clone();
@@ -629,7 +943,7 @@ impl CallPanelView {
                 surface,
                 cx,
             ))
-            .child(self.render_settings_button(cx))
+            .child(self.render_settings_button(window, cx))
             .child(circle_button(
                 "call-panel-hangup",
                 IconName::CallEnd,
@@ -646,10 +960,16 @@ impl CallPanelView {
         }
     }
 
-    fn render_settings_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_settings_button(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let view = cx.entity();
+        let btn_bounds = self.settings_btn_bounds.clone();
         div()
             .relative()
+            .child(
+                canvas(move |bounds, _, _| btn_bounds.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
             .child(circle_button(
                 "call-panel-settings",
                 IconName::Settings,
@@ -662,126 +982,369 @@ impl CallPanelView {
                 {
                     let view = view.clone();
                     move |cx: &mut App| {
-                        view.update(cx, |this, cx| {
+                        let opening = view.update(cx, |this, cx| {
                             this.device_menu_open = !this.device_menu_open;
+                            this.device_submenu = None;
                             cx.notify();
+                            this.device_menu_open
                         });
+                        if opening && let Some(audio) = AudioStore::try_global(cx) {
+                            AudioStore::refresh_devices(&audio, cx);
+                        }
                     }
                 },
             ))
             .when(self.device_menu_open, |el| {
-                el.child(deferred(self.render_device_menu(cx)))
+                el.child(deferred(self.render_device_menu(window, cx)))
             })
             .into_any_element()
     }
 
-    fn render_device_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let selected_in = self.call.read(cx).selected_input().map(|s| s.to_string());
-        let selected_out = self.call.read(cx).selected_output().map(|s| s.to_string());
-        let default_in = self
-            .default_input
-            .clone()
-            .unwrap_or_else(|| "System default".to_string());
-        let default_out = self
-            .default_output
-            .clone()
-            .unwrap_or_else(|| "System default".to_string());
+    fn render_device_menu(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let locale = Settings::try_global(cx)
+            .map(|s| s.read(cx).language.clone())
+            .unwrap_or_else(|| "en".to_string());
+        let system_default =
+            mezon_i18n::t(&locale, "channelVoice.device.systemDefault").to_string();
+        let input_title = mezon_i18n::t(&locale, "channelVoice.device.inputDevice").to_string();
+        let output_title = mezon_i18n::t(&locale, "channelVoice.device.outputDevice").to_string();
 
-        let mut menu = div()
-            .absolute()
-            .top(px(58.))
-            .left(px(-114.))
-            .w(px(280.))
-            .p_1()
+        let (selected_in, selected_out) = {
+            let store = self.call.read(cx);
+            (
+                store.selected_input().map(|s| s.to_string()),
+                store.selected_output().map(|s| s.to_string()),
+            )
+        };
+        let input_entries = device_entries(
+            &self.input_devices,
+            self.default_input.as_deref(),
+            &system_default,
+        );
+        let output_entries = device_entries(
+            &self.output_devices,
+            self.default_output.as_deref(),
+            &system_default,
+        );
+        let effective_in = effective_device_id(&input_entries, selected_in.as_deref());
+        let effective_out = effective_device_id(&output_entries, selected_out.as_deref());
+        let active_in_label = active_device_label(&input_entries, effective_in.as_deref());
+        let active_out_label = active_device_label(&output_entries, effective_out.as_deref());
+
+        let placement =
+            compute_device_menu_placement(self.settings_btn_bounds.get(), window.viewport_size());
+        let theme = cx.theme();
+        let menu_bg = theme.tokens.bg_theme_contexify;
+        let row_bg = theme.bg_secondary;
+        let hover_bg = theme.bg_hover;
+        let border = theme.border;
+        let text_primary = theme.text_primary;
+        let text_muted = theme.text_muted;
+        let brand = theme.brand;
+
+        let root_panel = div()
+            .w(px(DEVICE_MENU_ROOT_WIDTH))
+            .p_1p5()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(4.))
             .rounded_lg()
-            .bg(rgb(0x1e1f22))
+            .bg(menu_bg)
             .border_1()
-            .border_color(rgba(0x00000066))
+            .border_color(border)
             .shadow_lg()
+            .child(self.device_category_row(
+                CallDeviceKind::Input,
+                input_title,
+                active_in_label,
+                self.device_submenu == Some(CallDeviceKind::Input),
+                row_bg,
+                hover_bg,
+                text_primary,
+                text_muted,
+                cx,
+            ))
+            .child(self.device_category_row(
+                CallDeviceKind::Output,
+                output_title,
+                active_out_label,
+                self.device_submenu == Some(CallDeviceKind::Output),
+                row_bg,
+                hover_bg,
+                text_primary,
+                text_muted,
+                cx,
+            ));
+
+        let submenu_panel = self.device_submenu.map(|kind| {
+            let (entries, active_id) = match kind {
+                CallDeviceKind::Input => (input_entries, effective_in),
+                CallDeviceKind::Output => (output_entries, effective_out),
+            };
+            self.render_device_list_panel(
+                kind,
+                entries,
+                active_id,
+                placement.max_list_height,
+                menu_bg,
+                hover_bg,
+                border,
+                text_primary,
+                brand,
+                cx,
+            )
+        });
+
+        let anchor = match (placement.open_above, placement.submenu_left) {
+            (false, false) => Anchor::TopLeft,
+            (false, true) => Anchor::TopRight,
+            (true, false) => Anchor::BottomLeft,
+            (true, true) => Anchor::BottomRight,
+        };
+        let view = cx.entity();
+        let btn_bounds = self.settings_btn_bounds.clone();
+
+        let flyout = div()
+            .id("call-device-flyout")
+            .flex()
+            .flex_row()
+            .gap(px(DEVICE_MENU_GAP))
+            .when(placement.open_above, |el| el.items_end())
+            .when(!placement.open_above, |el| el.items_start())
             .occlude()
-            .child(device_section_header("Input device"))
-            .child(self.device_row(
-                None,
-                format!("Default — {default_in}"),
-                selected_in.is_none(),
-                true,
-                cx,
-            ));
-        for device in self.input_devices.clone() {
-            let selected = selected_in.as_deref() == Some(device.id.as_str());
-            menu = menu.child(self.device_row(Some(device.id), device.name, selected, true, cx));
-        }
-        menu = menu
-            .child(div().h(px(1.)).my_1().bg(rgba(0xffffff14)))
-            .child(device_section_header("Output device"))
-            .child(self.device_row(
-                None,
-                format!("Default — {default_out}"),
-                selected_out.is_none(),
-                false,
-                cx,
-            ));
-        for device in self.output_devices.clone() {
-            let selected = selected_out.as_deref() == Some(device.id.as_str());
-            menu = menu.child(self.device_row(Some(device.id), device.name, selected, false, cx));
-        }
-        menu.into_any_element()
+            .on_hover({
+                let view = view.clone();
+                move |hovered, _, cx| {
+                    if !*hovered {
+                        view.update(cx, |this, cx| {
+                            if this.device_submenu.is_some() {
+                                this.device_submenu = None;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            })
+            .on_mouse_down_out(move |event: &MouseDownEvent, _, cx| {
+                if btn_bounds.get().contains(&event.position) {
+                    return;
+                }
+                view.update(cx, |this, cx| {
+                    this.device_menu_open = false;
+                    this.device_submenu = None;
+                    cx.notify();
+                });
+            });
+
+        let flyout = if placement.submenu_left {
+            flyout.children(submenu_panel).child(root_panel)
+        } else {
+            flyout.child(root_panel).children(submenu_panel)
+        };
+
+        anchored()
+            .position(point(px(placement.anchor_x), px(placement.anchor_y)))
+            .anchor(anchor)
+            .snap_to_window_with_margin(px(DEVICE_MENU_WINDOW_MARGIN))
+            .child(flyout)
+            .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn device_category_row(
+        &self,
+        kind: CallDeviceKind,
+        title: String,
+        active_name: String,
+        expanded: bool,
+        row_bg: gpui::Rgba,
+        hover_bg: gpui::Rgba,
+        text_primary: gpui::Rgba,
+        text_muted: gpui::Rgba,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let view = cx.entity();
+        let row_id = match kind {
+            CallDeviceKind::Input => "call-device-category-input",
+            CallDeviceKind::Output => "call-device-category-output",
+        };
+        let base_bg = if expanded { hover_bg } else { row_bg };
+        div()
+            .id(row_id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .px_2p5()
+            .py_2()
+            .rounded_md()
+            .bg(base_bg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_primary)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .text_xs()
+                            .truncate()
+                            .text_color(text_muted)
+                            .child(active_name),
+                    ),
+            )
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size(px(16.))
+                    .flex_none()
+                    .text_color(text_muted),
+            )
+            .on_hover({
+                let view = view.clone();
+                move |hovered, _, cx| {
+                    if *hovered {
+                        view.update(cx, |this, cx| {
+                            if this.device_submenu != Some(kind) {
+                                this.device_submenu = Some(kind);
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                view.update(cx, |this, cx| {
+                    if this.device_submenu != Some(kind) {
+                        this.device_submenu = Some(kind);
+                        cx.notify();
+                    }
+                });
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_device_list_panel(
+        &self,
+        kind: CallDeviceKind,
+        entries: Vec<(Option<String>, String)>,
+        active_id: Option<String>,
+        max_height: f32,
+        menu_bg: gpui::Rgba,
+        hover_bg: gpui::Rgba,
+        border: gpui::Rgba,
+        text_primary: gpui::Rgba,
+        brand: gpui::Rgba,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let list_id = match kind {
+            CallDeviceKind::Input => "call-device-list-input",
+            CallDeviceKind::Output => "call-device-list-output",
+        };
+        let is_input = matches!(kind, CallDeviceKind::Input);
+        div()
+            .id(list_id)
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w(px(DEVICE_MENU_LIST_WIDTH))
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .p_1()
+            .rounded_lg()
+            .bg(menu_bg)
+            .border_1()
+            .border_color(border)
+            .shadow_lg()
+            .children(entries.into_iter().map(|(id, label)| {
+                let selected = id == active_id;
+                self.device_row(
+                    id,
+                    label,
+                    selected,
+                    is_input,
+                    hover_bg,
+                    text_primary,
+                    brand,
+                    cx,
+                )
+            }))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn device_row(
         &self,
         id: Option<String>,
         label: String,
         selected: bool,
         is_input: bool,
+        hover_bg: gpui::Rgba,
+        text_primary: gpui::Rgba,
+        brand: gpui::Rgba,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let call = self.call.clone();
         let view = cx.entity();
-        let row_id = format!(
+        let row_id = SharedString::from(format!(
             "call-dev-{}-{}",
             if is_input { "in" } else { "out" },
             id.as_deref().unwrap_or("default")
-        );
+        ));
         div()
             .id(row_id)
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .px_2()
-            .py_1()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
             .rounded_md()
+            .when(selected, |el| el.bg(hover_bg))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x35373c)))
+            .hover(move |s| s.bg(hover_bg))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .whitespace_normal()
                     .text_sm()
-                    .text_color(rgb(0xffffff))
+                    .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+                    .text_color(text_primary)
                     .child(label),
             )
             .when(selected, |el| {
                 el.child(
                     Icon::new(IconName::Check)
                         .size(px(16.))
-                        .text_color(rgb(CALL_GREEN)),
+                        .flex_none()
+                        .text_color(brand),
                 )
             })
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 let id = id.clone();
                 if is_input {
-                    call.update(cx, |store, cx| store.set_input_device(id, cx));
+                    mezon_store::set_input_device(id, cx);
                 } else {
                     mezon_store::set_output_device(id, cx);
                 }
                 view.update(cx, |this, cx| {
                     this.device_menu_open = false;
+                    this.device_submenu = None;
                     cx.notify();
                 });
             })
@@ -985,6 +1548,7 @@ fn video_tile(
     decor: UserDecor,
     mic_on: bool,
     layout: TileLayout,
+    stage_height: f32,
     locale: &str,
     avatar_cache: &Entity<LruImageCache>,
     small_avatar_cache: &Entity<LruImageCache>,
@@ -994,10 +1558,24 @@ fn video_tile(
         CallTile::Remote => ("call-tile-remote", "call-tile-remote-group"),
         CallTile::Local => ("call-tile-local", "call-tile-local-group"),
     };
+    let grid_tile_max_width = (stage_height * (16.0 / 9.0)).max(200.0);
+    let (pip_width, pip_height) = pip_dimensions(stage_height);
     let (avatar_size, fit, label_max_width) = match layout {
-        TileLayout::Grid => (px(80.), ObjectFit::Cover, px(GRID_TILE_MAX_WIDTH - 32.)),
-        TileLayout::Main => (px(112.), ObjectFit::Contain, px(480.)),
-        TileLayout::Pip => (px(40.), ObjectFit::Cover, px(PIP_TILE_WIDTH - 32.)),
+        TileLayout::Grid => (
+            px((stage_height * 0.42).clamp(36.0, 80.0)),
+            ObjectFit::Cover,
+            px((grid_tile_max_width - 32.0).max(80.0)),
+        ),
+        TileLayout::Main => (
+            px((stage_height * 0.38).clamp(44.0, 112.0)),
+            ObjectFit::Contain,
+            px(480.),
+        ),
+        TileLayout::Pip => (
+            px((pip_height * 0.4).clamp(24.0, 40.0)),
+            ObjectFit::Cover,
+            px((pip_width - 24.0).max(60.0)),
+        ),
     };
     let image_cache = if avatar_size <= px(40.) {
         small_avatar_cache.clone()
@@ -1041,20 +1619,26 @@ fn video_tile(
                 cx.notify();
             });
         });
+    let pip_inset = if stage_height < 180.0 {
+        px(6.)
+    } else {
+        px(12.)
+    };
     let tile_box = match layout {
         TileLayout::Grid => tile_box
             .relative()
             .flex_1()
             .min_w(px(0.))
-            .max_w(px(GRID_TILE_MAX_WIDTH))
-            .h(px(GRID_TILE_HEIGHT)),
+            .min_h(px(0.))
+            .max_w(px(grid_tile_max_width))
+            .h_full(),
         TileLayout::Main => tile_box.absolute().inset_0().size_full(),
         TileLayout::Pip => tile_box
             .absolute()
-            .top(px(12.))
-            .right(px(12.))
-            .w(px(PIP_TILE_WIDTH))
-            .h(px(PIP_TILE_HEIGHT))
+            .top(pip_inset)
+            .right(pip_inset)
+            .w(px(pip_width))
+            .h(px(pip_height))
             .shadow_lg(),
     };
     tile_box
@@ -1111,16 +1695,6 @@ fn video_tile(
         .into_any_element()
 }
 
-fn device_section_header(text: &'static str) -> gpui::AnyElement {
-    div()
-        .px_2()
-        .py_1()
-        .text_xs()
-        .text_color(rgb(0x949ba4))
-        .child(text)
-        .into_any_element()
-}
-
 fn with_permission_badge(
     button: Stateful<Div>,
     device: MediaDevice,
@@ -1160,6 +1734,8 @@ fn circle_button(
 
 #[cfg(test)]
 mod tests {
+    use gpui::size;
+
     use super::*;
 
     #[test]
@@ -1193,5 +1769,108 @@ mod tests {
             tile_layout(Some(CallTile::Local), CallTile::Remote),
             TileLayout::Pip
         );
+    }
+
+    #[test]
+    fn device_menu_opens_below_and_right_when_space_allows() {
+        let btn = Bounds::new(point(px(680.), px(344.)), size(px(52.), px(52.)));
+        let placement = compute_device_menu_placement(btn, size(px(1280.), px(800.)));
+        assert!(!placement.open_above);
+        assert!(!placement.submenu_left);
+        assert_eq!(placement.anchor_y, 396. + DEVICE_MENU_GAP);
+        assert_eq!(placement.anchor_x, 732. - DEVICE_MENU_ROOT_WIDTH);
+        assert_eq!(placement.max_list_height, DEVICE_MENU_LIST_MAX_HEIGHT);
+    }
+
+    #[test]
+    fn device_menu_flips_above_when_button_is_near_window_bottom() {
+        let btn = Bounds::new(point(px(680.), px(620.)), size(px(52.), px(52.)));
+        let placement = compute_device_menu_placement(btn, size(px(1280.), px(720.)));
+        assert!(placement.open_above);
+        assert_eq!(placement.anchor_y, 620. - DEVICE_MENU_GAP);
+        assert!(placement.max_list_height <= DEVICE_MENU_LIST_MAX_HEIGHT);
+    }
+
+    #[test]
+    fn device_menu_flips_submenu_left_when_near_right_edge() {
+        let btn = Bounds::new(point(px(560.), px(240.)), size(px(52.), px(52.)));
+        let placement = compute_device_menu_placement(btn, size(px(700.), px(600.)));
+        assert!(placement.submenu_left);
+        assert_eq!(placement.anchor_x, 612.);
+    }
+
+    #[test]
+    fn device_entries_and_active_label_handle_default_and_disconnected_devices() {
+        let devices = vec![
+            AudioDeviceInfo {
+                id: "mic-1".into(),
+                name: "USB Mic".into(),
+            },
+            AudioDeviceInfo {
+                id: "mic-2".into(),
+                name: "Headset Mic".into(),
+            },
+        ];
+        let entries = device_entries(&devices, Some("Built-in Mic"), "System default");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0], (None, "Default - Built-in Mic".to_string()));
+
+        let eff_selected = effective_device_id(&entries, Some("mic-2"));
+        assert_eq!(eff_selected.as_deref(), Some("mic-2"));
+        assert_eq!(
+            active_device_label(&entries, eff_selected.as_deref()),
+            "Headset Mic"
+        );
+
+        // Missing device falls back to system default entry.
+        let eff_missing = effective_device_id(&entries, Some("unplugged"));
+        assert_eq!(eff_missing, None);
+        assert_eq!(
+            active_device_label(&entries, eff_missing.as_deref()),
+            "Default - Built-in Mic"
+        );
+    }
+
+    #[test]
+    fn panel_height_clamps_to_keep_dm_messages_visible() {
+        // Default heights on a tall window.
+        assert_eq!(
+            resolve_panel_height(None, false, None, 40., 900.),
+            PANEL_HEIGHT_AUDIO
+        );
+        assert_eq!(
+            resolve_panel_height(None, true, None, 40., 900.),
+            PANEL_HEIGHT_GRID
+        );
+        assert_eq!(
+            resolve_panel_height(None, true, Some(CallTile::Remote), 40., 900.),
+            PANEL_HEIGHT_ENLARGED
+        );
+
+        // Short window clamps enlarged default so DM chat remains visible.
+        let short = resolve_panel_height(None, true, Some(CallTile::Remote), 40., 600.);
+        assert_eq!(short, 600. - 40. - DM_CHAT_MIN_VISIBLE_HEIGHT);
+
+        // User-dragged heights are respected within min/max bounds.
+        assert_eq!(
+            resolve_panel_height(Some(240.), true, Some(CallTile::Remote), 40., 900.),
+            240.
+        );
+        assert_eq!(
+            resolve_panel_height(Some(50.), true, None, 40., 900.),
+            PANEL_MIN_HEIGHT_VIDEO
+        );
+        assert_eq!(
+            resolve_panel_height(Some(1200.), true, None, 40., 900.),
+            900. - 40. - DM_CHAT_MIN_VISIBLE_HEIGHT
+        );
+    }
+
+    #[test]
+    fn pip_dimensions_shrink_proportionally_for_compact_stages() {
+        assert_eq!(pip_dimensions(392.), (PIP_TILE_WIDTH, PIP_TILE_HEIGHT));
+        let (compact_w, compact_h) = pip_dimensions(112.);
+        assert_eq!(compact_h, 60.);
+        assert!(compact_w < PIP_TILE_WIDTH);
     }
 }
