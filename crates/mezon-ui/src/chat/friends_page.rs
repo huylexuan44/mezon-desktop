@@ -889,9 +889,9 @@ impl FriendsPage {
             .friends()
             .iter()
             .find(|f| f.username.to_lowercase() == lower)
-            .map(|f| (f.id, f.state, f.source_id));
+            .map(|f| (f.id, f.state));
 
-        if let Some((id, state, source_id)) = existing {
+        if let Some((id, state)) = existing {
             match state {
                 FriendState::InviteReceived => {
                     store.update(cx, |s, cx| s.accept_friend(id, cx));
@@ -903,11 +903,8 @@ impl FriendsPage {
                 FriendState::Friend => {
                     self.set_add_error("friendsPage.addFriendModal.alreadyFriends", cx);
                 }
-                FriendState::Blocked if source_id == Self::current_user_id(cx) => {
-                    self.set_add_error("friendsPage.addFriendModal.blockedUser", cx);
-                }
                 FriendState::Blocked => {
-                    self.set_add_error("friends.toast.sendAddFriendFail", cx);
+                    self.set_add_error("friendsPage.addFriendModal.blockedUser", cx);
                 }
             }
             return;

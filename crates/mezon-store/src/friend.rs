@@ -546,6 +546,9 @@ impl FriendStore {
                 cx.emit(FriendEvent::AddingChanged);
                 match result {
                     Ok(ids) => match ids.first() {
+                        Some(&id) if id != 0 && is_blocked_with(&this.friends, UserId(id)) => {
+                            cx.emit(FriendEvent::AddFailed);
+                        }
                         Some(&id) if id != 0 => {
                             let uid = UserId(id);
                             if !this.friends.iter().any(|f| f.id == uid) {
