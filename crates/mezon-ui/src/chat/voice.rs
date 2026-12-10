@@ -1115,6 +1115,8 @@ fn voice_header<H: CallLayoutHost>(
         .into_any_element()
 }
 
+const VOICE_INBOX_POPOVER_Y_OFFSET: f32 = 4.;
+
 fn voice_inbox_button(
     theme: &Theme,
     locale: &str,
@@ -1125,21 +1127,27 @@ fn voice_inbox_button(
     let show_badge = clan_has_inbox_badge(&clan_id, cx);
     let is_open = handle.is_deployed();
     let inbox_label = mezon_i18n::t(locale, "notifications.inbox");
+    let trigger_bounds = TriggerBounds::new();
 
     PopoverMenu::new("voice-inbox-popover")
         .with_handle(handle.clone())
         .anchor(Anchor::TopRight)
         .attach(Anchor::BottomRight)
-        .offset(point(px(0.), px(4.)))
+        .offset(point(px(0.), px(VOICE_INBOX_POPOVER_Y_OFFSET)))
         .menu({
             let handle = handle.clone();
             let locale = locale.to_string();
+            let trigger_bounds = trigger_bounds.clone();
             move |window, cx| {
+                let panel_top = trigger_bounds
+                    .get()
+                    .map(|bounds| bounds.bottom() + px(VOICE_INBOX_POPOVER_Y_OFFSET * 2.));
                 Some(cx.new(|cx| {
                     InboxPopoverPanel::new(
                         clan_id.clone(),
                         locale.clone(),
                         handle.clone(),
+                        panel_top,
                         window,
                         cx,
                     )
@@ -1152,6 +1160,7 @@ fn voice_inbox_button(
             show_badge,
             theme.mention_badge,
             inbox_label,
+            trigger_bounds,
         ))
         .into_any_element()
 }
@@ -1166,6 +1175,7 @@ struct VoiceInboxTrigger {
     bg_hover: gpui::Rgba,
     bg_active: gpui::Rgba,
     inbox_label: SharedString,
+    trigger_bounds: TriggerBounds,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -1176,6 +1186,7 @@ impl VoiceInboxTrigger {
         show_badge: bool,
         badge_color: gpui::Rgba,
         inbox_label: impl Into<SharedString>,
+        trigger_bounds: TriggerBounds,
     ) -> Self {
         Self {
             open,
@@ -1186,6 +1197,7 @@ impl VoiceInboxTrigger {
             bg_hover: theme.bg_hover,
             bg_active: theme.bg_tertiary,
             inbox_label: inbox_label.into(),
+            trigger_bounds,
             on_click: None,
         }
     }
@@ -1222,6 +1234,7 @@ impl RenderOnce for VoiceInboxTrigger {
         let open = self.open;
         let mut button = div()
             .id("voice-inbox-trigger")
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -1233,6 +1246,7 @@ impl RenderOnce for VoiceInboxTrigger {
             .hover(move |s| s.bg(bg_hover))
             .occlude()
             .tooltip(Tooltip::text(inbox_label))
+            .child(self.trigger_bounds.tracker())
             .child(
                 div()
                     .relative()
