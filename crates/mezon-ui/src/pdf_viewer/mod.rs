@@ -174,6 +174,10 @@ enum KeyCommand {
     ZoomReset,
 }
 
+fn keeps_current_document(current_url: &str, state: &LoadState, requested_url: &str) -> bool {
+    current_url == requested_url && !matches!(state, LoadState::Failed { .. })
+}
+
 fn key_command(key: &str, shift: bool) -> Option<KeyCommand> {
     let command = match key {
         "escape" => KeyCommand::Close,
@@ -330,7 +334,7 @@ impl PdfViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.url == request.url {
+        if keeps_current_document(&self.url, &self.state, &request.url) {
             return;
         }
         self.url = request.url;
@@ -1102,6 +1106,43 @@ fn tool_button(id: &'static str, icon: IconName, theme: &Theme) -> gpui::Statefu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failed_state() -> LoadState {
+        LoadState::Failed {
+            message: SharedString::from("failed"),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn reopening_a_failed_document_loads_it_again() {
+        let url = "https://cdn.example/doc.pdf";
+        assert!(!keeps_current_document(url, &failed_state(), url));
+    }
+
+    #[test]
+    fn reopening_a_loading_or_ready_document_keeps_it() {
+        let url = "https://cdn.example/doc.pdf";
+        assert!(keeps_current_document(url, &LoadState::Loading, url));
+        assert!(keeps_current_document(url, &LoadState::Ready, url));
+    }
+
+    #[test]
+    fn opening_another_document_always_replaces_the_current_one() {
+        let current = "https://cdn.example/a.pdf";
+        let requested = "https://cdn.example/b.pdf";
+        assert!(!keeps_current_document(
+            current,
+            &LoadState::Loading,
+            requested
+        ));
+        assert!(!keeps_current_document(
+            current,
+            &LoadState::Ready,
+            requested
+        ));
+        assert!(!keeps_current_document(current, &failed_state(), requested));
+    }
 
     #[test]
     fn existing_shortcuts_keep_their_meaning() {
