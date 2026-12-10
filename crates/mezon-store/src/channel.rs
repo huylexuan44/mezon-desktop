@@ -1017,7 +1017,9 @@ impl ChannelList {
                 },
                 ClanEvent::Deleted(clan_id) => this.forget_clan(*clan_id, cx),
                 ClanEvent::Joined(clan_id) => this.on_rejoined_clan(*clan_id, cx),
-                ClanEvent::Updated(_) | ClanEvent::OwnerChanged { .. } => {}
+                ClanEvent::Updated(_)
+                | ClanEvent::MemberCountChanged(_)
+                | ClanEvent::OwnerChanged { .. } => {}
             },
         );
 
@@ -10452,6 +10454,7 @@ mod tests {
             join_mode: 0,
             direct_voice_access: true,
             frame: 0,
+            total_members: 0,
         }
     }
 
@@ -10792,6 +10795,7 @@ mod tests {
             join_mode: 0,
             direct_voice_access: true,
             frame: 0,
+            total_members: 0,
         }
     }
 
