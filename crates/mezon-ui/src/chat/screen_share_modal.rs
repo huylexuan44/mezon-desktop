@@ -150,10 +150,16 @@ impl ScreenShareModal {
                         this.preview_requests.clear();
                     }
                     Ok(Err(error)) => {
+                        if let ScreenShareListError::Unavailable(message) = &error {
+                            tracing::warn!(%message, "screen share modal failed to load targets");
+                        }
                         this.load_error = Some(error);
                         this.loading = false;
                     }
                     Err(_) => {
+                        tracing::warn!(
+                            "screen share modal target loader worker exited unexpectedly"
+                        );
                         this.load_error = Some(ScreenShareListError::Unavailable(
                             "failed to load share targets".into(),
                         ));

@@ -91,7 +91,11 @@ fn fetch_screen_share_options() -> Result<Vec<ScreenShareOption>, ScreenShareLis
 #[cfg(not(target_os = "macos"))]
 fn list_scap_options() -> Result<Vec<ScreenShareOption>, String> {
     let mut options = Vec::new();
-    for target in scap::get_all_targets().map_err(|e| e.to_string())? {
+    let targets = scap::get_all_targets().map_err(|e| {
+        tracing::warn!(error = ?e, "failed to list screen share targets");
+        format!("{e:#}")
+    })?;
+    for target in targets {
         match target {
             Target::Window(window) => {
                 if window.title.trim().is_empty() {
