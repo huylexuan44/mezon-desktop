@@ -247,7 +247,7 @@ pub use notification_setting::{NotificationSettingEvent, NotificationSettingStor
 pub use ogp::{
     OgpResult, OutgoingOgp, fetch_invite_preview, fetch_ogp, first_previewable_url,
     internal_invite_id, internal_meeting_code, invite_id_from_url, is_clan_invite_url,
-    trusted_invite_id,
+    normalized_internal_domain, trusted_invite_id,
 };
 pub use onboarding::{
     ClanOnboarding, DONE_ONBOARDING_STATUS, GUIDE_TYPE_GREETING, GUIDE_TYPE_QUESTION,

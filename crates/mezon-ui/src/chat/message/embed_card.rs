@@ -2,8 +2,8 @@ use gpui::{
     AnyElement, App, FontWeight, ObjectFit, SharedString, Window, div, img, prelude::*, px,
 };
 use mezon_store::{
-    AttachmentSeedInput, ChannelId, ChannelList, ClanId, ClanList, Embed, EmbedAuthor, EmbedImage,
-    Message, MessageCode, MessageId, UserId,
+    AppConfig, AttachmentSeedInput, ChannelId, ChannelList, ClanId, ClanList, Embed, EmbedAuthor,
+    EmbedImage, Message, MessageCode, MessageId, UserId, normalized_internal_domain,
 };
 
 use super::content::{
@@ -300,7 +300,9 @@ fn external_href(url: &str) -> String {
 }
 
 fn open_embed_url(url: &str, cx: &mut App) {
-    let Some((clan_id, channel_id)) = extract_channel_app_target(url) else {
+    let internal_domain = AppConfig::try_global(cx).map(|cfg| cfg.domain_url.clone());
+    let Some((clan_id, channel_id)) = extract_channel_app_target(url, internal_domain.as_deref())
+    else {
         open_message_link(external_href(url), cx);
         return;
     };
@@ -333,11 +335,15 @@ fn open_embed_url(url: &str, cx: &mut App) {
     launch_channel_app_from_store(app_id, app.app_url, clan_id, clan_name, channel_list, cx);
 }
 
-fn extract_channel_app_target(url: &str) -> Option<(ClanId, ChannelId)> {
+fn extract_channel_app_target(
+    url: &str,
+    internal_domain: Option<&str>,
+) -> Option<(ClanId, ChannelId)> {
+    let domain = normalized_internal_domain(internal_domain)?;
     let url = url.to_ascii_lowercase();
     let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
     let rest = rest.strip_prefix("www.").unwrap_or(rest);
-    let rest = rest.strip_prefix("mezon.ai/")?;
+    let rest = rest.strip_prefix(domain.as_str())?.strip_prefix('/')?;
     let rest = rest.strip_prefix("channel-app/")?;
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
     let mut parts = rest.split('/');
@@ -549,22 +555,70 @@ mod tests {
         assert_eq!(external_href("mailto:a@b.c"), "mailto:a@b.c");
     }
 
+    const PROD_DOMAIN: Option<&str> = Some("https://mezon.ai");
+
     #[test]
     fn channel_app_target_is_extracted_with_or_without_a_scheme() {
         assert_eq!(
-            extract_channel_app_target("https://mezon.ai/channel-app/12/34?code=x&subpath=y"),
+            extract_channel_app_target(
+                "https://mezon.ai/channel-app/12/34?code=x&subpath=y",
+                PROD_DOMAIN
+            ),
             Some((ClanId(34), ChannelId(12)))
         );
         assert_eq!(
-            extract_channel_app_target("mezon.ai/channel-app/12/34"),
+            extract_channel_app_target("mezon.ai/channel-app/12/34", PROD_DOMAIN),
             Some((ClanId(34), ChannelId(12)))
         );
         assert_eq!(
-            extract_channel_app_target("https://www.mezon.ai/channel-app/12/34"),
+            extract_channel_app_target("https://www.mezon.ai/channel-app/12/34", PROD_DOMAIN),
             Some((ClanId(34), ChannelId(12)))
         );
-        assert!(extract_channel_app_target("https://mezon.ai/invite/abc").is_none());
-        assert!(extract_channel_app_target("https://other.ai/channel-app/1/2").is_none());
-        assert!(extract_channel_app_target("https://mezon.ai/channel-app/12").is_none());
+        assert!(extract_channel_app_target("https://mezon.ai/invite/abc", PROD_DOMAIN).is_none());
+        assert!(
+            extract_channel_app_target("https://other.ai/channel-app/1/2", PROD_DOMAIN).is_none()
+        );
+        assert!(
+            extract_channel_app_target("https://mezon.ai/channel-app/12", PROD_DOMAIN).is_none()
+        );
+    }
+
+    #[test]
+    fn channel_app_target_follows_the_configured_domain() {
+        let dev = Some("https://dev-mezon.example.com/");
+        assert_eq!(
+            extract_channel_app_target("https://dev-mezon.example.com/channel-app/12/34", dev),
+            Some((ClanId(34), ChannelId(12)))
+        );
+        assert!(extract_channel_app_target("https://mezon.ai/channel-app/12/34", dev).is_none());
+
+        let local = Some("http://localhost:4200");
+        assert_eq!(
+            extract_channel_app_target("http://localhost:4200/channel-app/12/34", local),
+            Some((ClanId(34), ChannelId(12)))
+        );
+        assert!(
+            extract_channel_app_target("http://localhost:4201/channel-app/12/34", local).is_none()
+        );
+    }
+
+    #[test]
+    fn channel_app_target_rejects_lookalike_hosts() {
+        assert!(
+            extract_channel_app_target("https://mezon.ai.evil.com/channel-app/12/34", PROD_DOMAIN)
+                .is_none()
+        );
+        assert!(
+            extract_channel_app_target("https://mezon.aix/channel-app/12/34", PROD_DOMAIN)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn channel_app_target_needs_a_configured_domain() {
+        assert!(extract_channel_app_target("https://mezon.ai/channel-app/12/34", None).is_none());
+        assert!(
+            extract_channel_app_target("https://mezon.ai/channel-app/12/34", Some("  ")).is_none()
+        );
     }
 }
