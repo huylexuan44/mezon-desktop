@@ -462,6 +462,10 @@ fn is_strike_tag(tag: &str) -> bool {
     matches!(tag, "s" | "del" | "strike")
 }
 
+fn is_underline_tag(tag: &str) -> bool {
+    matches!(tag, "u" | "ins")
+}
+
 fn style_font_weight(style: Option<&str>) -> Option<bool> {
     let style = style?;
     let mut result = None;
@@ -510,7 +514,7 @@ fn style_font_style(style: Option<&str>) -> Option<bool> {
     result
 }
 
-fn style_line_through(style: Option<&str>) -> Option<bool> {
+fn style_text_decoration(style: Option<&str>, target: &str) -> Option<bool> {
     let style = style?;
     let mut result = None;
     for decl in style.split(';') {
@@ -526,10 +530,18 @@ fn style_line_through(style: Option<&str>) -> Option<bool> {
         let val = strip_important(val.trim()).trim();
         result = Some(
             val.split_ascii_whitespace()
-                .any(|token| token.eq_ignore_ascii_case("line-through")),
+                .any(|token| token.eq_ignore_ascii_case(target)),
         );
     }
     result
+}
+
+fn style_line_through(style: Option<&str>) -> Option<bool> {
+    style_text_decoration(style, "line-through")
+}
+
+fn style_underline(style: Option<&str>) -> Option<bool> {
+    style_text_decoration(style, "underline")
 }
 
 fn strip_important(val: &str) -> &str {
@@ -600,23 +612,23 @@ fn is_code_tag(tag: &str) -> bool {
 
 fn parse_http_url(href: Option<&str>) -> Option<String> {
     let trimmed = href?.trim();
-    let rest = if trimmed.len() >= 8
+    let (scheme, rest) = if trimmed.len() >= 8
         && trimmed.is_char_boundary(8)
         && trimmed[..8].eq_ignore_ascii_case("https://")
     {
-        &trimmed[8..]
+        ("https://", &trimmed[8..])
     } else if trimmed.len() >= 7
         && trimmed.is_char_boundary(7)
         && trimmed[..7].eq_ignore_ascii_case("http://")
     {
-        &trimmed[7..]
+        ("http://", &trimmed[7..])
     } else {
         return None;
     };
     if rest.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(format!("{scheme}{rest}"))
     }
 }
 
@@ -653,11 +665,12 @@ struct RunStyle {
     bold: bool,
     italic: bool,
     strike: bool,
+    underline: bool,
 }
 
 impl RunStyle {
     fn is_empty(self) -> bool {
-        !(self.bold || self.italic || self.strike)
+        !(self.bold || self.italic || self.strike || self.underline)
     }
 }
 
@@ -699,6 +712,7 @@ struct Builder {
     has_bold: bool,
     has_italic: bool,
     has_strike: bool,
+    has_underline: bool,
     has_heading: bool,
     has_link_url: bool,
     has_list: bool,
@@ -717,6 +731,7 @@ impl Builder {
             has_bold: false,
             has_italic: false,
             has_strike: false,
+            has_underline: false,
             has_heading: false,
             has_link_url: false,
             has_list: false,
@@ -781,6 +796,72 @@ impl Builder {
             }
             offset = run_end;
         }
+    }
+
+    fn insert_open_bracket_from(&mut self, start_byte: usize) -> bool {
+        let mut offset = 0usize;
+        let mut insert_at = None;
+        for run in &self.line.runs {
+            let run_end = offset + run.text.len();
+            if run_end > start_byte {
+                let local_start = start_byte.saturating_sub(offset);
+                if !run.text.is_char_boundary(local_start) {
+                    return false;
+                }
+                if let Some(rel) = run.text[local_start..].find(|ch: char| !ch.is_whitespace()) {
+                    insert_at = Some(offset + local_start + rel);
+                    break;
+                }
+            }
+            offset = run_end;
+        }
+        let Some(insert_at) = insert_at else {
+            return false;
+        };
+        let mut prev_char = None;
+        if insert_at > 0 {
+            let mut prev_offset = 0usize;
+            for run in &self.line.runs {
+                let run_end = prev_offset + run.text.len();
+                if insert_at > prev_offset && insert_at <= run_end {
+                    let local = insert_at - prev_offset;
+                    if !run.text.is_char_boundary(local) {
+                        return false;
+                    }
+                    prev_char = run.text[..local].chars().next_back();
+                    break;
+                }
+                prev_offset = run_end;
+            }
+        }
+        if prev_char == Some('!') {
+            return false;
+        }
+        let old_runs = std::mem::take(&mut self.line.runs);
+        let mut offset = 0usize;
+        let mut inserted = false;
+        for run in old_runs {
+            let run_end = offset + run.text.len();
+            if !inserted && insert_at >= offset && insert_at <= run_end {
+                let local = insert_at - offset;
+                if !run.text.is_char_boundary(local) {
+                    self.push_run(&run.text, run.style);
+                } else {
+                    if local > 0 {
+                        self.push_run(&run.text[..local], run.style);
+                    }
+                    self.push_run("[", RunStyle::default());
+                    inserted = true;
+                    if local < run.text.len() {
+                        self.push_run(&run.text[local..], run.style);
+                    }
+                }
+            } else {
+                self.push_run(&run.text, run.style);
+            }
+            offset = run_end;
+        }
+        inserted
     }
 
     fn quote_depth(&self) -> usize {
@@ -993,6 +1074,7 @@ impl Builder {
         };
         let bold_heading = tag_heading.is_some() && in_list_quote_or_cell;
         let in_top_heading = heading.is_some() || self.current_heading().is_some();
+        let in_link = self.open_links > 0 || (!dropped && tag.name == "a");
         let bold = !code
             && !in_top_heading
             && style_font_weight(tag.style.as_deref())
@@ -1006,10 +1088,17 @@ impl Builder {
             && (parent_style.strike
                 || style_line_through(tag.style.as_deref())
                     .unwrap_or_else(|| is_strike_tag(&tag.name)));
+        let underline = !code
+            && !in_top_heading
+            && !in_link
+            && (parent_style.underline
+                || style_underline(tag.style.as_deref())
+                    .unwrap_or_else(|| is_underline_tag(&tag.name)));
         let style = RunStyle {
             bold,
             italic,
             strike,
+            underline,
         };
         let in_pre = parent_in_pre || tag.name == "pre";
         let keep_newlines =
@@ -1107,7 +1196,15 @@ impl Builder {
         let had_trailing_space = self.line.pending_space;
         self.line.pending_space = false;
         self.line.suppress_space = false;
-        let suffix = format!(" ({url})");
+        let use_labelled = !label.contains(['[', ']'])
+            && link
+                .line_start_bytes
+                .is_some_and(|start_byte| self.insert_open_bracket_from(start_byte));
+        let suffix = if use_labelled {
+            format!("]({url})")
+        } else {
+            format!(" ({url})")
+        };
         if self.line_has_content() {
             self.push_run(&suffix, RunStyle::default());
             self.after_link_suffix = true;
@@ -1195,8 +1292,13 @@ impl Builder {
                 bold,
                 italic,
                 strike,
+                underline,
             } = run.style;
             body.push_str(&run.text[..leading]);
+            if underline {
+                body.push_str("__");
+                self.has_underline = true;
+            }
             if bold {
                 body.push_str("**");
                 self.has_bold = true;
@@ -1218,6 +1320,9 @@ impl Builder {
             }
             if bold {
                 body.push_str("**");
+            }
+            if underline {
+                body.push_str("__");
             }
             body.push_str(trailing);
         }
@@ -1260,6 +1365,7 @@ impl Builder {
         if !(self.has_bold
             || self.has_italic
             || self.has_strike
+            || self.has_underline
             || self.has_heading
             || self.has_link_url
             || self.has_list
@@ -1281,8 +1387,9 @@ impl Builder {
 }
 
 fn marker_styles(runs: &[Run]) -> Vec<RunStyle> {
-    let blocks_marker =
-        |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '*' || ch == '~');
+    let blocks_marker = |ch: Option<char>| {
+        ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '*' || ch == '~' || ch == '_')
+    };
     let mut styles: Vec<RunStyle> = runs
         .iter()
         .enumerate()
@@ -1305,17 +1412,21 @@ fn marker_styles(runs: &[Run]) -> Vec<RunStyle> {
             };
             if blocks_marker(prev_char)
                 || blocks_marker(next_char)
-                || core.starts_with(['*', '~'])
-                || core.ends_with(['*', '~'])
+                || core.starts_with(['*', '~', '_'])
+                || core.ends_with(['*', '~', '_'])
             {
                 style.italic = false;
                 style.strike = false;
+                style.underline = false;
             }
             if core.contains('*') {
                 style.italic = false;
             }
             if core.contains('~') {
                 style.strike = false;
+            }
+            if core.contains("__") {
+                style.underline = false;
             }
             style
         })
@@ -1345,9 +1456,11 @@ fn marker_styles(runs: &[Run]) -> Vec<RunStyle> {
             let same_bold = chain.iter().all(|style| style.bold == first.bold);
             let italic = same_bold && chain.iter().all(|style| style.italic);
             let strike = same_bold && chain.iter().all(|style| style.strike);
+            let underline = same_bold && chain.iter().all(|style| style.underline);
             for style in chain.iter_mut() {
                 style.italic = italic;
                 style.strike = strike;
+                style.underline = underline;
             }
         }
         start = end + 1;
@@ -1417,7 +1530,7 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown(html).as_deref(),
             Some(
-                "Hi **team**, please review *the* updated release spec (https://docs.mezon.vn/spec?v=2&lang=vi).\n\nChecklist:\n- **Desktop** rich paste\n- Homepage https://mezon.vn\n> Ship by **Friday**\n> Thanks!"
+                "Hi **team**, please review *the* __updated__ [release spec](https://docs.mezon.vn/spec?v=2&lang=vi).\n\nChecklist:\n- **Desktop** rich paste\n- Homepage https://mezon.vn\n> Ship by **Friday**\n> Thanks!"
             )
         );
     }
@@ -1442,7 +1555,7 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown(html).as_deref(),
             Some(
-                "**Sprint Goal** *for desktop*\n- Keep **bold** text\n- Read guide (https://mezon.vn/guide)\n**Bold** plain **again**"
+                "**Sprint Goal** *for desktop*\n- Keep **bold** text\n- [Read guide](https://mezon.vn/guide)\n**Bold** plain **again**"
             )
         );
     }
@@ -1469,7 +1582,7 @@ mod tests {
 
         assert_eq!(
             clipboard_html_to_markdown(&cf_html).as_deref(),
-            Some("**Weekly Sync**\n- Ship **rich paste**\n- Check board (https://mezon.vn/tasks)")
+            Some("**Weekly Sync**\n- Ship **rich paste**\n- Check [board](https://mezon.vn/tasks)")
         );
     }
 
@@ -1484,7 +1597,7 @@ mod tests {
         assert!(prefix.len() > prefix.chars().count());
         assert_eq!(
             clipboard_html_to_markdown(&cf_html).as_deref(),
-            Some("Xin chào **Việt Nam** tại Mezon (https://mezon.vn/vi)!")
+            Some("Xin chào **Việt Nam** tại [Mezon](https://mezon.vn/vi)!")
         );
     }
 
@@ -1513,7 +1626,31 @@ mod tests {
         );
         assert_eq!(
             clipboard_html_to_markdown(mixed).as_deref(),
-            Some("**Notice:** JS, Data, Mail, File, Policy (HTTPS://mezon.vn/security)")
+            Some("**Notice:** JS, Data, Mail, File, [Policy](https://mezon.vn/security)")
+        );
+    }
+
+    #[test]
+    fn bang_before_link_falls_back_and_scheme_is_lowercased() {
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<p>Hello!<a href="https://mezon.ai">click</a></p>"#)
+                .as_deref(),
+            Some("Hello!click (https://mezon.ai)")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<p><a href="https://mezon.ai">Click!</a></p>"#)
+                .as_deref(),
+            Some("[Click!](https://mezon.ai)")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<p>Hello! <a href="https://mezon.ai">click</a></p>"#)
+                .as_deref(),
+            Some("Hello! [click](https://mezon.ai)")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<p><a href="HTTP://Example.COM/Path">Docs</a></p>"#)
+                .as_deref(),
+            Some("[Docs](http://Example.COM/Path)")
         );
     }
 
@@ -1571,7 +1708,7 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown("<p><i>italic</i> <u>underline</u> <del>strike</del></p>")
                 .as_deref(),
-            Some("*italic* underline ~~strike~~")
+            Some("*italic* __underline__ ~~strike~~")
         );
         assert_eq!(
             clipboard_html_to_markdown("<a href=\"https://mezon.vn/\">https://mezon.vn</a>"),
@@ -1611,26 +1748,26 @@ mod tests {
                 r#"<p><a href="https://github.com/mezonai">Mezon</a>'s new <b>release</b></p>"#
             )
             .as_deref(),
-            Some("Mezon (https://github.com/mezonai) 's new **release**")
+            Some("[Mezon](https://github.com/mezonai) 's new **release**")
         );
         assert_eq!(
             clipboard_html_to_markdown(
                 r#"<p>请看<a href="https://x.com/doc">文档</a>了解<b>更多</b></p>"#
             )
             .as_deref(),
-            Some("请看文档 (https://x.com/doc) 了解**更多**")
+            Some("请看[文档](https://x.com/doc) 了解**更多**")
         );
         assert_eq!(
             clipboard_html_to_markdown(r#"<p>Two <a href="https://x.com/pr">PR</a>s merged</p>"#)
                 .as_deref(),
-            Some("Two PR (https://x.com/pr) s merged")
+            Some("Two [PR](https://x.com/pr) s merged")
         );
         assert_eq!(
             clipboard_html_to_markdown(
                 r#"<p>See <a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust</a>.</p>"#
             )
             .as_deref(),
-            Some("See Rust (https://en.wikipedia.org/wiki/Rust_(programming_language)).")
+            Some("See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)).")
         );
     }
 
@@ -1653,7 +1790,7 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown(r#"<b><a href="https://mezon.vn/docs">Docs</a></b>"#)
                 .as_deref(),
-            Some("**Docs** (https://mezon.vn/docs)")
+            Some("[**Docs**](https://mezon.vn/docs)")
         );
     }
 
@@ -1671,7 +1808,7 @@ mod tests {
                 "<div style=\"white-space: pre-wrap;\">Line one\nLine two <a href=\"https://t.co/abc\">example.com/post</a>\nLine three</div>"
             )
             .as_deref(),
-            Some("Line one\nLine two example.com/post (https://t.co/abc)\nLine three")
+            Some("Line one\nLine two [example.com/post](https://t.co/abc)\nLine three")
         );
         assert_eq!(
             clipboard_html_to_markdown(
@@ -1760,7 +1897,7 @@ mod tests {
                 "# Tiêu đề 1\n",
                 "## Tiêu đề 2\n",
                 "### Tiêu đề 3\n",
-                "**chữ đậm**, *chữ nghiêng*, chữ gạch chân, trang Mezon (https://mezon.ai)\n",
+                "**chữ đậm**, *chữ nghiêng*, __chữ gạch chân__, [trang Mezon](https://mezon.ai)\n",
                 "- Mục 1\n",
                 "  - Mục con\n",
                 "> Trích dẫn"
@@ -1776,7 +1913,7 @@ mod tests {
         );
         assert_eq!(
             clipboard_html_to_markdown("<s>s</s> <del>del</del> <strike>st</strike> <span style=\"text-decoration: underline line-through\">td</span> <span style=\"text-decoration-line: line-through !important\"><span style=\"text-decoration: none\">tdl</span></span>").as_deref(),
-            Some("~~s~~ ~~del~~ ~~st~~ ~~td~~ ~~tdl~~")
+            Some("~~s~~ ~~del~~ ~~st~~ __~~td~~__ ~~tdl~~")
         );
         assert_eq!(
             clipboard_html_to_markdown(
@@ -1904,7 +2041,7 @@ mod tests {
                 r#"<p><s style="text-decoration: underline line-through">old</s> x</p>"#
             )
             .as_deref(),
-            Some("~~old~~ x")
+            Some("__~~old~~__ x")
         );
     }
 
@@ -1934,6 +2071,84 @@ mod tests {
         assert_eq!(
             clipboard_html_to_markdown(r#"<code><b><i><s>code</s></i></b></code>"#),
             None
+        );
+    }
+
+    #[test]
+    fn underline_tags_css_combinations_and_link_suppression() {
+        assert_eq!(
+            clipboard_html_to_markdown("<u>u</u>").as_deref(),
+            Some("__u__")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<ins>ins</ins>").as_deref(),
+            Some("__ins__")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<span style="text-decoration:underline">css</span>"#)
+                .as_deref(),
+            Some("__css__")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<span style="text-decoration-line: underline !important">imp</span>"#
+            )
+            .as_deref(),
+            Some("__imp__")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<u><i>ui</i></u>").as_deref(),
+            Some("__*ui*__")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<u><b><i>ubi</i></b></u>").as_deref(),
+            Some("__***ubi***__")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown("<u><s>us</s></u>").as_deref(),
+            Some("__~~us~~__")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<a href="https://mezon.vn/guide" style="text-decoration:none;"><span style="font-weight:400;text-decoration:underline;">Read guide</span></a>"#
+            )
+            .as_deref(),
+            Some("[Read guide](https://mezon.vn/guide)")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<u><a href="https://mezon.vn/guide">Read guide</a></u>"#)
+                .as_deref(),
+            Some("[Read guide](https://mezon.vn/guide)")
+        );
+        assert_eq!(clipboard_html_to_markdown("un<u>believ</u>able"), None);
+    }
+
+    #[test]
+    fn labelled_links_use_markdown_syntax_and_fall_back_for_brackets_and_same_url() {
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<a href="https://mezon.ai">Mezon</a>"#).as_deref(),
+            Some("[Mezon](https://mezon.ai)")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<a href="https://mezon.ai">Read [v2] guide</a>"#)
+                .as_deref(),
+            Some("Read [v2] guide (https://mezon.ai)")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<a href="https://mezon.ai">line1<br>line2</a>"#)
+                .as_deref(),
+            Some("line1\nline2 (https://mezon.ai)")
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(r#"<a href="https://mezon.ai">https://mezon.ai</a>"#),
+            None
+        );
+        assert_eq!(
+            clipboard_html_to_markdown(
+                r#"<b>See <a href="https://mezon.ai">https://mezon.ai</a></b>"#
+            )
+            .as_deref(),
+            Some("**See** https://mezon.ai")
         );
     }
 }

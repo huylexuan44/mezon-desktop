@@ -18,7 +18,7 @@ use mezon_store::{
 
 use ui::Clickable;
 
-use super::context::{RichTextRenderPlan, RowCtx};
+use super::context::{RichTextRenderPlan, RowCtx, RowMemo};
 use super::inline_content::{ClickRegion, IconOverlay, InlineContent, StyledRun};
 use super::selection::{
     SelectableRegion, SharedSelection, TextSegment, merge_selection_background,
@@ -363,6 +363,10 @@ pub(crate) fn rich_run_highlight(kind: RichRunKind, palette: &RichRunPalette) ->
                 thickness: px(1.),
                 color: None,
             }),
+            underline: style.underline.then_some(UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         RichRunKind::Code => HighlightStyle {
@@ -441,6 +445,15 @@ fn render_rich_styled(msg: &Message, ctx: &RowCtx, body_color: gpui::Rgba) -> An
         return div().into_any_element();
     };
     render_rich_layout(msg, layout, ctx, body_color)
+}
+
+fn set_hovered_rich_link(memo: &mut RowMemo, next: Option<(MessageId, Range<usize>)>) -> bool {
+    if memo.hovered_rich_link == next {
+        return false;
+    }
+    memo.hovered_rich_link = next;
+    memo.rich_link_hover_epoch = memo.rich_link_hover_epoch.wrapping_add(1);
+    true
 }
 
 pub(crate) fn render_rich_layout(
@@ -541,6 +554,92 @@ pub(crate) fn render_rich_layout(
         let menu_ranges = plan.click_ranges.clone();
         let menu_actions = plan.actions.clone();
         let menu_host = ctx.video_host.clone();
+        let has_labelled_link =
+            plan.click_ranges
+                .iter()
+                .zip(plan.actions.iter())
+                .any(|(range, action)| {
+                    matches!(
+                        action,
+                        RichClick::Link(url)
+                            if plan
+                                .text
+                                .get(range.clone())
+                                .is_some_and(|label| label != url.as_ref())
+                    )
+                });
+        let tooltip_text = has_labelled_link.then(|| plan.text.clone());
+        let tooltip_ranges = has_labelled_link.then(|| plan.click_ranges.clone());
+        let tooltip_actions = has_labelled_link.then(|| plan.actions.clone());
+        let mut itext = InteractiveText::new(("msg-itext", itext_id), styled)
+            .on_click_shared(click_ranges.clone(), move |range_ix, window, cx| {
+                if text_selection.borrow().has_selection() {
+                    return;
+                }
+                let Some(action) = actions.get(range_ix) else {
+                    return;
+                };
+                match action {
+                    RichClick::Link(url) => open_message_link(url.to_string(), cx),
+                    RichClick::Channel(channel_id, clan_hint) => {
+                        navigate_to_channel(*channel_id, *clan_hint, locale.as_ref(), cx)
+                    }
+                    RichClick::Mention(user_id) => {
+                        let Some(context) = profile_context else {
+                            return;
+                        };
+                        let position = window.mouse_position();
+                        let popover = cx.new(|cx| {
+                            UserProfilePopover::new(
+                                *user_id,
+                                context,
+                                settings.clone(),
+                                avatar_cache.clone(),
+                                window,
+                                cx,
+                            )
+                        });
+                        let _ = host.update(cx, move |this, cx| {
+                            this.set_mention_popover(popover, position, window, cx);
+                        });
+                    }
+                }
+            })
+            .on_hover(move |index, _, _, cx| {
+                let next = index.and_then(|offset| {
+                    click_ranges
+                        .iter()
+                        .zip(hover_actions.iter())
+                        .find_map(|(range, action)| {
+                            if !range.contains(&offset) {
+                                return None;
+                            }
+                            match action {
+                                RichClick::Link(_) | RichClick::Channel(..) => {
+                                    Some((message_id, range.clone()))
+                                }
+                                RichClick::Mention(_) => None,
+                            }
+                        })
+                });
+                if !set_hovered_rich_link(&mut row_memo.borrow_mut(), next) {
+                    return;
+                }
+                let _ = hover_host.update(cx, |_, cx| cx.notify());
+            });
+        if let (Some(tooltip_text), Some(tooltip_ranges), Some(tooltip_actions)) =
+            (tooltip_text, tooltip_ranges, tooltip_actions)
+        {
+            itext = itext.tooltip(move |index, window, cx| {
+                let url = labelled_link_tooltip_at(
+                    tooltip_text.as_ref(),
+                    &tooltip_ranges,
+                    &tooltip_actions,
+                    index,
+                )?;
+                Some(ui::Tooltip::text(url)(window, cx))
+            });
+        }
         div()
             .id(("msg-link-hover", msg.row_anchor_id.0 as usize))
             .max_w_full()
@@ -572,66 +671,7 @@ pub(crate) fn render_rich_layout(
                     let _ = clear_hover_host.update(cx, |_, cx| cx.notify());
                 }
             })
-            .child(
-                InteractiveText::new(("msg-itext", itext_id), styled)
-                    .on_click_shared(click_ranges.clone(), move |range_ix, window, cx| {
-                        if text_selection.borrow().has_selection() {
-                            return;
-                        }
-                        let Some(action) = actions.get(range_ix) else {
-                            return;
-                        };
-                        match action {
-                            RichClick::Link(url) => open_message_link(url.to_string(), cx),
-                            RichClick::Channel(channel_id, clan_hint) => {
-                                navigate_to_channel(*channel_id, *clan_hint, locale.as_ref(), cx)
-                            }
-                            RichClick::Mention(user_id) => {
-                                let Some(context) = profile_context else {
-                                    return;
-                                };
-                                let position = window.mouse_position();
-                                let popover = cx.new(|cx| {
-                                    UserProfilePopover::new(
-                                        *user_id,
-                                        context,
-                                        settings.clone(),
-                                        avatar_cache.clone(),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                                let _ = host.update(cx, move |this, cx| {
-                                    this.set_mention_popover(popover, position, window, cx);
-                                });
-                            }
-                        }
-                    })
-                    .on_hover(move |index, _, _, cx| {
-                        let next = index.and_then(|offset| {
-                            click_ranges.iter().zip(hover_actions.iter()).find_map(
-                                |(range, action)| {
-                                    if !range.contains(&offset) {
-                                        return None;
-                                    }
-                                    match action {
-                                        RichClick::Link(_) | RichClick::Channel(..) => {
-                                            Some((message_id, range.clone()))
-                                        }
-                                        RichClick::Mention(_) => None,
-                                    }
-                                },
-                            )
-                        });
-                        let mut memo = row_memo.borrow_mut();
-                        if memo.hovered_rich_link == next {
-                            return;
-                        }
-                        memo.hovered_rich_link = next;
-                        drop(memo);
-                        let _ = hover_host.update(cx, |_, cx| cx.notify());
-                    }),
-            )
+            .child(itext)
             .into_any_element()
     };
 
@@ -894,6 +934,7 @@ fn render_selectable_segmented_spans(
                                     .when(style.bold, |d| d.font_weight(FontWeight::BOLD))
                                     .when(style.italic, |d| d.italic())
                                     .when(style.strike, |d| d.line_through())
+                                    .when(style.underline, |d| d.underline())
                                     .child(styled),
                             );
                         }
@@ -940,6 +981,7 @@ fn render_selectable_segmented_spans(
             }
             MessageSpan::Link { text, url, kind } if *kind == LinkKind::Plain => {
                 let resolved = SharedString::from(resolve_link_url(url, text));
+                let is_labelled = text.as_ref() != resolved.as_ref();
                 let link_range = base..base + text.len();
                 let link_hovered = ctx
                     .row_memo
@@ -997,6 +1039,9 @@ fn render_selectable_segmented_spans(
                                     gpui::MouseButton::Right,
                                     note_context_link(ctx, msg.id, resolved.clone()),
                                 )
+                                .when(is_labelled, |link| {
+                                    link.tooltip(ui::Tooltip::text(resolved.clone()))
+                                })
                                 .on_click(move |_, _, cx| {
                                     if !selection.borrow().has_selection() {
                                         open_message_link(target.to_string(), cx);
@@ -2026,6 +2071,7 @@ fn append_span(
                 .when(style.bold, |d| d.font_weight(FontWeight::BOLD))
                 .when(style.italic, |d| d.italic())
                 .when(style.strike, |d| d.line_through())
+                .when(style.underline, |d| d.underline())
                 .text_color(body_color)
                 .child(text.clone()),
         ),
@@ -3284,6 +3330,24 @@ fn rich_link_at(
         })
 }
 
+fn labelled_link_tooltip_at(
+    text: &str,
+    ranges: &[Range<usize>],
+    actions: &[RichClick],
+    index: usize,
+) -> Option<SharedString> {
+    ranges
+        .iter()
+        .zip(actions)
+        .find_map(|(range, action)| match action {
+            RichClick::Link(url) if range.contains(&index) => {
+                let label = text.get(range.clone())?;
+                (label != url.as_ref()).then(|| url.clone())
+            }
+            _ => None,
+        })
+}
+
 fn note_context_link(
     ctx: &RowCtx,
     message_id: MessageId,
@@ -3312,6 +3376,23 @@ pub(crate) fn open_message_link(url: String, cx: &mut App) {
     if let Some(store) = PlatformStore::try_global(cx) {
         let _ = store.read(cx).open_url_external(&url);
     }
+}
+
+fn is_hover_labelled_link(text: &str, range: &Range<usize>, url: &str) -> bool {
+    text.get(range.clone())
+        .is_some_and(|label| label.chars().filter(|&ch| ch != '\u{2060}').ne(url.chars()))
+}
+
+fn hover_labelled_link_tooltip_at(
+    text: &str,
+    ranges: &[Range<usize>],
+    urls: &[String],
+    index: usize,
+) -> Option<SharedString> {
+    ranges.iter().zip(urls).find_map(|(range, url)| {
+        (range.contains(&index) && is_hover_labelled_link(text, range, url))
+            .then(|| SharedString::from(url.clone()))
+    })
 }
 
 pub(crate) fn interactive_link_text(
@@ -3371,8 +3452,51 @@ impl RenderOnce for HoverLinkText {
             .collect();
         let hover_ranges = ranges.clone();
         let set_hover = hovered.clone();
+        let has_labelled_link = ranges
+            .iter()
+            .zip(urls.iter())
+            .any(|(range, url)| is_hover_labelled_link(self.text.as_ref(), range, url));
+        let tooltip_text = has_labelled_link.then(|| self.text.clone());
+        let tooltip_ranges = has_labelled_link.then(|| ranges.clone());
+        let tooltip_urls = has_labelled_link.then(|| urls.clone());
+        let mut itext = InteractiveText::new(
+            (
+                "hover-link-text",
+                hovered_ix.map_or(0usize, |ix| ix.saturating_add(1)),
+            ),
+            StyledText::new(self.text).with_highlights(highlights),
+        )
+        .on_click(ranges, move |index, _, cx| {
+            if let Some(url) = urls.get(index) {
+                cx.stop_propagation();
+                open_message_link(url.clone(), cx);
+            }
+        })
+        .on_hover(move |offset, _, _, cx| {
+            let next =
+                offset.and_then(|offset| hover_ranges.iter().position(|r| r.contains(&offset)));
+            set_hover.update(cx, |ix, cx| {
+                if *ix != next {
+                    *ix = next;
+                    cx.notify();
+                }
+            });
+        });
+        if let (Some(tooltip_text), Some(tooltip_ranges), Some(tooltip_urls)) =
+            (tooltip_text, tooltip_ranges, tooltip_urls)
+        {
+            itext = itext.tooltip(move |index, window, cx| {
+                let url = hover_labelled_link_tooltip_at(
+                    tooltip_text.as_ref(),
+                    &tooltip_ranges,
+                    &tooltip_urls,
+                    index,
+                )?;
+                Some(ui::Tooltip::text(url)(window, cx))
+            });
+        }
         div()
-            .id(self.id.clone())
+            .id(self.id)
             .on_hover(move |is_hovered, _, cx| {
                 if !*is_hovered {
                     hovered.update(cx, |ix, cx| {
@@ -3382,28 +3506,7 @@ impl RenderOnce for HoverLinkText {
                     });
                 }
             })
-            .child(
-                InteractiveText::new(
-                    self.id,
-                    StyledText::new(self.text).with_highlights(highlights),
-                )
-                .on_click(ranges, move |index, _, cx| {
-                    if let Some(url) = urls.get(index) {
-                        cx.stop_propagation();
-                        open_message_link(url.clone(), cx);
-                    }
-                })
-                .on_hover(move |offset, _, _, cx| {
-                    let next = offset
-                        .and_then(|offset| hover_ranges.iter().position(|r| r.contains(&offset)));
-                    set_hover.update(cx, |ix, cx| {
-                        if *ix != next {
-                            *ix = next;
-                            cx.notify();
-                        }
-                    });
-                }),
-            )
+            .child(itext)
             .into_any_element()
     }
 }
@@ -3535,6 +3638,7 @@ fn link_element(
     link_key: usize,
 ) -> AnyElement {
     let resolved = SharedString::from(resolve_link_url(url, text));
+    let is_labelled = text != resolved.as_ref();
     let group_name = SharedString::from(format!("msg-link-{link_key}"));
     let url_for_click = resolved.clone();
     let mut container = div()
@@ -3542,6 +3646,9 @@ fn link_element(
         .group(group_name.clone())
         .cursor_pointer()
         .text_color(color)
+        .when(is_labelled, |link| {
+            link.tooltip(ui::Tooltip::text(resolved.clone()))
+        })
         .on_click(move |_, _, cx| {
             if selection
                 .as_ref()
@@ -3844,6 +3951,17 @@ mod tests {
 
         let replacement = std::sync::Arc::new((*layout).clone());
         assert!(!rich_text_plan_matches(&plan, &replacement, colors, false));
+    }
+
+    #[test]
+    fn styled_underline_run_sets_underline_highlight() {
+        let palette = test_palette();
+        let style = mezon_store::InlineStyle {
+            underline: true,
+            ..Default::default()
+        };
+        let highlight = rich_run_highlight(RichRunKind::Styled(style), &palette);
+        assert!(highlight.underline.is_some());
     }
 
     #[test]
@@ -4617,5 +4735,111 @@ mod emoji_layout_tests {
         assert!(social_poster(LinkKind::TikTok, "https://evil.tld/tiktok.com/").is_none());
         assert!(social_poster(LinkKind::TikTok, "https://www.tiktok.com/@a/video/123").is_some());
         assert!(social_poster(LinkKind::TikTok, "https://vm.tiktok.com/ZSjnnkQeP/").is_some());
+    }
+
+    #[test]
+    fn labelled_link_tooltip_at_returns_url_only_for_labelled_links() {
+        use super::labelled_link_tooltip_at;
+        use mezon_store::{ChannelId, RichClick, UserId};
+
+        let text = "see Mezon and https://mezon.ai and @bob #gen";
+        let labelled_start = text.find("Mezon").expect("labelled");
+        let labelled_end = labelled_start + "Mezon".len();
+        let bare_start = text.find("https://mezon.ai").expect("bare");
+        let bare_end = bare_start + "https://mezon.ai".len();
+        let mention_start = text.find("@bob").expect("mention");
+        let mention_end = mention_start + "@bob".len();
+        let channel_start = text.find("#gen").expect("channel");
+        let channel_end = channel_start + "#gen".len();
+
+        let ranges = [
+            labelled_start..labelled_end,
+            bare_start..bare_end,
+            mention_start..mention_end,
+            channel_start..channel_end,
+        ];
+        let actions = [
+            RichClick::Link(SharedString::from("https://mezon.ai")),
+            RichClick::Link(SharedString::from("https://mezon.ai")),
+            RichClick::Mention(UserId(1)),
+            RichClick::Channel(ChannelId(2), None),
+        ];
+
+        assert_eq!(
+            labelled_link_tooltip_at(text, &ranges, &actions, labelled_start),
+            Some(SharedString::from("https://mezon.ai"))
+        );
+        assert_eq!(
+            labelled_link_tooltip_at(text, &ranges, &actions, labelled_end - 1),
+            Some(SharedString::from("https://mezon.ai"))
+        );
+        assert_eq!(labelled_link_tooltip_at(text, &ranges, &actions, 0), None);
+        assert_eq!(
+            labelled_link_tooltip_at(text, &ranges, &actions, bare_start),
+            None
+        );
+        assert_eq!(
+            labelled_link_tooltip_at(text, &ranges, &actions, mention_start),
+            None
+        );
+        assert_eq!(
+            labelled_link_tooltip_at(text, &ranges, &actions, channel_start),
+            None
+        );
+    }
+
+    #[test]
+    fn set_hovered_rich_link_bumps_epoch_only_on_change() {
+        use super::super::context::RowMemo;
+        use super::set_hovered_rich_link;
+        use mezon_store::MessageId;
+
+        let mut memo = RowMemo::default();
+        let msg = MessageId(1);
+        assert!(set_hovered_rich_link(&mut memo, Some((msg, 0..4))));
+        assert_eq!(memo.rich_link_hover_epoch, 1);
+        assert!(!set_hovered_rich_link(&mut memo, Some((msg, 0..4))));
+        assert_eq!(memo.rich_link_hover_epoch, 1);
+        assert!(set_hovered_rich_link(&mut memo, Some((msg, 10..15))));
+        assert_eq!(memo.rich_link_hover_epoch, 2);
+        assert!(set_hovered_rich_link(&mut memo, None));
+        assert_eq!(memo.rich_link_hover_epoch, 3);
+
+        memo.rich_link_hover_epoch = u32::MAX;
+        assert!(set_hovered_rich_link(&mut memo, Some((msg, 0..4))));
+        assert_eq!(memo.rich_link_hover_epoch, 0);
+    }
+
+    #[test]
+    fn hover_labelled_link_tooltip_at_ignores_bare_and_word_joined_urls() {
+        use super::hover_labelled_link_tooltip_at;
+
+        let text = "Docs https://mezon.ai h\u{2060}ttps://mezon.ai";
+        let labelled = 0..4;
+        let bare = 5..21;
+        let joined = 22..text.len();
+        let ranges = [labelled.clone(), bare.clone(), joined.clone()];
+        let urls = vec![
+            "https://mezon.ai/docs".to_string(),
+            "https://mezon.ai".to_string(),
+            "https://mezon.ai".to_string(),
+        ];
+
+        assert_eq!(
+            hover_labelled_link_tooltip_at(text, &ranges, &urls, 1),
+            Some(SharedString::from("https://mezon.ai/docs"))
+        );
+        assert_eq!(
+            hover_labelled_link_tooltip_at(text, &ranges, &urls, 6),
+            None
+        );
+        assert_eq!(
+            hover_labelled_link_tooltip_at(text, &ranges, &urls, joined.start + 1),
+            None
+        );
+        assert_eq!(
+            hover_labelled_link_tooltip_at(text, &ranges, &urls, 4),
+            None
+        );
     }
 }

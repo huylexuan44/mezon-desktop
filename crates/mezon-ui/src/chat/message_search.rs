@@ -1341,6 +1341,7 @@ fn render_search_spans(
                         .when(style.bold, |d| d.font_weight(FontWeight::BOLD))
                         .when(style.italic, |d| d.italic())
                         .when(style.strike, |d| d.line_through())
+                        .when(style.underline, |d| d.underline())
                         .child(text.to_string()),
                 );
             }
@@ -1414,6 +1415,7 @@ fn search_link_element(
     link_index: &mut usize,
 ) -> gpui::AnyElement {
     let open_url = url.to_string();
+    let tooltip_url = (text != url).then(|| SharedString::from(url.to_string()));
     let index = *link_index;
     *link_index += 1;
     let mut link = div()
@@ -1421,6 +1423,9 @@ fn search_link_element(
         .flex_none()
         .cursor_pointer()
         .text_color(color)
+        .when_some(tooltip_url, |link, tooltip_url| {
+            link.tooltip(ui::Tooltip::text(tooltip_url))
+        })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
             open_message_link(open_url.clone(), cx);

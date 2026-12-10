@@ -11784,6 +11784,16 @@ fn reply_reference_content(msg: &Message) -> String {
         })
 }
 
+fn content_may_have_labelled_link(content: &mezon_client::transport::ApiMessageContent) -> bool {
+    content.t.contains("](")
+        && content.mk.iter().any(|tok| {
+            matches!(
+                tok.kind.as_deref(),
+                Some("lk" | "lk_yt" | "lk_fb" | "lk_tt")
+            )
+        })
+}
+
 fn message_reference_from_api(
     r: &mezon_client::transport::ApiMessageRef,
     cfg: Option<&AppConfig>,
@@ -11811,7 +11821,11 @@ fn message_reference_from_api(
     let content_preview = crate::message::reply_preview_line(&content).into();
     let preview_spans = parsed
         .as_ref()
-        .filter(|content| !content.hg.is_empty() || !content.ej.is_empty())
+        .filter(|content| {
+            !content.hg.is_empty()
+                || !content.ej.is_empty()
+                || content_may_have_labelled_link(content)
+        })
         .map(|content| {
             let spans = parse_spans(content);
             let mut preview_spans = crate::message::reply_preview_spans(&spans);
@@ -14105,6 +14119,7 @@ mod tests {
                         bold: true,
                         italic: false,
                         strike: true,
+                        underline: false,
                     },
                 },
                 MessageSpan::Bold(" c".into()),
@@ -14120,6 +14135,7 @@ mod tests {
                     bold: false,
                     italic: true,
                     strike: false,
+                    underline: false,
                 },
             }]
         );
@@ -15694,6 +15710,33 @@ mod tests {
                     src: SharedString::default(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn api_reply_reference_renders_labelled_link_as_label() {
+        let reference = mezon_client::transport::ApiMessageRef {
+            message_ref_id: 10,
+            content: r#"{"t":"see [docs](https://mezon.ai/docs) now","mk":[{"type":"lk","s":11,"e":32}]}"#.into(),
+            ..Default::default()
+        };
+
+        let mapped = message_reference_from_api(&reference, None);
+        assert_eq!(
+            mapped.preview_spans,
+            vec![MessageSpan::Text("see docs now".into())]
+        );
+
+        let bare = mezon_client::transport::ApiMessageRef {
+            message_ref_id: 11,
+            content: r#"{"t":"see https://mezon.ai/docs now","mk":[{"type":"lk","s":4,"e":25}]}"#
+                .into(),
+            ..Default::default()
+        };
+        assert!(
+            message_reference_from_api(&bare, None)
+                .preview_spans
+                .is_empty()
         );
     }
 

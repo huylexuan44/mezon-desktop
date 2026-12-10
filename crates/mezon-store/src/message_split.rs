@@ -152,6 +152,42 @@ fn utf16_prefix_offsets(chars: &[char]) -> Vec<i32> {
     out
 }
 
+fn labelled_link_range(chars: &[char], start: usize, end: usize) -> Option<(usize, usize)> {
+    if start < 3 || end <= start || end >= chars.len() {
+        return None;
+    }
+    if chars[start - 2] != ']' || chars[start - 1] != '(' || chars[end] != ')' {
+        return None;
+    }
+    let mut open = None;
+    let mut i = start - 3;
+    loop {
+        let ch = chars[i];
+        if ch == '[' {
+            open = Some(i);
+            break;
+        }
+        if ch == ']' || ch == '\n' {
+            break;
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    let open = open?;
+    if open > 0 && chars[open - 1] == '!' {
+        return None;
+    }
+    if !chars[open + 1..start - 2]
+        .iter()
+        .any(|c| !c.is_whitespace())
+    {
+        return None;
+    }
+    Some((open, end + 1))
+}
+
 fn build_atomic_ranges(
     chars: &[char],
     u16_at: &[i32],
@@ -179,7 +215,14 @@ fn build_atomic_ranges(
     for span in spans {
         if span.marker == 0 {
             if span.start < span.end && span.end <= n {
-                raw.push((span.start, span.end));
+                if matches!(span.kind, "lk" | "lk_yt" | "lk_fb" | "lk_tt")
+                    && let Some((open, close_end)) =
+                        labelled_link_range(chars, span.start, span.end)
+                {
+                    raw.push((open, close_end));
+                } else {
+                    raw.push((span.start, span.end));
+                }
             }
         } else {
             let open_end = (span.start + span.marker + 1).min(span.end);
@@ -401,7 +444,7 @@ fn part_json_bytes(text: &str, content: &OutgoingContent) -> usize {
 }
 
 fn is_style_span(span: MarkdownSpan) -> bool {
-    matches!(span.kind, "b" | "i" | "st")
+    matches!(span.kind, "b" | "i" | "st" | "u")
 }
 
 fn part_has_span_interior(
@@ -1014,6 +1057,20 @@ mod tests {
     }
 
     #[test]
+    fn reopened_underline_style_strips_cleanly_across_part_boundary() {
+        let text = format!("__{}  {}__", "a".repeat(1499), "b".repeat(1500));
+        let parts = split_outgoing(&text, &OutgoingContent::default(), 1500, 0);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].text, format!("__{}__", "b".repeat(1500)));
+        for part in &parts {
+            let stripped = strip_markdown(&part.text);
+            assert_eq!(stripped.markdowns.len(), 1);
+            assert_eq!(stripped.markdowns[0].kind, "u");
+            assert!(!stripped.text.contains('_'));
+        }
+    }
+
+    #[test]
     fn whitespace_only_tail_collapses_to_one_shortened_part() {
         let text = format!("```{}\n\n{}\n```", "a".repeat(1000), " ".repeat(1200));
         let parts = split_outgoing(&text, &OutgoingContent::default(), 2048, 0);
@@ -1046,5 +1103,19 @@ mod tests {
         let stripped = strip_markdown(&reopen_parts[1].text);
         assert_eq!(stripped.markdowns.len(), 1);
         assert_eq!(stripped.markdowns[0].kind, "pre");
+    }
+
+    #[test]
+    fn split_outgoing_keeps_labelled_link_atomic() {
+        let link = "[click here for the full documentation](https://mezon.ai/docs/guide)";
+        let prefix = format!("{} ", "a".repeat(25));
+        let suffix = format!(" {}", "b".repeat(25));
+        let text = format!("{prefix}{link}{suffix}");
+        let parts = split_outgoing(&text, &OutgoingContent::default(), 70, 0);
+        assert!(parts.len() >= 2);
+        assert!(
+            parts.iter().any(|p| p.text.contains(link)),
+            "labelled link was split across parts: {parts:?}"
+        );
     }
 }

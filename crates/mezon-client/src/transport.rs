@@ -3923,8 +3923,7 @@ fn style_run_end(chars: &[char], pos: usize, end: usize, prot_end: &[usize]) -> 
 
 fn valid_style_marker(ch: char, len: usize) -> bool {
     match ch {
-        '*' => (1..=3).contains(&len),
-        '_' => len == 1,
+        '*' | '_' => (1..=3).contains(&len),
         '~' => len == 2,
         _ => false,
     }
@@ -3947,7 +3946,7 @@ fn can_open_style(chars: &[char], pos: usize, run_end: usize, end: usize) -> boo
 
 fn is_intraword_marker(chars: &[char], pos: usize, len: usize) -> bool {
     let ch = chars[pos];
-    (ch == '_' || (ch == '*' && len == 1)) && pos > 0 && chars[pos - 1].is_alphanumeric()
+    len == 1 && (ch == '_' || ch == '*') && pos > 0 && chars[pos - 1].is_alphanumeric()
 }
 
 fn can_close_style(chars: &[char], open_end: usize, close: usize, close_end: usize) -> bool {
@@ -3957,7 +3956,7 @@ fn can_close_style(chars: &[char], open_end: usize, close: usize, close_end: usi
     if !chars[open_end..close].iter().any(|c| !c.is_whitespace()) {
         return false;
     }
-    let closes_intraword = chars[close] == '_' || (chars[close] == '*' && close_end - close == 1);
+    let closes_intraword = close_end - close == 1 && (chars[close] == '_' || chars[close] == '*');
     if closes_intraword && close_end < chars.len() && chars[close_end].is_alphanumeric() {
         return false;
     }
@@ -4067,6 +4066,26 @@ fn scan_styles(
                     start: i,
                     end: match_end,
                     marker: 1,
+                }),
+                ('_', 3) => {
+                    out.push(MarkdownMatch {
+                        kind: "u",
+                        start: i,
+                        end: match_end,
+                        marker: 3,
+                    });
+                    out.push(MarkdownMatch {
+                        kind: "i",
+                        start: i,
+                        end: match_end,
+                        marker: 3,
+                    });
+                }
+                ('_', 2) => out.push(MarkdownMatch {
+                    kind: "u",
+                    start: i,
+                    end: match_end,
+                    marker: 2,
                 }),
                 ('~', 2) => out.push(MarkdownMatch {
                     kind: "st",
@@ -13201,13 +13220,55 @@ mod tests {
             "a *b*c d",
             "snake_case_name",
             "a_b_c",
-            "__x__",
-            "___x___",
         ] {
             let out = strip_markdown(raw);
             assert_eq!(out.text, raw);
             assert!(out.markdowns.is_empty());
         }
+    }
+
+    #[test]
+    fn strip_markdown_handles_underline_and_underline_italic() {
+        let under = strip_markdown("__u__ x");
+        assert_eq!(under.text, "u x");
+        assert_eq!(under.markdowns, vec![md("u", 0, 1)]);
+
+        let under_italic = strip_markdown("___ui___");
+        assert_eq!(under_italic.text, "ui");
+        assert_eq!(under_italic.markdowns, vec![md("u", 0, 2), md("i", 0, 2)]);
+
+        let intraword = strip_markdown("a__b__c");
+        assert_eq!(intraword.text, "abc");
+        assert_eq!(intraword.markdowns, vec![md("u", 1, 2)]);
+
+        let vn_intraword = strip_markdown("gạch__chân__");
+        assert_eq!(vn_intraword.text, "gạchchân");
+        assert_eq!(vn_intraword.markdowns, vec![md("u", 4, 8)]);
+
+        let bold_under = strip_markdown("**__bu__**");
+        assert_eq!(bold_under.text, "bu");
+        assert_eq!(bold_under.markdowns, vec![md("b", 0, 2), md("u", 0, 2)]);
+
+        let sent = build_send_content(
+            "__u__ @_bob_",
+            &[OutgoingMention {
+                user_id: "7".into(),
+                username: "_bob_".into(),
+                s: 6,
+                e: 12,
+                ..Default::default()
+            }],
+            &OutgoingHashtags::default(),
+            &[],
+        );
+        assert_eq!(sent.text, "u @_bob_");
+        assert_eq!(sent.markdowns, vec![md("u", 0, 1)]);
+        assert_eq!(sent.mentions[0].s, 2);
+        assert_eq!(sent.mentions[0].e, 8);
+
+        let direct = strip_markdown_protected("@__bob__", &[(0, 8)]);
+        assert_eq!(direct.text, "@__bob__");
+        assert!(direct.markdowns.is_empty());
     }
 
     #[test]
