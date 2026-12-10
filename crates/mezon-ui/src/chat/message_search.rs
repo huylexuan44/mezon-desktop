@@ -1770,30 +1770,50 @@ fn search_merge_content_highlights(
     gpui::combine_highlights(highlights, queries).collect()
 }
 
+fn search_fold_char(ch: char) -> impl Iterator<Item = char> {
+    ch.to_lowercase()
+        .map(|lower| if lower == 'ς' { 'σ' } else { lower })
+}
+
 fn search_highlight_ranges(text: &str, terms: &[String]) -> Vec<Range<usize>> {
     if terms.is_empty() || text.is_empty() {
         return Vec::new();
     }
     let mut lower = String::with_capacity(text.len());
-    let mut origin: Vec<Range<usize>> = Vec::with_capacity(text.len());
-    for (index, ch) in text.char_indices() {
-        let char_range = index..index + ch.len_utf8();
-        for lower_ch in ch.to_lowercase() {
-            lower.push(lower_ch);
-            origin.extend(std::iter::repeat_n(char_range.clone(), lower_ch.len_utf8()));
+    let mut aligned = true;
+    for ch in text.chars() {
+        let before = lower.len();
+        let mut count = 0;
+        for folded in search_fold_char(ch) {
+            lower.push(folded);
+            count += 1;
         }
+        aligned &= count == 1 && lower.len() - before == ch.len_utf8();
     }
+    let origin: Option<Vec<Range<usize>>> = (!aligned).then(|| {
+        let mut origin = Vec::with_capacity(lower.len());
+        for (index, ch) in text.char_indices() {
+            let char_range = index..index + ch.len_utf8();
+            for folded in search_fold_char(ch) {
+                origin.extend(std::iter::repeat_n(char_range.clone(), folded.len_utf8()));
+            }
+        }
+        origin
+    });
     let mut ranges = Vec::new();
     for term in terms {
         if term.chars().count() < 2 {
             continue;
         }
-        let needle = term.to_lowercase();
+        let needle: String = term.chars().flat_map(search_fold_char).collect();
         let mut start = 0;
         while let Some(rel) = lower[start..].find(&needle) {
             let begin = start + rel;
             let end = begin + needle.len();
-            ranges.push(origin[begin].start..origin[end - 1].end);
+            ranges.push(match &origin {
+                Some(origin) => origin[begin].start..origin[end - 1].end,
+                None => begin..end,
+            });
             start = end;
         }
     }
@@ -3359,6 +3379,29 @@ mod search_highlight_range_tests {
     fn match_on_changed_char_covers_whole_original_char() {
         assert_eq!(highlighted("İstanbul", &["i̇st"]), vec!["İst"]);
         assert_eq!(highlighted("\u{212A}elvin", &["kel"]), vec!["\u{212A}el"]);
+    }
+
+    #[test]
+    fn greek_final_sigma_matches_in_any_case() {
+        assert_eq!(highlighted("ΟΔΟΣ", &["ΟΔΟΣ"]), vec!["ΟΔΟΣ"]);
+        assert_eq!(highlighted("ΟΔΟΣ", &["οδος"]), vec!["ΟΔΟΣ"]);
+        assert_eq!(highlighted("οδος", &["ΟΔΟΣ"]), vec!["οδος"]);
+        assert_eq!(highlighted("οδος", &["οδος"]), vec!["οδος"]);
+        assert_eq!(highlighted("ΟΔΟΣ ΚΑΛΟΣ", &["ΚΑΛΟΣ"]), vec!["ΚΑΛΟΣ"]);
+    }
+
+    #[test]
+    fn greek_sigma_with_shifting_chars_maps_to_original_text() {
+        assert_eq!(highlighted("İİ ΟΔΟΣ", &["οδος"]), vec!["ΟΔΟΣ"]);
+        assert_eq!(highlighted("\u{212A} οδος", &["ΟΔΟΣ"]), vec!["οδος"]);
+    }
+
+    #[test]
+    fn overlapping_terms_are_merged() {
+        assert_eq!(
+            highlighted("hello world", &["hello", "lo wo"]),
+            vec!["hello wo"]
+        );
     }
 
     #[test]
