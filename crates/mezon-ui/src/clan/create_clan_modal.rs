@@ -1,10 +1,10 @@
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AsyncApp, Context, Entity, EntityId, FocusHandle, Focusable,
-    PathPromptOptions, SharedString, Subscription, Task, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, PathPromptOptions,
+    SharedString, Subscription, Task, Window, div, img, prelude::*, px, rgb,
 };
 use mezon_store::{
-    ChannelList, ClanId, ClanImageMimeType, ClanList, ClanSaveError, ClanTemplateError,
-    MAX_CLAN_LOGO_BYTES, Settings, is_valid_clan_name,
+    ChannelList, ClanId, ClanList, ClanSaveError, ClanTemplateError, MAX_CLAN_LOGO_BYTES, Settings,
+    is_valid_clan_name,
 };
 
 use crate::app::shell::Shell;
@@ -14,6 +14,7 @@ use crate::components::primitives::{
 };
 use crate::image_cache::LruImageCache;
 use crate::theme::ActiveTheme;
+use crate::util::image_pick::{ImagePickError, ImagePickLimit};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModalStep {
@@ -34,61 +35,11 @@ const LOGO_SIZE: f32 = 81.;
 const LOGO_HOVER_GROUP: &str = "create-clan-logo";
 const BYTES_PER_MB: u64 = 1_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LogoError {
-    UnsupportedType,
-    TooLarge,
-    UploadFailed,
-}
-
-impl LogoError {
-    fn from_upload(error: &str) -> Self {
-        if error == "Unsupported image file type" {
-            Self::UnsupportedType
-        } else {
-            Self::UploadFailed
-        }
-    }
-
-    fn show(self, locale: &str, window: AnyWindowHandle, cx: &mut AsyncApp) {
-        let (title, content) = match self {
-            Self::UnsupportedType => (
-                mezon_i18n::t(locale, "common.onlyImageFiles"),
-                mezon_i18n::t(locale, "common.uploadImageTypes").to_string(),
-            ),
-            Self::TooLarge => (
-                mezon_i18n::t(locale, "common.filesTooPowerful"),
-                mezon_i18n::t(locale, "common.maxFileSize").replace(
-                    "{{sizeLimit}}",
-                    &format!("{} MB", MAX_CLAN_LOGO_BYTES / BYTES_PER_MB),
-                ),
-            ),
-            Self::UploadFailed => {
-                let message = mezon_i18n::t(locale, "clan.createClanModal.logoUploadFailed");
-                cx.update(|cx| {
-                    Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
-                });
-                return;
-            }
-        };
-        let _ = window.update(cx, |_, window, cx| {
-            Shell::global(cx).update(cx, |shell, cx| {
-                shell.show_upload_limit(title, content, window, cx);
-            });
-        });
-    }
-}
-
-fn check_logo_file(extension: &str, size: Option<u64>) -> Result<(), LogoError> {
-    if !ClanImageMimeType::is_allowed_extension(extension) {
-        return Err(LogoError::UnsupportedType);
-    }
-    match size {
-        None => Err(LogoError::UploadFailed),
-        Some(size) if size > MAX_CLAN_LOGO_BYTES => Err(LogoError::TooLarge),
-        Some(_) => Ok(()),
-    }
-}
+const LOGO_LIMIT: ImagePickLimit = ImagePickLimit {
+    max_bytes: MAX_CLAN_LOGO_BYTES,
+    bytes_per_mb: BYTES_PER_MB,
+    upload_failed_key: "clan.createClanModal.logoUploadFailed",
+};
 
 pub struct CreateClanModal {
     focus_handle: FocusHandle,
@@ -246,9 +197,9 @@ impl CreateClanModal {
             let file_size = cx
                 .background_spawn(async move { std::fs::metadata(&path_buf).ok().map(|m| m.len()) })
                 .await;
-            if let Err(error) = check_logo_file(&ext, file_size) {
+            if let Err(error) = LOGO_LIMIT.check(&ext, file_size) {
                 tracing::warn!("logo pick rejected: {error:?}, .{ext}, {file_size:?} bytes");
-                error.show(&locale, window, cx);
+                error.show(&LOGO_LIMIT, &locale, window, cx);
                 let _ = this.update(cx, finish);
                 return;
             }
@@ -275,7 +226,7 @@ impl CreateClanModal {
                 }
                 Err(e) => {
                     tracing::error!("logo upload failed: {e}");
-                    LogoError::from_upload(&e).show(&locale, window, cx);
+                    ImagePickError::from_upload(&e).show(&LOGO_LIMIT, &locale, window, cx);
                     let _ = this.update(cx, finish);
                 }
             }
@@ -778,63 +729,21 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use gpui::{Empty, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
     #[test]
     fn a_logo_is_rejected_for_its_type_before_its_size() {
         let too_large = Some(MAX_CLAN_LOGO_BYTES + 1);
         assert_eq!(
-            check_logo_file("pdf", too_large),
-            Err(LogoError::UnsupportedType)
+            LOGO_LIMIT.check("pdf", too_large),
+            Err(ImagePickError::UnsupportedType)
         );
         assert_eq!(
-            check_logo_file("", Some(1)),
-            Err(LogoError::UnsupportedType)
+            LOGO_LIMIT.check("png", too_large),
+            Err(ImagePickError::TooLarge)
         );
-        assert_eq!(check_logo_file("png", too_large), Err(LogoError::TooLarge));
-        assert_eq!(check_logo_file("png", None), Err(LogoError::UploadFailed));
-        assert_eq!(check_logo_file("png", Some(MAX_CLAN_LOGO_BYTES)), Ok(()));
-    }
-
-    #[test]
-    fn a_renamed_non_image_is_reported_as_a_wrong_type() {
-        let path = std::env::temp_dir().join(format!("mezon-fake-logo-{}.png", std::process::id()));
-        std::fs::write(&path, b"not an image").expect("write temp file");
-        let error = mezon_store::validate_clan_image_file(&path, MAX_CLAN_LOGO_BYTES)
-            .expect_err("non-image bytes must fail");
-        let _ = std::fs::remove_file(path);
-        assert_eq!(LogoError::from_upload(&error), LogoError::UnsupportedType);
-        assert_eq!(
-            LogoError::from_upload("network timeout"),
-            LogoError::UploadFailed
-        );
-    }
-
-    #[gpui::test]
-    fn a_rejected_logo_shows_a_popup_and_returns_to_the_modal(cx: &mut TestAppContext) {
-        let window = cx.add_window(|_, _| Empty);
-        let (shell, modal_id) = cx.update(|cx| {
-            crate::router::Router::init(cx);
-            let shell = Shell::init(cx);
-            let modal = cx.new(|_| Empty);
-            let modal_id = modal.entity_id();
-            shell.update(cx, |shell, cx| shell.show_modal(modal.into(), cx));
-            (shell, modal_id)
-        });
-        for error in [LogoError::TooLarge, LogoError::UnsupportedType] {
-            error.show("en", window.into(), &mut cx.to_async());
-            shell.read_with(cx, |shell, _| {
-                assert!(shell.modal_view_id().is_some_and(|id| id != modal_id));
-            });
-            window
-                .update(cx, |_, window, cx| {
-                    shell.update(cx, |shell, cx| shell.dismiss_modal(window, cx));
-                })
-                .expect("window is open");
-            shell.read_with(cx, |shell, _| {
-                assert_eq!(shell.modal_view_id(), Some(modal_id));
-            });
-        }
+        assert_eq!(LOGO_LIMIT.check("png", Some(MAX_CLAN_LOGO_BYTES)), Ok(()));
+        assert_eq!(LOGO_LIMIT.size_label(), "1 MB");
     }
 
     fn open_details(cx: &mut TestAppContext) -> (Entity<CreateClanModal>, &mut VisualTestContext) {
