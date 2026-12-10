@@ -375,8 +375,7 @@ impl FilesPopoverPanel {
                 Err(err) => {
                     tracing::warn!("files audio download failed: {err}");
                     let _ = this.update(cx, |this, cx| {
-                        this.audio_ready = false;
-                        this.audio_want_play = false;
+                        this.release_failed_audio();
                         cx.notify();
                     });
                     return;
@@ -400,13 +399,20 @@ impl FilesPopoverPanel {
                     }
                     Err(err) => {
                         tracing::warn!("files audio decode failed: {err}");
-                        this.audio_ready = false;
-                        this.audio_want_play = false;
+                        this.release_failed_audio();
                     }
                 }
                 cx.notify();
             });
         });
+    }
+
+    fn release_failed_audio(&mut self) {
+        self.audio_url = None;
+        self.audio_player = None;
+        self.audio_ready = false;
+        self.audio_want_play = false;
+        self._audio_tick = Task::ready(());
     }
 
     fn start_audio_tick(&mut self, cx: &mut Context<Self>) {
