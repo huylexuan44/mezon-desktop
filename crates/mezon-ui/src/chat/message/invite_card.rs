@@ -277,8 +277,9 @@ pub fn render_invite_card(
         .h(px(INVITE_AVATAR_BOX))
         .overflow_hidden()
         .rounded(box_radius)
-        .border_4()
-        .border_color(theme.tokens.border_primary)
+        .when(clan_frame.is_none(), |d| {
+            d.border_4().border_color(theme.tokens.border_primary)
+        })
         .bg(theme.tokens.theme_setting_primary)
         .image_cache(ctx.avatar_cache.clone())
         .child(avatar_inner);
