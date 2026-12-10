@@ -1647,6 +1647,7 @@ fn pin_wrap_selectable_link(
     link_color: gpui::Rgba,
     full_width: bool,
 ) -> gpui::AnyElement {
+    let tooltip_url = (text != url.as_str()).then(|| SharedString::from(url.clone()));
     let mut row = div()
         .id(("pin-wrap-link", link_key))
         .min_w_0()
@@ -1660,6 +1661,9 @@ fn pin_wrap_selectable_link(
         .line_height(rems(1.25))
         .text_color(link_color)
         .hover(|style| style.underline())
+        .when_some(tooltip_url, |row, tooltip_url| {
+            row.tooltip(ui::Tooltip::text(tooltip_url))
+        })
         .on_click(move |_, _, cx| {
             if selection_gate
                 .as_ref()
@@ -1925,6 +1929,7 @@ fn render_pin_spans(
                         .when(style.bold, |d| d.font_weight(FontWeight::BOLD))
                         .when(style.italic, |d| d.italic())
                         .when(style.strike, |d| d.line_through())
+                        .when(style.underline, |d| d.underline())
                         .text_color(body_color)
                         .child(styled),
                 );

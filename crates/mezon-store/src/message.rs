@@ -400,6 +400,7 @@ pub struct InlineStyle {
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
+    pub underline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1145,6 +1146,7 @@ fn parse_spans_with_source(
         Emoji,
         Markdown,
         Link(LinkKind),
+        NamedLink(usize),
     }
     let mut styles: Vec<(i64, i64, InlineStyle)> = Vec::new();
     for t in &content.mk {
@@ -1156,18 +1158,19 @@ fn parse_spans_with_source(
         let style = match t.kind.as_deref() {
             Some("b") => InlineStyle {
                 bold: true,
-                italic: false,
-                strike: false,
+                ..Default::default()
             },
             Some("i") => InlineStyle {
-                bold: false,
                 italic: true,
-                strike: false,
+                ..Default::default()
             },
             Some("st") => InlineStyle {
-                bold: false,
-                italic: false,
                 strike: true,
+                ..Default::default()
+            },
+            Some("u") => InlineStyle {
+                underline: true,
+                ..Default::default()
             },
             _ => continue,
         };
@@ -1213,6 +1216,93 @@ fn parse_spans_with_source(
     collect(&content.lky, Kind::Link(LinkKind::YouTube), &mut toks);
     toks.retain(|(s, e, kind, _)| !matches!(kind, Kind::Mention) || slice(*s, *e).starts_with('@'));
     toks.sort_by_key(|t| t.0);
+    let mut walk_prev_end = i64::MIN;
+    toks.retain(|&(s, e, _, _)| {
+        if s < walk_prev_end {
+            return false;
+        }
+        walk_prev_end = e;
+        true
+    });
+
+    let is_named_link_candidate = |kind: Kind, tok: &ContentToken| -> bool {
+        matches!(kind, Kind::Markdown)
+            && matches!(
+                tok.kind.as_deref(),
+                Some("lk" | "lk_yt" | "lk_fb" | "lk_tt")
+            )
+    };
+    let mut named_links: Vec<(String, String)> = Vec::new();
+    for idx in 0..toks.len() {
+        let (s, e, kind, ref tok) = toks[idx];
+        if !is_named_link_candidate(kind, tok) {
+            continue;
+        }
+        if s < 3 || e <= s || e >= total {
+            continue;
+        }
+        if units[(s - 2) as usize] != b']' as u16
+            || units[(s - 1) as usize] != b'(' as u16
+            || units[e as usize] != b')' as u16
+        {
+            continue;
+        }
+        let raw_url = slice(s, e);
+        if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+            continue;
+        }
+        if renders_as_channel_or_canvas_chip(&raw_url, &content.cvtt) {
+            continue;
+        }
+        let mut open = None;
+        let mut i = s - 3;
+        loop {
+            let u = units[i as usize];
+            if u == b'[' as u16 {
+                open = Some(i);
+                break;
+            }
+            if u == b']' as u16 || u == b'\n' as u16 {
+                break;
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        }
+        let Some(open) = open else {
+            continue;
+        };
+        if open > 0 && units[(open - 1) as usize] == b'!' as u16 {
+            continue;
+        }
+        let label = slice(open + 1, s - 2);
+        if label.trim().is_empty() || is_url_like_label(&label) {
+            continue;
+        }
+        let end = e + 1;
+        let mut blocked = false;
+        for (other_idx, &(os, oe, _, _)) in toks.iter().enumerate() {
+            if other_idx == idx || oe <= os {
+                continue;
+            }
+            if os < end && oe > open {
+                blocked = true;
+                break;
+            }
+        }
+        if blocked {
+            continue;
+        }
+        let entry_idx = named_links.len();
+        named_links.push((label, raw_url));
+        toks[idx].0 = open;
+        toks[idx].1 = end;
+        toks[idx].2 = Kind::NamedLink(entry_idx);
+    }
+    if !named_links.is_empty() {
+        toks.sort_by_key(|t| t.0);
+    }
 
     let emit_styled_range =
         |a: i64, b: i64, spans: &mut Vec<MessageSpan>, source_ranges: &mut Vec<Range<i64>>| {
@@ -1242,6 +1332,7 @@ fn parse_spans_with_source(
                         out.bold |= st.bold;
                         out.italic |= st.italic;
                         out.strike |= st.strike;
+                        out.underline |= st.underline;
                     }
                 }
                 out
@@ -1263,11 +1354,13 @@ fn parse_spans_with_source(
                         bold: false,
                         italic: false,
                         strike: false,
+                        underline: false,
                     } => MessageSpan::Text(raw.into()),
                     InlineStyle {
                         bold: true,
                         italic: false,
                         strike: false,
+                        underline: false,
                     } => MessageSpan::Bold(strip_marker(&raw, "**").into()),
                     _ => MessageSpan::Styled {
                         text: raw.into(),
@@ -1336,6 +1429,14 @@ fn parse_spans_with_source(
                     &content.cvtt,
                     hashtag_meta(&tok),
                 );
+            }
+            Kind::NamedLink(entry_idx) => {
+                let (label, url) = &named_links[entry_idx];
+                spans.push(MessageSpan::Link {
+                    text: label.clone().into(),
+                    url: url.clone(),
+                    kind: LinkKind::Plain,
+                });
             }
             Kind::Markdown => {
                 let ty = tok.kind.as_deref().unwrap_or("");
@@ -1702,7 +1803,7 @@ fn position_edit_source(content: &str, parsed: &ApiMessageContent) -> Option<Str
     let total = units.len();
 
     let mut original_set: Vec<(&'static str, i32, i32)> = Vec::new();
-    let mut style_ranges: Vec<(usize, usize, bool, bool, bool)> = Vec::new();
+    let mut style_ranges: Vec<(usize, usize, InlineStyle)> = Vec::new();
     let mut code_spans: Vec<(usize, usize, &'static str, u8)> = Vec::new();
 
     for tok in &parsed.mk {
@@ -1714,27 +1815,63 @@ fn position_edit_source(content: &str, parsed: &ApiMessageContent) -> Option<Str
         let canonical = match tok.kind.as_deref() {
             Some("b") => {
                 if let Some(entry) = style_ranges.iter_mut().find(|r| r.0 == s && r.1 == e) {
-                    entry.2 = true;
+                    entry.2.bold = true;
                 } else {
-                    style_ranges.push((s, e, true, false, false));
+                    style_ranges.push((
+                        s,
+                        e,
+                        InlineStyle {
+                            bold: true,
+                            ..Default::default()
+                        },
+                    ));
                 }
                 "b"
             }
             Some("i") => {
                 if let Some(entry) = style_ranges.iter_mut().find(|r| r.0 == s && r.1 == e) {
-                    entry.3 = true;
+                    entry.2.italic = true;
                 } else {
-                    style_ranges.push((s, e, false, true, false));
+                    style_ranges.push((
+                        s,
+                        e,
+                        InlineStyle {
+                            italic: true,
+                            ..Default::default()
+                        },
+                    ));
                 }
                 "i"
             }
             Some("st") => {
                 if let Some(entry) = style_ranges.iter_mut().find(|r| r.0 == s && r.1 == e) {
-                    entry.4 = true;
+                    entry.2.strike = true;
                 } else {
-                    style_ranges.push((s, e, false, false, true));
+                    style_ranges.push((
+                        s,
+                        e,
+                        InlineStyle {
+                            strike: true,
+                            ..Default::default()
+                        },
+                    ));
                 }
                 "st"
+            }
+            Some("u") => {
+                if let Some(entry) = style_ranges.iter_mut().find(|r| r.0 == s && r.1 == e) {
+                    entry.2.underline = true;
+                } else {
+                    style_ranges.push((
+                        s,
+                        e,
+                        InlineStyle {
+                            underline: true,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                "u"
             }
             Some("c" | "s") => {
                 code_spans.push((s, e, "`", 0));
@@ -1776,9 +1913,18 @@ fn position_edit_source(content: &str, parsed: &ApiMessageContent) -> Option<Str
         .collect();
 
     for italic_marker in ["*", "_"] {
-        let mut markers: Vec<PosMarker> = Vec::with_capacity(style_ranges.len() + code_spans.len());
-        for &(s, e, bold, italic, strike) in &style_ranges {
-            if strike {
+        let mut markers: Vec<PosMarker> =
+            Vec::with_capacity(style_ranges.len() * 2 + code_spans.len());
+        for &(s, e, style) in &style_ranges {
+            if style.underline {
+                markers.push(PosMarker {
+                    s,
+                    e,
+                    marker: "__",
+                    rank: 6,
+                });
+            }
+            if style.strike {
                 markers.push(PosMarker {
                     s,
                     e,
@@ -1786,21 +1932,21 @@ fn position_edit_source(content: &str, parsed: &ApiMessageContent) -> Option<Str
                     rank: 5,
                 });
             }
-            if bold && italic {
+            if style.bold && style.italic {
                 markers.push(PosMarker {
                     s,
                     e,
                     marker: "***",
                     rank: 4,
                 });
-            } else if bold {
+            } else if style.bold {
                 markers.push(PosMarker {
                     s,
                     e,
                     marker: "**",
                     rank: 3,
                 });
-            } else if italic {
+            } else if style.italic {
                 markers.push(PosMarker {
                     s,
                     e,
@@ -1889,6 +2035,7 @@ fn position_edit_source(content: &str, parsed: &ApiMessageContent) -> Option<Str
                     "b" => "b",
                     "i" => "i",
                     "st" => "st",
+                    "u" => "u",
                     "c" | "s" => "c",
                     "pre" | "t" => "pre",
                     _ => return None,
@@ -1911,8 +2058,7 @@ fn span_inline_style(span: &MessageSpan) -> Option<(&str, InlineStyle)> {
             t.as_ref(),
             InlineStyle {
                 bold: true,
-                italic: false,
-                strike: false,
+                ..Default::default()
             },
         )),
         MessageSpan::Styled { text, style } => Some((text.as_ref(), *style)),
@@ -1922,6 +2068,7 @@ fn span_inline_style(span: &MessageSpan) -> Option<(&str, InlineStyle)> {
 
 #[derive(Clone, Copy)]
 enum EditMarker {
+    Underline(usize),
     Strike(usize),
     BoldItalic(usize),
     Bold(usize),
@@ -1931,12 +2078,17 @@ enum EditMarker {
 impl EditMarker {
     fn end_span(self) -> usize {
         match self {
-            Self::Strike(end) | Self::BoldItalic(end) | Self::Bold(end) | Self::Italic(end) => end,
+            Self::Underline(end)
+            | Self::Strike(end)
+            | Self::BoldItalic(end)
+            | Self::Bold(end)
+            | Self::Italic(end) => end,
         }
     }
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::Underline(_) => "__",
             Self::Strike(_) => "~~",
             Self::BoldItalic(_) => "***",
             Self::Bold(_) => "**",
@@ -1946,6 +2098,7 @@ impl EditMarker {
 
     fn order_key(self) -> (usize, u8) {
         let rank = match self {
+            Self::Underline(_) => 4,
             Self::Strike(_) => 3,
             Self::BoldItalic(_) => 2,
             Self::Bold(_) => 1,
@@ -1972,6 +2125,7 @@ pub fn markdown_edit_source(content: &str, spans: &[MessageSpan]) -> Option<Stri
     let mut open: Vec<EditMarker> = Vec::new();
     for (idx, span) in spans.iter().enumerate() {
         if let Some((text, style)) = span_inline_style(span) {
+            let has_underline = open.iter().any(|m| matches!(m, EditMarker::Underline(_)));
             let has_strike = open.iter().any(|m| matches!(m, EditMarker::Strike(_)));
             let has_bold = open
                 .iter()
@@ -1989,7 +2143,10 @@ pub fn markdown_edit_source(content: &str, spans: &[MessageSpan]) -> Option<Stri
                 }
                 end.min(max_end)
             };
-            let mut new_markers = Vec::with_capacity(3);
+            let mut new_markers = Vec::with_capacity(4);
+            if style.underline && !has_underline {
+                new_markers.push(EditMarker::Underline(run_end(|s| s.underline)));
+            }
             if style.strike && !has_strike {
                 new_markers.push(EditMarker::Strike(run_end(|s| s.strike)));
             }
@@ -2034,7 +2191,18 @@ pub fn markdown_edit_source(content: &str, spans: &[MessageSpan]) -> Option<Stri
                 out.push_str(fenced_source);
                 out.push_str("```");
             }
-            MessageSpan::Link { text, .. } => out.push_str(text),
+            MessageSpan::Link { text, url, .. } => {
+                if text.as_ref() != url.as_str() {
+                    let labelled = format!("[{text}]({url})");
+                    if content.contains(&labelled) {
+                        out.push_str(&labelled);
+                    } else {
+                        out.push_str(text);
+                    }
+                } else {
+                    out.push_str(text);
+                }
+            }
             MessageSpan::Mention { display, .. } => out.push_str(display),
             MessageSpan::Hashtag { display, .. } => out.push_str(display),
             MessageSpan::Emoji { name, .. } => out.push_str(name),
@@ -2126,6 +2294,9 @@ pub(crate) fn reply_preview_spans(spans: &[MessageSpan]) -> Vec<MessageSpan> {
         matches!(
             span,
             MessageSpan::Hashtag { .. } | MessageSpan::Emoji { .. }
+        ) || matches!(
+            span,
+            MessageSpan::Link { text, url, .. } if text.as_ref() != url.as_str()
         )
     }) {
         return Vec::new();
@@ -2318,6 +2489,56 @@ fn resolve_link_url(url: &str, text: &str) -> String {
         return url.to_string();
     }
     text.to_string()
+}
+
+fn renders_as_channel_or_canvas_chip(
+    raw_url: &str,
+    cvtt: &std::collections::HashMap<String, String>,
+) -> bool {
+    let trimmed = trim_trailing_url_punctuation(raw_url);
+    let Some(ids) = extract_channel_url_ids(trimmed) else {
+        return false;
+    };
+    match ids.canvas_id {
+        Some(canvas_id) => cvtt.get(&canvas_id).is_some_and(|t| !t.is_empty()),
+        None => true,
+    }
+}
+
+fn is_invisible_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+    )
+}
+
+fn is_url_like_label(label: &str) -> bool {
+    let visible = label
+        .chars()
+        .filter(|&ch| !is_invisible_or_format_char(ch))
+        .skip_while(|ch| ch.is_whitespace());
+    let starts = |prefix: &str| {
+        let mut iter = visible.clone();
+        prefix.chars().all(|expected| {
+            iter.next()
+                .is_some_and(|ch| ch.eq_ignore_ascii_case(&expected))
+        })
+    };
+    starts("http://") || starts("https://") || starts("www.")
 }
 
 fn rich_channel_id(raw: &str) -> Option<ChannelId> {
@@ -3743,6 +3964,7 @@ mod tests {
                     bold: false,
                     italic: true,
                     strike: false,
+                    underline: false,
                 },
             }]
         );
@@ -3763,6 +3985,7 @@ mod tests {
                     bold: false,
                     italic: false,
                     strike: true,
+                    underline: false,
                 },
             }]
         );
@@ -3789,6 +4012,7 @@ mod tests {
                     bold: true,
                     italic: true,
                     strike: false,
+                    underline: false,
                 },
             }]
         );
@@ -3820,6 +4044,7 @@ mod tests {
                         bold: true,
                         italic: false,
                         strike: true,
+                        underline: false,
                     },
                 },
                 MessageSpan::Bold(" c".into()),
@@ -3846,6 +4071,7 @@ mod tests {
             bold: false,
             italic: true,
             strike: false,
+            underline: false,
         };
         assert_eq!(
             parse_spans(&with_mention),
@@ -3975,6 +4201,546 @@ mod tests {
         let stripped = mezon_client::transport::strip_markdown_protected(&edited, &[(4, 8)]);
         assert_eq!(stripped.text, sent.text);
         assert_eq!(style_set(&stripped.markdowns), style_set(&sent.markdowns));
+    }
+
+    #[test]
+    fn parse_spans_maps_u_marker_to_underline_style() {
+        let content = ApiMessageContent {
+            t: "un".into(),
+            mk: vec![ContentToken {
+                kind: Some("u".into()),
+                ..token(0, 2)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&content),
+            vec![MessageSpan::Styled {
+                text: "un".into(),
+                style: InlineStyle {
+                    bold: false,
+                    italic: false,
+                    strike: false,
+                    underline: true,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn edit_source_round_trips_underline_and_nested_italic() {
+        let style_set = |mds: &[mezon_client::transport::OutgoingMarkdown]| {
+            let mut set: Vec<(String, i32, i32)> = mds
+                .iter()
+                .filter(|m| matches!(m.kind.as_str(), "b" | "i" | "st" | "u"))
+                .map(|m| (m.kind.clone(), m.s, m.e))
+                .collect();
+            set.sort();
+            set.dedup();
+            set
+        };
+
+        for raw in ["__u__", "___ui___", "__a *b*__"] {
+            let sent =
+                mezon_client::transport::build_send_content(raw, &[], &Default::default(), &[]);
+            let content: ApiMessageContent =
+                serde_json::from_str(&sent.json).expect("send content json");
+            let spans = parse_spans(&content);
+
+            let via_markdown = markdown_edit_source(&content.t, &spans)
+                .unwrap_or_else(|| panic!("expected markdown edit source for {raw:?}"));
+            if raw == "__a *b*__" {
+                assert!(!via_markdown.contains("___"));
+            }
+            let stripped_md = mezon_client::transport::strip_markdown(&via_markdown);
+            assert_eq!(stripped_md.text, sent.text, "text mismatch for {raw:?}");
+            assert_eq!(
+                style_set(&stripped_md.markdowns),
+                style_set(&sent.markdowns),
+                "style set mismatch for {raw:?}"
+            );
+
+            let via_composer = composer_edit_source(&content.t, &spans, Some(&sent.json));
+            if raw == "__a *b*__" {
+                assert!(!via_composer.contains("___"));
+            }
+            let stripped_cmp = mezon_client::transport::strip_markdown(&via_composer);
+            assert_eq!(stripped_cmp.text, sent.text, "text mismatch for {raw:?}");
+            assert_eq!(
+                style_set(&stripped_cmp.markdowns),
+                style_set(&sent.markdowns),
+                "style set mismatch for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_spans_resolves_web_labelled_link_and_source_range() {
+        let text = "see [Mezon](https://mezon.ai) now";
+        let url_start = text.find("https://").expect("url start") as i64;
+        let url_end = url_start + "https://mezon.ai".len() as i64;
+        let content = ApiMessageContent {
+            t: text.into(),
+            mk: vec![ContentToken {
+                kind: Some("lk".into()),
+                ..token(url_start, url_end)
+            }],
+            ..Default::default()
+        };
+        let mut ranges = Vec::new();
+        let spans = parse_spans_with_source(&content, |range, _| ranges.push(range));
+        assert_eq!(
+            spans,
+            vec![
+                MessageSpan::Text("see ".into()),
+                MessageSpan::Link {
+                    text: "Mezon".into(),
+                    url: "https://mezon.ai".into(),
+                    kind: LinkKind::Plain,
+                },
+                MessageSpan::Text(" now".into()),
+            ]
+        );
+        assert_eq!(ranges, vec![0..4, 4..29, 29..33]);
+    }
+
+    #[test]
+    fn parse_spans_downgrades_labelled_youtube_link_to_plain() {
+        let text = "watch [clip](https://youtu.be/abc)";
+        let url_start = text.find("https://").expect("url start") as i64;
+        let url_end = url_start + "https://youtu.be/abc".len() as i64;
+        let content = ApiMessageContent {
+            t: text.into(),
+            mk: vec![ContentToken {
+                kind: Some("lk_yt".into()),
+                ..token(url_start, url_end)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&content),
+            vec![
+                MessageSpan::Text("watch ".into()),
+                MessageSpan::Link {
+                    text: "clip".into(),
+                    url: "https://youtu.be/abc".into(),
+                    kind: LinkKind::Plain,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_spans_refuses_invalid_and_blocked_labelled_links() {
+        for (text, url) in [
+            ("[https://good.com](https://mezon.ai)", "https://mezon.ai"),
+            ("[www.x.com](https://mezon.ai)", "https://mezon.ai"),
+            ("[x](ftp://example.com)", "ftp://example.com"),
+            ("[a\nb](https://mezon.ai)", "https://mezon.ai"),
+            ("[a]b](https://mezon.ai)", "https://mezon.ai"),
+            ("![alt](https://mezon.ai/a.png)", "https://mezon.ai/a.png"),
+        ] {
+            let url_start = text.rfind(url).expect("url start") as i64;
+            let url_end = url_start + url.len() as i64;
+            let content = ApiMessageContent {
+                t: text.into(),
+                mk: vec![ContentToken {
+                    kind: Some("lk".into()),
+                    ..token(url_start, url_end)
+                }],
+                ..Default::default()
+            };
+            let spans = parse_spans(&content);
+            assert!(
+                !spans.iter().any(|span| matches!(
+                    span,
+                    MessageSpan::Link { text: link_text, .. }
+                        if link_text.as_ref() != url
+                )),
+                "refused labelled link unexpectedly collapsed for {text:?}: {spans:?}"
+            );
+        }
+
+        let with_mention = "[hi @bob](https://mezon.ai)";
+        let mention_start = with_mention.find("@bob").expect("mention") as i64;
+        let url_start = with_mention.find("https://").expect("url") as i64;
+        let url_end = url_start + "https://mezon.ai".len() as i64;
+        let content = ApiMessageContent {
+            t: with_mention.into(),
+            mentions: vec![ContentToken {
+                user_id: Some("7".into()),
+                username: Some("bob".into()),
+                ..token(mention_start, mention_start + 4)
+            }],
+            mk: vec![ContentToken {
+                kind: Some("lk".into()),
+                ..token(url_start, url_end)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&content),
+            vec![
+                MessageSpan::Text("[hi ".into()),
+                MessageSpan::Mention {
+                    display: "@bob".into(),
+                    user_id: Some("7".into()),
+                    role_id: None,
+                },
+                MessageSpan::Text("](".into()),
+                MessageSpan::Link {
+                    text: "https://mezon.ai".into(),
+                    url: "https://mezon.ai".into(),
+                    kind: LinkKind::Plain,
+                },
+                MessageSpan::Text(")".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn composer_edit_source_round_trips_labelled_link() {
+        for raw in [
+            "see [Mezon](https://mezon.ai) now",
+            "__u__ [Mezon](https://mezon.ai)",
+        ] {
+            let sent =
+                mezon_client::transport::build_send_content(raw, &[], &Default::default(), &[]);
+            let content: ApiMessageContent =
+                serde_json::from_str(&sent.json).expect("send content json");
+            let spans = parse_spans(&content);
+            let edited = composer_edit_source(&content.t, &spans, Some(&sent.json));
+            assert_eq!(edited, raw);
+            let stripped = mezon_client::transport::strip_markdown(&edited);
+            assert_eq!(stripped.text, sent.text);
+            assert_eq!(stripped.markdowns, sent.markdowns);
+
+            assert_eq!(composer_edit_source(&content.t, &spans, None), raw);
+        }
+
+        let labelled_with_style = "__u__ [Mezon](https://mezon.ai)";
+        let sent = mezon_client::transport::build_send_content(
+            labelled_with_style,
+            &[],
+            &Default::default(),
+            &[],
+        );
+        let content: ApiMessageContent =
+            serde_json::from_str(&sent.json).expect("send content json");
+        let spans = parse_spans(&content);
+        assert_eq!(
+            markdown_edit_source(&content.t, &spans).as_deref(),
+            Some(labelled_with_style)
+        );
+    }
+
+    #[test]
+    fn composer_edit_source_round_trips_web_intraword_underline() {
+        let raw = r#"{"t":"gạchchân","mk":[{"type":"u","s":4,"e":8}]}"#;
+        let content: ApiMessageContent = serde_json::from_str(raw).expect("content json");
+        let spans = parse_spans(&content);
+        let edited = composer_edit_source(&content.t, &spans, Some(raw));
+        assert_eq!(edited, "gạch__chân__");
+        let stripped = mezon_client::transport::strip_markdown(&edited);
+        assert_eq!(stripped.text, "gạchchân");
+        assert_eq!(stripped.markdowns.len(), 1);
+        assert_eq!(stripped.markdowns[0].kind, "u");
+        assert_eq!(stripped.markdowns[0].s, 4);
+        assert_eq!(stripped.markdowns[0].e, 8);
+    }
+
+    #[test]
+    fn parse_spans_skips_labelled_link_for_channel_and_canvas_urls() {
+        let chan_url =
+            "https://mezon.ai/chat/clans/1111111111111111111/channels/2222222222222222222";
+        let chan_text = format!("go [general]({chan_url})");
+        let s = chan_text.find(chan_url).expect("url start") as i64;
+        let e = s + chan_url.len() as i64;
+        let chan_content = ApiMessageContent {
+            t: chan_text,
+            mk: vec![ContentToken {
+                kind: Some("lk".into()),
+                ..token(s, e)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&chan_content),
+            vec![
+                MessageSpan::Text("go [general](".into()),
+                MessageSpan::Hashtag {
+                    display: chan_url.into(),
+                    channel_id: Some("2222222222222222222".into()),
+                    meta: None,
+                },
+                MessageSpan::Text(")".into()),
+            ]
+        );
+
+        let canvas_url = "https://mezon.ai/chat/clans/1111111111111111111/channels/2222222222222222222/canvas/3333333333333333333";
+        let canvas_text = format!("open [spec]({canvas_url})");
+        let cs = canvas_text.find(canvas_url).expect("canvas start") as i64;
+        let ce = cs + canvas_url.len() as i64;
+        let mut cvtt = std::collections::HashMap::new();
+        cvtt.insert("3333333333333333333".into(), "Spec".into());
+        let canvas_content = ApiMessageContent {
+            t: canvas_text,
+            mk: vec![ContentToken {
+                kind: Some("lk".into()),
+                ..token(cs, ce)
+            }],
+            cvtt,
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&canvas_content),
+            vec![
+                MessageSpan::Text("open [spec](".into()),
+                MessageSpan::Canvas {
+                    title: "Spec".into(),
+                    clan_id: "1111111111111111111".into(),
+                    channel_id: "2222222222222222222".into(),
+                    canvas_id: "3333333333333333333".into(),
+                },
+                MessageSpan::Text(")".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_spans_labelled_link_ignores_tok_url_and_handles_token_rules() {
+        let text = "[Docs](https://mezon.ai)";
+        let s = text.find("https://").expect("url") as i64;
+        let e = s + "https://mezon.ai".len() as i64;
+        let overridden = ApiMessageContent {
+            t: text.into(),
+            mk: vec![ContentToken {
+                kind: Some("lk".into()),
+                url: Some("https://evil.example".into()),
+                ..token(s, e)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&overridden),
+            vec![MessageSpan::Link {
+                text: "Docs".into(),
+                url: "https://mezon.ai".into(),
+                kind: LinkKind::Plain,
+            }]
+        );
+
+        let vk_only = ApiMessageContent {
+            t: text.into(),
+            mk: vec![ContentToken {
+                kind: Some("vk".into()),
+                ..token(s, e)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&vk_only),
+            vec![
+                MessageSpan::Text("[Docs](".into()),
+                MessageSpan::Link {
+                    text: "https://mezon.ai".into(),
+                    url: "https://mezon.ai".into(),
+                    kind: LinkKind::Plain,
+                },
+                MessageSpan::Text(")".into()),
+            ]
+        );
+
+        let lk_only = ApiMessageContent {
+            t: text.into(),
+            lk: vec![token(s, e)],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&lk_only),
+            vec![
+                MessageSpan::Text("[Docs](".into()),
+                MessageSpan::Link {
+                    text: "https://mezon.ai".into(),
+                    url: "https://mezon.ai".into(),
+                    kind: LinkKind::Plain,
+                },
+                MessageSpan::Text(")".into()),
+            ]
+        );
+
+        let duplicate_tokens = ApiMessageContent {
+            t: text.into(),
+            mk: vec![
+                ContentToken {
+                    kind: Some("lk".into()),
+                    ..token(s, e)
+                },
+                ContentToken {
+                    kind: Some("lk_yt".into()),
+                    ..token(s, e)
+                },
+            ],
+            lk: vec![token(s, e)],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&duplicate_tokens),
+            vec![MessageSpan::Link {
+                text: "Docs".into(),
+                url: "https://mezon.ai".into(),
+                kind: LinkKind::Plain,
+            }]
+        );
+
+        let shadowed_text = "x [Docs](https://mezon.ai)";
+        let ss = shadowed_text.find("https://").expect("url") as i64;
+        let se = ss + "https://mezon.ai".len() as i64;
+        let shadowed = ApiMessageContent {
+            t: shadowed_text.into(),
+            mk: vec![
+                ContentToken {
+                    kind: Some("c".into()),
+                    ..token(0, 4)
+                },
+                ContentToken {
+                    kind: Some("s".into()),
+                    ..token(2, 6)
+                },
+                ContentToken {
+                    kind: Some("lk".into()),
+                    ..token(ss, se)
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&shadowed),
+            vec![
+                MessageSpan::Code("x [D".into()),
+                MessageSpan::Text("ocs](".into()),
+                MessageSpan::Link {
+                    text: "https://mezon.ai".into(),
+                    url: "https://mezon.ai".into(),
+                    kind: LinkKind::Plain,
+                },
+                MessageSpan::Text(")".into()),
+            ]
+        );
+
+        let shadowed_inside = "x [ab](https://mezon.ai)";
+        let si_s = shadowed_inside.find("https://").expect("url") as i64;
+        let si_e = si_s + "https://mezon.ai".len() as i64;
+        let shadowed_by_prev = ApiMessageContent {
+            t: shadowed_inside.into(),
+            mk: vec![
+                ContentToken {
+                    kind: Some("c".into()),
+                    ..token(0, si_e + 1)
+                },
+                ContentToken {
+                    kind: Some("c".into()),
+                    ..token(3, 5)
+                },
+                ContentToken {
+                    kind: Some("lk".into()),
+                    ..token(si_s, si_e)
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&shadowed_by_prev),
+            vec![MessageSpan::Code("x [ab](https://mezon.ai)".into())]
+        );
+
+        let unshadowed_text = "x [ab cd](https://mezon.ai)";
+        let us = unshadowed_text.find("https://").expect("url") as i64;
+        let ue = us + "https://mezon.ai".len() as i64;
+        let unblocked = ApiMessageContent {
+            t: unshadowed_text.into(),
+            mk: vec![
+                ContentToken {
+                    kind: Some("c".into()),
+                    ..token(0, 2)
+                },
+                ContentToken {
+                    kind: Some("s".into()),
+                    ..token(1, 5)
+                },
+                ContentToken {
+                    kind: Some("lk".into()),
+                    ..token(us, ue)
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&unblocked),
+            vec![
+                MessageSpan::Code("x ".into()),
+                MessageSpan::Link {
+                    text: "ab cd".into(),
+                    url: "https://mezon.ai".into(),
+                    kind: LinkKind::Plain,
+                },
+            ]
+        );
+
+        let zwsp_label = "[\u{200B}https://good.com](https://mezon.ai)";
+        let zwsp_byte = zwsp_label.rfind("https://").expect("url");
+        let zs = zwsp_label[..zwsp_byte].encode_utf16().count() as i64;
+        let ze = zs + "https://mezon.ai".encode_utf16().count() as i64;
+        let zwsp_content = ApiMessageContent {
+            t: zwsp_label.into(),
+            mk: vec![ContentToken {
+                kind: Some("lk".into()),
+                ..token(zs, ze)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_spans(&zwsp_content),
+            vec![
+                MessageSpan::Text("[\u{200B}https://good.com](".into()),
+                MessageSpan::Link {
+                    text: "https://mezon.ai".into(),
+                    url: "https://mezon.ai".into(),
+                    kind: LinkKind::Plain,
+                },
+                MessageSpan::Text(")".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_spans_refuses_labelled_links_with_invisible_chars_in_url_like_label() {
+        for raw_label in ["h\u{200B}ttps://x", "w\u{2060}ww.x", "\u{FEFF}https://x"] {
+            let text = format!("[{raw_label}](https://mezon.ai)");
+            let url_byte = text.rfind("https://").expect("url");
+            let s = text[..url_byte].encode_utf16().count() as i64;
+            let e = s + "https://mezon.ai".encode_utf16().count() as i64;
+            let content = ApiMessageContent {
+                t: text,
+                mk: vec![ContentToken {
+                    kind: Some("lk".into()),
+                    ..token(s, e)
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                parse_spans(&content),
+                vec![
+                    MessageSpan::Text(format!("[{raw_label}](").into()),
+                    MessageSpan::Link {
+                        text: "https://mezon.ai".into(),
+                        url: "https://mezon.ai".into(),
+                        kind: LinkKind::Plain,
+                    },
+                    MessageSpan::Text(")".into()),
+                ]
+            );
+        }
     }
 
     #[test]
