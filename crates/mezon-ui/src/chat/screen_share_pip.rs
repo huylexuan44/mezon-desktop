@@ -7,11 +7,11 @@ use crate::chat::voice::{
 use crate::theme::{ActiveTheme, Theme};
 
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, MouseButton, Render,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowId,
-    WindowKind, WindowOptions, div, prelude::*, px, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, MouseButton, Pixels, Point, Render,
+    Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowKind, WindowOptions, div, prelude::*, px, size,
 };
-use mezon_store::{Settings, VoiceStore};
+use mezon_store::{Settings, VoiceCallPipBounds, VoiceStore};
 
 use crate::app::window_controls::{self, linux_app_id};
 
@@ -19,35 +19,45 @@ const PIP_DEFAULT_WIDTH: f32 = 520.;
 const PIP_DEFAULT_HEIGHT: f32 = 480.;
 const PIP_MIN_WIDTH: f32 = 320.;
 const PIP_MIN_HEIGHT: f32 = 280.;
+const PIP_MIN_VISIBLE: f32 = 80.;
 
 pub struct VoiceCallPipView {
     voice: Entity<VoiceStore>,
     settings: Entity<Settings>,
     pinned: String,
     tracked_presentation_key: Option<u64>,
+    window_bounds: Bounds<Pixels>,
     _frame_pump: Option<gpui::Task<()>>,
+    _window_bounds: Subscription,
 }
 
 impl VoiceCallPipView {
     fn new(
         voice: Entity<VoiceStore>,
         settings: Entity<Settings>,
-        window_id: WindowId,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let window_id = window.window_handle().window_id();
         cx.observe(&voice, |_, _, cx| cx.notify()).detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         let release_voice = voice.clone();
-        cx.on_release(move |_, cx| {
+        cx.on_release(move |view: &mut Self, cx| {
+            remember_pip_bounds(&view.settings, view.window_bounds, cx);
             release_voice.update(cx, |store, cx| store.on_pip_closed(window_id, cx));
         })
         .detach();
+        let window_bounds = cx.observe_window_bounds(window, |view, window, _| {
+            view.window_bounds = window.bounds();
+        });
         let mut this = Self {
             voice,
             settings,
             pinned: String::new(),
             tracked_presentation_key: None,
+            window_bounds: window.bounds(),
             _frame_pump: None,
+            _window_bounds: window_bounds,
         };
         this._frame_pump = Some(spawn_voice_frame_pump(cx));
         this
@@ -254,14 +264,62 @@ fn pip_titlebar_options() -> TitlebarOptions {
     options
 }
 
+fn remember_pip_bounds(settings: &Entity<Settings>, bounds: Bounds<Pixels>, cx: &mut App) {
+    let saved = Some(VoiceCallPipBounds {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    });
+    if settings.read(cx).voice_call_pip_bounds == saved {
+        return;
+    }
+    settings.update(cx, |settings, _| settings.voice_call_pip_bounds = saved);
+    mezon_store::schedule_settings_save(settings, cx);
+}
+
+fn pip_open_size(saved: Option<VoiceCallPipBounds>) -> Size<Pixels> {
+    let (width, height) = saved
+        .filter(|saved| saved.width.is_finite() && saved.height.is_finite())
+        .map_or((PIP_DEFAULT_WIDTH, PIP_DEFAULT_HEIGHT), |saved| {
+            (
+                saved.width.max(PIP_MIN_WIDTH),
+                saved.height.max(PIP_MIN_HEIGHT),
+            )
+        });
+    size(px(width), px(height))
+}
+
+fn pip_saved_origin(
+    saved: Option<VoiceCallPipBounds>,
+    open_size: Size<Pixels>,
+    displays: &[Bounds<Pixels>],
+) -> Option<Point<Pixels>> {
+    let saved = saved.filter(|saved| saved.x.is_finite() && saved.y.is_finite())?;
+    let bounds = Bounds::new(Point::new(px(saved.x), px(saved.y)), open_size);
+    displays
+        .iter()
+        .any(|display| {
+            let visible = display.intersect(&bounds).size;
+            visible.width >= px(PIP_MIN_VISIBLE) && visible.height >= px(PIP_MIN_VISIBLE)
+        })
+        .then_some(bounds.origin)
+}
+
+fn pip_open_bounds(saved: Option<VoiceCallPipBounds>, cx: &App) -> Bounds<Pixels> {
+    let open_size = pip_open_size(saved);
+    let displays: Vec<Bounds<Pixels>> = cx.displays().iter().map(|d| d.bounds()).collect();
+    match pip_saved_origin(saved, open_size, &displays) {
+        Some(origin) => Bounds::new(origin, open_size),
+        None => Bounds::centered(None, open_size, cx),
+    }
+}
+
 pub fn open_voice_call_pip(voice: Entity<VoiceStore>, cx: &mut App) -> Option<AnyWindowHandle> {
     let settings = mezon_store::Settings::try_global(cx)?;
+    let open_bounds = pip_open_bounds(settings.read(cx).voice_call_pip_bounds, cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(PIP_DEFAULT_WIDTH), px(PIP_DEFAULT_HEIGHT)),
-            cx,
-        ))),
+        window_bounds: Some(WindowBounds::Windowed(open_bounds)),
         titlebar: Some(pip_titlebar_options()),
         kind: pip_window_kind(),
         is_movable: true,
@@ -278,9 +336,9 @@ pub fn open_voice_call_pip(voice: Entity<VoiceStore>, cx: &mut App) -> Option<An
         .open_window(options, |window, cx| {
             window.set_window_title(PIP_WINDOW_TITLE);
             configure_pip_window(window);
+            place_pip_window(window, open_bounds.origin);
             apply_pip_capture_exclusion(window);
-            let window_id = window.window_handle().window_id();
-            cx.new(|cx| VoiceCallPipView::new(voice, settings, window_id, cx))
+            cx.new(|cx| VoiceCallPipView::new(voice, settings, window, cx))
         })
         .ok()?;
 
@@ -380,6 +438,78 @@ fn configure_pip_window(window: &Window) {
 fn configure_pip_window(_window: &Window) {}
 
 #[cfg(target_os = "linux")]
+fn place_pip_window(window: &Window, origin: Point<Pixels>) {
+    use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
+    use x11rb::xcb_ffi::XCBConnection;
+
+    const STATIC_GRAVITY: u32 = 10;
+    const MOVE_X_AND_Y: u32 = (1 << 8) | (1 << 9);
+    const SOURCE_APPLICATION: u32 = 1 << 12;
+
+    let Ok(display) = window.display_handle() else {
+        return;
+    };
+    let RawDisplayHandle::Xcb(display) = display.as_raw() else {
+        return;
+    };
+    let Some(connection) = display.connection else {
+        return;
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
+        return;
+    };
+    let window_id = handle.window.get();
+    let Ok(conn) = (unsafe { XCBConnection::from_raw_xcb_connection(connection.as_ptr(), false) })
+    else {
+        return;
+    };
+    let Some(root) = conn
+        .setup()
+        .roots
+        .get(display.screen as usize)
+        .map(|screen| screen.root)
+    else {
+        return;
+    };
+    let Ok(Ok(move_resize)) = conn
+        .intern_atom(false, b"_NET_MOVERESIZE_WINDOW")
+        .map(|c| c.reply())
+    else {
+        return;
+    };
+    let scale = window.scale_factor();
+    let x = (f32::from(origin.x) * scale).round() as i32 as u32;
+    let y = (f32::from(origin.y) * scale).round() as i32 as u32;
+    let event = ClientMessageEvent::new(
+        32,
+        window_id,
+        move_resize.atom,
+        [
+            STATIC_GRAVITY | MOVE_X_AND_Y | SOURCE_APPLICATION,
+            x,
+            y,
+            0,
+            0,
+        ],
+    );
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    );
+    let _ = conn.flush();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn place_pip_window(_window: &Window, _origin: Point<Pixels>) {}
+
+#[cfg(target_os = "linux")]
 fn set_pip_window_hints_x11(window: &Window) {
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     use x11rb::connection::Connection;
@@ -435,4 +565,78 @@ fn set_pip_window_hints_x11(window: &Window) {
         event,
     );
     let _ = conn.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(x: f32, y: f32, width: f32, height: f32) -> VoiceCallPipBounds {
+        VoiceCallPipBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn screen() -> Vec<Bounds<Pixels>> {
+        vec![Bounds::new(
+            Point::new(px(0.), px(0.)),
+            size(px(1920.), px(1080.)),
+        )]
+    }
+
+    #[test]
+    fn pip_reopens_at_the_size_it_was_closed_at() {
+        assert_eq!(
+            pip_open_size(Some(saved(0., 0., 700., 400.))),
+            size(px(700.), px(400.))
+        );
+    }
+
+    #[test]
+    fn pip_reopens_where_it_was_closed() {
+        let bounds = Some(saved(1300., 560., 520., 480.));
+        assert_eq!(
+            pip_saved_origin(bounds, pip_open_size(bounds), &screen()),
+            Some(Point::new(px(1300.), px(560.)))
+        );
+    }
+
+    #[test]
+    fn pip_is_recentred_when_its_old_place_is_off_every_screen() {
+        let size = size(px(520.), px(480.));
+        assert_eq!(pip_saved_origin(None, size, &screen()), None);
+        assert_eq!(
+            pip_saved_origin(Some(saved(2500., 300., 520., 480.)), size, &screen()),
+            None
+        );
+        assert_eq!(
+            pip_saved_origin(Some(saved(1890., 300., 520., 480.)), size, &screen()),
+            None
+        );
+        assert_eq!(
+            pip_saved_origin(Some(saved(f32::NAN, 300., 520., 480.)), size, &screen()),
+            None
+        );
+    }
+
+    #[test]
+    fn pip_opens_at_the_default_size_until_one_is_saved_and_never_below_the_minimum() {
+        assert_eq!(
+            pip_open_size(None),
+            size(px(PIP_DEFAULT_WIDTH), px(PIP_DEFAULT_HEIGHT))
+        );
+        let tiny = saved(0., 0., 10., f32::NAN);
+        assert_eq!(
+            pip_open_size(Some(tiny)),
+            size(px(PIP_DEFAULT_WIDTH), px(PIP_DEFAULT_HEIGHT))
+        );
+        let small = saved(0., 0., 10., 10.);
+        assert_eq!(
+            pip_open_size(Some(small)),
+            size(px(PIP_MIN_WIDTH), px(PIP_MIN_HEIGHT))
+        );
+    }
 }

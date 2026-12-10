@@ -4294,6 +4294,10 @@ impl VoiceStore {
         self.pip_open() && self.pip_would_be_captured()
     }
 
+    pub fn screen_share_starting(&self) -> bool {
+        self.last_screen_share.is_some() && !self.screen_share_enabled
+    }
+
     pub fn pip_would_be_captured(&self) -> bool {
         cfg!(target_os = "linux")
             && self.screen_share_enabled
@@ -6918,13 +6922,16 @@ fn validate_sound_bytes(
 }
 
 fn next_pip_presentation(current: Option<u64>, participants: &[VoiceParticipant]) -> Option<u64> {
-    let mut shares = participants
-        .iter()
-        .filter(|p| !p.is_local)
-        .filter_map(|p| p.screenshare);
+    let share_of = |local: bool| {
+        participants
+            .iter()
+            .filter(move |p| p.is_local == local)
+            .find_map(|p| p.screenshare)
+    };
     current
-        .filter(|key| shares.clone().any(|share| share == *key))
-        .or_else(|| shares.next())
+        .filter(|key| participants.iter().any(|p| p.screenshare == Some(*key)))
+        .or_else(|| share_of(false))
+        .or_else(|| share_of(true))
 }
 
 fn apply_local_share_pip_dismissed_sync(
@@ -8388,14 +8395,18 @@ mod tests {
     }
 
     #[test]
-    fn the_popped_out_share_is_never_your_own_screen() {
+    fn the_popped_out_share_is_my_own_screen_only_when_nobody_else_shares() {
         let mut own = voice_participant("me", Some(7));
         own.is_local = true;
         let remote = voice_participant("b", Some(2));
-        assert_eq!(super::next_pip_presentation(Some(7), &[own.clone()]), None);
+        assert_eq!(super::next_pip_presentation(None, &[own.clone()]), Some(7));
+        assert_eq!(
+            super::next_pip_presentation(None, &[own.clone(), remote.clone()]),
+            Some(2)
+        );
         assert_eq!(
             super::next_pip_presentation(Some(7), &[own, remote]),
-            Some(2)
+            Some(7)
         );
     }
 

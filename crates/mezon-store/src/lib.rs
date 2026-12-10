@@ -333,7 +333,7 @@ pub use voice::{
     screen_tile_id, system_screen_share_pick, upload_sound_bytes, upload_sound_file,
     validate_sound_file,
 };
-pub use voice_call_pip_auto_open::VoiceCallPipAutoOpen;
+pub use voice_call_pip_auto_open::{VoiceCallPipAutoOpen, VoiceCallPipBounds};
 pub use wallet::{
     SendTokenRequest, TransactionCursor, WalletDetail, WalletEvent, WalletStore, WalletTransaction,
     WalletTransactionPage,
@@ -649,6 +649,8 @@ pub struct Settings {
     pub quick_reaction_emoji_id: Option<String>,
     #[serde(default, rename = "voice_call_pip_auto_open_v2")]
     pub voice_call_pip_auto_open: voice_call_pip_auto_open::VoiceCallPipAutoOpen,
+    #[serde(default)]
+    pub voice_call_pip_bounds: Option<voice_call_pip_auto_open::VoiceCallPipBounds>,
 }
 
 impl Default for Settings {
@@ -694,6 +696,7 @@ impl Default for Settings {
             quick_reaction_enabled: true,
             quick_reaction_emoji_id: None,
             voice_call_pip_auto_open: voice_call_pip_auto_open::VoiceCallPipAutoOpen::default(),
+            voice_call_pip_bounds: None,
         }
     }
 }
@@ -988,14 +991,14 @@ mod settings_tests {
     #[test]
     fn a_chosen_pip_trigger_survives_a_roundtrip() {
         let settings = Settings {
-            voice_call_pip_auto_open: VoiceCallPipAutoOpen::WhenSharingScreen,
+            voice_call_pip_auto_open: VoiceCallPipAutoOpen::Always,
             ..Settings::default()
         };
         let json = serde_json::to_string(&settings).expect("encode");
         let restored: Settings = serde_json::from_str(&json).expect("decode");
         assert_eq!(
             restored.voice_call_pip_auto_open,
-            VoiceCallPipAutoOpen::WhenSharingScreen
+            VoiceCallPipAutoOpen::Always
         );
     }
 

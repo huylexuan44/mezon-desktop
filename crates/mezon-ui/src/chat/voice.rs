@@ -2237,6 +2237,117 @@ enum InCallBodyLayout {
     Grid {
         cells: Vec<VideoCell>,
     },
+    InPip,
+}
+
+fn render_call_in_pip_illustration(theme: &Theme) -> impl IntoElement {
+    let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
+    let outline: Hsla = theme.tokens.text_secondary.into();
+    div()
+        .relative()
+        .w(px(168.))
+        .h(px(112.))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(136.))
+                .h(px(88.))
+                .rounded(px(10.))
+                .border_2()
+                .border_color(outline.opacity(0.6))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(5.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .children(
+                            (0..3).map(|_| {
+                                div().size(px(6.)).rounded_full().bg(outline.opacity(0.6))
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .w(px(92.))
+                .h(px(62.))
+                .rounded(px(10.))
+                .bg(accent)
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::ScreenShare)
+                        .size(px(28.))
+                        .text_color(gpui::white()),
+                ),
+        )
+}
+
+fn render_call_in_pip_notice(
+    theme: &Theme,
+    locale: &str,
+    voice: &Entity<VoiceStore>,
+) -> AnyElement {
+    let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
+    let voice = voice.clone();
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .m_3()
+        .rounded(px(12.))
+        .bg(theme.tokens.bg_secondary)
+        .items_center()
+        .justify_center()
+        .gap_4()
+        .px_6()
+        .child(render_call_in_pip_illustration(theme))
+        .child(
+            div()
+                .text_xl()
+                .text_center()
+                .text_color(theme.tokens.text_theme_primary)
+                .child(SharedString::from(
+                    mezon_i18n::t(locale, "channelVoice.pipNotice.title").to_string(),
+                )),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_center()
+                .text_color(theme.tokens.text_secondary)
+                .child(SharedString::from(
+                    mezon_i18n::t(locale, "channelVoice.pipNotice.description").to_string(),
+                )),
+        )
+        .child(
+            div()
+                .id("voice-pip-bring-back")
+                .mt_4()
+                .px_3()
+                .py(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .hover(move |this| this.bg(accent.opacity(0.12)))
+                .on_click(move |_, _, cx| {
+                    voice.update(cx, |store, cx| store.close_pip(cx));
+                })
+                .child(SharedString::from(
+                    mezon_i18n::t(locale, "channelVoice.pipNotice.bringBack").to_string(),
+                )),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2269,6 +2380,9 @@ fn render_in_call<H: CallLayoutHost>(
     let body_layout = (!fullscreen_active).then(|| {
         let store = voice.read(cx);
         let participants = store.participants();
+        if screens_popped_out && participants.iter().any(|p| p.screenshare.is_some()) {
+            return InCallBodyLayout::InPip;
+        }
         let focused = store.focused_tile();
 
         let mut cells: Vec<VideoCell> = Vec::new();
@@ -2367,6 +2481,7 @@ fn render_in_call<H: CallLayoutHost>(
             grid_size,
             cx,
         ),
+        InCallBodyLayout::InPip => render_call_in_pip_notice(cx.theme(), locale, voice),
     });
 
     let emoji_cache = crate::image_cache::shared_emoji_cache(cx);
@@ -6796,7 +6911,7 @@ pub(crate) fn build_pip_cards(cx: &App, store: &VoiceStore) -> Vec<VideoCell> {
     for p in store
         .participants()
         .iter()
-        .filter(|p| !p.is_local && p.screenshare.is_some())
+        .filter(|p| p.screenshare.is_some())
     {
         let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
         cells.push(VideoCell::screen(p, name, avatar, raw));
@@ -6805,6 +6920,15 @@ pub(crate) fn build_pip_cards(cx: &App, store: &VoiceStore) -> Vec<VideoCell> {
         let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
         cells.push(VideoCell::camera(p, name, avatar, raw));
     }
+    let order = target_visual_order(&cells, &|id| store.join_rank(id), &|id| {
+        store.last_spoke_rank(id)
+    });
+    let ranks: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(rank, id)| (id.as_str(), rank))
+        .collect();
+    cells.sort_by_key(|c| ranks.get(c.id.as_str()).copied().unwrap_or(usize::MAX));
     cells
 }
 

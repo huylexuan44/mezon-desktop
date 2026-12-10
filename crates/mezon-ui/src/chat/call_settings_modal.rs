@@ -41,8 +41,6 @@ impl CallSettingsSection {
 fn pip_trigger_label_key(mode: VoiceCallPipAutoOpen) -> &'static str {
     match mode {
         VoiceCallPipAutoOpen::Never => "setting.voice.pipAutoOpen.never",
-        VoiceCallPipAutoOpen::WhenSharingScreen => "setting.voice.pipAutoOpen.whenSharingScreen",
-        VoiceCallPipAutoOpen::WhenSwitchingAway => "setting.voice.pipAutoOpen.whenSwitchingAway",
         VoiceCallPipAutoOpen::Always => "setting.voice.pipAutoOpen.always",
     }
 }
