@@ -35,7 +35,7 @@ const PANEL_WIDTH: f32 = 480.;
 const LIST_BODY_HEIGHT: f32 = 520.;
 const PANEL_MAX_HEIGHT: f32 = LIST_BODY_HEIGHT + 120.;
 const PANEL_MIN_HEIGHT: f32 = 240.;
-const PANEL_FALLBACK_TOP: f32 = APP_HEADER_HEIGHT + 4.;
+const PANEL_FALLBACK_TOP: f32 = APP_HEADER_HEIGHT + 8.;
 const PANEL_BOTTOM_MARGIN: f32 = 8.;
 const LIST_OVERDRAW: f32 = row_height_for_tab(InboxTab::Mentions) + 40.;
 const PREFETCH_THRESHOLD: usize = 5;
@@ -569,9 +569,10 @@ impl Render for InboxPopoverPanel {
             .panel_top
             .map(Pixels::as_f32)
             .unwrap_or(PANEL_FALLBACK_TOP);
-        let panel_max_h =
-            (window.viewport_size().height.as_f32() - panel_top - PANEL_BOTTOM_MARGIN)
-                .clamp(PANEL_MIN_HEIGHT, PANEL_MAX_HEIGHT);
+        let bottom_margin =
+            PANEL_BOTTOM_MARGIN + window.client_inset().unwrap_or_default().as_f32();
+        let panel_max_h = (window.viewport_size().height.as_f32() - panel_top - bottom_margin)
+            .clamp(PANEL_MIN_HEIGHT, PANEL_MAX_HEIGHT);
 
         v_flex()
             .flex()
@@ -610,8 +611,6 @@ impl Render for InboxPopoverPanel {
             .child(
                 div()
                     .h(px(LIST_BODY_HEIGHT))
-                    .flex_shrink_1()
-                    .min_h_0()
                     .w_full()
                     .overflow_hidden()
                     .child(list_body),

@@ -1,11 +1,9 @@
-use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, Context, CursorStyle, Div, Entity, FontWeight, Hsla,
     IntoElement, Pixels, Render, RenderOnce, SharedString, Stateful, Subscription, WeakEntity,
-    Window, canvas, div, point, prelude::*, px,
+    Window, div, point, prelude::*, px,
 };
 use mezon_store::{
     ChannelEvent, ChannelId, ChannelList, DirectKind, DirectMessageStore, DmAvatarPresence,
@@ -29,7 +27,7 @@ use crate::chat::profile_badges::{
 use crate::chat::threads_popover::{ThreadsPopoverPanel, thread_popover_on_open};
 use crate::chat::{CanvasPopoverPanel, canvas_popover_on_open};
 use crate::components::compositions::channel_row::{ChannelIcon, render_channel_icon};
-use crate::components::primitives::{Avatar, Divider, Icon, IconName, InputState};
+use crate::components::primitives::{Avatar, Divider, Icon, IconName, InputState, TriggerBounds};
 use crate::components::{Button, ButtonVariant, ButtonVariants, Sizable, Size};
 use crate::image_cache::LruImageCache;
 use crate::sidebar::create_message_group_modal::CreateMessageGroupModal;
@@ -1071,7 +1069,7 @@ impl ChannelHeader {
         let locale = self.locale.clone().unwrap_or_else(|| "en".to_string());
         let badge_color = theme.mention_badge;
         let is_open = handle.is_deployed();
-        let trigger_bottom = Rc::new(Cell::new(None::<Pixels>));
+        let trigger_bounds = TriggerBounds::new();
 
         PopoverMenu::new("hdr-inbox-popover")
             .with_handle(handle.clone())
@@ -1082,11 +1080,11 @@ impl ChannelHeader {
                 let handle = handle.clone();
                 let clan_id = clan_id.clone();
                 let locale = locale.clone();
-                let trigger_bottom = trigger_bottom.clone();
+                let trigger_bounds = trigger_bounds.clone();
                 move |window, cx| {
-                    let panel_top = trigger_bottom
+                    let panel_top = trigger_bounds
                         .get()
-                        .map(|bottom| bottom + px(HEADER_POPOVER_Y_OFFSET));
+                        .map(|bounds| bounds.bottom() + px(HEADER_POPOVER_Y_OFFSET * 2.));
                     Some(cx.new(|cx| {
                         InboxPopoverPanel::new(
                             clan_id.clone(),
@@ -1104,7 +1102,7 @@ impl ChannelHeader {
                 is_open,
                 show_badge,
                 badge_color,
-                trigger_bottom,
+                trigger_bounds,
             ))
             .into_any_element()
     }
@@ -1991,7 +1989,7 @@ struct InboxPopoverTrigger {
     icon_color: gpui::Rgba,
     icon_active: gpui::Rgba,
     bg_hover: gpui::Rgba,
-    bottom: Rc<Cell<Option<Pixels>>>,
+    trigger_bounds: TriggerBounds,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -2001,7 +1999,7 @@ impl InboxPopoverTrigger {
         open: bool,
         show_badge: bool,
         badge_color: gpui::Rgba,
-        bottom: Rc<Cell<Option<Pixels>>>,
+        trigger_bounds: TriggerBounds,
     ) -> Self {
         Self {
             open,
@@ -2010,7 +2008,7 @@ impl InboxPopoverTrigger {
             icon_color: theme.tokens.bg_icon_theme,
             icon_active: theme.interactive_active,
             bg_hover: theme.bg_hover,
-            bottom,
+            trigger_bounds,
             on_click: None,
         }
     }
@@ -2042,7 +2040,6 @@ impl RenderOnce for InboxPopoverTrigger {
             self.icon_color
         };
         let bg_hover = self.bg_hover;
-        let bottom = self.bottom;
         let mut button = div()
             .id("hdr-inbox-trigger")
             .relative()
@@ -2055,14 +2052,7 @@ impl RenderOnce for InboxPopoverTrigger {
             .cursor_pointer()
             .hover(move |s| s.bg(bg_hover))
             .occlude()
-            .child(
-                canvas(
-                    move |bounds, _window, _cx| bottom.set(Some(bounds.bottom())),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
+            .child(self.trigger_bounds.tracker())
             .child(
                 div()
                     .relative()

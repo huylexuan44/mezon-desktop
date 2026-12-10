@@ -10,6 +10,10 @@ impl TriggerBounds {
         Self::default()
     }
 
+    pub fn get(&self) -> Option<Bounds<Pixels>> {
+        self.0.get()
+    }
+
     pub fn tracker(&self) -> impl IntoElement {
         let bounds = self.0.clone();
         canvas(move |frame, _, _| bounds.set(Some(frame)), |_, _, _, _| {})
