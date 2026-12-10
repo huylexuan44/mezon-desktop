@@ -224,12 +224,23 @@ impl WinstoreUpdateStore {
             .await
         });
 
-        self.pending = Some(cx.spawn(async move |this, cx| {
+        self.follow_download(version, progress_rx, work, cx);
+    }
+
+    fn follow_download(
+        &mut self,
+        version: SharedString,
+        progress_rx: flume::Receiver<Option<f32>>,
+        work: Task<anyhow::Result<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        let progress_version = version.clone();
+        let progress = cx.spawn(async move |this, cx| {
             while let Ok(fraction) = progress_rx.recv_async().await {
                 let ok = this
                     .update(cx, |this, cx| {
                         this.status = AutoUpdateStatus::Downloading {
-                            version: version.clone(),
+                            version: progress_version.clone(),
                             progress: fraction,
                         };
                         cx.notify();
@@ -239,8 +250,11 @@ impl WinstoreUpdateStore {
                     return;
                 }
             }
+        });
 
+        self.pending = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
+            drop(progress);
 
             let _ = this.update(cx, |this, cx| {
                 this.pending = None;
@@ -293,6 +307,40 @@ impl WinstoreUpdateStore {
 mod tests {
     use super::*;
     use mezon_updater::winstore::StoreUpdateCanceled;
+
+    #[gpui::test]
+    fn download_finishes_while_the_store_still_holds_its_progress_handler(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let version = SharedString::from("1.2.3");
+        let store = cx.new(|_| WinstoreUpdateStore {
+            status: AutoUpdateStatus::Downloading {
+                version: version.clone(),
+                progress: None,
+            },
+            pending: None,
+            _poll_task: None,
+        });
+        let (progress_tx, progress_rx) = flume::unbounded();
+        progress_tx.send(Some(0.5)).unwrap();
+
+        store.update(cx, |store, cx| {
+            let work = cx.background_spawn(async { anyhow::Ok(()) });
+            store.follow_download(version.clone(), progress_rx, work, cx);
+        });
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _| {
+            assert_eq!(
+                store.status,
+                AutoUpdateStatus::Updated {
+                    version: version.clone()
+                }
+            );
+            assert!(store.pending.is_none());
+        });
+        drop(progress_tx);
+    }
 
     #[test]
     fn install_success_returns_updated() {
