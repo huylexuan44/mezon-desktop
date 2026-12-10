@@ -93,15 +93,15 @@ fn youtube_start_seconds(link: &str) -> u64 {
                 seen_digit = true;
             }
             'h' | 'H' => {
-                total += digits * 3600;
+                total = total.saturating_add(digits.saturating_mul(3600));
                 digits = 0;
             }
             'm' | 'M' => {
-                total += digits * 60;
+                total = total.saturating_add(digits.saturating_mul(60));
                 digits = 0;
             }
             's' | 'S' => {
-                total += digits;
+                total = total.saturating_add(digits);
                 digits = 0;
             }
             _ => return 0,
@@ -443,6 +443,24 @@ mod tests {
             .as_deref(),
             Some("https://mezon.ai/embed/youtube?v=lHW3fsJQ1sg&t=3723")
         );
+    }
+
+    #[test]
+    fn oversized_start_offsets_saturate_instead_of_overflowing() {
+        let max = u64::MAX;
+        for link in [
+            "https://youtu.be/lHW3fsJQ1sg?t=999999999999999999999h",
+            "https://youtu.be/lHW3fsJQ1sg?t=5124095576030432h",
+            "https://youtu.be/lHW3fsJQ1sg?t=307445734561825861m",
+            "https://youtu.be/lHW3fsJQ1sg?t=18446744073709551615s1s",
+        ] {
+            assert_eq!(youtube_start_seconds(link), max, "{link}");
+            assert_eq!(
+                build_youtube_embed_route_url("https://mezon.ai", link).as_deref(),
+                Some(format!("https://mezon.ai/embed/youtube?v=lHW3fsJQ1sg&t={max}").as_str()),
+                "{link}"
+            );
+        }
     }
 
     #[test]
