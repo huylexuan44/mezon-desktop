@@ -173,6 +173,14 @@ fn user_decoration_from_body(body: &[u8]) -> Result<api::UserDecoration> {
     Ok(saved)
 }
 
+fn update_user_decoration_body(frame: i32, show_pro_badge: Option<bool>) -> Vec<u8> {
+    api::UpdateUserDecorationRequest {
+        frame,
+        show_pro_badge,
+    }
+    .encode_to_vec()
+}
+
 fn list_user_decorations_body(user_ids: Vec<i64>, clan_id: Option<i64>) -> Vec<u8> {
     let req = match clan_id.filter(|&id| id > 0) {
         Some(clan_id) => api::ListUserDecorationsRequest {
@@ -8988,9 +8996,13 @@ impl MezonTransport {
         Ok(api::UserDecorationList::decode(response.as_slice())?)
     }
 
-    pub async fn update_user_decoration(&self, frame: i32) -> Result<api::UserDecoration> {
+    pub async fn update_user_decoration(
+        &self,
+        frame: i32,
+        show_pro_badge: Option<bool>,
+    ) -> Result<api::UserDecoration> {
         let cid = self.generate_cid();
-        let body = api::UpdateUserDecorationRequest { frame }.encode_to_vec();
+        let body = update_user_decoration_body(frame, show_pro_badge);
         let (code, response) = self
             .send_api_request(cid, "UpdateUserDecoration", body)
             .await?;
@@ -14910,6 +14922,7 @@ mod tests {
                 user_id: 7,
                 frame: 5,
                 pro_plan: true,
+                show_pro_badge: Some(false),
             },
         );
         let event = RealtimeEvent::try_from(msg).unwrap();
@@ -14920,6 +14933,7 @@ mod tests {
                 user_id: 7,
                 frame: 5,
                 pro_plan: true,
+                show_pro_badge: Some(false),
             })
         ));
     }
@@ -15465,10 +15479,29 @@ mod tests {
             user_id: 7,
             frame: -1,
             pro_plan: true,
+            show_pro_badge: Some(false),
         }
         .encode_to_vec();
         let saved = user_decoration_from_body(&body).unwrap();
-        assert_eq!((saved.user_id, saved.frame, saved.pro_plan), (7, -1, true));
+        assert_eq!(
+            (
+                saved.user_id,
+                saved.frame,
+                saved.pro_plan,
+                saved.show_pro_badge
+            ),
+            (7, -1, true, Some(false))
+        );
+        let req_hide = api::UpdateUserDecorationRequest::decode(
+            update_user_decoration_body(3, Some(false)).as_slice(),
+        )
+        .unwrap();
+        assert_eq!((req_hide.frame, req_hide.show_pro_badge), (3, Some(false)));
+        let req_unset = api::UpdateUserDecorationRequest::decode(
+            update_user_decoration_body(3, None).as_slice(),
+        )
+        .unwrap();
+        assert_eq!((req_unset.frame, req_unset.show_pro_badge), (3, None));
     }
 
     #[test]

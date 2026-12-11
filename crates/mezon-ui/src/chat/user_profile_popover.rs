@@ -10,9 +10,9 @@ use gpui::{
 use mezon_store::{
     AccountStore, BadgeService, ChannelList, ClanId, ClanMembersStore, DecorationEvent,
     DecorationStore, DirectMessageBody, DirectMessageStore, FriendState, FriendStore,
-    PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN, PermissionStore, PresenceStore, ProfileBadge,
-    ProfileContext, RoleId, RolesStore, Settings, UserId, UserProfileView, UsersByUserStore,
-    current_user_status, resolve_profile_badges, resolve_user_profile, resolve_user_profile_or,
+    PERMISSION_CLAN_OWNER, PERMISSION_MANAGE_CLAN, PermissionStore, PresenceStore, ProfileContext,
+    RoleId, RolesStore, Settings, UserId, UserProfileView, UsersByUserStore, current_user_status,
+    resolve_profile_badges, resolve_user_profile, resolve_user_profile_or,
 };
 use ui::{Clickable, PopoverMenu, Toggleable};
 
@@ -88,7 +88,9 @@ pub struct UserProfilePopover {
     friend_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     sending_message: bool,
     embedded: bool,
+    pro_plan: bool,
     avatar_frame: Option<&'static str>,
+    show_pro_badge: bool,
     _decoration_sub: Option<gpui::Subscription>,
     _roles_sub: Option<gpui::Subscription>,
     _clan_members_sub: gpui::Subscription,
@@ -307,7 +309,9 @@ impl UserProfilePopover {
             friend_menu_bounds: Rc::default(),
             sending_message: false,
             embedded,
+            pro_plan: false,
             avatar_frame: None,
+            show_pro_badge: false,
             _decoration_sub: decoration_sub,
             _roles_sub: roles_sub,
             _clan_members_sub: clan_members_sub,
@@ -340,10 +344,16 @@ impl UserProfilePopover {
             .and_then(|store| store.read(cx).frame(self.user_id))
             .unwrap_or(0);
         let avatar_frame = user_frame_id(is_pro, frame, self.user_id);
-        if self.avatar_frame == avatar_frame {
+        let show_pro_badge = mezon_store::shows_pro_badge(self.user_id, cx);
+        if self.pro_plan == is_pro
+            && self.avatar_frame == avatar_frame
+            && self.show_pro_badge == show_pro_badge
+        {
             return false;
         }
+        self.pro_plan = is_pro;
         self.avatar_frame = avatar_frame;
+        self.show_pro_badge = show_pro_badge;
         true
     }
 
@@ -896,7 +906,7 @@ impl Render for UserProfilePopover {
         };
 
         let profile_badges = resolve_profile_badges(self.user_id, cx);
-        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
         let icon_motion = self.settings.read(cx).icon_motion;
 
         let avatar_proxied = if avatar_raw.is_empty() {

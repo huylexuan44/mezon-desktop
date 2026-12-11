@@ -71,6 +71,7 @@ struct MemberRow {
     avatar_src: SharedString,
     avatar_raw: SharedString,
     pro: bool,
+    pro_badge: bool,
     avatar_frame: Option<&'static str>,
     online: bool,
     presence: DmAvatarPresence,
@@ -86,6 +87,7 @@ struct RawMember {
     name: String,
     avatar_raw: String,
     pro: bool,
+    show_pro_badge: bool,
     frame: i32,
     online: bool,
     presence: DmAvatarPresence,
@@ -574,7 +576,12 @@ impl MemberListPanel {
         }
         let changed = {
             let decorations = store.read(cx);
-            patch_rows_avatar_frames(self.rows.get_mut(), user_ids, |id| decorations.frame(id))
+            patch_rows_avatar_frames(
+                self.rows.get_mut(),
+                user_ids,
+                |id| decorations.frame(id),
+                |id| decorations.show_pro_badge(id),
+            )
         };
         if changed {
             cx.notify();
@@ -599,6 +606,7 @@ fn patch_rows_avatar_frames(
     rows: &mut [Row],
     user_ids: &[UserId],
     frame_for: impl Fn(UserId) -> Option<i32>,
+    show_pro_badge_for: impl Fn(UserId) -> Option<bool>,
 ) -> bool {
     if user_ids.is_empty() {
         return false;
@@ -622,8 +630,10 @@ fn patch_rows_avatar_frames(
         } else {
             None
         };
-        if member.avatar_frame != next {
+        let next_badge = member.pro && show_pro_badge_for(member.user_id).unwrap_or(false);
+        if member.avatar_frame != next || member.pro_badge != next_badge {
             member.avatar_frame = next;
+            member.pro_badge = next_badge;
             changed = true;
         }
     }
@@ -932,6 +942,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                    avatar_raw: String,
                    is_online: bool,
                    pro: bool,
+                   show_pro_badge: bool,
                    frame: i32| {
         let own_status = own
             .as_ref()
@@ -950,6 +961,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
             voice_badge: member_voice_badge(is_online, channels.in_voice_status(user_id)),
             role_color: Some(role_color_in(roles, ctx.clan_id, user_id)),
             pro,
+            show_pro_badge,
             frame,
         }
     };
@@ -963,6 +975,9 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     member.avatar().to_string(),
                     is_online,
                     clan_row_pro(member, own_account_pro),
+                    decorations
+                        .and_then(|store| store.show_pro_badge(member.id()))
+                        .unwrap_or(false),
                     decorations
                         .and_then(|store| store.frame(member.id()))
                         .unwrap_or(0),
@@ -996,6 +1011,9 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     fallback.avatar_raw,
                     is_online,
                     mezon_store::user_profile::is_pro_user(fallback.user_id, cx),
+                    decorations
+                        .and_then(|store| store.show_pro_badge(fallback.user_id))
+                        .unwrap_or(false),
                     decorations
                         .and_then(|store| store.frame(fallback.user_id))
                         .unwrap_or(0),
@@ -1192,6 +1210,9 @@ fn group_raw_members(cx: &App, direct_id: ChannelId) -> Vec<RawMember> {
                 name: member.name().to_string(),
                 avatar_raw: member.avatar().to_string(),
                 pro: mezon_store::user_profile::is_pro_user(member.id(), cx),
+                show_pro_badge: decorations
+                    .and_then(|store| store.show_pro_badge(member.id()))
+                    .unwrap_or(false),
                 frame: decorations
                     .and_then(|store| store.frame(member.id()))
                     .unwrap_or(0),
@@ -1439,6 +1460,7 @@ fn make_member_row(cx: &App, raw: RawMember, owner_id: Option<UserId>) -> Row {
         avatar_src,
         avatar_raw: raw.avatar_raw.into(),
         pro: raw.pro,
+        pro_badge: raw.pro && raw.show_pro_badge,
         avatar_frame: user_frame_id(raw.pro, raw.frame, UserId(id)),
         online: raw.online,
         presence: raw.presence,
@@ -1578,7 +1600,7 @@ fn render_member(
     let display_name = member.name.clone();
     let pro_badge = name_pro_badge(
         ("member-pro", member.user_id.0 as usize),
-        member.pro,
+        member.pro_badge,
         locale,
         cx,
     )
@@ -2651,6 +2673,7 @@ mod pro_row_tests {
             name: format!("User {id}"),
             avatar_raw: String::new(),
             pro,
+            show_pro_badge: true,
             frame: 0,
             online: true,
             presence: DmAvatarPresence::Online,
@@ -2859,7 +2882,7 @@ mod pro_row_tests {
 
         panel.update(cx, |this, cx| {
             assert!(this.rows.mutate(cx, |rows| {
-                patch_rows_avatar_frames(rows, &[UserId(101)], |_| Some(1))
+                patch_rows_avatar_frames(rows, &[UserId(101)], |_| Some(1), |_| Some(false))
             }));
         });
         cx.run_until_parked();
@@ -2876,6 +2899,9 @@ mod pro_row_tests {
                 panic!("expected member row");
             };
             assert_eq!(r101.avatar_frame, Some("edu_1"));
+            assert!(!r101.pro_badge);
+            assert!(r102.pro_badge);
+            assert!(!r103.pro_badge);
             assert_eq!(
                 r102.avatar_frame,
                 Some(crate::chat::avatar_frames::default_frame_for_user(
@@ -2899,6 +2925,7 @@ mod pro_row_tests {
             let Row::Member(ref r101) = rows[0] else {
                 panic!("expected member row");
             };
+            assert!(!r101.pro_badge);
             assert_eq!(
                 r101.avatar_frame,
                 Some(crate::chat::avatar_frames::default_frame_for_user(
@@ -2909,14 +2936,37 @@ mod pro_row_tests {
 
         panel.update(cx, |this, cx| {
             assert!(this.rows.mutate(cx, |rows| {
-                patch_rows_avatar_frames(rows, &[UserId(101), UserId(103)], |_| Some(-1))
+                patch_rows_avatar_frames(
+                    rows,
+                    &[UserId(101), UserId(103)],
+                    |_| Some(-1),
+                    |_| Some(true),
+                )
             }));
             assert!(!this.rows.mutate(cx, |rows| {
-                patch_rows_avatar_frames(rows, &[UserId(101), UserId(103)], |_| Some(-1))
+                patch_rows_avatar_frames(
+                    rows,
+                    &[UserId(101), UserId(103)],
+                    |_| Some(-1),
+                    |_| Some(true),
+                )
             }));
         });
         cx.run_until_parked();
         assert_eq!(notifications.load(Ordering::SeqCst), 3);
+
+        panel.update(cx, |this, cx| {
+            assert!(this.rows.mutate(cx, |rows| {
+                patch_rows_avatar_frames(
+                    rows,
+                    &[UserId(101), UserId(103)],
+                    |_| Some(-1),
+                    |_| Some(false),
+                )
+            }));
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.load(Ordering::SeqCst), 4);
         cx.update(|cx| {
             let rows = panel.read(cx).rows.get();
             let Row::Member(ref r101) = rows[0] else {
@@ -2926,7 +2976,9 @@ mod pro_row_tests {
                 panic!("expected member row");
             };
             assert_eq!(r101.avatar_frame, None);
+            assert!(!r101.pro_badge);
             assert_eq!(r103.avatar_frame, None);
+            assert!(!r103.pro_badge);
         });
 
         cx.update(|cx| {

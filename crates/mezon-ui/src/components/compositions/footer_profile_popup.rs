@@ -7,8 +7,8 @@ use gpui::{
 };
 use mezon_store::{
     AccountStore, BadgeService, ClanMembersStore, DecorationEvent, DecorationStore,
-    DirectMessageBody, DirectMessageStore, ProPlanUnlockTarget, ProfileBadge, Settings, UserId,
-    UserPresence, WalletStore, current_user_status, resolve_profile_badges,
+    DirectMessageBody, DirectMessageStore, ProPlanUnlockTarget, Settings, UserId, UserPresence,
+    WalletStore, current_user_status, resolve_profile_badges,
 };
 
 use crate::app::shell::Shell;
@@ -93,6 +93,7 @@ pub struct FooterProfilePopup {
     sending_message: bool,
     user_id_copied: bool,
     pro_plan: bool,
+    show_pro_badge: bool,
     _copy_user_id_reset: Option<Task<()>>,
     _account_sub: Option<Subscription>,
     _clan_members_sub: Option<Subscription>,
@@ -204,6 +205,7 @@ impl FooterProfilePopup {
             sending_message: false,
             user_id_copied: false,
             pro_plan: false,
+            show_pro_badge: false,
             _copy_user_id_reset: None,
             _account_sub: account_sub,
             _clan_members_sub: clan_members_sub,
@@ -212,10 +214,12 @@ impl FooterProfilePopup {
         };
         let signed_in_user_id = this.signed_in_user_id(cx);
         let is_pro = mezon_store::user_profile::is_pro_user(signed_in_user_id, cx);
+        let show_pro_badge = mezon_store::shows_pro_badge(signed_in_user_id, cx);
         let frame = DecorationStore::try_global(cx)
             .and_then(|store| store.read(cx).frame(signed_in_user_id))
             .unwrap_or(0);
         this.pro_plan = is_pro;
+        this.show_pro_badge = show_pro_badge;
         this.avatar_frame = user_frame_id(is_pro, frame, signed_in_user_id);
         this._decoration_sub = DecorationStore::try_global(cx).map(|store| {
             if signed_in_user_id.get() > 0 {
@@ -262,12 +266,17 @@ impl FooterProfilePopup {
     fn sync_pro_plan(&mut self, cx: &mut Context<Self>) {
         let user_id = self.signed_in_user_id(cx);
         let is_pro = mezon_store::user_profile::is_pro_user(user_id, cx);
+        let show_pro_badge = mezon_store::shows_pro_badge(user_id, cx);
         let frame = mezon_store::DecorationStore::try_global(cx)
             .and_then(|store| store.read(cx).frame(user_id))
             .unwrap_or(0);
         let avatar_frame = user_frame_id(is_pro, frame, user_id);
-        if self.pro_plan != is_pro || self.avatar_frame != avatar_frame {
+        if self.pro_plan != is_pro
+            || self.show_pro_badge != show_pro_badge
+            || self.avatar_frame != avatar_frame
+        {
             self.pro_plan = is_pro;
+            self.show_pro_badge = show_pro_badge;
             self.avatar_frame = avatar_frame;
             cx.notify();
         }
@@ -600,7 +609,7 @@ impl Render for FooterProfilePopup {
         });
         let signed_in_user_id = self.signed_in_user_id(cx);
         let profile_badges = resolve_profile_badges(signed_in_user_id, cx);
-        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let is_pro = mezon_store::user_profile::is_pro_user(signed_in_user_id, cx);
         let pro_palette = active_pro_palette(cx);
         let icon_motion = Settings::try_global(cx).is_none_or(|s| s.read(cx).icon_motion);
 

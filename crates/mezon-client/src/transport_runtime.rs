@@ -1766,10 +1766,15 @@ impl TransportClient {
     pub async fn update_user_decoration(
         &self,
         frame: i32,
+        show_pro_badge: Option<bool>,
     ) -> Result<mezon_proto::api::UserDecoration> {
         let transport = self.inner.clone();
         runtime()
-            .spawn(async move { transport.update_user_decoration(frame).await })
+            .spawn(async move {
+                transport
+                    .update_user_decoration(frame, show_pro_badge)
+                    .await
+            })
             .await
             .map_err(|e| anyhow::anyhow!("transport task failed: {e}"))?
     }

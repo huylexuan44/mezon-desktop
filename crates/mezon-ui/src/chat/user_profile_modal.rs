@@ -23,7 +23,7 @@ use gpui::{
 use mezon_store::{
     AccountStore, BadgeService, ChannelId, ClanId, ClanMembersStore, DecorationEvent,
     DecorationStore, DirectChannel, DirectMessageStore, FriendState, FriendStore, PresenceStore,
-    ProfileBadge, ProfileContext, Settings, UserId, UsersByUserStore, resolve_profile_badges,
+    ProfileContext, Settings, UserId, UsersByUserStore, resolve_profile_badges,
     resolve_user_profile,
 };
 
@@ -45,6 +45,7 @@ pub struct UserProfileModal {
     edit_options_open: bool,
     friend_menu_open: bool,
     pro_plan: bool,
+    show_pro_badge: bool,
     live_status: String,
     live_custom_status: String,
     custom_status_bubble: Entity<CustomStatusBubble>,
@@ -178,6 +179,7 @@ impl UserProfileModal {
         });
 
         let pro_plan = mezon_store::user_profile::is_pro_user(user_id, cx);
+        let show_pro_badge = mezon_store::shows_pro_badge(user_id, cx);
         let avatar_frame = Self::resolve_avatar_frame(user_id, pro_plan, cx);
         let mut modal = Self {
             focus_handle: cx.focus_handle(),
@@ -197,6 +199,7 @@ impl UserProfileModal {
             edit_options_open: false,
             friend_menu_open: false,
             pro_plan,
+            show_pro_badge,
             live_status,
             live_custom_status,
             custom_status_bubble: cx.new(|_| CustomStatusBubble::new()),
@@ -382,11 +385,16 @@ impl UserProfileModal {
 
     fn sync_pro_plan(&mut self, cx: &App) -> bool {
         let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
+        let show_pro_badge = mezon_store::shows_pro_badge(self.user_id, cx);
         let avatar_frame = Self::resolve_avatar_frame(self.user_id, is_pro, cx);
-        if self.pro_plan == is_pro && self.avatar_frame == avatar_frame {
+        if self.pro_plan == is_pro
+            && self.show_pro_badge == show_pro_badge
+            && self.avatar_frame == avatar_frame
+        {
             return false;
         }
         self.pro_plan = is_pro;
+        self.show_pro_badge = show_pro_badge;
         self.avatar_frame = avatar_frame;
         true
     }
@@ -436,7 +444,7 @@ impl Render for UserProfileModal {
             .map(|friend| friend.state);
 
         let profile_badges = resolve_profile_badges(self.user_id, cx);
-        let is_pro = profile_badges.contains(&ProfileBadge::Pro);
+        let is_pro = mezon_store::user_profile::is_pro_user(self.user_id, cx);
         let pro_palette = active_pro_palette(cx);
 
         let mut avatar_view = Avatar::new()

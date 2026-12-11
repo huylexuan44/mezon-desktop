@@ -707,8 +707,11 @@ impl AppApi {
     pub async fn update_user_decoration(
         &self,
         frame: i32,
+        show_pro_badge: Option<bool>,
     ) -> Result<mezon_proto::api::UserDecoration> {
-        self.transport.update_user_decoration(frame).await
+        self.transport
+            .update_user_decoration(frame, show_pro_badge)
+            .await
     }
 
     pub async fn review_join_pending(
