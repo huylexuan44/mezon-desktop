@@ -765,9 +765,13 @@ impl AccountStore {
                 match result {
                     Ok(req_id) if !req_id.is_empty() => cx.emit(AccountEvent::PhoneOtpSent(req_id)),
                     Ok(_) => cx.emit(AccountEvent::PhoneOtpFailed(ContactLinkError::Failed)),
-                    Err(LinkContactError::AlreadyLinked) => cx.emit(AccountEvent::PhoneOtpFailed(
-                        ContactLinkError::AlreadyLinkedToAnother,
-                    )),
+                    Err(LinkContactError::AlreadyLinked) => {
+                        cx.emit(AccountEvent::PhoneOtpFailed(
+                            ContactLinkError::AlreadyLinkedToAnother,
+                        ));
+                        this.account_freshness.mark_stale();
+                        this.fetch_account(cx);
+                    }
                     Err(error) => {
                         tracing::warn!("link phone failed: {error}");
                         cx.emit(AccountEvent::PhoneOtpFailed(ContactLinkError::Failed));
@@ -835,9 +839,13 @@ impl AccountStore {
                 match result {
                     Ok(req_id) if !req_id.is_empty() => cx.emit(AccountEvent::EmailOtpSent(req_id)),
                     Ok(_) => cx.emit(AccountEvent::EmailOtpFailed(ContactLinkError::Failed)),
-                    Err(LinkContactError::AlreadyLinked) => cx.emit(AccountEvent::EmailOtpFailed(
-                        ContactLinkError::AlreadyLinkedToAnother,
-                    )),
+                    Err(LinkContactError::AlreadyLinked) => {
+                        cx.emit(AccountEvent::EmailOtpFailed(
+                            ContactLinkError::AlreadyLinkedToAnother,
+                        ));
+                        this.account_freshness.mark_stale();
+                        this.fetch_account(cx);
+                    }
                     Err(error) => {
                         tracing::warn!("link email failed: {error}");
                         cx.emit(AccountEvent::EmailOtpFailed(ContactLinkError::Failed));

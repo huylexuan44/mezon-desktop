@@ -15,6 +15,7 @@ use mezon_client::{
 use mezon_store::AppConfig;
 
 use crate::components::primitives::{Slider, SliderEvent, SliderState};
+use crate::image_cache::queue_atlas_drop;
 
 pub(crate) const CAPTCHA_ACTION_LINK_EMAIL: &str = "link_email";
 pub(crate) const CAPTCHA_ACTION_LINK_SMS: &str = "link_sms";
@@ -164,6 +165,18 @@ struct PromptChallenge {
     _pow_task: Task<()>,
 }
 
+impl PromptChallenge {
+    fn release_images(self, cx: &mut App) {
+        queue_atlas_drop(cx, self.prompt_image);
+        if let Some(spoiler) = self.spoiler {
+            queue_atlas_drop(cx, spoiler.lens_image);
+        }
+        for option in self.options {
+            queue_atlas_drop(cx, option.image);
+        }
+    }
+}
+
 pub(crate) struct CaptchaPrompt {
     client: MezonCaptchaClient,
     action: &'static str,
@@ -188,7 +201,7 @@ pub(crate) fn start_captcha<V: 'static>(
     on_finished: impl Fn(&mut V, CaptchaOutcome, &mut Context<V>) + 'static,
 ) -> Option<(Entity<CaptchaPrompt>, Vec<Subscription>)> {
     let client = configured_captcha_client(cx)?;
-    let prompt = cx.new(|_| CaptchaPrompt::new(client, action, locale));
+    let prompt = cx.new(|cx| CaptchaPrompt::new(client, action, locale, cx));
     let subscriptions = vec![
         cx.observe(&prompt, |_, _, cx| cx.notify()),
         cx.subscribe(&prompt, move |this, _, event: &CaptchaFinished, cx| {
@@ -233,7 +246,18 @@ fn retry_hint(locale: &str) -> String {
 }
 
 impl CaptchaPrompt {
-    fn new(client: MezonCaptchaClient, action: &'static str, locale: String) -> Self {
+    fn new(
+        client: MezonCaptchaClient,
+        action: &'static str,
+        locale: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.on_release(|this, cx| {
+            if let Some(challenge) = this.challenge.take() {
+                challenge.release_images(cx);
+            }
+        })
+        .detach();
         Self {
             client,
             action,
@@ -288,7 +312,9 @@ impl CaptchaPrompt {
             return;
         }
         self.finished = true;
-        self.challenge = None;
+        if let Some(challenge) = self.challenge.take() {
+            challenge.release_images(cx);
+        }
         cx.emit(CaptchaFinished(outcome));
         cx.notify();
     }
@@ -362,7 +388,7 @@ impl CaptchaPrompt {
             }
         });
 
-        self.challenge = Some(PromptChallenge {
+        let next = PromptChallenge {
             challenge_id: chat.challenge_id,
             pow_salt: chat.pow_salt,
             pow_difficulty: chat.pow_difficulty,
@@ -375,7 +401,10 @@ impl CaptchaPrompt {
             verifying: false,
             hint_error,
             _pow_task: pow_task,
-        });
+        };
+        if let Some(previous) = self.challenge.replace(next) {
+            previous.release_images(cx);
+        }
         cx.notify();
     }
 

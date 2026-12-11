@@ -49,12 +49,11 @@ impl ContactLinkBannerView {
     }
 
     fn close(&mut self, user_id: i64, contact: MissingContact, cx: &mut Context<Self>) {
-        let settings = self.settings.clone();
-        settings.update(cx, |settings, cx| {
+        self.settings.update(cx, |settings, _| {
             settings.snooze_contact_link(user_id, contact, contact_link_now_ms());
-            cx.notify();
         });
-        schedule_settings_save(&settings, cx);
+        schedule_settings_save(&self.settings, cx);
+        cx.notify();
     }
 }
 
@@ -117,7 +116,11 @@ impl Render for ContactLinkBannerView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open(contact, window, cx)
                             }))
-                            .child(Icon::new(icon).size(px(20.)).text_color(theme.text_primary))
+                            .child(
+                                Icon::new(icon)
+                                    .size(px(20.))
+                                    .text_color(theme.tokens.text_theme_primary),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -127,14 +130,14 @@ impl Render for ContactLinkBannerView {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
+                                            .text_color(theme.tokens.text_theme_primary)
                                             .truncate()
                                             .child(title),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme.text_muted)
+                                            .text_color(theme.tokens.text_secondary)
                                             .truncate()
                                             .child(message),
                                     ),

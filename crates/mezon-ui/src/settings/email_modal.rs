@@ -66,10 +66,10 @@ impl EmailModal {
                 .height(px(40.))
         });
 
-        let entity = cx.entity().clone();
+        let entity = cx.weak_entity();
         let otp_input = cx.new(|cx| {
             OtpInput::new(window, cx, 6).on_complete(Arc::new(move |code, _window, cx| {
-                entity.update(cx, |this, cx| this.verify(code, cx));
+                let _ = entity.update(cx, |this, cx| this.verify(code, cx));
             }))
         });
 
