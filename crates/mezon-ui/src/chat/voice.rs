@@ -4151,12 +4151,13 @@ fn pip_tile_metadata(
     let text_size = if expanded { px(13.) } else { px(11.) };
 
     div()
-        .flex_none()
-        .w_full()
-        .px_1()
-        .pb_1()
+        .absolute()
+        .left_1()
+        .right_1()
+        .bottom_1()
         .flex()
-        .justify_center()
+        .flex_row()
+        .items_center()
         .overflow_hidden()
         .child(
             div()
