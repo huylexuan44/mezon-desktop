@@ -5,13 +5,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
 use mezon_client::transport::ApiAccount;
-use mezon_client::transport::LinkPhoneError;
+use mezon_client::transport::LinkContactError;
 use mezon_client::{
     AppApi, ConnectionStatus, RealtimeEvent, RegistrationPasswordError, api_status_from_error,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::Freshness;
+use crate::contact_link_reminder::MissingContact;
 use crate::name_validation::prepare_display_name_for_update;
 use crate::realtime::{RealtimeDispatch, RealtimeKind};
 
@@ -96,13 +97,17 @@ pub enum AccountEvent {
     AccountDeleted,
     AccountDeleteFailed,
     PhoneOtpSent(String),
-    PhoneOtpFailed(PhoneLinkError),
+    PhoneOtpFailed(ContactLinkError),
     PhoneVerified,
     PhoneVerifyFailed,
+    EmailOtpSent(String),
+    EmailOtpFailed(ContactLinkError),
+    EmailVerified,
+    EmailVerifyFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PhoneLinkError {
+pub enum ContactLinkError {
     AlreadyLinkedToAnother,
     Failed,
 }
@@ -137,6 +142,7 @@ pub struct AccountStore {
     realtime_display_name: Option<String>,
     last_profile_update: Option<crate::users_by_user::ProfileUpdate>,
     custom_status_clear: Option<CustomStatusClear>,
+    loaded_from_server: bool,
     api: Arc<AppApi>,
     _conn_watch: Task<()>,
 }
@@ -173,6 +179,7 @@ impl AccountStore {
             realtime_display_name: None,
             last_profile_update: None,
             custom_status_clear: None,
+            loaded_from_server: false,
             api,
             _conn_watch: conn_watch,
         }
@@ -292,6 +299,7 @@ impl AccountStore {
         self.realtime_display_name = None;
         self.last_profile_update = None;
         self.custom_status_clear = None;
+        self.loaded_from_server = false;
         self.account = None;
         self.account_loading = false;
         self.account_error = false;
@@ -344,6 +352,10 @@ impl AccountStore {
 
     pub fn account_fetched(&self) -> bool {
         self.account_freshness.was_fetched()
+    }
+
+    pub fn loaded_from_server(&self) -> bool {
+        self.loaded_from_server
     }
 
     pub fn ensure_account(&mut self, cx: &mut Context<Self>) {
@@ -401,6 +413,7 @@ impl AccountStore {
                     Self::spawn_persist_cache(&account, cx);
                     this.account = Some(account);
                     this.account_freshness.mark_fetched();
+                    this.loaded_from_server = true;
                     this.account_loading = false;
                     this.account_error = false;
                     cx.emit(AccountEvent::AccountLoaded);
@@ -734,29 +747,73 @@ impl AccountStore {
         .detach();
     }
 
-    pub fn link_phone(&mut self, phone_number: String, cx: &mut Context<Self>) {
+    pub fn link_phone(
+        &mut self,
+        phone_number: String,
+        captcha_token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let api = self.api.clone();
         let generation = self.reset_generation;
         cx.spawn(async move |this, cx| {
-            let result = api.link_phone(&phone_number).await;
+            let result = api
+                .link_phone(&phone_number, captcha_token.as_deref())
+                .await;
+            let fresh_account = match &result {
+                Err(LinkContactError::AlreadyLinked) => {
+                    api.get_account().await.ok().map(user_account_from_api)
+                }
+                _ => None,
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.reset_generation != generation {
                     return;
                 }
                 match result {
                     Ok(req_id) if !req_id.is_empty() => cx.emit(AccountEvent::PhoneOtpSent(req_id)),
-                    Ok(_) => cx.emit(AccountEvent::PhoneOtpFailed(PhoneLinkError::Failed)),
-                    Err(LinkPhoneError::AlreadyLinked) => cx.emit(AccountEvent::PhoneOtpFailed(
-                        PhoneLinkError::AlreadyLinkedToAnother,
-                    )),
+                    Ok(_) => cx.emit(AccountEvent::PhoneOtpFailed(ContactLinkError::Failed)),
+                    Err(LinkContactError::AlreadyLinked) => {
+                        this.apply_fresh_contacts(fresh_account, cx);
+                        cx.emit(AccountEvent::PhoneOtpFailed(
+                            this.link_conflict_error(MissingContact::Phone),
+                        ));
+                    }
                     Err(error) => {
                         tracing::warn!("link phone failed: {error}");
-                        cx.emit(AccountEvent::PhoneOtpFailed(PhoneLinkError::Failed));
+                        cx.emit(AccountEvent::PhoneOtpFailed(ContactLinkError::Failed));
                     }
                 }
             });
         })
         .detach();
+    }
+
+    fn apply_fresh_contacts(&mut self, fresh: Option<UserAccount>, cx: &mut Context<Self>) {
+        let Some(fresh) = fresh else {
+            return;
+        };
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        if account.user_id != fresh.user_id {
+            return;
+        }
+        account.email = fresh.email;
+        account.phone_number = fresh.phone_number;
+        Self::spawn_persist_cache(account, cx);
+        cx.notify();
+    }
+
+    fn link_conflict_error(&self, contact: MissingContact) -> ContactLinkError {
+        let value = self.account.as_ref().and_then(|account| match contact {
+            MissingContact::Email => account.email.as_deref(),
+            MissingContact::Phone => account.phone_number.as_deref(),
+        });
+        if value.is_some_and(|value| !value.trim().is_empty()) {
+            ContactLinkError::Failed
+        } else {
+            ContactLinkError::AlreadyLinkedToAnother
+        }
     }
 
     pub fn verify_phone(
@@ -770,7 +827,7 @@ impl AccountStore {
         let generation = self.reset_generation;
         let user_id = self.account.as_ref().map(|account| account.user_id);
         cx.spawn(async move |this, cx| {
-            let result = api.confirm_phone_otp(&req_id, &otp_code).await;
+            let result = api.confirm_link_otp(&req_id, &otp_code).await;
             let _ = this.update(cx, |this, cx| {
                 if this.reset_generation != generation
                     || this.account.as_ref().map(|account| account.user_id) != user_id
@@ -792,6 +849,85 @@ impl AccountStore {
                     Err(error) => {
                         tracing::warn!("verify phone failed: {error}");
                         cx.emit(AccountEvent::PhoneVerifyFailed);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn link_email(
+        &mut self,
+        email: String,
+        captcha_token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let api = self.api.clone();
+        let generation = self.reset_generation;
+        cx.spawn(async move |this, cx| {
+            let result = api.link_email(&email, captcha_token.as_deref()).await;
+            let fresh_account = match &result {
+                Err(LinkContactError::AlreadyLinked) => {
+                    api.get_account().await.ok().map(user_account_from_api)
+                }
+                _ => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.reset_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(req_id) if !req_id.is_empty() => cx.emit(AccountEvent::EmailOtpSent(req_id)),
+                    Ok(_) => cx.emit(AccountEvent::EmailOtpFailed(ContactLinkError::Failed)),
+                    Err(LinkContactError::AlreadyLinked) => {
+                        this.apply_fresh_contacts(fresh_account, cx);
+                        cx.emit(AccountEvent::EmailOtpFailed(
+                            this.link_conflict_error(MissingContact::Email),
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::warn!("link email failed: {error}");
+                        cx.emit(AccountEvent::EmailOtpFailed(ContactLinkError::Failed));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn verify_email(
+        &mut self,
+        req_id: String,
+        otp_code: String,
+        email: String,
+        cx: &mut Context<Self>,
+    ) {
+        let api = self.api.clone();
+        let generation = self.reset_generation;
+        let user_id = self.account.as_ref().map(|account| account.user_id);
+        cx.spawn(async move |this, cx| {
+            let result = api.confirm_link_otp(&req_id, &otp_code).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.reset_generation != generation
+                    || this.account.as_ref().map(|account| account.user_id) != user_id
+                {
+                    return;
+                }
+                match result {
+                    Ok(rotated) => {
+                        if let Some(account) = &mut this.account {
+                            account.email = Some(email);
+                        }
+                        if let Some(account) = &this.account {
+                            Self::spawn_persist_cache(account, cx);
+                        }
+                        Self::apply_rotated_session(rotated, user_id, cx);
+                        cx.emit(AccountEvent::EmailVerified);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        tracing::warn!("verify email failed: {error}");
+                        cx.emit(AccountEvent::EmailVerifyFailed);
                     }
                 }
             });

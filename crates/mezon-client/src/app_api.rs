@@ -3327,16 +3327,25 @@ impl AppApi {
     pub async fn link_phone(
         &self,
         phone_number: &str,
-    ) -> std::result::Result<String, crate::transport::LinkPhoneError> {
-        self.transport.link_phone(phone_number).await
+        captcha_token: Option<&str>,
+    ) -> std::result::Result<String, crate::transport::LinkContactError> {
+        self.transport.link_phone(phone_number, captcha_token).await
     }
 
-    pub async fn confirm_phone_otp(
+    pub async fn link_email(
+        &self,
+        email: &str,
+        captcha_token: Option<&str>,
+    ) -> std::result::Result<String, crate::transport::LinkContactError> {
+        self.transport.link_email(email, captcha_token).await
+    }
+
+    pub async fn confirm_link_otp(
         &self,
         req_id: &str,
         otp_code: &str,
     ) -> Result<crate::transport::ApiSession> {
-        self.transport.confirm_phone_otp(req_id, otp_code).await
+        self.transport.confirm_link_otp(req_id, otp_code).await
     }
 
     pub async fn upload_attachment_file(

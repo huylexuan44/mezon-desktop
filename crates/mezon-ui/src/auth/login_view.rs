@@ -3,21 +3,23 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
 use gpui::{
-    Animation, AnimationExt as _, App, Bounds, BoxShadow, Context, DragMoveEvent, Empty, Entity,
+    Animation, AnimationExt as _, App, Bounds, BoxShadow, Context, DragMoveEvent, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels, RenderImage,
     SharedString, Subscription, Task, Window, canvas, div, img, linear_color_stop, linear_gradient,
     point, prelude::*, px, rgb, rgba, white,
 };
 use mezon_client::{
-    CaptchaApiError, CaptchaChallengeMode, CaptchaChallengeResponse, MezonCaptchaClient,
-    solve_captcha_pow,
+    CaptchaApiError, CaptchaChallengeMode, MezonCaptchaClient, solve_captcha_pow,
 };
 use mezon_store::{
     AppConfig, AuthState, LoginMethod, LoginStore, PlatformStore, Session, Settings, WalletStore,
 };
 
+use super::captcha_prompt::{
+    CaptchaOptionItem, DecodedChatCaptcha, DragSpoilerLens, captcha_error_message,
+    captcha_generic_message, captcha_should_fail_open, decode_chat_captcha,
+};
 use crate::app::window_controls;
 use crate::components::compositions::OtpInput;
 use crate::components::primitives::{
@@ -39,30 +41,6 @@ impl OtpKind {
             OtpKind::Sms => "sms_otp",
         }
     }
-}
-
-#[derive(Clone)]
-struct DragSpoilerLens;
-
-impl Render for DragSpoilerLens {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
-    }
-}
-
-#[derive(Clone)]
-struct CaptchaOptionItem {
-    id: String,
-    image: Arc<RenderImage>,
-}
-
-struct DecodedSpoilerLens {
-    lens_image: Arc<RenderImage>,
-    stage_width: u32,
-    stage_height: u32,
-    lens_width: u32,
-    lens_height: u32,
-    initial_offset_x: u32,
 }
 
 struct CaptchaSpoilerState {
@@ -108,17 +86,6 @@ struct CaptchaModalState {
     verifying: bool,
     hint_error: Option<String>,
     _pow_task: Option<Task<()>>,
-}
-
-struct DecodedChatCaptcha {
-    challenge_id: String,
-    pow_salt: String,
-    pow_difficulty: u8,
-    bot_name: String,
-    prompt_text: String,
-    prompt_image: Arc<RenderImage>,
-    spoiler: Option<DecodedSpoilerLens>,
-    options: Vec<CaptchaOptionItem>,
 }
 
 pub struct LoginView {
@@ -2255,79 +2222,6 @@ impl Render for LoginView {
     }
 }
 
-fn decode_data_uri_render_image(data_uri: &str) -> Option<Arc<RenderImage>> {
-    let b64 = data_uri
-        .split_once("base64,")
-        .map(|(_, rest)| rest)
-        .unwrap_or(data_uri)
-        .trim();
-    let png_bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    let mut rgba = image::load_from_memory(&png_bytes).ok()?.into_rgba8();
-    // GPUI RenderImage expects BGRA pixel order.
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
-}
-
-fn decode_chat_captcha(ch: CaptchaChallengeResponse) -> Option<DecodedChatCaptcha> {
-    let chat = ch.chat?;
-    let prompt_image = decode_data_uri_render_image(&chat.prompt_image)?;
-    let spoiler = match chat.spoiler {
-        Some(sp) => {
-            let lens_image = decode_data_uri_render_image(&sp.lens_image)?;
-            Some(DecodedSpoilerLens {
-                lens_image,
-                stage_width: sp.stage_width.max(1),
-                stage_height: sp.stage_height.max(1),
-                lens_width: sp.lens_width.max(1),
-                lens_height: sp.lens_height.max(1),
-                initial_offset_x: sp.initial_offset_x,
-            })
-        }
-        None => None,
-    };
-    let mut options = Vec::with_capacity(chat.options.len());
-    for opt in chat.options {
-        let image = decode_data_uri_render_image(&opt.image)?;
-        options.push(CaptchaOptionItem { id: opt.id, image });
-    }
-    Some(DecodedChatCaptcha {
-        challenge_id: ch.challenge_id,
-        pow_salt: ch.pow.salt,
-        pow_difficulty: ch.pow.difficulty,
-        bot_name: chat.bot_name,
-        prompt_text: chat.prompt_text,
-        prompt_image,
-        spoiler,
-        options,
-    })
-}
-
-fn captcha_generic_message(locale: &str) -> String {
-    if locale.to_lowercase().starts_with("vi") {
-        "Xác minh bảo mật thất bại. Vui lòng thử lại.".to_string()
-    } else {
-        "Security verification failed. Please try again.".to_string()
-    }
-}
-
-fn captcha_should_fail_open(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<CaptchaApiError>()
-        .is_some_and(CaptchaApiError::is_unavailable)
-}
-
-fn captcha_error_message(locale: &str, err: &anyhow::Error) -> String {
-    if let Some(CaptchaApiError::Api { status: 429, .. }) = err.downcast_ref::<CaptchaApiError>() {
-        return if locale.to_lowercase().starts_with("vi") {
-            "Bạn thử quá nhiều lần. Vui lòng chờ một lát rồi thử lại.".to_string()
-        } else {
-            "Too many verification attempts. Please wait a moment and try again.".to_string()
-        };
-    }
-    captcha_generic_message(locale)
-}
-
 pub(super) fn login_background() -> gpui::AnyElement {
     window_controls::window_drag_handle(
         div()
@@ -2434,7 +2328,7 @@ pub(super) fn error_slot(error: Option<&str>) -> gpui::AnyElement {
     slot.into_any_element()
 }
 
-fn is_valid_email(email: &str) -> bool {
+pub(crate) fn is_valid_email(email: &str) -> bool {
     let email = email.trim();
     if email.is_empty() || email.chars().any(char::is_whitespace) {
         return false;

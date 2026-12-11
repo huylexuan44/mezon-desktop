@@ -3,11 +3,14 @@ use std::time::Duration;
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Pixels, SharedString, Subscription,
-    Task, Window, div, prelude::*, px, relative, rgb,
+    Task, Window, div, prelude::*, px, relative, rgb, rgba,
 };
-use mezon_store::{AccountEvent, AccountStore, PhoneLinkError};
+use mezon_store::{AccountEvent, AccountStore, ContactLinkError};
 
 use crate::app::shell::Shell;
+use crate::auth::captcha_prompt::{
+    CAPTCHA_ACTION_LINK_SMS, CaptchaOutcome, CaptchaPrompt, start_captcha,
+};
 use crate::components::compositions::OtpInput;
 use crate::components::primitives::{
     Button as GpuiButton, ButtonVariants, Dropdown, DropdownTriggerStyle, Input, InputEvent,
@@ -19,8 +22,9 @@ use crate::theme::ActiveTheme;
 const OTP_TTL_SECONDS: u32 = 60;
 const LINK_COLOR: u32 = 0x5865f2;
 const ERROR_LINE_HEIGHT: Pixels = px(20.);
+pub(crate) const CAPTCHA_MODAL_MIN_HEIGHT: Pixels = px(480.);
 
-pub(super) struct PhoneModal {
+pub(crate) struct PhoneModal {
     focus_handle: FocusHandle,
     locale: String,
     country: usize,
@@ -36,6 +40,8 @@ pub(super) struct PhoneModal {
     pending_otp_clear: bool,
     sending: bool,
     verifying: bool,
+    captcha: Option<Entity<CaptchaPrompt>>,
+    _captcha_subscriptions: Vec<Subscription>,
     _countdown: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -47,7 +53,7 @@ impl Focusable for PhoneModal {
 }
 
 impl PhoneModal {
-    pub(super) fn open(locale: String, window: &mut Window, cx: &mut App) {
+    pub(crate) fn open(locale: String, window: &mut Window, cx: &mut App) {
         let modal = cx.new(|cx| Self::new(locale, window, cx));
         let focus = modal.read(cx).focus_handle.clone();
         Shell::global(cx).update(cx, |shell, cx| shell.show_modal(modal.into(), cx));
@@ -70,10 +76,10 @@ impl PhoneModal {
                 })
         });
 
-        let entity = cx.entity().clone();
+        let entity = cx.weak_entity();
         let otp_input = cx.new(|cx| {
             OtpInput::new(window, cx, 6).on_complete(Arc::new(move |code, _window, cx| {
-                entity.update(cx, |this, cx| this.verify(code, cx));
+                let _ = entity.update(cx, |this, cx| this.verify(code, cx));
             }))
         });
 
@@ -104,10 +110,10 @@ impl PhoneModal {
                 AccountEvent::PhoneOtpFailed(reason) => {
                     this.sending = false;
                     let key = match reason {
-                        PhoneLinkError::AlreadyLinkedToAnother => {
+                        ContactLinkError::AlreadyLinkedToAnother => {
                             "accountSetting.setPhoneModal.alreadyLinkedToAnother"
                         }
-                        PhoneLinkError::Failed => "accountSetting.setPhoneModal.updatePhoneFail",
+                        ContactLinkError::Failed => "accountSetting.setPhoneModal.updatePhoneFail",
                     };
                     let message: SharedString = mezon_i18n::t(&this.locale, key).into();
                     if this.awaiting_otp {
@@ -155,6 +161,8 @@ impl PhoneModal {
             pending_otp_clear: false,
             sending: false,
             verifying: false,
+            captcha: None,
+            _captcha_subscriptions: Vec::new(),
             _countdown: None,
             _subscriptions: subscriptions,
         }
@@ -201,8 +209,38 @@ impl PhoneModal {
         self.parsed_phone = parse_phone_vn(&phone);
         self.sending = true;
         cx.notify();
+        match start_captcha(
+            CAPTCHA_ACTION_LINK_SMS,
+            self.locale.clone(),
+            cx,
+            |this: &mut Self, outcome, cx| this.handle_captcha(outcome, cx),
+        ) {
+            Some((prompt, subscriptions)) => {
+                self.captcha = Some(prompt);
+                self._captcha_subscriptions = subscriptions;
+            }
+            None => self.send_link(None, cx),
+        }
+    }
+
+    fn handle_captcha(&mut self, outcome: CaptchaOutcome, cx: &mut Context<Self>) {
+        self.captcha = None;
+        self._captcha_subscriptions.clear();
+        match outcome {
+            CaptchaOutcome::Token(token) => self.send_link(token, cx),
+            CaptchaOutcome::Cancelled => self.sending = false,
+            CaptchaOutcome::Failed(message) => {
+                self.sending = false;
+                Shell::global(cx).update(cx, |shell, cx| shell.error(message, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn send_link(&mut self, captcha_token: Option<String>, cx: &mut Context<Self>) {
         let parsed = self.parsed_phone.clone();
-        AccountStore::global(cx).update(cx, |store, cx| store.link_phone(parsed, cx));
+        AccountStore::global(cx)
+            .update(cx, |store, cx| store.link_phone(parsed, captcha_token, cx));
     }
 
     fn verify(&mut self, code: String, cx: &mut Context<Self>) {
@@ -255,6 +293,10 @@ impl Render for PhoneModal {
                 .update(cx, |otp, cx| otp.clear(window, cx));
         }
         let disabled = self.submit_disabled(cx);
+        let captcha = self
+            .captcha
+            .clone()
+            .filter(|prompt| prompt.read(cx).is_showing());
         let theme = cx.theme();
         let locale = self.locale.clone();
         let submit_label: SharedString = if self.awaiting_otp {
@@ -476,6 +518,19 @@ impl Render for PhoneModal {
                         .on_click(cx.listener(|this, _, _window, cx| this.submit(cx))),
                 ),
             )
+            .when_some(captcha, |el, prompt| {
+                el.relative().min_h(CAPTCHA_MODAL_MIN_HEIGHT).child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0x00000099))
+                        .occlude()
+                        .child(prompt),
+                )
+            })
     }
 }
 
@@ -484,7 +539,7 @@ mod tests {
     use std::sync::Arc;
 
     use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
-    use mezon_store::{AccountEvent, AccountStore, PhoneLinkError, RealtimeDispatch};
+    use mezon_store::{AccountEvent, AccountStore, ContactLinkError, RealtimeDispatch};
 
     use super::PhoneModal;
     use crate::phone_util::{COUNTRIES, is_valid_phone_vn, mask_phone, parse_phone_vn};
@@ -552,7 +607,7 @@ mod tests {
     fn emit_send_failure(cx: &mut VisualTestContext) {
         cx.update(|_, cx| {
             AccountStore::global(cx).update(cx, |_, cx| {
-                cx.emit(AccountEvent::PhoneOtpFailed(PhoneLinkError::Failed));
+                cx.emit(AccountEvent::PhoneOtpFailed(ContactLinkError::Failed));
             });
         });
         cx.run_until_parked();

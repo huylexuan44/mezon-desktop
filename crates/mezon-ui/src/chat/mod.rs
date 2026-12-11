@@ -10,6 +10,7 @@ pub mod channel_app_bar;
 pub mod channel_header;
 pub mod channel_settings;
 pub mod channel_typing;
+pub(crate) mod contact_link_banner;
 pub mod chat_sending;
 pub mod clan_channels_page;
 pub mod clan_events_page;
