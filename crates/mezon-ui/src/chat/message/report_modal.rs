@@ -76,57 +76,65 @@ impl ReportMessageModal {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let view = cx.new(|cx| Self::new(message_id, sender_id, sender_name, locale, window, cx));
+        let focus_handle = view.read(cx).focus_handle.clone();
+        window.focus(&focus_handle, cx);
+        Shell::global(cx).update(cx, |shell, cx| shell.show_modal(view.into(), cx));
+    }
+
+    fn new(
+        message_id: MessageId,
+        sender_id: Option<UserId>,
+        sender_name: SharedString,
+        locale: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let placeholder = mezon_i18n::t(
             &locale,
             "contextMenu.reportMessageModal.customReasonPlaceholder",
         )
         .to_string();
-        let view = cx.new(|cx| {
-            let custom_input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .multi_line(true)
-                    .validate(|value, _cx| value.chars().count() <= CUSTOM_REASON_MAX)
-            });
-            let custom_sub = cx.subscribe(&custom_input, |_this, _input, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            });
-            let friend_sub = cx.subscribe(
-                &FriendStore::global(cx),
-                |this: &mut Self, _store, event, cx| match event {
-                    FriendEvent::BlockSucceeded if this.block_state == BlockState::Sending => {
-                        this.block_state = BlockState::Idle;
-                        this.toast_success("contextMenu.reportMessageModal.userBlockedSuccess", cx);
-                        Self::close(cx);
-                    }
-                    FriendEvent::BlockFailed if this.block_state == BlockState::Sending => {
-                        this.block_state = BlockState::Idle;
-                        this.toast_error("contextMenu.reportMessageModal.userBlockedFailed", cx);
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            );
-            Self {
-                focus_handle: cx.focus_handle(),
-                locale,
-                message_id,
-                sender_id,
-                sender_name,
-                step: Step::Reason,
-                submitting: false,
-                block_state: BlockState::Idle,
-                selected: None,
-                custom_input,
-                _custom_sub: custom_sub,
-                _friend_sub: friend_sub,
+        let custom_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .multi_line(true)
+                .validate(|value, _cx| value.chars().count() <= CUSTOM_REASON_MAX)
+        });
+        let custom_sub = cx.subscribe(&custom_input, |_this, _input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
             }
         });
-        let focus_handle = view.read(cx).focus_handle.clone();
-        window.focus(&focus_handle, cx);
-        Shell::global(cx).update(cx, |shell, cx| shell.show_modal(view.into(), cx));
+        let friend_sub = cx.subscribe(
+            &FriendStore::global(cx),
+            |this: &mut Self, _store, event, cx| match event {
+                FriendEvent::BlockSucceeded if this.block_state == BlockState::Sending => {
+                    this.set_block_state(BlockState::Idle, cx);
+                    this.toast_success("contextMenu.reportMessageModal.userBlockedSuccess", cx);
+                    Self::close(cx);
+                }
+                FriendEvent::BlockFailed if this.block_state == BlockState::Sending => {
+                    this.set_block_state(BlockState::Idle, cx);
+                    this.toast_error("contextMenu.reportMessageModal.userBlockedFailed", cx);
+                }
+                _ => {}
+            },
+        );
+        Self {
+            focus_handle: cx.focus_handle(),
+            locale,
+            message_id,
+            sender_id,
+            sender_name,
+            step: Step::Reason,
+            submitting: false,
+            block_state: BlockState::Idle,
+            selected: None,
+            custom_input,
+            _custom_sub: custom_sub,
+            _friend_sub: friend_sub,
+        }
     }
 
     fn close(cx: &mut App) {
@@ -163,17 +171,21 @@ impl ReportMessageModal {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let sent = report.await.is_ok();
-            let _ = this.update(cx, |this, cx| {
-                this.submitting = false;
-                // Only a report the server took earns the second step — a refused one leaves the
-                // reason on screen so it can be sent again, the way the web client does.
-                if sent {
-                    this.step = Step::Actions;
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.finish_submit(sent, cx));
         })
         .detach();
+    }
+
+    fn finish_submit(&mut self, sent: bool, cx: &mut Context<Self>) {
+        self.submitting = false;
+        // Only a report the server took earns the second step — a refused one leaves the
+        // reason on screen so it can be sent again, the way the web client does.
+        if sent {
+            self.step = Step::Actions;
+        } else {
+            self.toast_error("contextMenu.reportMessageModal.reportFailed", cx);
+        }
+        cx.notify();
     }
 
     fn toast_success(&self, key: &'static str, cx: &mut App) {
@@ -207,8 +219,15 @@ impl ReportMessageModal {
             Self::close(cx);
             return;
         }
-        self.block_state = BlockState::Sending;
+        self.set_block_state(BlockState::Sending, cx);
         friends.update(cx, |store, cx| store.block_friend(user_id, cx));
+    }
+
+    fn set_block_state(&mut self, state: BlockState, cx: &mut Context<Self>) {
+        self.block_state = state;
+        Shell::global(cx).update(cx, |shell, _| {
+            shell.set_modal_backdrop_dismissible(state == BlockState::Idle)
+        });
         cx.notify();
     }
 }
@@ -273,6 +292,9 @@ impl ReportMessageModal {
 
         div()
             .track_focus(&self.focus_handle)
+            .when(busy, |el| {
+                el.on_action(cx.listener(|_, _: &::menu::Cancel, _window, _cx| {}))
+            })
             .occlude()
             .w(px(480.))
             .flex()
@@ -528,5 +550,160 @@ impl Render for ReportMessageModal {
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .child(footer)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use mezon_store::RealtimeDispatch;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    struct Backdrop {
+        modal: Entity<ReportMessageModal>,
+        dismissed: Rc<Cell<usize>>,
+    }
+
+    impl Render for Backdrop {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let dismissed = self.dismissed.clone();
+            div()
+                .key_context("modal_backdrop")
+                .on_action(move |_: &::menu::Cancel, _window, _cx| {
+                    dismissed.set(dismissed.get() + 1);
+                })
+                .child(self.modal.clone())
+        }
+    }
+
+    fn open_report_modal(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Shell>,
+        Entity<FriendStore>,
+        Entity<ReportMessageModal>,
+        Rc<Cell<usize>>,
+        &mut VisualTestContext,
+    ) {
+        let (shell, friends) = cx.update(|cx| {
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "escape",
+                ::menu::Cancel,
+                Some("modal_backdrop"),
+            )]);
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            crate::router::Router::init(cx);
+            (Shell::init(cx), FriendStore::init(api, cx))
+        });
+        let dismissed = Rc::new(Cell::new(0));
+        let (backdrop, cx) = cx.add_window_view({
+            let dismissed = dismissed.clone();
+            move |window, cx| Backdrop {
+                modal: cx.new(|cx| {
+                    ReportMessageModal::new(
+                        MessageId::new(1),
+                        Some(UserId(42)),
+                        "carol".into(),
+                        "en".into(),
+                        window,
+                        cx,
+                    )
+                }),
+                dismissed,
+            }
+        });
+        let modal = backdrop.read_with(cx, |backdrop, _| backdrop.modal.clone());
+        cx.update(|window, cx| {
+            let focus = modal.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        (shell, friends, modal, dismissed, cx)
+    }
+
+    fn redraw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_refused_report_keeps_the_reason_step_and_shows_an_error(cx: &mut TestAppContext) {
+        let (shell, _friends, modal, _dismissed, cx) = open_report_modal(cx);
+
+        modal.update(cx, |modal, cx| {
+            modal.submitting = true;
+            modal.finish_submit(false, cx);
+        });
+
+        modal.read_with(cx, |modal, _| {
+            assert!(!modal.submitting);
+            assert!(modal.step == Step::Reason);
+        });
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.toast_messages(),
+                vec![
+                    mezon_i18n::t("en", "contextMenu.reportMessageModal.reportFailed").to_string()
+                ]
+            );
+        });
+
+        modal.update(cx, |modal, cx| {
+            modal.submitting = true;
+            modal.finish_submit(true, cx);
+        });
+        modal.read_with(cx, |modal, _| assert!(modal.step == Step::Actions));
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.toast_messages().len()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn a_block_in_flight_cannot_be_dismissed_until_it_settles(cx: &mut TestAppContext) {
+        let (shell, friends, modal, dismissed, cx) = open_report_modal(cx);
+        modal.update(cx, |modal, cx| modal.finish_submit(true, cx));
+        redraw(cx);
+
+        cx.simulate_keystrokes("escape");
+        assert_eq!(dismissed.get(), 1);
+
+        modal.update(cx, |modal, cx| {
+            modal.set_block_state(BlockState::Sending, cx)
+        });
+        redraw(cx);
+        assert!(!shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible()));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(dismissed.get(), 1);
+
+        friends.update(cx, |_, cx| cx.emit(FriendEvent::BlockFailed));
+        redraw(cx);
+        modal.read_with(cx, |modal, _| {
+            assert!(modal.block_state == BlockState::Idle)
+        });
+        assert!(shell.read_with(cx, |shell, _| shell.modal_backdrop_dismissible()));
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.toast_messages(),
+                vec![
+                    mezon_i18n::t("en", "contextMenu.reportMessageModal.userBlockedFailed")
+                        .to_string()
+                ]
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(dismissed.get(), 2);
     }
 }

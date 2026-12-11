@@ -366,6 +366,14 @@ impl Shell {
         self.modal.as_ref().map(|modal| modal.entity_id())
     }
 
+    #[cfg(test)]
+    pub(crate) fn toast_messages(&self) -> Vec<String> {
+        self.toasts
+            .iter()
+            .map(|toast| toast.message.to_string())
+            .collect()
+    }
+
     /// Show `view` as a fullscreen modal (e.g. an image/media viewer): it renders its own
     /// full-viewport backdrop, so the overlay skips the centered card treatment and dim layer.
     pub fn show_fullscreen_modal(&mut self, view: AnyView, cx: &mut Context<Self>) {

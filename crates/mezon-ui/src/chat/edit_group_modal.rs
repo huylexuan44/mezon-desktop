@@ -4,16 +4,22 @@ use crate::components::primitives::{
     v_flex,
 };
 use crate::theme::ActiveTheme;
+use crate::util::image_pick::{ImagePickError, ImagePickLimit};
 use crate::util::imgproxy;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, PathPromptOptions, SharedString,
     Subscription, Task, Window, div, prelude::*, px,
 };
-use mezon_store::{
-    ChannelId, ClanImageMimeType, ClanList, DirectMessageStore, validate_channel_name,
-};
+use mezon_store::{ChannelId, ClanList, DirectMessageStore, validate_channel_name};
 
-const MAX_GROUP_AVATAR_BYTES: u64 = 8 * 1024 * 1024;
+const BYTES_PER_MB: u64 = 1024 * 1024;
+const MAX_GROUP_AVATAR_BYTES: u64 = 8 * BYTES_PER_MB;
+
+const GROUP_AVATAR_LIMIT: ImagePickLimit = ImagePickLimit {
+    max_bytes: MAX_GROUP_AVATAR_BYTES,
+    bytes_per_mb: BYTES_PER_MB,
+    upload_failed_key: "directMessage.editGroup.avatarUploadFailed",
+};
 
 pub struct EditGroupModal {
     focus_handle: FocusHandle,
@@ -88,7 +94,7 @@ impl EditGroupModal {
         cx.notify();
     }
 
-    fn pick_avatar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.uploading || self.saving {
             return;
         }
@@ -105,6 +111,8 @@ impl EditGroupModal {
         // opens a second native dialog while the first is still up.
         self.uploading = true;
         cx.notify();
+        let window = window.window_handle();
+        let locale = self.locale.clone();
         self._upload_task.take();
         self._upload_task = Some(cx.spawn(async move |this, cx| {
             let Some(paths) = crate::util::file_dialog::resolve(rx, cx).await else {
@@ -124,30 +132,15 @@ impl EditGroupModal {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !ClanImageMimeType::is_allowed_extension(&ext) {
-                tracing::warn!("group avatar pick rejected: unsupported file type .{ext}");
-                let _ = this.update(cx, |this, cx| this.finish_upload(cx));
-                return;
-            }
-
             let path_buf = path.clone();
-            let file_size = match cx
+            let file_size = cx
                 .background_spawn(async move { std::fs::metadata(&path_buf).ok().map(|m| m.len()) })
-                .await
-            {
-                Some(size) => size,
-                None => {
-                    tracing::warn!("group avatar pick: cannot read file metadata");
-                    let _ = this.update(cx, |this, cx| this.finish_upload(cx));
-                    return;
-                }
-            };
-            if file_size > MAX_GROUP_AVATAR_BYTES {
+                .await;
+            if let Err(error) = GROUP_AVATAR_LIMIT.check(&ext, file_size) {
                 tracing::warn!(
-                    "group avatar pick rejected: file size {} > {} bytes",
-                    file_size,
-                    MAX_GROUP_AVATAR_BYTES
+                    "group avatar pick rejected: {error:?}, .{ext}, {file_size:?} bytes"
                 );
+                error.show(&GROUP_AVATAR_LIMIT, &locale, window, cx);
                 let _ = this.update(cx, |this, cx| this.finish_upload(cx));
                 return;
             }
@@ -173,6 +166,12 @@ impl EditGroupModal {
                 }
                 Err(err) => {
                     tracing::error!("group avatar upload failed: {err}");
+                    ImagePickError::from_upload(&err).show(
+                        &GROUP_AVATAR_LIMIT,
+                        &locale,
+                        window,
+                        cx,
+                    );
                     let _ = this.update(cx, |this, cx| this.finish_upload(cx));
                 }
             }
@@ -472,5 +471,43 @@ impl Render for EditGroupModal {
                             .on_click(cx.listener(|this, _, _window, cx| this.save(cx))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_avatar_is_rejected_for_its_type_before_its_size() {
+        let too_large = Some(MAX_GROUP_AVATAR_BYTES + 1);
+        assert_eq!(
+            GROUP_AVATAR_LIMIT.check("pdf", too_large),
+            Err(ImagePickError::UnsupportedType)
+        );
+        assert_eq!(
+            GROUP_AVATAR_LIMIT.check("png", too_large),
+            Err(ImagePickError::TooLarge)
+        );
+        assert_eq!(
+            GROUP_AVATAR_LIMIT.check("png", Some(MAX_GROUP_AVATAR_BYTES)),
+            Ok(())
+        );
+        assert_eq!(GROUP_AVATAR_LIMIT.size_label(), "8 MB");
+    }
+
+    #[test]
+    fn a_renamed_non_image_avatar_is_reported_as_a_wrong_type() {
+        let path =
+            std::env::temp_dir().join(format!("mezon-fake-avatar-{}.png", std::process::id()));
+        std::fs::write(&path, b"not an image").expect("write temp file");
+        assert_eq!(GROUP_AVATAR_LIMIT.check("png", Some(12)), Ok(()));
+        let error = mezon_store::validate_clan_image_file(&path, MAX_GROUP_AVATAR_BYTES)
+            .expect_err("non-image bytes must fail");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(
+            ImagePickError::from_upload(&error),
+            ImagePickError::UnsupportedType
+        );
     }
 }
