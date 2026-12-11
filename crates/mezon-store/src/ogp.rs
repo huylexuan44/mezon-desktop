@@ -120,7 +120,7 @@ pub fn internal_meeting_code(url: &str, internal_domain: Option<&str>) -> Option
     mezon_client::meeting_room_id(code).map(|_| code.to_string())
 }
 
-fn normalized_internal_domain(internal_domain: Option<&str>) -> Option<String> {
+pub fn normalized_internal_domain(internal_domain: Option<&str>) -> Option<String> {
     let internal = internal_domain?
         .trim()
         .trim_start_matches("https://")
