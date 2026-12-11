@@ -1,6 +1,7 @@
 use gpui::{
-    App, ClickEvent, Context, DismissEvent, Entity, MouseButton, MouseDownEvent, Point,
-    SharedString, Subscription, Window, anchored, deferred, div, prelude::*, px,
+    App, ClickEvent, Context, DismissEvent, Entity, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, Point, SharedString, Subscription, Window, anchored, deferred, div, prelude::*,
+    px,
 };
 
 use crate::chat::profile_badges::{UserDecor, decorate_avatar, name_pro_badge, resolve_user_decor};
@@ -34,6 +35,7 @@ pub struct UserInfoBar {
     avatar_raw: SharedString,
     profile_popup: Option<Entity<FooterProfilePopup>>,
     _popup_sub: Option<Subscription>,
+    popup_prev_focus: Option<FocusHandle>,
     _decor_sub: Option<Subscription>,
 }
 
@@ -89,6 +91,7 @@ impl UserInfoBar {
             avatar_raw: SharedString::default(),
             profile_popup: None,
             _popup_sub: None,
+            popup_prev_focus: None,
             _decor_sub: decor_sub,
         };
         bar.sync_avatar(cx);
@@ -111,17 +114,34 @@ impl UserInfoBar {
 
     fn toggle_profile_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile_popup.is_some() {
-            self.profile_popup = None;
-            self._popup_sub = None;
-            cx.notify();
+            self.close_profile_popup(window, cx);
             return;
         }
         let popup = cx.new(|cx| FooterProfilePopup::new(window, cx));
-        self._popup_sub = Some(cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
-            this.profile_popup = None;
-            cx.notify();
-        }));
+        self._popup_sub =
+            Some(
+                cx.subscribe_in(&popup, window, |this, _, _: &DismissEvent, window, cx| {
+                    this.close_profile_popup(window, cx);
+                }),
+            );
+        self.popup_prev_focus = window.focused(cx);
+        let popup_focus = popup.focus_handle(cx);
         self.profile_popup = Some(popup);
+        window.focus(&popup_focus, cx);
+        cx.notify();
+    }
+
+    fn close_profile_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = self.profile_popup.take() else {
+            return;
+        };
+        self._popup_sub = None;
+        let prev_focus = self.popup_prev_focus.take();
+        let popup_had_focus =
+            popup.focus_handle(cx).contains_focused(window, cx) || window.focused(cx).is_none();
+        if popup_had_focus && let Some(prev_focus) = prev_focus {
+            window.focus(&prev_focus, cx);
+        }
         cx.notify();
     }
 
@@ -269,10 +289,8 @@ impl Render for UserInfoBar {
                 bar.child(deferred(anchored().position(Point::default()).child(
                     div().w(px(100000.)).h(px(100000.)).occlude().on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
-                            this.profile_popup = None;
-                            this._popup_sub = None;
-                            cx.notify();
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            this.close_profile_popup(window, cx);
                         }),
                     ),
                 )))
