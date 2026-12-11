@@ -8240,8 +8240,13 @@ impl MessagesStore {
         let mid = message_id.get();
         cx.spawn(async move |this, cx| {
             let resp = api.get_poll(poll_id, mid, cid).await?;
-            let detail = this.update(cx, |_store, cx| {
-                map_poll_detail(&resp, clan_id, dm_channel_id, cx)
+            let detail = this.update(cx, |store, cx| {
+                let channel_messages = store
+                    .cache
+                    .get(&ChannelId(cid))
+                    .map(|c| c.messages.as_slice())
+                    .unwrap_or(&[]);
+                map_poll_detail(&resp, clan_id, dm_channel_id, channel_messages, cx)
             })?;
             Ok(detail)
         })
@@ -10812,6 +10817,7 @@ fn map_poll_detail(
     resp: &mezon_proto::api::GetPollResponse,
     clan_id: Option<ClanId>,
     dm_channel_id: Option<ChannelId>,
+    channel_messages: &[Message],
     cx: &App,
 ) -> PollDetail {
     let cfg = AppConfig::try_global(cx);
@@ -10823,20 +10829,32 @@ fn map_poll_detail(
     let account = AccountStore::try_global(cx).and_then(|store| store.read(cx).account.as_ref());
     let answer_count = resp.answers.len().max(resp.answer_counts.len());
     let mut voters_by_answer: Vec<Vec<PollVoter>> = vec![Vec::new(); answer_count];
+    let mut unresolved_positions = Vec::new();
+    let mut unresolved_ids = HashSet::new();
     for detail in &resp.voter_details {
         let idx = detail.answer_index.max(0) as usize;
         let Some(slot) = voters_by_answer.get_mut(idx) else {
             continue;
         };
         for &uid in &detail.user_ids {
-            slot.push(resolve_poll_voter(
-                UserId(uid),
-                clan,
-                group,
-                dm_channel,
-                account,
-                cfg,
-            ));
+            let user_id = UserId(uid);
+            match resolve_poll_voter(user_id, clan, group, dm_channel, account, cfg) {
+                Some(voter) => slot.push(voter),
+                None => {
+                    unresolved_positions.push((idx, slot.len()));
+                    unresolved_ids.insert(user_id);
+                    slot.push(fallback_id_voter(user_id));
+                }
+            }
+        }
+    }
+    if !unresolved_ids.is_empty() {
+        let fallbacks = resolve_fallback_poll_voters(unresolved_ids, channel_messages, cfg, cx);
+        for (answer_idx, voter_idx) in unresolved_positions {
+            let user_id = voters_by_answer[answer_idx][voter_idx].user_id;
+            if let Some(voter) = fallbacks.get(&user_id) {
+                voters_by_answer[answer_idx][voter_idx] = voter.clone();
+            }
         }
     }
     PollDetail {
@@ -10846,6 +10864,112 @@ fn map_poll_detail(
     }
 }
 
+fn proxy_avatar(cfg: Option<&AppConfig>, avatar: &str) -> String {
+    cfg.map(|c| c.avatar_proxy(avatar))
+        .unwrap_or_else(|| avatar.to_string())
+}
+
+fn fallback_id_voter(user_id: UserId) -> PollVoter {
+    PollVoter {
+        user_id,
+        display_name: user_id.get().to_string().into(),
+        username: SharedString::default(),
+        avatar_proxied: SharedString::default(),
+    }
+}
+
+fn resolve_fallback_poll_voters(
+    unresolved_ids: HashSet<UserId>,
+    channel_messages: &[Message],
+    cfg: Option<&AppConfig>,
+    cx: &App,
+) -> HashMap<UserId, PollVoter> {
+    let mut fallbacks = HashMap::with_capacity(unresolved_ids.len());
+    let mut remaining = unresolved_ids;
+    let cached = crate::user_profile::CachedUserProfiles::new(remaining.iter().copied(), cx);
+    remaining.retain(|&user_id| {
+        let Some(profile) = cached.profile(user_id) else {
+            return true;
+        };
+        let display_name = if profile.display_name.is_empty() {
+            profile.username.as_str()
+        } else {
+            profile.display_name.as_str()
+        };
+        if display_name.is_empty() {
+            return true;
+        }
+        fallbacks.insert(
+            user_id,
+            PollVoter {
+                user_id,
+                display_name: display_name.to_string().into(),
+                username: profile.username.clone().into(),
+                avatar_proxied: proxy_avatar(cfg, &profile.avatar_url).into(),
+            },
+        );
+        false
+    });
+    if !remaining.is_empty()
+        && let Some(clan_store) = ClanMembersStore::try_global(cx)
+    {
+        let clan_members = clan_store.read(cx);
+        remaining.retain(|&user_id| {
+            let Some(user) = clan_members.find_user(user_id) else {
+                return true;
+            };
+            let display_name = if user.display_name.is_empty() {
+                &user.username
+            } else {
+                &user.display_name
+            };
+            fallbacks.insert(
+                user_id,
+                PollVoter {
+                    user_id,
+                    display_name: display_name.clone().into(),
+                    username: user.username.clone().into(),
+                    avatar_proxied: proxy_avatar(cfg, &user.avatar_url).into(),
+                },
+            );
+            false
+        });
+    }
+    if !remaining.is_empty() {
+        for msg in channel_messages.iter().rev() {
+            let Some(sender_id) = msg.sender_user_id else {
+                continue;
+            };
+            if !remaining.contains(&sender_id) {
+                continue;
+            }
+            let Some(profile) = crate::user_profile::UserProfileView::from_message_sender(msg)
+            else {
+                continue;
+            };
+            let display_name = if profile.display_name.is_empty() {
+                profile.username
+            } else {
+                profile.display_name
+            };
+            fallbacks.insert(
+                sender_id,
+                PollVoter {
+                    user_id: sender_id,
+                    display_name: display_name.into(),
+                    username: SharedString::default(),
+                    avatar_proxied: proxy_avatar(cfg, &profile.avatar_url).into(),
+                },
+            );
+            remaining.remove(&sender_id);
+            if remaining.is_empty() {
+                break;
+            }
+        }
+    }
+    fallbacks
+}
+
 fn resolve_poll_voter(
     user_id: UserId,
     clan: Option<(ClanId, &ClanMembersStore)>,
@@ -10853,40 +10977,36 @@ fn resolve_poll_voter(
     dm_channel: Option<&DirectChannel>,
     account: Option<&UserAccount>,
     cfg: Option<&AppConfig>,
-) -> PollVoter {
-    let proxy = |avatar: &str| {
-        cfg.map(|c| c.avatar_proxy(avatar))
-            .unwrap_or_else(|| avatar.to_string())
-    };
+) -> Option<PollVoter> {
     if let Some((clan_id, members)) = clan
         && let Some(member) = members.member(clan_id, user_id)
     {
-        return PollVoter {
+        return Some(PollVoter {
             user_id,
             display_name: member.name().to_string().into(),
             username: member.user.username.clone().into(),
-            avatar_proxied: proxy(member.avatar()).into(),
-        };
+            avatar_proxied: proxy_avatar(cfg, member.avatar()).into(),
+        });
     }
     if let Some((channel_id, members)) = group
         && let Some(member) = members.member(channel_id, user_id)
     {
-        return PollVoter {
+        return Some(PollVoter {
             user_id,
             display_name: member.name().to_string().into(),
             username: member.user.username.clone().into(),
-            avatar_proxied: proxy(member.avatar()).into(),
-        };
+            avatar_proxied: proxy_avatar(cfg, member.avatar()).into(),
+        });
     }
     if let Some(dm) = dm_channel
         && dm.peer_user_id == Some(user_id)
     {
-        return PollVoter {
+        return Some(PollVoter {
             user_id,
             display_name: dm.label.clone().into(),
             username: dm.peer_username.clone().into(),
-            avatar_proxied: proxy(&dm.avatar).into(),
-        };
+            avatar_proxied: proxy_avatar(cfg, &dm.avatar).into(),
+        });
     }
     if let Some(account) = account
         && account.user_id == user_id.get()
@@ -10896,19 +11016,15 @@ fn resolve_poll_voter(
         } else {
             &account.display_name
         };
-        return PollVoter {
+        return Some(PollVoter {
             user_id,
             display_name: display_name.clone().into(),
             username: account.username.clone().into(),
-            avatar_proxied: proxy(account.avatar_url.as_deref().unwrap_or_default()).into(),
-        };
+            avatar_proxied: proxy_avatar(cfg, account.avatar_url.as_deref().unwrap_or_default())
+                .into(),
+        });
     }
-    PollVoter {
-        user_id,
-        display_name: user_id.get().to_string().into(),
-        username: SharedString::default(),
-        avatar_proxied: SharedString::default(),
-    }
+    None
 }
 
 pub(crate) fn build_ogp_preview(
@@ -14415,6 +14531,232 @@ mod tests {
     #[test]
     fn build_poll_data_none_without_answers() {
         assert!(build_poll_data(&ApiMessageContent::default(), None).is_none());
+    }
+
+    #[gpui::test]
+    fn map_poll_detail_resolves_fallback_voter_sources_in_order(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let clan_store = ClanMembersStore::init(api.clone(), cx);
+            let group_store = GroupMembersStore::init(api.clone(), cx);
+            DirectMessageStore::init(api.clone(), cx);
+            let users_store = crate::users_by_user::UsersByUserStore::init(api, cx);
+
+            users_store.update(cx, |store, cx| {
+                store.apply_user_profile(
+                    crate::clan_members::User {
+                        id: UserId(2),
+                        username: "ccarol".into(),
+                        display_name: "Cached Carol".into(),
+                        avatar_url: "c.png".into(),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+
+            clan_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    ClanId(99),
+                    vec![
+                        crate::clan_members::ClanMember {
+                            user: crate::clan_members::User {
+                                id: UserId(2),
+                                username: "clan_carol".into(),
+                                display_name: "Clan Carol".into(),
+                                avatar_url: "cc.png".into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        crate::clan_members::ClanMember {
+                            user: crate::clan_members::User {
+                                id: UserId(3),
+                                username: "cdave".into(),
+                                display_name: "Clan Dave".into(),
+                                avatar_url: "d.png".into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                );
+            });
+
+            group_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    ChannelId(50),
+                    vec![crate::group_members::GroupMember {
+                        user: crate::clan_members::User {
+                            id: UserId(1),
+                            username: "gbob".into(),
+                            display_name: "Group Bob".into(),
+                            avatar_url: "g.png".into(),
+                            ..Default::default()
+                        },
+                        online: false,
+                    }],
+                );
+            });
+
+            let channel_messages = vec![
+                Message::new(MessageId(1), "old", "4", "Old Eve", 50)
+                    .with_sender_username("old_eve".into())
+                    .with_avatar("old_e.png"),
+                Message::new(MessageId(2), "carol", "2", "Msg Carol", 60)
+                    .with_sender_username("msg_carol".into())
+                    .with_avatar("mc.png"),
+                Message::new(MessageId(3), "dave", "3", "Msg Dave", 70)
+                    .with_sender_username("msg_dave".into())
+                    .with_avatar("md.png"),
+                Message::new(MessageId(4), "hi", "4", "Msg Eve", 100)
+                    .with_sender_username("eve_nick".into())
+                    .with_avatar("e.png"),
+                Message::new(MessageId(5), "anon", "4", "Anon Eve", 110)
+                    .with_sender_username("anon_eve".into())
+                    .with_avatar("anon.png")
+                    .with_anonymous_sender(true),
+            ];
+
+            let resp = mezon_proto::api::GetPollResponse {
+                poll_id: 10,
+                message_id: 20,
+                question: "Q?".into(),
+                answers: vec![mezon_proto::api::PollAnswer {
+                    index: 0,
+                    label: "Yes".into(),
+                }],
+                answer_counts: vec![5],
+                total_votes: 5,
+                voter_details: vec![mezon_proto::api::PollVoterDetail {
+                    answer_index: 0,
+                    user_ids: vec![1, 2, 3, 4, 5],
+                }],
+                ..Default::default()
+            };
+
+            let detail = map_poll_detail(&resp, None, Some(ChannelId(50)), &channel_messages, cx);
+            let voters = &detail.voters_by_answer[0];
+            assert_eq!(voters.len(), 5);
+
+            assert_eq!(voters[0].user_id, UserId(1));
+            assert_eq!(voters[0].display_name.as_ref(), "Group Bob");
+            assert_eq!(voters[0].username.as_ref(), "gbob");
+            assert_eq!(voters[0].avatar_proxied.as_ref(), "g.png");
+
+            assert_eq!(voters[1].user_id, UserId(2));
+            assert_eq!(voters[1].display_name.as_ref(), "Cached Carol");
+            assert_eq!(voters[1].username.as_ref(), "ccarol");
+            assert_eq!(voters[1].avatar_proxied.as_ref(), "c.png");
+
+            assert_eq!(voters[2].user_id, UserId(3));
+            assert_eq!(voters[2].display_name.as_ref(), "Clan Dave");
+            assert_eq!(voters[2].username.as_ref(), "cdave");
+            assert_eq!(voters[2].avatar_proxied.as_ref(), "d.png");
+
+            assert_eq!(voters[3].user_id, UserId(4));
+            assert_eq!(voters[3].display_name.as_ref(), "Msg Eve");
+            assert_eq!(voters[3].username.as_ref(), "");
+            assert_eq!(voters[3].avatar_proxied.as_ref(), "e.png");
+
+            assert_eq!(voters[4].user_id, UserId(5));
+            assert_eq!(voters[4].display_name.as_ref(), "5");
+            assert_eq!(voters[4].username.as_ref(), "");
+            assert_eq!(voters[4].avatar_proxied.as_ref(), "");
+        });
+    }
+
+    #[gpui::test]
+    fn map_poll_detail_prefers_group_roster_over_other_sources(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let api = Arc::new(AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            let clan_store = ClanMembersStore::init(api.clone(), cx);
+            let group_store = GroupMembersStore::init(api.clone(), cx);
+            DirectMessageStore::init(api.clone(), cx);
+            let users_store = crate::users_by_user::UsersByUserStore::init(api, cx);
+
+            users_store.update(cx, |store, cx| {
+                store.apply_user_profile(
+                    crate::clan_members::User {
+                        id: UserId(10),
+                        username: "u10".into(),
+                        display_name: "Global Name".into(),
+                        avatar_url: "u10.png".into(),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+
+            clan_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    ClanId(99),
+                    vec![crate::clan_members::ClanMember {
+                        user: crate::clan_members::User {
+                            id: UserId(10),
+                            username: "cuser".into(),
+                            display_name: "Clan Name".into(),
+                            avatar_url: "c10.png".into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                );
+            });
+
+            group_store.update(cx, |store, _| {
+                store.seed_members_for_test(
+                    ChannelId(50),
+                    vec![crate::group_members::GroupMember {
+                        user: crate::clan_members::User {
+                            id: UserId(10),
+                            username: "guser".into(),
+                            display_name: "Group Name".into(),
+                            avatar_url: "g10.png".into(),
+                            ..Default::default()
+                        },
+                        online: false,
+                    }],
+                );
+            });
+
+            let channel_messages = vec![
+                Message::new(MessageId(1), "hi", "10", "Msg Name", 100)
+                    .with_sender_username("muser".into())
+                    .with_avatar("m10.png"),
+            ];
+
+            let resp = mezon_proto::api::GetPollResponse {
+                poll_id: 10,
+                message_id: 20,
+                question: "Q?".into(),
+                answers: vec![mezon_proto::api::PollAnswer {
+                    index: 0,
+                    label: "Yes".into(),
+                }],
+                answer_counts: vec![1],
+                total_votes: 1,
+                voter_details: vec![mezon_proto::api::PollVoterDetail {
+                    answer_index: 0,
+                    user_ids: vec![10],
+                }],
+                ..Default::default()
+            };
+
+            let detail = map_poll_detail(&resp, None, Some(ChannelId(50)), &channel_messages, cx);
+            let voter = &detail.voters_by_answer[0][0];
+            assert_eq!(voter.display_name.as_ref(), "Group Name");
+            assert_eq!(voter.username.as_ref(), "guser");
+            assert_eq!(voter.avatar_proxied.as_ref(), "g10.png");
+        });
     }
 
     #[test]
