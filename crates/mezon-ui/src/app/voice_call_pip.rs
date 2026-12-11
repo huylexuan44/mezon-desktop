@@ -68,6 +68,7 @@ fn sync_voice_call_pip_auto_open(cx: &mut App) {
     let store = voice.read(cx);
     let eligible = !store.pip_open()
         && !store.pip_dismissed()
+        && !store.pip_would_be_captured()
         && store.connection().connected_channel().is_some();
     if !eligible || mode != VoiceCallPipAutoOpen::Always {
         return;
@@ -144,15 +145,6 @@ pub fn on_call_window_activation_changed(cx: &mut App) {
 pub fn focus_call_from_pip(pip_window: &mut Window, cx: &mut App) {
     activate_call_window(cx);
     pip_window.remove_window();
-}
-
-pub fn share_screen_from_pip(voice: Entity<VoiceStore>, settings: Entity<Settings>, cx: &mut App) {
-    let Some(handle) = activate_call_window(cx) else {
-        return;
-    };
-    let _ = cx.update_window(handle, |_, window, cx| {
-        crate::chat::screen_share_modal::start_screen_share_flow(voice, settings, window, cx);
-    });
 }
 
 pub fn install_voice_call_pip_observers(cx: &mut App) {

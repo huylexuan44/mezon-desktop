@@ -11,6 +11,8 @@ pub enum VoiceCallPipAutoOpen {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VoiceCallPipBounds {
+    #[serde(default)]
+    pub display_id: Option<u64>,
     pub x: f32,
     pub y: f32,
     pub width: f32,

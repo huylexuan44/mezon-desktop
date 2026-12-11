@@ -4121,19 +4121,16 @@ impl VoiceStore {
     }
 
     pub fn primary_screen_key(&self) -> Option<u64> {
-        if let Some(key) = self.fullscreen_screen {
-            return Some(key);
-        }
-        if let Some(focused) = self.focused_tile.as_deref()
-            && let Some(key) = self
-                .participants
-                .iter()
-                .find(|p| p.screenshare.is_some() && screen_tile_id(&p.session_id) == focused)
-                .and_then(|p| p.screenshare)
-        {
-            return Some(key);
-        }
-        self.participants.iter().find_map(|p| p.screenshare)
+        self.chosen_screen_key()
+            .or_else(|| self.participants.iter().find_map(|p| p.screenshare))
+    }
+
+    fn chosen_screen_key(&self) -> Option<u64> {
+        chosen_screen(
+            self.fullscreen_screen,
+            self.focused_tile.as_deref(),
+            &self.participants,
+        )
     }
 
     pub fn toggle_fullscreen_screen(&mut self, key: u64, cx: &mut Context<Self>) {
@@ -4246,8 +4243,11 @@ impl VoiceStore {
                 .update(cx, |_, window, _| window.remove_window());
         }
         self.pip = Some(PipWindow { handle });
-        self.pip_presentation =
-            next_pip_presentation(self.primary_screen_key(), &self.participants);
+        self.pip_presentation = pip_presentation_on_open(
+            self.fullscreen_screen,
+            self.focused_tile.as_deref(),
+            &self.participants,
+        );
         self.fullscreen_screen = None;
         self.pip_dismissed = false;
         self.sync_screen_full_res();
@@ -4288,10 +4288,6 @@ impl VoiceStore {
             &mut self.pip_dismissed,
             self.screen_share_enabled,
         );
-    }
-
-    pub fn show_pip_full_display_capture_warning(&self) -> bool {
-        self.pip_open() && self.pip_would_be_captured()
     }
 
     pub fn screen_share_starting(&self) -> bool {
@@ -6921,6 +6917,32 @@ fn validate_sound_bytes(
     Ok(filetype)
 }
 
+fn chosen_screen(
+    fullscreen: Option<u64>,
+    focused_tile: Option<&str>,
+    participants: &[VoiceParticipant],
+) -> Option<u64> {
+    if fullscreen.is_some() {
+        return fullscreen;
+    }
+    let focused = focused_tile?;
+    participants
+        .iter()
+        .find(|p| p.screenshare.is_some() && screen_tile_id(&p.session_id) == focused)
+        .and_then(|p| p.screenshare)
+}
+
+fn pip_presentation_on_open(
+    fullscreen: Option<u64>,
+    focused_tile: Option<&str>,
+    participants: &[VoiceParticipant],
+) -> Option<u64> {
+    next_pip_presentation(
+        chosen_screen(fullscreen, focused_tile, participants),
+        participants,
+    )
+}
+
 fn next_pip_presentation(current: Option<u64>, participants: &[VoiceParticipant]) -> Option<u64> {
     let share_of = |local: bool| {
         participants
@@ -8406,6 +8428,24 @@ mod tests {
         );
         assert_eq!(
             super::next_pip_presentation(Some(7), &[own, remote]),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn pip_opens_on_the_other_share_unless_i_picked_my_own_in_the_call() {
+        let mut own = voice_participant("me", Some(7));
+        own.is_local = true;
+        let remote = voice_participant("b", Some(2));
+        let both = [own.clone(), remote];
+        assert_eq!(super::pip_presentation_on_open(None, None, &both), Some(2));
+        let own_tile = screen_tile_id(&own.session_id);
+        assert_eq!(
+            super::pip_presentation_on_open(None, Some(&own_tile), &both),
+            Some(7)
+        );
+        assert_eq!(
+            super::pip_presentation_on_open(Some(7), None, &both),
             Some(7)
         );
     }

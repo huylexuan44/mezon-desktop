@@ -1113,7 +1113,6 @@
   "channelVoice.comment.hide": "Ẩn bình luận nổi",
   "channelVoice.comment.show": "Hiện bình luận nổi",
   "channelVoice.pipPresenter": "{{name}} đang trình chiếu",
-  "channelVoice.pipLinuxFullDisplayCaptureWarning": "Cửa sổ pop-out có thể bị lộ trong phần chia sẻ màn hình trên Linux.",
   "channelVoice.moreOptions": "Thêm tuỳ chọn",
   "channelVoice.soundboard": "Bảng âm thanh",
   "channelVoice.connecting": "Đang kết nối…",

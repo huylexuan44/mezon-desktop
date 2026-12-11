@@ -1,14 +1,14 @@
 use std::rc::Rc;
 
 use crate::chat::voice::{
-    PIP_WINDOW_TITLE, VideoCell, build_pip_cards, render_pip_pin_layout, render_pip_presenter_bar,
-    render_voice_call_pip_compact_bar, spawn_voice_frame_pump,
+    PIP_WINDOW_TITLE, VideoCell, VoiceVisualState, build_pip_cards, render_pip_pin_layout,
+    render_pip_presenter_bar, render_voice_call_pip_compact_bar, spawn_voice_frame_pump,
 };
 use crate::theme::{ActiveTheme, Theme};
 
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, MouseButton, Pixels, Point, Render,
-    Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, FontWeight, MouseButton, Pixels,
+    Point, Render, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
     WindowDecorations, WindowKind, WindowOptions, div, prelude::*, px, size,
 };
 use mezon_store::{Settings, VoiceCallPipBounds, VoiceStore};
@@ -25,8 +25,11 @@ pub struct VoiceCallPipView {
     voice: Entity<VoiceStore>,
     settings: Entity<Settings>,
     pinned: String,
+    show_members: bool,
+    visual: VoiceVisualState,
     tracked_presentation_key: Option<u64>,
     window_bounds: Bounds<Pixels>,
+    display_id: Option<DisplayId>,
     _frame_pump: Option<gpui::Task<()>>,
     _window_bounds: Subscription,
 }
@@ -43,19 +46,23 @@ impl VoiceCallPipView {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         let release_voice = voice.clone();
         cx.on_release(move |view: &mut Self, cx| {
-            remember_pip_bounds(&view.settings, view.window_bounds, cx);
+            remember_pip_bounds(&view.settings, view.display_id, view.window_bounds, cx);
             release_voice.update(cx, |store, cx| store.on_pip_closed(window_id, cx));
         })
         .detach();
-        let window_bounds = cx.observe_window_bounds(window, |view, window, _| {
+        let window_bounds = cx.observe_window_bounds(window, |view, window, cx| {
             view.window_bounds = window.bounds();
+            view.display_id = window.display(cx).map(|display| display.id());
         });
         let mut this = Self {
             voice,
             settings,
             pinned: String::new(),
+            show_members: true,
+            visual: VoiceVisualState::default(),
             tracked_presentation_key: None,
             window_bounds: window.bounds(),
+            display_id: window.display(cx).map(|display| display.id()),
             _frame_pump: None,
             _window_bounds: window_bounds,
         };
@@ -87,6 +94,11 @@ impl VoiceCallPipView {
             self.pinned = tile_id;
             cx.notify();
         }
+    }
+
+    fn toggle_members(&mut self, cx: &mut Context<Self>) {
+        self.show_members = !self.show_members;
+        cx.notify();
     }
 
     fn render_title_chrome(
@@ -143,23 +155,20 @@ impl Render for VoiceCallPipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
-        let (presentation, show_warning, cards) = {
+        let viewport = window.viewport_size();
+        let (presentation, cards) = {
             let store = self.voice.read(cx);
             (
                 store.pip_key(),
-                store.show_pip_full_display_capture_warning(),
-                build_pip_cards(cx, store),
+                build_pip_cards(cx, store, &mut self.visual, viewport.width),
             )
         };
         self.sync_pin(presentation, &cards);
         let has_share = presentation.is_some();
-        let viewport = window.viewport_size();
         let chrome_h = window_controls::APP_HEADER_HEIGHT;
         let bar_h = 48.;
         let presenter_h = if has_share { 36. } else { 0. };
-        let warning_h = if show_warning { 28. } else { 0. };
-        let content_h =
-            px((f32::from(viewport.height) - chrome_h - bar_h - presenter_h - warning_h).max(120.));
+        let content_h = px((f32::from(viewport.height) - chrome_h - bar_h - presenter_h).max(120.));
         let pinned = self.pinned.clone();
         let presenter = has_share.then(|| {
             let store = self.voice.read(cx);
@@ -169,6 +178,10 @@ impl Render for VoiceCallPipView {
         let on_pin: Rc<dyn Fn(String, &mut App)> = Rc::new(move |tile_id, app| {
             let _ = weak.update(app, |view, cx| view.set_pinned(tile_id, cx));
         });
+        let weak = cx.weak_entity();
+        let on_toggle_members: Rc<dyn Fn(&mut App)> = Rc::new(move |app| {
+            let _ = weak.update(app, |view, cx| view.toggle_members(cx));
+        });
         let cards_area = render_pip_pin_layout(
             &theme,
             &locale,
@@ -177,20 +190,14 @@ impl Render for VoiceCallPipView {
             viewport.width,
             content_h,
             on_pin,
+            self.show_members,
+            on_toggle_members,
             &cards,
             cx,
         );
         self.voice
             .update(cx, |store, cx| store.flush_texture_drops(Some(window), cx));
-        let bar = render_voice_call_pip_compact_bar(
-            &theme,
-            &self.voice,
-            &self.settings,
-            self.voice.read(cx),
-        );
-
-        let linux_capture_warning =
-            show_warning.then(|| render_pip_linux_capture_warning(&theme, &locale));
+        let bar = render_voice_call_pip_compact_bar(&theme, &self.voice, self.voice.read(cx));
 
         let chrome = self.render_title_chrome(&theme, window, cx);
 
@@ -201,8 +208,7 @@ impl Render for VoiceCallPipView {
             .min_h_0()
             .w_full()
             .children(presenter.flatten())
-            .child(cards_area)
-            .children(linux_capture_warning);
+            .child(cards_area);
 
         let root = div()
             .relative()
@@ -218,22 +224,6 @@ impl Render for VoiceCallPipView {
         let root = root.child(crate::app::window_controls::render_resize_edges(window));
         root
     }
-}
-
-fn render_pip_linux_capture_warning(theme: &Theme, locale: &str) -> impl IntoElement {
-    div()
-        .flex_none()
-        .px_2()
-        .py_1()
-        .text_xs()
-        .text_color(theme.text_secondary)
-        .bg(theme.bg_tertiary)
-        .border_t_1()
-        .border_color(theme.border)
-        .child(mezon_i18n::t(
-            locale,
-            "channelVoice.pipLinuxFullDisplayCaptureWarning",
-        ))
 }
 
 fn pip_window_kind() -> WindowKind {
@@ -264,8 +254,14 @@ fn pip_titlebar_options() -> TitlebarOptions {
     options
 }
 
-fn remember_pip_bounds(settings: &Entity<Settings>, bounds: Bounds<Pixels>, cx: &mut App) {
+fn remember_pip_bounds(
+    settings: &Entity<Settings>,
+    display_id: Option<DisplayId>,
+    bounds: Bounds<Pixels>,
+    cx: &mut App,
+) {
     let saved = Some(VoiceCallPipBounds {
+        display_id: display_id.map(u64::from),
         x: f32::from(bounds.origin.x),
         y: f32::from(bounds.origin.y),
         width: f32::from(bounds.size.width),
@@ -290,36 +286,47 @@ fn pip_open_size(saved: Option<VoiceCallPipBounds>) -> Size<Pixels> {
     size(px(width), px(height))
 }
 
-fn pip_saved_origin(
+fn pip_saved_placement(
     saved: Option<VoiceCallPipBounds>,
     open_size: Size<Pixels>,
-    displays: &[Bounds<Pixels>],
-) -> Option<Point<Pixels>> {
+    displays: &[(u64, Bounds<Pixels>)],
+    require_visible: bool,
+) -> Option<(u64, Point<Pixels>)> {
     let saved = saved.filter(|saved| saved.x.is_finite() && saved.y.is_finite())?;
+    let display_id = saved.display_id?;
+    let (_, display_bounds) = displays.iter().find(|(id, _)| *id == display_id)?;
     let bounds = Bounds::new(Point::new(px(saved.x), px(saved.y)), open_size);
-    displays
-        .iter()
-        .any(|display| {
-            let visible = display.intersect(&bounds).size;
-            visible.width >= px(PIP_MIN_VISIBLE) && visible.height >= px(PIP_MIN_VISIBLE)
-        })
-        .then_some(bounds.origin)
+    let visible = display_bounds.intersect(&bounds).size;
+    let on_screen = visible.width >= px(PIP_MIN_VISIBLE) && visible.height >= px(PIP_MIN_VISIBLE);
+    (on_screen || !require_visible).then_some((display_id, bounds.origin))
 }
 
-fn pip_open_bounds(saved: Option<VoiceCallPipBounds>, cx: &App) -> Bounds<Pixels> {
+fn pip_open_placement(
+    saved: Option<VoiceCallPipBounds>,
+    cx: &App,
+) -> (Bounds<Pixels>, Option<DisplayId>) {
     let open_size = pip_open_size(saved);
-    let displays: Vec<Bounds<Pixels>> = cx.displays().iter().map(|d| d.bounds()).collect();
-    match pip_saved_origin(saved, open_size, &displays) {
-        Some(origin) => Bounds::new(origin, open_size),
-        None => Bounds::centered(None, open_size, cx),
+    let displays: Vec<(u64, Bounds<Pixels>)> = cx
+        .displays()
+        .iter()
+        .map(|display| (u64::from(display.id()), display.bounds()))
+        .collect();
+    let require_visible = !cfg!(target_os = "macos");
+    match pip_saved_placement(saved, open_size, &displays, require_visible) {
+        Some((display_id, origin)) => (
+            Bounds::new(origin, open_size),
+            Some(DisplayId::from(display_id)),
+        ),
+        None => (Bounds::centered(None, open_size, cx), None),
     }
 }
 
 pub fn open_voice_call_pip(voice: Entity<VoiceStore>, cx: &mut App) -> Option<AnyWindowHandle> {
     let settings = mezon_store::Settings::try_global(cx)?;
-    let open_bounds = pip_open_bounds(settings.read(cx).voice_call_pip_bounds, cx);
+    let (open_bounds, display_id) = pip_open_placement(settings.read(cx).voice_call_pip_bounds, cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(open_bounds)),
+        display_id,
         titlebar: Some(pip_titlebar_options()),
         kind: pip_window_kind(),
         is_movable: true,
@@ -336,7 +343,7 @@ pub fn open_voice_call_pip(voice: Entity<VoiceStore>, cx: &mut App) -> Option<An
         .open_window(options, |window, cx| {
             window.set_window_title(PIP_WINDOW_TITLE);
             configure_pip_window(window);
-            place_pip_window(window, open_bounds.origin);
+            place_pip_window(window, open_bounds);
             apply_pip_capture_exclusion(window);
             cx.new(|cx| VoiceCallPipView::new(voice, settings, window, cx))
         })
@@ -414,6 +421,7 @@ fn configure_pip_window(window: &Window) {
         return;
     };
     let hwnd = HWND(win32.hwnd.get() as *mut _);
+    let client_before = client_rect_on_screen(hwnd);
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME.0 as isize);
@@ -427,6 +435,68 @@ fn configure_pip_window(window: &Window) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+    if let Some(client_before) = client_before {
+        keep_client_rect(hwnd, client_before);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn client_rect_on_screen(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Option<windows::Win32::Foundation::RECT> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    let mut origin = POINT { x: 0, y: 0 };
+    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        return None;
+    }
+    Some(RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn keep_client_rect(
+    hwnd: windows::Win32::Foundation::HWND,
+    wanted: windows::Win32::Foundation::RECT,
+) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    let Some(actual) = client_rect_on_screen(hwnd) else {
+        return;
+    };
+    if actual == wanted {
+        return;
+    }
+    let mut frame = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut frame) }.is_err() {
+        return;
+    }
+    let left = frame.left + wanted.left - actual.left;
+    let top = frame.top + wanted.top - actual.top;
+    let right = frame.right + wanted.right - actual.right;
+    let bottom = frame.bottom + wanted.bottom - actual.bottom;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            left,
+            top,
+            right - left,
+            bottom - top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -438,7 +508,8 @@ fn configure_pip_window(window: &Window) {
 fn configure_pip_window(_window: &Window) {}
 
 #[cfg(target_os = "linux")]
-fn place_pip_window(window: &Window, origin: Point<Pixels>) {
+fn place_pip_window(window: &Window, bounds: Bounds<Pixels>) {
+    let origin = bounds.origin;
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
@@ -506,8 +577,13 @@ fn place_pip_window(window: &Window, origin: Point<Pixels>) {
     let _ = conn.flush();
 }
 
-#[cfg(not(target_os = "linux"))]
-fn place_pip_window(_window: &Window, _origin: Point<Pixels>) {}
+#[cfg(target_os = "macos")]
+fn place_pip_window(window: &mut Window, bounds: Bounds<Pixels>) {
+    window.set_bounds(bounds);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn place_pip_window(_window: &Window, _bounds: Bounds<Pixels>) {}
 
 #[cfg(target_os = "linux")]
 fn set_pip_window_hints_x11(window: &Window) {
@@ -571,8 +647,12 @@ fn set_pip_window_hints_x11(window: &Window) {
 mod tests {
     use super::*;
 
+    const PRIMARY: u64 = 1;
+    const SECOND: u64 = 2;
+
     fn saved(x: f32, y: f32, width: f32, height: f32) -> VoiceCallPipBounds {
         VoiceCallPipBounds {
+            display_id: Some(PRIMARY),
             x,
             y,
             width,
@@ -580,11 +660,17 @@ mod tests {
         }
     }
 
-    fn screen() -> Vec<Bounds<Pixels>> {
-        vec![Bounds::new(
-            Point::new(px(0.), px(0.)),
-            size(px(1920.), px(1080.)),
-        )]
+    fn screens() -> Vec<(u64, Bounds<Pixels>)> {
+        vec![
+            (
+                PRIMARY,
+                Bounds::new(Point::new(px(0.), px(0.)), size(px(1920.), px(1080.))),
+            ),
+            (
+                SECOND,
+                Bounds::new(Point::new(px(1920.), px(0.)), size(px(1920.), px(1080.))),
+            ),
+        ]
     }
 
     #[test]
@@ -596,29 +682,64 @@ mod tests {
     }
 
     #[test]
-    fn pip_reopens_where_it_was_closed() {
-        let bounds = Some(saved(1300., 560., 520., 480.));
+    fn pip_reopens_where_it_was_closed_on_the_same_display() {
+        let on_second = Some(VoiceCallPipBounds {
+            display_id: Some(SECOND),
+            ..saved(2400., 560., 520., 480.)
+        });
         assert_eq!(
-            pip_saved_origin(bounds, pip_open_size(bounds), &screen()),
-            Some(Point::new(px(1300.), px(560.)))
+            pip_saved_placement(on_second, pip_open_size(on_second), &screens(), true),
+            Some((SECOND, Point::new(px(2400.), px(560.))))
         );
     }
 
     #[test]
-    fn pip_is_recentred_when_its_old_place_is_off_every_screen() {
+    fn pip_is_recentred_when_its_display_or_place_is_gone() {
         let size = size(px(520.), px(480.));
-        assert_eq!(pip_saved_origin(None, size, &screen()), None);
+        assert_eq!(pip_saved_placement(None, size, &screens(), true), None);
+        let unplugged = VoiceCallPipBounds {
+            display_id: Some(9),
+            ..saved(100., 100., 520., 480.)
+        };
         assert_eq!(
-            pip_saved_origin(Some(saved(2500., 300., 520., 480.)), size, &screen()),
+            pip_saved_placement(Some(unplugged), size, &screens(), true),
+            None
+        );
+        let no_display = VoiceCallPipBounds {
+            display_id: None,
+            ..saved(100., 100., 520., 480.)
+        };
+        assert_eq!(
+            pip_saved_placement(Some(no_display), size, &screens(), true),
+            None
+        );
+        let off_primary = Some(saved(1890., 300., 520., 480.));
+        assert_eq!(
+            pip_saved_placement(off_primary, size, &screens(), true),
             None
         );
         assert_eq!(
-            pip_saved_origin(Some(saved(1890., 300., 520., 480.)), size, &screen()),
+            pip_saved_placement(
+                Some(saved(f32::NAN, 300., 520., 480.)),
+                size,
+                &screens(),
+                true
+            ),
             None
         );
+    }
+
+    #[test]
+    fn a_display_relative_place_is_trusted_where_coordinates_cannot_be_compared() {
+        let size = size(px(520.), px(480.));
         assert_eq!(
-            pip_saved_origin(Some(saved(f32::NAN, 300., 520., 480.)), size, &screen()),
-            None
+            pip_saved_placement(
+                Some(saved(5000., 300., 520., 480.)),
+                size,
+                &screens(),
+                false
+            ),
+            Some((PRIMARY, Point::new(px(5000.), px(300.))))
         );
     }
 

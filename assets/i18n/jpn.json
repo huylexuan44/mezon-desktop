@@ -1113,7 +1113,6 @@
   "channelVoice.comment.hide": "フローティングコメントを非表示",
   "channelVoice.comment.show": "フローティングコメントを表示",
   "channelVoice.pipPresenter": "{{name}} が発表しています",
-  "channelVoice.pipLinuxFullDisplayCaptureWarning": "Linuxでは、このポップアウトが画面共有に映り込む場合があります。",
   "channelVoice.moreOptions": "その他のオプション",
   "channelVoice.soundboard": "サウンドボード",
   "channelVoice.connecting": "接続中…",

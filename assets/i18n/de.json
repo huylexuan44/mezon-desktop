@@ -1113,7 +1113,6 @@
   "channelVoice.comment.hide": "Schwebende Kommentare ausblenden",
   "channelVoice.comment.show": "Schwebende Kommentare anzeigen",
   "channelVoice.pipPresenter": "{{name}} präsentiert",
-  "channelVoice.pipLinuxFullDisplayCaptureWarning": "Dieses Pop-out kann in deiner Bildschirmfreigabe unter Linux sichtbar sein.",
   "channelVoice.moreOptions": "Weitere Optionen",
   "channelVoice.soundboard": "Soundboard",
   "channelVoice.connecting": "Verbinden…",
