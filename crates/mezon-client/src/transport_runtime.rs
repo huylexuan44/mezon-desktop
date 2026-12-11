@@ -77,6 +77,16 @@ fn parse_optional_id(value: &str, field: &str) -> Result<i64> {
         .map_err(|e| anyhow::anyhow!("invalid {field}: {e}"))
 }
 
+fn link_vars(captcha_token: Option<&str>) -> std::collections::HashMap<String, String> {
+    captcha_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            std::collections::HashMap::from([("captcha_token".to_owned(), token.to_owned())])
+        })
+        .unwrap_or_default()
+}
+
 pub async fn put_bytes_to_content_type(url: &str, data: Vec<u8>, content_type: &str) -> Result<()> {
     tracing::debug!("put_bytes_to_content_type: PUTting {} bytes", data.len());
     let url = url.to_string();
@@ -4130,22 +4140,43 @@ impl TransportClient {
     pub async fn link_phone(
         &self,
         phone_number: &str,
-    ) -> std::result::Result<String, crate::transport::LinkPhoneError> {
+        captcha_token: Option<&str>,
+    ) -> std::result::Result<String, crate::transport::LinkContactError> {
         let transport = self.inner.clone();
         let request = mezon_proto::api::AccountMezon {
             phone_number: phone_number.to_string(),
-            ..Default::default()
+            vars: link_vars(captcha_token),
         };
         let confirm = runtime()
             .spawn(async move { transport.link_sms(request).await })
             .await
             .map_err(|e| {
-                crate::transport::LinkPhoneError::Transport(format!("transport task failed: {e}"))
+                crate::transport::LinkContactError::Transport(format!("transport task failed: {e}"))
             })??;
         Ok(confirm.req_id)
     }
 
-    pub async fn confirm_phone_otp(
+    pub async fn link_email(
+        &self,
+        email: &str,
+        captcha_token: Option<&str>,
+    ) -> std::result::Result<String, crate::transport::LinkContactError> {
+        let transport = self.inner.clone();
+        let request = mezon_proto::api::AccountEmail {
+            email: email.to_string(),
+            vars: link_vars(captcha_token),
+            ..Default::default()
+        };
+        let confirm = runtime()
+            .spawn(async move { transport.link_email(request).await })
+            .await
+            .map_err(|e| {
+                crate::transport::LinkContactError::Transport(format!("transport task failed: {e}"))
+            })??;
+        Ok(confirm.req_id)
+    }
+
+    pub async fn confirm_link_otp(
         &self,
         req_id: &str,
         otp_code: &str,

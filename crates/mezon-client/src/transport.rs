@@ -1333,23 +1333,23 @@ pub struct ApiSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinkPhoneError {
+pub enum LinkContactError {
     AlreadyLinked,
     Api(u32),
     Transport(String),
 }
 
-impl std::fmt::Display for LinkPhoneError {
+impl std::fmt::Display for LinkContactError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AlreadyLinked => write!(f, "phone number already linked"),
+            Self::AlreadyLinked => write!(f, "already linked to another account"),
             Self::Api(code) => write!(f, "API error: code={code}"),
             Self::Transport(message) => f.write_str(message),
         }
     }
 }
 
-impl std::error::Error for LinkPhoneError {}
+impl std::error::Error for LinkContactError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationPasswordError {
@@ -11644,21 +11644,24 @@ impl MezonTransport {
         })
     }
 
-    /// Link email.
-    pub async fn link_email(&self, req: api::AccountEmail) -> Result<ApiSession> {
+    pub async fn link_email(
+        &self,
+        req: api::AccountEmail,
+    ) -> std::result::Result<api::LinkAccountConfirmRequest, LinkContactError> {
         let cid = self.generate_cid();
         let body = req.encode_to_vec();
-        let (code, response) = self.send_api_request(cid, "LinkEmail", body).await?;
-        if code != 0 {
-            return Err(anyhow::anyhow!("API error: code={}", code));
+        let (code, response) = self
+            .send_api_request(cid, "LinkEmail", body)
+            .await
+            .map_err(|error| LinkContactError::Transport(error.to_string()))?;
+        if code == ApiStatusError::ALREADY_EXISTS {
+            return Err(LinkContactError::AlreadyLinked);
         }
-        let session = api::Session::decode(response.as_slice())?;
-        Ok(ApiSession {
-            token: session.token,
-            refresh_token: session.refresh_token,
-            user_id: session.user_id,
-            session_id: session.session_id,
-        })
+        if code != 0 {
+            return Err(LinkContactError::Api(code));
+        }
+        api::LinkAccountConfirmRequest::decode(response.as_slice())
+            .map_err(|error| LinkContactError::Transport(error.to_string()))
     }
 
     /// Unlink email.
@@ -11676,21 +11679,21 @@ impl MezonTransport {
     pub async fn link_sms(
         &self,
         req: api::AccountMezon,
-    ) -> std::result::Result<api::LinkAccountConfirmRequest, LinkPhoneError> {
+    ) -> std::result::Result<api::LinkAccountConfirmRequest, LinkContactError> {
         let cid = self.generate_cid();
         let body = req.encode_to_vec();
         let (code, response) = self
             .send_api_request(cid, "LinkSMS", body)
             .await
-            .map_err(|error| LinkPhoneError::Transport(error.to_string()))?;
+            .map_err(|error| LinkContactError::Transport(error.to_string()))?;
         if code == ApiStatusError::ALREADY_EXISTS {
-            return Err(LinkPhoneError::AlreadyLinked);
+            return Err(LinkContactError::AlreadyLinked);
         }
         if code != 0 {
-            return Err(LinkPhoneError::Api(code));
+            return Err(LinkContactError::Api(code));
         }
         api::LinkAccountConfirmRequest::decode(response.as_slice())
-            .map_err(|error| LinkPhoneError::Transport(error.to_string()))
+            .map_err(|error| LinkContactError::Transport(error.to_string()))
     }
 
     /// Unlink Mezon (SMS).

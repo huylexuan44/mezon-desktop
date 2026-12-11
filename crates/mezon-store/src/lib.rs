@@ -25,6 +25,7 @@ pub mod clan_template;
 pub mod compose;
 pub mod config;
 pub mod connection;
+pub mod contact_link_reminder;
 pub mod ctrlk_search;
 pub mod decoration;
 pub mod desktop_draw;
@@ -151,6 +152,10 @@ pub use clan_members::{
 };
 pub use clan_template::{ClanTemplateChannel, ClanTemplateError, ClanTemplateSection};
 pub use compose::{ComposeDraft, ComposeStore, ComposeToken, ComposeTokenKind, PendingAttachment};
+pub use contact_link_reminder::{
+    ContactLinkSnooze, MissingContact, clear_contact_link_snoozes, contact_link_now_ms,
+    missing_contact,
+};
 pub use config::{
     AppConfig, ProPlanConfig, sticker_display_dimensions, sticker_search_display_dimensions,
 };
@@ -632,6 +637,8 @@ pub struct Settings {
     #[serde(default)]
     pub activity_strip_dismissals: Vec<ActivityStripDismissal>,
     #[serde(default)]
+    pub contact_link_snoozes: Vec<ContactLinkSnooze>,
+    #[serde(default)]
     pub realtime_server: RealtimeServer,
     #[serde(default)]
     pub agent_hint_dismissed: bool,
@@ -685,6 +692,7 @@ impl Default for Settings {
             tour_eligible: None,
             screen_capture_access_requested: false,
             activity_strip_dismissals: Vec::new(),
+            contact_link_snoozes: Vec::new(),
             realtime_server: RealtimeServer::Auto,
             agent_hint_dismissed: false,
             quick_replies_enabled: false,

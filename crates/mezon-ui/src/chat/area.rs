@@ -21,6 +21,7 @@ use crate::chat::ReplyTarget;
 use crate::chat::channel_app_bar::{ChannelAppBarTarget, render_channel_app_bar};
 use crate::chat::channel_header::ChatHeader;
 use crate::chat::channel_typing::ChannelTyping;
+use crate::chat::contact_link_banner::ContactLinkBannerView;
 use crate::chat::file_type_icon::file_type_icon_for;
 use crate::chat::inbox::InboxPopoverPanel;
 use crate::chat::input_bar::{InputBar, ReplyClearSource};
@@ -56,6 +57,7 @@ pub struct ChatArea {
     header: Entity<ChatHeader>,
     typing: Entity<ChannelTyping>,
     activity_strip: Entity<LatestActivityStripView>,
+    contact_link_banner: Entity<ContactLinkBannerView>,
     media_channel_panel: Option<Entity<MediaChannelPanel>>,
     media_channel_context: Option<(ClanId, ChannelId)>,
     replying_to: Option<ReplyTarget>,
@@ -1813,6 +1815,10 @@ impl ChatArea {
             let settings = settings.clone();
             move |cx| LatestActivityStripView::new(settings, cx)
         });
+        let contact_link_banner = cx.new({
+            let settings = settings.clone();
+            move |cx| ContactLinkBannerView::new(settings, cx)
+        });
         let member_avatar_cache = crate::image_cache::shared_avatar_cache(cx);
         let send_permission_sub = cx.subscribe(
             &ChannelPermissionsStore::global(cx),
@@ -1864,6 +1870,7 @@ impl ChatArea {
             header,
             typing,
             activity_strip,
+            contact_link_banner,
             media_channel_panel: None,
             media_channel_context: None,
             replying_to: None,
@@ -2349,6 +2356,8 @@ impl ChatArea {
 
         let activity_strip = (!is_dm && !stream_sidebar && !media_channel_view)
             .then(|| AnyView::from(self.activity_strip.clone()));
+        let contact_link_banner = (!stream_sidebar && !media_channel_view)
+            .then(|| AnyView::from(self.contact_link_banner.clone()));
 
         self.header.update(cx, |header, cx| {
             header.sync(
@@ -2603,6 +2612,7 @@ impl ChatArea {
                         }
                     },
                 )
+                .when_some(contact_link_banner, |col, banner| col.child(banner))
                 .when_some(activity_strip, |col, strip| col.child(strip))
                 .child(
                     div()

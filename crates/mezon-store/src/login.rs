@@ -264,6 +264,7 @@ impl LoginStore {
             e.update(cx, |s, cx| s.reset(cx));
         }
         crate::clear_tour_progress(cx);
+        crate::clear_contact_link_snoozes(cx);
         mezon_client::cdn_signature::clear();
         crate::platform::reset_dismissed();
         if let Some(platform) = crate::platform::PlatformStore::try_global(cx) {

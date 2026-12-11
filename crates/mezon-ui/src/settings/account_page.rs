@@ -9,6 +9,7 @@ use gpui::{
 };
 use mezon_store::{AccountStore, AppConfig, Settings, UserAccount, UserId};
 
+use super::email_modal::EmailModal;
 use super::password_modal::PasswordModal;
 use super::phone_modal::PhoneModal;
 
@@ -158,10 +159,15 @@ impl Render for AccountPage {
         let display_name: SharedString = account.display_name.clone().into();
         let username: SharedString = account.username.clone().into();
 
+        let has_email = account
+            .email
+            .as_deref()
+            .is_some_and(|email| !email.trim().is_empty());
         let email_display = match &account.email {
             Some(email) if !email.is_empty() => SharedString::from(mask_email(email)),
             _ => SharedString::from(mezon_i18n::t(&locale, "common.notSet")),
         };
+        let set_email_label = SharedString::from(mezon_i18n::t(&locale, "accountSetting.setEmail"));
 
         let password_label = if account.password_setted {
             SharedString::from(mezon_i18n::t(&locale, "setting.account.changePassword"))
@@ -383,7 +389,17 @@ impl Render for AccountPage {
                                     .child(account_field(
                                         mezon_i18n::t(&locale, "setting.account.email").into(),
                                         email_display,
-                                    )),
+                                    ))
+                                    .when(!has_email, |row| {
+                                        row.child(
+                                            outlined_button("email-btn", set_email_label)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let locale =
+                                                        this.settings.read(cx).language.clone();
+                                                    EmailModal::open(locale, window, cx);
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -444,8 +460,6 @@ impl Render for AccountPage {
                                     )),
                             ),
                     )
-                    // Declared last, so it already paints over the banner without
-                    // being promoted into the deferred layer.
                     .child(
                         div()
                             .absolute()
