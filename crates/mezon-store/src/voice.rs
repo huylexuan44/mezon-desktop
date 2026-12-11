@@ -5731,6 +5731,12 @@ impl VoiceStore {
                     };
                 }
             }
+            VoiceEvent::ScreenShareEnded => {
+                self.screen_share_enabled = false;
+                self.last_screen_share = None;
+                self.sync_presentation_pip_dismissed();
+                self.end_desktop_draw(cx);
+            }
             VoiceEvent::Error(message) => {
                 tracing::warn!("voice error: {message}");
                 if message.starts_with("camera:") {
@@ -8249,6 +8255,35 @@ mod tests {
                 voice.participants = vec![voice_participant("9", None)];
                 voice.prune_recording_users(cx);
                 assert!(voice.recording_users().is_empty());
+            });
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn picked_screen() -> super::PickedScreen {
+        super::PickedScreen::Target(scap::Target::Window(scap::Window {
+            id: 1,
+            title: String::new(),
+            raw_handle: 1,
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn picked_screen() -> super::PickedScreen {
+        super::PickedScreen::LinuxPortal
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    fn screen_share_ended_by_the_os_is_not_restored_on_reconnect(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let voice = init_voice_store(cx);
+            voice.update(cx, |voice, cx| {
+                voice.screen_share_enabled = true;
+                voice.last_screen_share = Some((picked_screen(), false));
+                voice.handle_engine_event(VoiceEvent::ScreenShareEnded, cx);
+                assert!(!voice.screen_share_enabled);
+                assert!(voice.last_screen_share.is_none());
             });
         });
     }

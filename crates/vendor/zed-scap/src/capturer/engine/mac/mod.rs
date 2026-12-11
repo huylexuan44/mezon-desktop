@@ -32,15 +32,25 @@ mod pixelformat;
 
 pub use pixel_buffer::PixelBuffer;
 
+const SC_STREAM_ERROR_USER_STOPPED: isize = -3817;
+
 struct ErrorHandler {
     error_flag: Arc<AtomicBool>,
+    user_stopped: Arc<AtomicBool>,
 }
 
 impl StreamErrorHandler for ErrorHandler {
     fn on_error(&self) {
-        log::error!("Screen capture error occurred.");
+        let code = screencapturekit_sys::stream_error_handler::stop_error_code();
+        if code == Some(SC_STREAM_ERROR_USER_STOPPED) {
+            log::info!("Screen capture stopped by the user from the system menu.");
+            self.user_stopped
+                .store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            log::error!("Screen capture error occurred (code {code:?}).");
+        }
         self.error_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -64,6 +74,7 @@ pub fn create_capturer(
     options: &Options,
     tx: mpsc::SyncSender<anyhow::Result<ChannelItem>>,
     error_flag: Arc<AtomicBool>,
+    user_stopped: Arc<AtomicBool>,
 ) -> (SCStream, Target) {
     let target = options
         .target
@@ -158,7 +169,14 @@ pub fn create_capturer(
         ..Default::default()
     };
 
-    let mut stream = SCStream::new(filter, stream_config, ErrorHandler { error_flag });
+    let mut stream = SCStream::new(
+        filter,
+        stream_config,
+        ErrorHandler {
+            error_flag,
+            user_stopped,
+        },
+    );
     stream.add_output(Capturer::new(tx), SCStreamOutputType::Screen);
 
     (stream, target)

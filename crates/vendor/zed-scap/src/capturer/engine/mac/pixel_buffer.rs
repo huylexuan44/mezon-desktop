@@ -230,7 +230,7 @@ impl RawCapturer<'_> {
             if capturer
                 .engine
                 .error_flag
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(std::sync::atomic::Ordering::Acquire)
             {
                 return Err(mpsc::RecvError);
             }

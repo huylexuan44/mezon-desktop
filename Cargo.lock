@@ -5438,6 +5438,7 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "url",
+ "zed-scap",
 ]
 
 [[package]]
@@ -8277,8 +8278,6 @@ dependencies = [
 [[package]]
 name = "screencapturekit-sys"
 version = "0.2.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22411b57f7d49e7fe08025198813ee6fd65e1ee5eff4ebc7880c12c82bde4c60"
 dependencies = [
  "block",
  "dispatch",
