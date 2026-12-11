@@ -7021,28 +7021,6 @@ pub(crate) fn render_pip_pin_layout(
         cx,
     );
 
-    let avatar_size = px((aside_h * 0.6).clamp(24., 80.));
-    let mut strip_row = div()
-        .id("pip-card-strip")
-        .flex()
-        .flex_row()
-        .flex_none()
-        .h(px(aside_h))
-        .gap(px(STRIP_GAP))
-        .w(px(strip_content_w))
-        .when(!strip_overflows, |row| row.justify_center());
-    for cell in strip_cells {
-        strip_row = strip_row.child(render_pip_strip_card(
-            locale,
-            store,
-            cell,
-            tile_w,
-            aside_h,
-            avatar_size,
-            on_pin.clone(),
-            cx,
-        ));
-    }
     let toggle_pill = has_strip_cells.then(|| {
         member_strip_toggle_pill(
             "pip-member-strip-toggle",
@@ -7061,29 +7039,54 @@ pub(crate) fn render_pip_pin_layout(
             .justify_center()
             .child(pill)
     };
-    let strip = div()
-        .relative()
-        .flex()
-        .flex_none()
-        .w_full()
-        .h(strip_h)
-        .px_2()
-        .child(
-            div()
-                .id("pip-card-strip-scroll")
-                .w_full()
-                .h(strip_h)
-                .overflow_x_scroll()
-                .flex()
-                .when(!strip_overflows, |row| row.justify_center())
-                .child(strip_row),
-        );
-
     let (strip_pill, pinned_pill) = match toggle_pill {
         Some(pill) if show_strip => (Some(pill_row(pill).top(px(-26.))), None),
         Some(pill) => (None, Some(pill_row(pill).bottom(px(8.)))),
         None => (None, None),
     };
+
+    let strip = show_strip.then(|| {
+        let avatar_size = px((aside_h * 0.6).clamp(24., 80.));
+        let mut strip_row = div()
+            .id("pip-card-strip")
+            .flex()
+            .flex_row()
+            .flex_none()
+            .h(px(aside_h))
+            .gap(px(STRIP_GAP))
+            .w(px(strip_content_w))
+            .when(!strip_overflows, |row| row.justify_center());
+        for cell in strip_cells {
+            strip_row = strip_row.child(render_pip_strip_card(
+                locale,
+                store,
+                cell,
+                tile_w,
+                aside_h,
+                avatar_size,
+                on_pin.clone(),
+                cx,
+            ));
+        }
+        div()
+            .relative()
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(strip_h)
+            .px_2()
+            .child(
+                div()
+                    .id("pip-card-strip-scroll")
+                    .w_full()
+                    .h(strip_h)
+                    .overflow_x_scroll()
+                    .flex()
+                    .when(!strip_overflows, |row| row.justify_center())
+                    .child(strip_row),
+            )
+            .children(strip_pill)
+    });
 
     div()
         .relative()
@@ -7094,7 +7097,7 @@ pub(crate) fn render_pip_pin_layout(
         .w_full()
         .gap(px(PIP_GAP))
         .child(pinned_card)
-        .when(show_strip, |col| col.child(strip.children(strip_pill)))
+        .children(strip)
         .children(pinned_pill)
         .into_any_element()
 }

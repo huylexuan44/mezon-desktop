@@ -4246,6 +4246,7 @@ impl VoiceStore {
         self.pip_presentation = pip_presentation_on_open(
             self.fullscreen_screen,
             self.focused_tile.as_deref(),
+            self.auto_focused_screen.as_deref(),
             &self.participants,
         );
         self.fullscreen_screen = None;
@@ -6939,10 +6940,12 @@ fn chosen_screen(
 fn pip_presentation_on_open(
     fullscreen: Option<u64>,
     focused_tile: Option<&str>,
+    auto_focused_screen: Option<&str>,
     participants: &[VoiceParticipant],
 ) -> Option<u64> {
+    let picked_focus = focused_tile.filter(|focused| Some(*focused) != auto_focused_screen);
     next_pip_presentation(
-        chosen_screen(fullscreen, focused_tile, participants),
+        chosen_screen(fullscreen, picked_focus, participants),
         participants,
     )
 }
@@ -8442,15 +8445,34 @@ mod tests {
         own.is_local = true;
         let remote = voice_participant("b", Some(2));
         let both = [own.clone(), remote];
-        assert_eq!(super::pip_presentation_on_open(None, None, &both), Some(2));
+        assert_eq!(
+            super::pip_presentation_on_open(None, None, None, &both),
+            Some(2)
+        );
         let own_tile = screen_tile_id(&own.session_id);
         assert_eq!(
-            super::pip_presentation_on_open(None, Some(&own_tile), &both),
+            super::pip_presentation_on_open(None, Some(&own_tile), None, &both),
             Some(7)
         );
         assert_eq!(
-            super::pip_presentation_on_open(Some(7), None, &both),
+            super::pip_presentation_on_open(Some(7), None, None, &both),
             Some(7)
+        );
+    }
+
+    #[test]
+    fn my_share_focused_only_because_i_shared_first_does_not_win_the_pip() {
+        let mut own = voice_participant("me", Some(7));
+        own.is_local = true;
+        let remote = voice_participant("b", Some(2));
+        let own_tile = screen_tile_id(&own.session_id);
+        assert_eq!(
+            super::screen_auto_focus_transition(&[own.clone()], None),
+            ScreenAutoFocus::Focus(own_tile.clone())
+        );
+        assert_eq!(
+            super::pip_presentation_on_open(None, Some(&own_tile), Some(&own_tile), &[own, remote]),
+            Some(2)
         );
     }
 
