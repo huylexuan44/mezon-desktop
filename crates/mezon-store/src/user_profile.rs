@@ -367,7 +367,7 @@ pub fn shows_pro_badge(user_id: UserId, cx: &App) -> bool {
     }
     DecorationStore::try_global(cx)
         .and_then(|s| s.read(cx).show_pro_badge(user_id))
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 pub fn resolve_profile_badges(user_id: UserId, cx: &App) -> Vec<ProfileBadge> {
@@ -628,14 +628,15 @@ mod tests {
 
     #[gpui::test]
     fn resolve_profile_badges_checks_account_and_clan_members(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
+        let (api, account_store) = cx.update(|cx| {
             let api = std::sync::Arc::new(mezon_client::AppApi::new(
                 std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
                 String::new(),
             ));
             crate::realtime::RealtimeDispatch::init(api.clone(), cx);
             let account_store = crate::account::AccountStore::init(api.clone(), cx);
-            let members_store = crate::clan_members::ClanMembersStore::init(api, cx);
+            let members_store = crate::clan_members::ClanMembersStore::init(api.clone(), cx);
+            crate::decoration::DecorationStore::init(api.clone(), cx);
 
             account_store.update(cx, |store, _| {
                 store.account = Some(crate::account::UserAccount {
@@ -683,6 +684,26 @@ mod tests {
                 );
             });
 
+            assert!(super::resolve_profile_badges(UserId(1), cx).is_empty());
+            assert!(super::resolve_profile_badges(UserId(2), cx).is_empty());
+
+            (api, account_store)
+        });
+        cx.run_until_parked();
+
+        for user_id in [1, 2, 3] {
+            api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(
+                mezon_proto::realtime::UserDecorationUpdatedEvent {
+                    user_id,
+                    frame: 0,
+                    pro_plan: user_id != 3,
+                    show_pro_badge: Some(true),
+                },
+            ));
+        }
+        cx.run_until_parked();
+
+        cx.update(|cx| {
             assert_eq!(
                 super::resolve_profile_badges(UserId(1), cx),
                 vec![super::ProfileBadge::Pro]
@@ -704,14 +725,15 @@ mod tests {
 
     #[gpui::test]
     fn is_pro_user_prefers_own_account_over_stale_clan_cache(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
+        let (api, account_store, members_store) = cx.update(|cx| {
             let api = std::sync::Arc::new(mezon_client::AppApi::new(
                 std::sync::Arc::new(mezon_client::TransportClient::new(String::new())),
                 String::new(),
             ));
             crate::realtime::RealtimeDispatch::init(api.clone(), cx);
             let account_store = crate::account::AccountStore::init(api.clone(), cx);
-            let members_store = crate::clan_members::ClanMembersStore::init(api, cx);
+            let members_store = crate::clan_members::ClanMembersStore::init(api.clone(), cx);
+            crate::decoration::DecorationStore::init(api.clone(), cx);
 
             account_store.update(cx, |store, _| {
                 store.account = Some(crate::account::UserAccount {
@@ -768,6 +790,23 @@ mod tests {
                 );
             });
 
+            (api, account_store, members_store)
+        });
+        cx.run_until_parked();
+
+        for user_id in [1, 2] {
+            api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(
+                mezon_proto::realtime::UserDecorationUpdatedEvent {
+                    user_id,
+                    frame: 0,
+                    pro_plan: true,
+                    show_pro_badge: Some(true),
+                },
+            ));
+        }
+        cx.run_until_parked();
+
+        cx.update(|cx| {
             assert!(!super::is_pro_user(UserId(1), cx));
             assert!(super::resolve_profile_badges(UserId(1), cx).is_empty());
             assert!(super::is_pro_user(UserId(2), cx));
@@ -846,14 +885,30 @@ mod tests {
 
         cx.update(|cx| {
             assert!(super::is_pro_user(UserId(42), cx));
+            assert!(!super::shows_pro_badge(UserId(42), cx));
+            assert!(super::resolve_profile_badges(UserId(42), cx).is_empty());
+            assert!(!super::is_pro_user(UserId(1), cx));
+            assert!(!super::shows_pro_badge(UserId(1), cx));
+            assert!(!super::is_pro_user(UserId(99), cx));
+        });
+
+        api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(
+            mezon_proto::realtime::UserDecorationUpdatedEvent {
+                user_id: 42,
+                frame: 0,
+                pro_plan: true,
+                show_pro_badge: Some(true),
+            },
+        ));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(super::is_pro_user(UserId(42), cx));
             assert!(super::shows_pro_badge(UserId(42), cx));
             assert_eq!(
                 super::resolve_profile_badges(UserId(42), cx),
                 vec![super::ProfileBadge::Pro]
             );
-            assert!(!super::is_pro_user(UserId(1), cx));
-            assert!(!super::shows_pro_badge(UserId(1), cx));
-            assert!(!super::is_pro_user(UserId(99), cx));
         });
 
         api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(

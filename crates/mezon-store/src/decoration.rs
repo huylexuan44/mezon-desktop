@@ -28,21 +28,11 @@ const STREAM_MODE_DM: i32 = 4;
 const DECORATION_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PERSIST_DEBOUNCE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Decoration {
     pub frame: i32,
     pub pro: bool,
     pub show_pro_badge: bool,
-}
-
-impl Default for Decoration {
-    fn default() -> Self {
-        Self {
-            frame: 0,
-            pro: false,
-            show_pro_badge: true,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,7 +490,7 @@ impl DecorationStore {
                     Decoration {
                         frame: saved.frame,
                         pro: saved.pro_plan,
-                        show_pro_badge: saved.show_pro_badge.unwrap_or(true),
+                        show_pro_badge: saved.show_pro_badge.unwrap_or(false),
                     },
                     cx,
                 );
@@ -618,7 +608,7 @@ impl DecorationStore {
                             Decoration {
                                 frame: item.frame,
                                 pro: item.pro_plan,
-                                show_pro_badge: item.show_pro_badge.unwrap_or(true),
+                                show_pro_badge: item.show_pro_badge.unwrap_or(false),
                             },
                         )
                     })
@@ -725,7 +715,7 @@ impl DecorationStore {
                         Decoration {
                             frame: item.frame,
                             pro: item.pro_plan,
-                            show_pro_badge: item.show_pro_badge.unwrap_or(true),
+                            show_pro_badge: item.show_pro_badge.unwrap_or(false),
                         },
                         own_id.as_ref(),
                     ) {
@@ -831,12 +821,18 @@ impl DecorationStore {
         if e.user_id <= 0 {
             return;
         }
+        let user_id = UserId(e.user_id);
+        let fallback_show = self
+            .cache
+            .get(&user_id)
+            .map(|cached| cached.decoration.show_pro_badge)
+            .unwrap_or(false);
         self.upsert_single(
-            UserId(e.user_id),
+            user_id,
             Decoration {
                 frame: e.frame,
                 pro: e.pro_plan,
-                show_pro_badge: e.show_pro_badge.unwrap_or(true),
+                show_pro_badge: e.show_pro_badge.unwrap_or(fallback_show),
             },
             cx,
         );
@@ -1124,7 +1120,7 @@ mod tests {
         fn answer_list_with_pro(&mut self, items: &[(i64, i32, bool)]) {
             let items_full: Vec<(i64, i32, bool, Option<bool>)> = items
                 .iter()
-                .map(|&(user_id, frame, pro_plan)| (user_id, frame, pro_plan, Some(true)))
+                .map(|&(user_id, frame, pro_plan)| (user_id, frame, pro_plan, Some(false)))
                 .collect();
             self.answer_list_full(&items_full);
         }
@@ -1157,7 +1153,7 @@ mod tests {
         }
 
         fn answer_update(&mut self, user_id: i64, frame: i32) {
-            self.answer_update_full(user_id, frame, false, Some(true));
+            self.answer_update_full(user_id, frame, false, Some(false));
         }
 
         fn answer_update_full(
@@ -1542,7 +1538,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 5,
                     pro: false,
-                    show_pro_badge: true,
+                    show_pro_badge: false,
                 }),
                 None,
             );
@@ -1551,7 +1547,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 3,
                     pro: false,
-                    show_pro_badge: true,
+                    show_pro_badge: false,
                 }),
                 None,
             );
@@ -2436,7 +2432,7 @@ mod tests {
         assert_eq!(saved.entries[0], (70, 3, true, false, now - 6 * day));
         assert_eq!(saved.entries[1].0, 71);
         assert_eq!(saved.entries[1].1, 5);
-        assert!(saved.entries[1].3);
+        assert!(!saved.entries[1].3);
 
         h.store.update(cx, |store, cx| {
             if let Some(cached) = store.cache.get_mut(&UserId(70)) {
@@ -3287,7 +3283,7 @@ mod tests {
         assert_eq!(status.code, mezon_client::ApiStatusError::NOT_FOUND);
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(50)), Some(7));
-            assert_eq!(store.show_pro_badge(UserId(50)), Some(true));
+            assert_eq!(store.show_pro_badge(UserId(50)), Some(false));
         });
     }
 }

@@ -630,7 +630,7 @@ fn patch_rows_avatar_frames(
         } else {
             None
         };
-        let next_badge = member.pro && show_pro_badge_for(member.user_id).unwrap_or(true);
+        let next_badge = member.pro && show_pro_badge_for(member.user_id).unwrap_or(false);
         if member.avatar_frame != next || member.pro_badge != next_badge {
             member.avatar_frame = next;
             member.pro_badge = next_badge;
@@ -977,7 +977,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     clan_row_pro(member, own_account_pro),
                     decorations
                         .and_then(|store| store.show_pro_badge(member.id()))
-                        .unwrap_or(true),
+                        .unwrap_or(false),
                     decorations
                         .and_then(|store| store.frame(member.id()))
                         .unwrap_or(0),
@@ -1013,7 +1013,7 @@ fn channel_raw_members(cx: &App, ctx: ChannelContext) -> (Vec<RawMember>, Vec<Ra
                     mezon_store::user_profile::is_pro_user(fallback.user_id, cx),
                     decorations
                         .and_then(|store| store.show_pro_badge(fallback.user_id))
-                        .unwrap_or(true),
+                        .unwrap_or(false),
                     decorations
                         .and_then(|store| store.frame(fallback.user_id))
                         .unwrap_or(0),
@@ -1212,7 +1212,7 @@ fn group_raw_members(cx: &App, direct_id: ChannelId) -> Vec<RawMember> {
                 pro: mezon_store::user_profile::is_pro_user(member.id(), cx),
                 show_pro_badge: decorations
                     .and_then(|store| store.show_pro_badge(member.id()))
-                    .unwrap_or(true),
+                    .unwrap_or(false),
                 frame: decorations
                     .and_then(|store| store.frame(member.id()))
                     .unwrap_or(0),
@@ -2925,7 +2925,7 @@ mod pro_row_tests {
             let Row::Member(ref r101) = rows[0] else {
                 panic!("expected member row");
             };
-            assert!(r101.pro_badge);
+            assert!(!r101.pro_badge);
             assert_eq!(
                 r101.avatar_frame,
                 Some(crate::chat::avatar_frames::default_frame_for_user(

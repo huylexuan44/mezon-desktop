@@ -84,10 +84,10 @@ pub(crate) fn resolve_user_decor(user_id: UserId, cx: &App) -> UserDecor {
             let store = store.read(cx);
             (
                 store.frame(user_id).unwrap_or(0),
-                store.show_pro_badge(user_id).unwrap_or(true),
+                store.show_pro_badge(user_id).unwrap_or(false),
             )
         })
-        .unwrap_or((0, true));
+        .unwrap_or((0, false));
     UserDecor {
         pro: show_pro_badge,
         frame: user_frame_id(true, frame, user_id),
@@ -1517,7 +1517,7 @@ mod tests {
 
         use mezon_store::{AccountStore, AppConfig, RealtimeDispatch, UserAccount};
 
-        cx.update(|cx| {
+        let (api, account) = cx.update(|cx| {
             let mut cfg = AppConfig::dev_defaults();
             cfg.anonymous_user_id = "9876".into();
             AppConfig::init_global(Arc::new(cfg), cx);
@@ -1527,7 +1527,7 @@ mod tests {
             ));
             RealtimeDispatch::init(api.clone(), cx);
             let account = AccountStore::init(api.clone(), cx);
-            DecorationStore::init(api, cx);
+            DecorationStore::init(api.clone(), cx);
 
             assert_eq!(
                 resolve_user_decor(UserId(0), cx),
@@ -1558,6 +1558,29 @@ mod tests {
                     ..Default::default()
                 });
             });
+            let expected_default = crate::chat::avatar_frames::default_frame_for_user(UserId(42));
+            assert_eq!(
+                resolve_user_decor(UserId(42), cx),
+                UserDecor {
+                    pro: false,
+                    frame: Some(expected_default),
+                }
+            );
+            (api, account)
+        });
+        cx.run_until_parked();
+
+        let mut event = mezon_client::RealtimeEvent::UserDecorationUpdated(Default::default());
+        if let mezon_client::RealtimeEvent::UserDecorationUpdated(e) = &mut event {
+            e.user_id = 42;
+            e.frame = 0;
+            e.pro_plan = true;
+            e.show_pro_badge = Some(true);
+        }
+        api.publish_event(event);
+        cx.run_until_parked();
+
+        cx.update(|cx| {
             let expected_default = crate::chat::avatar_frames::default_frame_for_user(UserId(42));
             assert_eq!(
                 resolve_user_decor(UserId(42), cx),
@@ -1825,6 +1848,15 @@ mod tests {
             }
             api.publish_event(event);
         };
+
+        publish_decor(None);
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let decor = resolve_user_decor(UserId(42), cx);
+            assert!(!decor.pro);
+            assert!(decor.frame.is_some());
+        });
 
         publish_decor(Some(false));
         cx.run_until_parked();

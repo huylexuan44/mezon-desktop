@@ -355,11 +355,11 @@ impl ProfilePage {
                     let frame = store.frame(UserId(frame_user_id));
                     (
                         frame.unwrap_or(0),
-                        store.show_pro_badge(UserId(frame_user_id)).unwrap_or(true),
+                        store.show_pro_badge(UserId(frame_user_id)).unwrap_or(false),
                         frame.is_some(),
                     )
                 })
-                .unwrap_or((0, true, false));
+                .unwrap_or((0, false, false));
         let frame_default_id = default_frame_for_user(UserId(frame_user_id));
         let frame_preview_id = user_frame_id(frame_pro_plan, frame_saved, UserId(frame_user_id));
         let decoration_sub = DecorationStore::try_global(cx).map(|store| {
@@ -380,7 +380,7 @@ impl ProfilePage {
                         let frame = store.frame(own_id);
                         (
                             frame.unwrap_or(0),
-                            store.show_pro_badge(own_id).unwrap_or(true),
+                            store.show_pro_badge(own_id).unwrap_or(false),
                             frame.is_some(),
                         )
                     };
@@ -890,8 +890,8 @@ impl ProfilePage {
         self.frame_user_id = 0;
         self.frame_saved = 0;
         self.frame_draft = 0;
-        self.show_pro_badge_saved = true;
-        self.show_pro_badge_draft = true;
+        self.show_pro_badge_saved = false;
+        self.show_pro_badge_draft = false;
         self.decoration_loaded = false;
         self.frame_pro_plan = false;
         self.frame_default_id = default_frame_for_user(UserId(0));
@@ -927,11 +927,11 @@ impl ProfilePage {
                     frame.unwrap_or(0),
                     store
                         .show_pro_badge(UserId(account.user_id))
-                        .unwrap_or(true),
+                        .unwrap_or(false),
                     frame.is_some(),
                 )
             })
-            .unwrap_or((0, true, false));
+            .unwrap_or((0, false, false));
         if self.frame_user_id != account.user_id {
             self.frame_user_id = account.user_id;
             self.frame_saved = frame;
