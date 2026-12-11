@@ -951,12 +951,13 @@ async fn session_main(
                             changed = true;
                         }
                         if let Some(session) = screen_session.take() {
-                            session.stop();
-                            engine.set_local_screen(None);
-                            engine.set_screen_audio(false);
-                            engine.set_screen_active(false);
-                            screen_audio_bus.lock().clear();
-                            frame_store.remove(local_screen_key(&local_user_id));
+                            stop_screen_session(
+                                session,
+                                &engine,
+                                &screen_audio_bus,
+                                &frame_store,
+                                &local_user_id,
+                            );
                             changed = true;
                         }
                         if changed {
@@ -1051,12 +1052,13 @@ async fn session_main(
             _ = recv_screen_capture_ended(&screen_session) => {
                 tracing::info!("screen capture ended; stopping the screen share");
                 if let Some(session) = screen_session.take() {
-                    session.stop();
-                    engine.set_local_screen(None);
-                    engine.set_screen_audio(false);
-                    engine.set_screen_active(false);
-                    screen_audio_bus.lock().clear();
-                    frame_store.remove(local_screen_key(&local_user_id));
+                    stop_screen_session(
+                        session,
+                        &engine,
+                        &screen_audio_bus,
+                        &frame_store,
+                        &local_user_id,
+                    );
                 }
                 let _ = evt_tx.send(VoiceEvent::ScreenShareEnded);
                 emit!();
@@ -1686,6 +1688,21 @@ fn apply_screen_content_hint(track: &RtcVideoTrack, mode: ScreenShareMode) {
     if track.content_hint() != wanted {
         track.set_content_hint(mode.fallback_content_hint());
     }
+}
+
+fn stop_screen_session(
+    session: ScreenSession,
+    engine: &SfuEngine,
+    screen_audio_bus: &ScreenAudioBus,
+    frame_store: &VideoFrameStore,
+    local_user_id: &str,
+) {
+    session.stop();
+    engine.set_local_screen(None);
+    engine.set_screen_audio(false);
+    engine.set_screen_active(false);
+    screen_audio_bus.lock().clear();
+    frame_store.remove(local_screen_key(local_user_id));
 }
 
 fn apply_screen_share_mode(session: &mut ScreenSession, mode: ScreenShareMode, engine: &SfuEngine) {

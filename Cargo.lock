@@ -5438,6 +5438,7 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "url",
+ "zed-scap",
 ]
 
 [[package]]
