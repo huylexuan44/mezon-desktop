@@ -9,8 +9,8 @@ use gpui::{
     anchored, canvas, deferred, div, img, point, prelude::*, px, rgb, rgba,
 };
 use mezon_store::{
-    AccountStore, AudioDeviceInfo, AudioStore, BadgeService, CallPeer, CallPhase, CallStore,
-    ChannelId, DirectMessageStore, MediaDevice, MediaFlags, Settings, UserId, VoiceRenderFrame,
+    AccountStore, AudioStore, BadgeService, CallPeer, CallPhase, CallStore, ChannelId, DeviceKind,
+    DirectMessageStore, MediaDevice, MediaFlags, Settings, UserId, VoiceRenderFrame,
 };
 
 use crate::app::shell::Shell;
@@ -20,6 +20,7 @@ use crate::chat::media_permission_prompt::{
 use crate::chat::profile_badges::{
     UserDecor, decorate_avatar, name_pro_badge, resolve_user_decor, subscribe_user_decor,
 };
+use crate::chat::voice::{active_device_name, audio_device_entries, selected_device_id};
 use crate::components::primitives::{Avatar, Icon, IconName};
 use crate::image_cache::{LruImageCache, shared_avatar_cache, shared_small_avatar_cache};
 use crate::router::{Route, Router};
@@ -151,44 +152,6 @@ fn compute_device_menu_placement(
         submenu_left,
         max_list_height,
     }
-}
-
-fn device_entries(
-    devices: &[AudioDeviceInfo],
-    default_name: Option<&str>,
-    system_default: &str,
-) -> Vec<(Option<String>, String)> {
-    let default_label = match default_name {
-        Some(name) if !name.is_empty() => format!("Default - {name}"),
-        _ => system_default.to_string(),
-    };
-    let mut entries = Vec::with_capacity(devices.len() + 1);
-    entries.push((None, default_label));
-    for device in devices {
-        entries.push((Some(device.id.clone()), device.name.clone()));
-    }
-    entries
-}
-
-fn effective_device_id(
-    entries: &[(Option<String>, String)],
-    selected: Option<&str>,
-) -> Option<String> {
-    selected.and_then(|target| {
-        entries
-            .iter()
-            .find(|(id, _)| id.as_deref() == Some(target))
-            .and_then(|(id, _)| id.clone())
-    })
-}
-
-fn active_device_label(entries: &[(Option<String>, String)], effective_id: Option<&str>) -> String {
-    entries
-        .iter()
-        .find(|(id, _)| id.as_deref() == effective_id)
-        .or_else(|| entries.first())
-        .map(|(_, name)| name.clone())
-        .unwrap_or_default()
 }
 
 fn pip_dimensions(stage_height: f32) -> (f32, f32) {
@@ -429,10 +392,6 @@ pub struct CallPanelView {
     local_user_id: Option<UserId>,
     avatar_image_cache: Entity<LruImageCache>,
     small_avatar_image_cache: Entity<LruImageCache>,
-    input_devices: Vec<AudioDeviceInfo>,
-    output_devices: Vec<AudioDeviceInfo>,
-    default_input: Option<String>,
-    default_output: Option<String>,
     device_menu_open: bool,
     device_submenu: Option<CallDeviceKind>,
     enlarged: Option<CallTile>,
@@ -486,28 +445,11 @@ impl CallPanelView {
         if let Some(media_access) = observe_media_access(cx) {
             media_access.detach();
         }
-        let mut audio_sub = None;
-        let (input_devices, output_devices, default_input, default_output) =
-            if let Some(audio) = AudioStore::try_global(cx) {
-                audio_sub = Some(cx.observe(&audio, |this, store, cx| {
-                    let store = store.read(cx);
-                    this.input_devices = store.input_devices.clone();
-                    this.output_devices = store.output_devices.clone();
-                    this.default_input = store.default_input_name.clone();
-                    this.default_output = store.default_output_name.clone();
-                    cx.notify();
-                }));
-                AudioStore::ensure_devices(&audio, cx);
-                let store = audio.read(cx);
-                (
-                    store.input_devices.clone(),
-                    store.output_devices.clone(),
-                    store.default_input_name.clone(),
-                    store.default_output_name.clone(),
-                )
-            } else {
-                (Vec::new(), Vec::new(), None, None)
-            };
+        let audio_sub = AudioStore::try_global(cx).map(|audio| {
+            let sub = cx.observe(&audio, |_, _, cx| cx.notify());
+            AudioStore::ensure_devices(&audio, cx);
+            sub
+        });
         let decor_subs = subscribe_user_decor(cx, |this, matches| {
             this.peer_user_id.is_some_and(&matches) || this.local_user_id.is_some_and(&matches)
         });
@@ -517,10 +459,6 @@ impl CallPanelView {
             local_user_id,
             avatar_image_cache: shared_avatar_cache(cx),
             small_avatar_image_cache: shared_small_avatar_cache(cx),
-            input_devices,
-            output_devices,
-            default_input,
-            default_output,
             device_menu_open: false,
             device_submenu: None,
             enlarged: None,
@@ -1004,8 +942,6 @@ impl CallPanelView {
         let locale = Settings::try_global(cx)
             .map(|s| s.read(cx).language.clone())
             .unwrap_or_else(|| "en".to_string());
-        let system_default =
-            mezon_i18n::t(&locale, "channelVoice.device.systemDefault").to_string();
         let input_title = mezon_i18n::t(&locale, "channelVoice.device.inputDevice").to_string();
         let output_title = mezon_i18n::t(&locale, "channelVoice.device.outputDevice").to_string();
 
@@ -1016,20 +952,12 @@ impl CallPanelView {
                 store.selected_output().map(|s| s.to_string()),
             )
         };
-        let input_entries = device_entries(
-            &self.input_devices,
-            self.default_input.as_deref(),
-            &system_default,
-        );
-        let output_entries = device_entries(
-            &self.output_devices,
-            self.default_output.as_deref(),
-            &system_default,
-        );
-        let effective_in = effective_device_id(&input_entries, selected_in.as_deref());
-        let effective_out = effective_device_id(&output_entries, selected_out.as_deref());
-        let active_in_label = active_device_label(&input_entries, effective_in.as_deref());
-        let active_out_label = active_device_label(&output_entries, effective_out.as_deref());
+        let input_entries = audio_device_entries(DeviceKind::AudioInput, &locale, cx);
+        let output_entries = audio_device_entries(DeviceKind::AudioOutput, &locale, cx);
+        let effective_in = selected_device_id(&input_entries, selected_in.as_deref());
+        let effective_out = selected_device_id(&output_entries, selected_out.as_deref());
+        let active_in_label = active_device_name(&input_entries, &effective_in);
+        let active_out_label = active_device_name(&output_entries, &effective_out);
 
         let placement =
             compute_device_menu_placement(self.settings_btn_bounds.get(), window.viewport_size());
@@ -1800,40 +1728,7 @@ mod tests {
     }
 
     #[test]
-    fn device_entries_and_active_label_handle_default_and_disconnected_devices() {
-        let devices = vec![
-            AudioDeviceInfo {
-                id: "mic-1".into(),
-                name: "USB Mic".into(),
-            },
-            AudioDeviceInfo {
-                id: "mic-2".into(),
-                name: "Headset Mic".into(),
-            },
-        ];
-        let entries = device_entries(&devices, Some("Built-in Mic"), "System default");
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0], (None, "Default - Built-in Mic".to_string()));
-
-        let eff_selected = effective_device_id(&entries, Some("mic-2"));
-        assert_eq!(eff_selected.as_deref(), Some("mic-2"));
-        assert_eq!(
-            active_device_label(&entries, eff_selected.as_deref()),
-            "Headset Mic"
-        );
-
-        // Missing device falls back to system default entry.
-        let eff_missing = effective_device_id(&entries, Some("unplugged"));
-        assert_eq!(eff_missing, None);
-        assert_eq!(
-            active_device_label(&entries, eff_missing.as_deref()),
-            "Default - Built-in Mic"
-        );
-    }
-
-    #[test]
     fn panel_height_clamps_to_keep_dm_messages_visible() {
-        // Default heights on a tall window.
         assert_eq!(
             resolve_panel_height(None, false, None, 40., 900.),
             PANEL_HEIGHT_AUDIO
@@ -1847,11 +1742,9 @@ mod tests {
             PANEL_HEIGHT_ENLARGED
         );
 
-        // Short window clamps enlarged default so DM chat remains visible.
         let short = resolve_panel_height(None, true, Some(CallTile::Remote), 40., 600.);
         assert_eq!(short, 600. - 40. - DM_CHAT_MIN_VISIBLE_HEIGHT);
 
-        // User-dragged heights are respected within min/max bounds.
         assert_eq!(
             resolve_panel_height(Some(240.), true, Some(CallTile::Remote), 40., 900.),
             240.
