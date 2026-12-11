@@ -921,6 +921,7 @@ fn session_after_username_update(
         user_id,
         username,
         username_pending: false,
+        session_id: updated.session_id,
         ..previous.clone()
     })
 }
@@ -1261,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn username_update_keeps_endpoint_credentials_and_clears_pending() {
+    fn username_update_keeps_endpoint_and_clears_pending() {
         let updated = mezon_proto::api::Session {
             token: "new-token".into(),
             refresh_token: "new-refresh".into(),
@@ -1276,10 +1277,36 @@ mod tests {
         assert!(session.is_remember);
         assert_eq!(session.username, "ngoc");
         assert_eq!(session.user_id, "7");
-        assert_eq!(session.session_id, "sid");
         assert_eq!(session.api_url.as_deref(), Some("https://api.example.com"));
         assert_eq!(session.endpoint_id, 3);
         assert!(!session.username_pending);
+    }
+
+    #[test]
+    fn username_update_adopts_the_session_id_minted_for_the_new_username() {
+        let updated = mezon_proto::api::Session {
+            token: "new-token".into(),
+            session_id: "minted-sid".into(),
+            ..Default::default()
+        };
+        let session =
+            session_after_username_update(&pending_session(), updated, "ngoc").expect("session");
+
+        assert_eq!(session.session_id, "minted-sid");
+        assert_eq!(session.ws_credential(), "minted-sid");
+    }
+
+    #[test]
+    fn username_update_without_a_minted_session_id_connects_with_the_new_token() {
+        let updated = mezon_proto::api::Session {
+            token: "new-token".into(),
+            ..Default::default()
+        };
+        let session =
+            session_after_username_update(&pending_session(), updated, "ngoc").expect("session");
+
+        assert!(session.session_id.is_empty());
+        assert_eq!(session.ws_credential(), "new-token");
     }
 
     #[test]
