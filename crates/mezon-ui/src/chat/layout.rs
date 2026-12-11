@@ -2011,10 +2011,6 @@ impl crate::chat::voice::CallLayoutHost for ChatLayout {
         }
     }
 
-    fn voice_pane_width(&self) -> Pixels {
-        self.voice_pane_width
-    }
-
     fn record_voice_pane_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
         if (self.voice_pane_width - width).abs() > px(0.5) {
             self.voice_pane_width = width;
@@ -3545,6 +3541,7 @@ impl ChatLayout {
                     self.voice_strip_width,
                     self.voice_grid_page,
                     self.voice_grid_size,
+                    self.voice_pane_width,
                     self.voice_store.read(cx).member_strip_visible(),
                     show_chat,
                     comment_input.as_ref(),

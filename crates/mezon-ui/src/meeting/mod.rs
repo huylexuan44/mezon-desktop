@@ -497,10 +497,6 @@ impl CallLayoutHost for MeetingView {
         }
     }
 
-    fn voice_pane_width(&self) -> Pixels {
-        self.pane_width
-    }
-
     fn record_voice_pane_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
         if (self.pane_width - width).abs() > px(0.5) {
             self.pane_width = width;
@@ -724,6 +720,7 @@ impl Render for MeetingView {
             self.strip_width,
             self.grid_page,
             self.grid_size,
+            self.pane_width,
             show_members,
             chat_open,
             chat_unread,

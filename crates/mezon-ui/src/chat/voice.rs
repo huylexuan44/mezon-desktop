@@ -117,7 +117,6 @@ pub(crate) fn guest_avatar_url(cx: &App, avatar: &str, size: u32) -> String {
 
 pub(crate) trait CallLayoutHost: Sized + 'static {
     fn record_voice_grid_size(&mut self, size: gpui::Size<Pixels>, cx: &mut Context<Self>);
-    fn voice_pane_width(&self) -> Pixels;
     fn record_voice_pane_width(&mut self, width: Pixels, cx: &mut Context<Self>);
     fn scroll_voice_grid_page(&mut self, delta: f32, total_pages: usize, cx: &mut Context<Self>);
     fn record_voice_strip_width(&mut self, width: Pixels, cx: &mut Context<Self>);
@@ -199,6 +198,7 @@ pub fn render_voice_channel(
     strip_width: Pixels,
     grid_page: usize,
     grid_size: gpui::Size<Pixels>,
+    pane_width: Pixels,
     show_members: bool,
     show_chat: bool,
     comment_input: Option<&Entity<InputState>>,
@@ -231,6 +231,7 @@ pub fn render_voice_channel(
             strip_width,
             grid_page,
             grid_size,
+            pane_width,
             show_members,
             show_chat,
             comment_input,
@@ -282,6 +283,7 @@ pub(crate) fn render_external_meeting<H: CallLayoutHost>(
     strip_width: Pixels,
     grid_page: usize,
     grid_size: gpui::Size<Pixels>,
+    pane_width: Pixels,
     show_members: bool,
     show_chat: bool,
     chat_unread: usize,
@@ -324,6 +326,7 @@ pub(crate) fn render_external_meeting<H: CallLayoutHost>(
             strip_width,
             grid_page,
             grid_size,
+            pane_width,
             show_members,
             show_chat,
             None,
@@ -2476,6 +2479,7 @@ fn render_in_call<H: CallLayoutHost>(
     strip_width: Pixels,
     grid_page: usize,
     grid_size: gpui::Size<Pixels>,
+    pane_width: Pixels,
     show_members: bool,
     show_chat: bool,
     comment_input: Option<&Entity<InputState>>,
@@ -2881,7 +2885,7 @@ fn render_in_call<H: CallLayoutHost>(
     let viewport_size = window.viewport_size();
     let compact_header = voice_header_is_compact(
         f32::from(viewport_size.width),
-        f32::from(host.read(cx).voice_pane_width()),
+        f32::from(pane_width),
         show_chat,
     );
     let pane_probe = {
@@ -7808,10 +7812,6 @@ mod effects_ui_tests {
                 }
             }
 
-            fn voice_pane_width(&self) -> Pixels {
-                self.pane_width
-            }
-
             fn record_voice_pane_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
                 if (self.pane_width - width).abs() > px(0.5) {
                     self.pane_width = width;
@@ -7848,6 +7848,7 @@ mod effects_ui_tests {
                     px(0.),
                     0,
                     self.grid_size,
+                    self.pane_width,
                     true,
                     self.show_chat,
                     0,
@@ -7886,13 +7887,17 @@ mod effects_ui_tests {
             }
         }
 
-        fn open_meeting_harness(
+        fn open_meeting_harness_with_host(
             cx: &mut TestAppContext,
             width: f32,
             height: f32,
             show_chat: bool,
             fullscreen_screen: Option<u64>,
-        ) -> (Entity<VoiceStore>, VisualTestContext) {
+        ) -> (
+            Entity<VoiceStore>,
+            Entity<ExternalMeetingHarness>,
+            VisualTestContext,
+        ) {
             let (voice, settings) = cx.update(|cx| {
                 mezon_theme::set_theme(mezon_theme::resolve_theme("dark"), cx);
                 AppConfig::init_global(Arc::new(AppConfig::default()), cx);
@@ -7925,8 +7930,21 @@ mod effects_ui_tests {
             let window = cx.open_window(size(px(width), px(height)), |_, cx| {
                 ExternalMeetingHarness::new(host_voice, settings, show_chat, cx)
             });
+            let harness = window.entity(cx).unwrap();
             let mut visual = VisualTestContext::from_window(window.into(), cx);
             draw(&mut visual);
+            (voice, harness, visual)
+        }
+
+        fn open_meeting_harness(
+            cx: &mut TestAppContext,
+            width: f32,
+            height: f32,
+            show_chat: bool,
+            fullscreen_screen: Option<u64>,
+        ) -> (Entity<VoiceStore>, VisualTestContext) {
+            let (voice, _, visual) =
+                open_meeting_harness_with_host(cx, width, height, show_chat, fullscreen_screen);
             (voice, visual)
         }
 
@@ -8046,6 +8064,26 @@ mod effects_ui_tests {
 
             click(&mut cx, trigger.center());
             assert_eq!(voice.read_with(&cx, |store, _| store.device_menu()), None);
+        }
+
+        #[gpui::test]
+        fn in_call_pane_probe_updates_measured_width_across_redraws(cx: &mut TestAppContext) {
+            let (_, harness, mut visual) =
+                open_meeting_harness_with_host(cx, 720., 480., false, None);
+            assert_eq!(harness.read_with(&visual, |h, _| h.pane_width), px(720.));
+
+            visual.update(|_, cx| {
+                harness.update(cx, |h, cx| h.toggle_voice_chat(cx));
+            });
+            draw(&mut visual);
+            assert_eq!(
+                harness.read_with(&visual, |h, _| h.pane_width),
+                px(720. - MEETING_CHAT_PANEL_WIDTH)
+            );
+            let trigger = visual
+                .debug_bounds("voice-header-vtbg-btn")
+                .expect("Effects button should render after pane width updates");
+            assert!(trigger.right() <= px(720. - MEETING_CHAT_PANEL_WIDTH));
         }
     }
 }
