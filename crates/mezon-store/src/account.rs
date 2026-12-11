@@ -12,6 +12,7 @@ use mezon_client::{
 use serde::{Deserialize, Serialize};
 
 use crate::Freshness;
+use crate::contact_link_reminder::MissingContact;
 use crate::name_validation::prepare_display_name_for_update;
 use crate::realtime::{RealtimeDispatch, RealtimeKind};
 
@@ -758,6 +759,12 @@ impl AccountStore {
             let result = api
                 .link_phone(&phone_number, captcha_token.as_deref())
                 .await;
+            let fresh_account = match &result {
+                Err(LinkContactError::AlreadyLinked) => {
+                    api.get_account().await.ok().map(user_account_from_api)
+                }
+                _ => None,
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.reset_generation != generation {
                     return;
@@ -766,11 +773,10 @@ impl AccountStore {
                     Ok(req_id) if !req_id.is_empty() => cx.emit(AccountEvent::PhoneOtpSent(req_id)),
                     Ok(_) => cx.emit(AccountEvent::PhoneOtpFailed(ContactLinkError::Failed)),
                     Err(LinkContactError::AlreadyLinked) => {
+                        this.apply_fresh_contacts(fresh_account, cx);
                         cx.emit(AccountEvent::PhoneOtpFailed(
-                            ContactLinkError::AlreadyLinkedToAnother,
+                            this.link_conflict_error(MissingContact::Phone),
                         ));
-                        this.account_freshness.mark_stale();
-                        this.fetch_account(cx);
                     }
                     Err(error) => {
                         tracing::warn!("link phone failed: {error}");
@@ -780,6 +786,34 @@ impl AccountStore {
             });
         })
         .detach();
+    }
+
+    fn apply_fresh_contacts(&mut self, fresh: Option<UserAccount>, cx: &mut Context<Self>) {
+        let Some(fresh) = fresh else {
+            return;
+        };
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        if account.user_id != fresh.user_id {
+            return;
+        }
+        account.email = fresh.email;
+        account.phone_number = fresh.phone_number;
+        Self::spawn_persist_cache(account, cx);
+        cx.notify();
+    }
+
+    fn link_conflict_error(&self, contact: MissingContact) -> ContactLinkError {
+        let value = self.account.as_ref().and_then(|account| match contact {
+            MissingContact::Email => account.email.as_deref(),
+            MissingContact::Phone => account.phone_number.as_deref(),
+        });
+        if value.is_some_and(|value| !value.trim().is_empty()) {
+            ContactLinkError::Failed
+        } else {
+            ContactLinkError::AlreadyLinkedToAnother
+        }
     }
 
     pub fn verify_phone(
@@ -832,6 +866,12 @@ impl AccountStore {
         let generation = self.reset_generation;
         cx.spawn(async move |this, cx| {
             let result = api.link_email(&email, captcha_token.as_deref()).await;
+            let fresh_account = match &result {
+                Err(LinkContactError::AlreadyLinked) => {
+                    api.get_account().await.ok().map(user_account_from_api)
+                }
+                _ => None,
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.reset_generation != generation {
                     return;
@@ -840,11 +880,10 @@ impl AccountStore {
                     Ok(req_id) if !req_id.is_empty() => cx.emit(AccountEvent::EmailOtpSent(req_id)),
                     Ok(_) => cx.emit(AccountEvent::EmailOtpFailed(ContactLinkError::Failed)),
                     Err(LinkContactError::AlreadyLinked) => {
+                        this.apply_fresh_contacts(fresh_account, cx);
                         cx.emit(AccountEvent::EmailOtpFailed(
-                            ContactLinkError::AlreadyLinkedToAnother,
+                            this.link_conflict_error(MissingContact::Email),
                         ));
-                        this.account_freshness.mark_stale();
-                        this.fetch_account(cx);
                     }
                     Err(error) => {
                         tracing::warn!("link email failed: {error}");
