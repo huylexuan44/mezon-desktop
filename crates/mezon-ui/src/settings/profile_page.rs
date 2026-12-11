@@ -132,6 +132,7 @@ pub struct ProfilePage {
     frame_draft: i32,
     show_pro_badge_saved: bool,
     show_pro_badge_draft: bool,
+    decoration_loaded: bool,
     frame_pro_plan: bool,
     frame_default_id: &'static str,
     frame_preview_id: Option<&'static str>,
@@ -347,15 +348,18 @@ impl ProfilePage {
             .account
             .as_ref()
             .map_or((0, false), |account| (account.user_id, account.pro_plan));
-        let (frame_saved, show_pro_badge_saved) = DecorationStore::try_global(cx)
-            .map(|store| {
-                let store = store.read(cx);
-                (
-                    store.frame(UserId(frame_user_id)).unwrap_or(0),
-                    store.show_pro_badge(UserId(frame_user_id)).unwrap_or(true),
-                )
-            })
-            .unwrap_or((0, true));
+        let (frame_saved, show_pro_badge_saved, decoration_loaded) =
+            DecorationStore::try_global(cx)
+                .map(|store| {
+                    let store = store.read(cx);
+                    let frame = store.frame(UserId(frame_user_id));
+                    (
+                        frame.unwrap_or(0),
+                        store.show_pro_badge(UserId(frame_user_id)).unwrap_or(true),
+                        frame.is_some(),
+                    )
+                })
+                .unwrap_or((0, true, false));
         let frame_default_id = default_frame_for_user(UserId(frame_user_id));
         let frame_preview_id = user_frame_id(frame_pro_plan, frame_saved, UserId(frame_user_id));
         let decoration_sub = DecorationStore::try_global(cx).map(|store| {
@@ -371,13 +375,17 @@ impl ProfilePage {
                     if !user_ids.contains(&own_id) {
                         return;
                     }
-                    let (incoming_frame, incoming_show_pro_badge) = {
+                    let (incoming_frame, incoming_show_pro_badge, incoming_loaded) = {
                         let store = store.read(cx);
+                        let frame = store.frame(own_id);
                         (
-                            store.frame(own_id).unwrap_or(0),
+                            frame.unwrap_or(0),
                             store.show_pro_badge(own_id).unwrap_or(true),
+                            frame.is_some(),
                         )
                     };
+                    let loaded_changed = !this.decoration_loaded && incoming_loaded;
+                    this.decoration_loaded |= incoming_loaded;
                     let pro_plan = this.frame_pro_plan;
                     let frame_changed = sync_user_frame(
                         &mut this.frame_draft,
@@ -392,7 +400,7 @@ impl ProfilePage {
                         incoming_show_pro_badge,
                         this.frame_pro_plan,
                     );
-                    if frame_changed || badge_changed {
+                    if frame_changed || badge_changed || loaded_changed {
                         this.refresh_frame_preview();
                         cx.notify();
                     }
@@ -430,6 +438,7 @@ impl ProfilePage {
             frame_draft: frame_saved,
             show_pro_badge_saved,
             show_pro_badge_draft: show_pro_badge_saved,
+            decoration_loaded,
             frame_pro_plan,
             frame_default_id,
             frame_preview_id,
@@ -883,6 +892,7 @@ impl ProfilePage {
         self.frame_draft = 0;
         self.show_pro_badge_saved = true;
         self.show_pro_badge_draft = true;
+        self.decoration_loaded = false;
         self.frame_pro_plan = false;
         self.frame_default_id = default_frame_for_user(UserId(0));
         self.frame_preview_id = None;
@@ -909,23 +919,26 @@ impl ProfilePage {
     }
 
     fn sync_frame_from_account(&mut self, account: &UserAccount, cx: &gpui::App) -> bool {
-        let (frame, show_pro_badge) = DecorationStore::try_global(cx)
+        let (frame, show_pro_badge, loaded) = DecorationStore::try_global(cx)
             .map(|store| {
                 let store = store.read(cx);
+                let frame = store.frame(UserId(account.user_id));
                 (
-                    store.frame(UserId(account.user_id)).unwrap_or(0),
+                    frame.unwrap_or(0),
                     store
                         .show_pro_badge(UserId(account.user_id))
                         .unwrap_or(true),
+                    frame.is_some(),
                 )
             })
-            .unwrap_or((0, true));
+            .unwrap_or((0, true, false));
         if self.frame_user_id != account.user_id {
             self.frame_user_id = account.user_id;
             self.frame_saved = frame;
             self.frame_draft = frame;
             self.show_pro_badge_saved = show_pro_badge;
             self.show_pro_badge_draft = show_pro_badge;
+            self.decoration_loaded = loaded;
             self.frame_pro_plan = account.pro_plan;
             self.frame_default_id = default_frame_for_user(UserId(account.user_id));
             self.frame_saving = false;
@@ -934,6 +947,8 @@ impl ProfilePage {
             self.refresh_frame_preview();
             return true;
         }
+        let loaded_changed = !self.decoration_loaded && loaded;
+        self.decoration_loaded |= loaded;
         let frame_changed = sync_user_frame(
             &mut self.frame_draft,
             &mut self.frame_saved,
@@ -950,7 +965,7 @@ impl ProfilePage {
         if frame_changed {
             self.refresh_frame_preview();
         }
-        frame_changed || badge_changed
+        frame_changed || badge_changed || loaded_changed
     }
 
     fn select_user_frame(&mut self, frame: i32, cx: &mut Context<Self>) {
@@ -967,8 +982,11 @@ impl ProfilePage {
     }
 
     fn toggle_show_pro_badge(&mut self, next: bool, cx: &mut Context<Self>) {
-        if !is_show_pro_badge_toggle_enabled(self.frame_pro_plan, self.frame_saving)
-            || self.show_pro_badge_draft == next
+        if !is_show_pro_badge_toggle_enabled(
+            self.frame_pro_plan,
+            self.decoration_loaded,
+            self.frame_saving,
+        ) || self.show_pro_badge_draft == next
         {
             return;
         }
@@ -1004,6 +1022,7 @@ impl ProfilePage {
             self.frame_draft,
             self.show_pro_badge_saved,
             self.show_pro_badge_draft,
+            self.decoration_loaded,
             self.frame_saving,
         ) {
             return;
@@ -1031,6 +1050,7 @@ impl ProfilePage {
                         this.frame_draft = target_frame;
                         this.show_pro_badge_saved = target_show_pro_badge;
                         this.show_pro_badge_draft = target_show_pro_badge;
+                        this.decoration_loaded = true;
                         this.frame_error = None;
                         this.refresh_frame_preview();
                         cx.notify();
@@ -1074,7 +1094,11 @@ impl ProfilePage {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let tokens = theme.tokens;
-        let enabled = is_show_pro_badge_toggle_enabled(self.frame_pro_plan, self.frame_saving);
+        let enabled = is_show_pro_badge_toggle_enabled(
+            self.frame_pro_plan,
+            self.decoration_loaded,
+            self.frame_saving,
+        );
         let badge_only_error = self.frame_error.as_ref().filter(|_| {
             self.frame_draft == self.frame_saved
                 && self.show_pro_badge_draft != self.show_pro_badge_saved
@@ -1479,8 +1503,8 @@ fn is_frame_tile_enabled(pro_plan: bool, saved_frame: i32, frame: i32, saving: b
     !saving && can_select_user_frame(pro_plan, saved_frame, frame)
 }
 
-fn is_show_pro_badge_toggle_enabled(pro_plan: bool, saving: bool) -> bool {
-    pro_plan && !saving
+fn is_show_pro_badge_toggle_enabled(pro_plan: bool, decoration_loaded: bool, saving: bool) -> bool {
+    pro_plan && decoration_loaded && !saving
 }
 
 fn user_decoration_save_success_key(frame_changed: bool, badge_changed: bool) -> &'static str {
@@ -1531,6 +1555,7 @@ fn can_save_user_decoration(
     draft_frame: i32,
     saved_show_pro_badge: bool,
     draft_show_pro_badge: bool,
+    decoration_loaded: bool,
     saving: bool,
 ) -> bool {
     if saving {
@@ -1542,7 +1567,7 @@ fn can_save_user_decoration(
         return false;
     }
     let frame_ok = !frame_changed || can_select_user_frame(pro_plan, saved_frame, draft_frame);
-    let badge_ok = !badge_changed || pro_plan;
+    let badge_ok = !badge_changed || (pro_plan && decoration_loaded);
     frame_ok && badge_ok
 }
 
@@ -2681,19 +2706,48 @@ mod pro_frame_tests {
         assert!(should_show_decoration_save_bar(0, -1, true, true));
         assert!(should_show_decoration_save_bar(0, 0, true, false));
 
-        assert!(!can_save_user_decoration(true, 0, 0, true, true, false));
-        assert!(can_save_user_decoration(true, 0, 1, true, true, false));
-        assert!(can_save_user_decoration(true, 0, -1, true, true, false));
-        assert!(can_save_user_decoration(true, 0, 0, true, false, false));
-        assert!(can_save_user_decoration(true, 19, 19, true, false, false));
-        assert!(can_save_user_decoration(true, 0, 1, true, false, false));
-        assert!(!can_save_user_decoration(true, 0, 1, true, true, true));
-        assert!(!can_save_user_decoration(true, 0, 0, true, false, true));
-        assert!(!can_save_user_decoration(false, 0, -1, true, true, false));
-        assert!(!can_save_user_decoration(false, 0, 0, true, false, false));
-        assert!(can_save_user_decoration(false, 5, -1, false, false, false));
-        assert!(can_save_user_decoration(false, 5, 0, true, true, false));
-        assert!(!can_save_user_decoration(false, 5, 3, true, true, false));
+        assert!(!can_save_user_decoration(
+            true, 0, 0, true, true, true, false
+        ));
+        assert!(can_save_user_decoration(
+            true, 0, 1, true, true, true, false
+        ));
+        assert!(can_save_user_decoration(
+            true, 0, -1, true, true, true, false
+        ));
+        assert!(can_save_user_decoration(
+            true, 0, 0, true, false, true, false
+        ));
+        assert!(!can_save_user_decoration(
+            true, 0, 0, true, false, false, false
+        ));
+        assert!(can_save_user_decoration(
+            true, 19, 19, true, false, true, false
+        ));
+        assert!(can_save_user_decoration(
+            true, 0, 1, true, false, true, false
+        ));
+        assert!(!can_save_user_decoration(
+            true, 0, 1, true, true, true, true
+        ));
+        assert!(!can_save_user_decoration(
+            true, 0, 0, true, false, true, true
+        ));
+        assert!(!can_save_user_decoration(
+            false, 0, -1, true, true, true, false
+        ));
+        assert!(!can_save_user_decoration(
+            false, 0, 0, true, false, true, false
+        ));
+        assert!(can_save_user_decoration(
+            false, 5, -1, false, false, true, false
+        ));
+        assert!(can_save_user_decoration(
+            false, 5, 0, true, true, true, false
+        ));
+        assert!(!can_save_user_decoration(
+            false, 5, 3, true, true, true, false
+        ));
     }
 
     #[test]
@@ -2753,10 +2807,11 @@ mod pro_frame_tests {
         assert!(is_frame_tile_enabled(false, 5, FRAME_HIDDEN, false));
         assert!(!is_frame_tile_enabled(false, 5, FRAME_HIDDEN, true));
 
-        assert!(is_show_pro_badge_toggle_enabled(true, false));
-        assert!(!is_show_pro_badge_toggle_enabled(true, true));
-        assert!(!is_show_pro_badge_toggle_enabled(false, false));
-        assert!(!is_show_pro_badge_toggle_enabled(false, true));
+        assert!(is_show_pro_badge_toggle_enabled(true, true, false));
+        assert!(!is_show_pro_badge_toggle_enabled(true, false, false));
+        assert!(!is_show_pro_badge_toggle_enabled(true, true, true));
+        assert!(!is_show_pro_badge_toggle_enabled(false, true, false));
+        assert!(!is_show_pro_badge_toggle_enabled(false, true, true));
     }
 
     #[test]
