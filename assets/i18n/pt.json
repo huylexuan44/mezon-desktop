@@ -1113,6 +1113,7 @@
   "channelVoice.comment.hide": "Ocultar comentários flutuantes",
   "channelVoice.comment.show": "Mostrar comentários flutuantes",
   "channelVoice.pipPresenter": "{{name}} está apresentando",
+  "channelVoice.pipLinuxFullDisplayCaptureWarning": "Esta janela pop-out pode aparecer no seu compartilhamento de tela no Linux.",
   "channelVoice.moreOptions": "Mais opções",
   "channelVoice.soundboard": "Soundboard",
   "channelVoice.connecting": "A ligar…",

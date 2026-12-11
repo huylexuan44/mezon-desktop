@@ -1113,6 +1113,7 @@
   "channelVoice.comment.hide": "Сховати спливні коментарі",
   "channelVoice.comment.show": "Показати спливні коментарі",
   "channelVoice.pipPresenter": "{{name}} демонструє екран",
+  "channelVoice.pipLinuxFullDisplayCaptureWarning": "Це спливне вікно може з'явитися у вашій демонстрації екрана в Linux.",
   "channelVoice.moreOptions": "Більше опцій",
   "channelVoice.soundboard": "Звукова панель",
   "channelVoice.connecting": "Підключення…",

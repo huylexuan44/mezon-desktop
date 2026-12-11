@@ -4290,6 +4290,10 @@ impl VoiceStore {
         );
     }
 
+    pub fn show_pip_full_display_capture_warning(&self) -> bool {
+        self.pip_open() && self.pip_would_be_captured()
+    }
+
     pub fn screen_share_starting(&self) -> bool {
         self.last_screen_share.is_some() && !self.screen_share_enabled
     }

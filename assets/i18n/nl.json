@@ -1113,6 +1113,7 @@
   "channelVoice.comment.hide": "Zwevende opmerkingen verbergen",
   "channelVoice.comment.show": "Zwevende opmerkingen tonen",
   "channelVoice.pipPresenter": "{{name}} presenteert",
+  "channelVoice.pipLinuxFullDisplayCaptureWarning": "Dit pop-outvenster kan zichtbaar zijn in je schermdeling op Linux.",
   "channelVoice.moreOptions": "Meer opties",
   "channelVoice.soundboard": "Soundboard",
   "channelVoice.connecting": "Verbinden…",

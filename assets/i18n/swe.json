@@ -1113,6 +1113,7 @@
   "channelVoice.comment.hide": "Dölj flytande kommentarer",
   "channelVoice.comment.show": "Visa flytande kommentarer",
   "channelVoice.pipPresenter": "{{name}} presenterar",
+  "channelVoice.pipLinuxFullDisplayCaptureWarning": "Detta pop-out-fönster kan visas i din skärmdelning på Linux.",
   "channelVoice.moreOptions": "Fler alternativ",
   "channelVoice.soundboard": "Ljudbord",
   "channelVoice.connecting": "Ansluter…",

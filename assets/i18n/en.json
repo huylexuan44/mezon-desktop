@@ -1108,6 +1108,7 @@
   "channelVoice.comment.hide": "Hide floating comments",
   "channelVoice.comment.show": "Show floating comments",
   "channelVoice.pipPresenter": "{{name}} is presenting",
+  "channelVoice.pipLinuxFullDisplayCaptureWarning": "This pop-out may appear in your screen share on Linux.",
   "channelVoice.moreOptions": "More options",
   "channelVoice.soundboard": "Soundboard",
   "channelVoice.mediaPermission.allow": "Allow",

@@ -1113,6 +1113,7 @@
   "channelVoice.comment.hide": "Ukryj pływające komentarze",
   "channelVoice.comment.show": "Pokaż pływające komentarze",
   "channelVoice.pipPresenter": "{{name}} prezentuje",
+  "channelVoice.pipLinuxFullDisplayCaptureWarning": "To okno pop-out może być widoczne podczas udostępniania ekranu w systemie Linux.",
   "channelVoice.moreOptions": "Więcej opcji",
   "channelVoice.soundboard": "Panel dźwięków",
   "channelVoice.connecting": "Łączenie…",

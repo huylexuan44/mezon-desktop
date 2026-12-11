@@ -156,10 +156,11 @@ impl Render for VoiceCallPipView {
         let theme = cx.theme().clone();
         let locale = self.settings.read(cx).language.clone();
         let viewport = window.viewport_size();
-        let (presentation, cards) = {
+        let (presentation, show_warning, cards) = {
             let store = self.voice.read(cx);
             (
                 store.pip_key(),
+                store.show_pip_full_display_capture_warning(),
                 build_pip_cards(cx, store, &mut self.visual, viewport.width),
             )
         };
@@ -168,7 +169,9 @@ impl Render for VoiceCallPipView {
         let chrome_h = window_controls::APP_HEADER_HEIGHT;
         let bar_h = 48.;
         let presenter_h = if has_share { 36. } else { 0. };
-        let content_h = px((f32::from(viewport.height) - chrome_h - bar_h - presenter_h).max(120.));
+        let warning_h = if show_warning { 28. } else { 0. };
+        let content_h =
+            px((f32::from(viewport.height) - chrome_h - bar_h - presenter_h - warning_h).max(120.));
         let pinned = self.pinned.clone();
         let presenter = has_share.then(|| {
             let store = self.voice.read(cx);
@@ -199,6 +202,9 @@ impl Render for VoiceCallPipView {
             .update(cx, |store, cx| store.flush_texture_drops(Some(window), cx));
         let bar = render_voice_call_pip_compact_bar(&theme, &self.voice, self.voice.read(cx));
 
+        let linux_capture_warning =
+            show_warning.then(|| render_pip_linux_capture_warning(&theme, &locale));
+
         let chrome = self.render_title_chrome(&theme, window, cx);
 
         let body = div()
@@ -208,7 +214,8 @@ impl Render for VoiceCallPipView {
             .min_h_0()
             .w_full()
             .children(presenter.flatten())
-            .child(cards_area);
+            .child(cards_area)
+            .children(linux_capture_warning);
 
         let root = div()
             .relative()
@@ -224,6 +231,22 @@ impl Render for VoiceCallPipView {
         let root = root.child(crate::app::window_controls::render_resize_edges(window));
         root
     }
+}
+
+fn render_pip_linux_capture_warning(theme: &Theme, locale: &str) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(theme.text_secondary)
+        .bg(theme.bg_tertiary)
+        .border_t_1()
+        .border_color(theme.border)
+        .child(mezon_i18n::t(
+            locale,
+            "channelVoice.pipLinuxFullDisplayCaptureWarning",
+        ))
 }
 
 fn pip_window_kind() -> WindowKind {

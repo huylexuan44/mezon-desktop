@@ -1113,6 +1113,7 @@
   "channelVoice.comment.hide": "Схаваць усплывальныя каментарыі",
   "channelVoice.comment.show": "Паказаць усплывальныя каментарыі",
   "channelVoice.pipPresenter": "{{name}} дэманструе экран",
+  "channelVoice.pipLinuxFullDisplayCaptureWarning": "Гэта акно pop-out можа быць бачна ў дэманстрацыі экрана ў Linux.",
   "channelVoice.moreOptions": "Дадатковыя параметры",
   "channelVoice.soundboard": "Гукавая панэль",
   "channelVoice.connecting": "Падключэнне…",
