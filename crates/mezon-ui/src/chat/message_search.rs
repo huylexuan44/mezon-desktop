@@ -1924,22 +1924,50 @@ fn search_merge_content_highlights(
     gpui::combine_highlights(highlights, queries).collect()
 }
 
+fn search_fold_char(ch: char) -> impl Iterator<Item = char> {
+    ch.to_lowercase()
+        .map(|lower| if lower == 'ς' { 'σ' } else { lower })
+}
+
 fn search_highlight_ranges(text: &str, terms: &[String]) -> Vec<Range<usize>> {
     if terms.is_empty() || text.is_empty() {
         return Vec::new();
     }
-    let lower = text.to_lowercase();
+    let mut lower = String::with_capacity(text.len());
+    let mut aligned = true;
+    for ch in text.chars() {
+        let before = lower.len();
+        let mut count = 0;
+        for folded in search_fold_char(ch) {
+            lower.push(folded);
+            count += 1;
+        }
+        aligned &= count == 1 && lower.len() - before == ch.len_utf8();
+    }
+    let origin: Option<Vec<Range<usize>>> = (!aligned).then(|| {
+        let mut origin = Vec::with_capacity(lower.len());
+        for (index, ch) in text.char_indices() {
+            let char_range = index..index + ch.len_utf8();
+            for folded in search_fold_char(ch) {
+                origin.extend(std::iter::repeat_n(char_range.clone(), folded.len_utf8()));
+            }
+        }
+        origin
+    });
     let mut ranges = Vec::new();
     for term in terms {
-        let needle = term.to_lowercase();
-        if needle.len() < 2 {
+        if term.chars().count() < 2 {
             continue;
         }
+        let needle: String = term.chars().flat_map(search_fold_char).collect();
         let mut start = 0;
         while let Some(rel) = lower[start..].find(&needle) {
             let begin = start + rel;
             let end = begin + needle.len();
-            ranges.push(begin..end);
+            ranges.push(match &origin {
+                Some(origin) => origin[begin].start..origin[end - 1].end,
+                None => begin..end,
+            });
             start = end;
         }
     }
@@ -3458,5 +3486,85 @@ mod search_suggestion_source_tests {
             id == mezon_store::UserId(88)
         }));
         assert!(!super::search_rows_contain_user(&rows, |_| false));
+    }
+}
+
+#[cfg(test)]
+mod search_highlight_range_tests {
+    use super::search_highlight_ranges;
+
+    fn highlighted<'a>(text: &'a str, terms: &[&str]) -> Vec<&'a str> {
+        let terms: Vec<String> = terms.iter().map(|t| t.to_string()).collect();
+        search_highlight_ranges(text, &terms)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect()
+    }
+
+    #[test]
+    fn ascii_match_is_case_insensitive() {
+        assert_eq!(
+            highlighted("Hello HELLO", &["hello"]),
+            vec!["Hello", "HELLO"]
+        );
+    }
+
+    #[test]
+    fn vietnamese_match_maps_to_original_text() {
+        assert_eq!(highlighted("Xin chào Việt Nam", &["việt"]), vec!["Việt"]);
+    }
+
+    #[test]
+    fn lowercase_expansion_before_match_does_not_shift_range() {
+        assert_eq!(highlighted("İstanbul hello", &["hello"]), vec!["hello"]);
+        assert_eq!(highlighted("İİ hello world", &["world"]), vec!["world"]);
+        assert_eq!(highlighted("ȺȺ abcdef", &["cd"]), vec!["cd"]);
+    }
+
+    #[test]
+    fn lowercase_shrink_before_match_does_not_shift_range() {
+        assert_eq!(
+            highlighted("\u{212A}elvin hello", &["hello"]),
+            vec!["hello"]
+        );
+        assert_eq!(
+            highlighted("\u{212A}\u{212A}\u{212A} test", &["test"]),
+            vec!["test"]
+        );
+    }
+
+    #[test]
+    fn match_on_changed_char_covers_whole_original_char() {
+        assert_eq!(highlighted("İstanbul", &["i̇st"]), vec!["İst"]);
+        assert_eq!(highlighted("\u{212A}elvin", &["kel"]), vec!["\u{212A}el"]);
+    }
+
+    #[test]
+    fn greek_final_sigma_matches_in_any_case() {
+        assert_eq!(highlighted("ΟΔΟΣ", &["ΟΔΟΣ"]), vec!["ΟΔΟΣ"]);
+        assert_eq!(highlighted("ΟΔΟΣ", &["οδος"]), vec!["ΟΔΟΣ"]);
+        assert_eq!(highlighted("οδος", &["ΟΔΟΣ"]), vec!["οδος"]);
+        assert_eq!(highlighted("οδος", &["οδος"]), vec!["οδος"]);
+        assert_eq!(highlighted("ΟΔΟΣ ΚΑΛΟΣ", &["ΚΑΛΟΣ"]), vec!["ΚΑΛΟΣ"]);
+    }
+
+    #[test]
+    fn greek_sigma_with_shifting_chars_maps_to_original_text() {
+        assert_eq!(highlighted("İİ ΟΔΟΣ", &["οδος"]), vec!["ΟΔΟΣ"]);
+        assert_eq!(highlighted("\u{212A} οδος", &["ΟΔΟΣ"]), vec!["οδος"]);
+    }
+
+    #[test]
+    fn overlapping_terms_are_merged() {
+        assert_eq!(
+            highlighted("hello world", &["hello", "lo wo"]),
+            vec!["hello wo"]
+        );
+    }
+
+    #[test]
+    fn single_char_terms_are_skipped_regardless_of_byte_length() {
+        assert!(highlighted("ở đây ở", &["ở"]).is_empty());
+        assert!(highlighted("a b a", &["a"]).is_empty());
     }
 }
