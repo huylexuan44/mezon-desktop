@@ -79,11 +79,17 @@ pub(crate) fn resolve_user_decor(user_id: UserId, cx: &App) -> UserDecor {
     {
         return UserDecor::default();
     }
-    let frame = DecorationStore::try_global(cx)
-        .and_then(|store| store.read(cx).frame(user_id))
-        .unwrap_or(0);
+    let (frame, show_pro_badge) = DecorationStore::try_global(cx)
+        .map(|store| {
+            let store = store.read(cx);
+            (
+                store.frame(user_id).unwrap_or(0),
+                store.show_pro_badge(user_id).unwrap_or(true),
+            )
+        })
+        .unwrap_or((0, true));
     UserDecor {
-        pro: true,
+        pro: show_pro_badge,
         frame: user_frame_id(true, frame, user_id),
     }
 }
@@ -1789,5 +1795,53 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(notifies.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn resolve_user_decor_hides_pro_badge_while_keeping_frame(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+
+        use mezon_client::RealtimeEvent;
+        use mezon_store::RealtimeDispatch;
+
+        let api = cx.update(|cx| {
+            let api = Arc::new(mezon_client::AppApi::new(
+                Arc::new(mezon_client::TransportClient::new(String::new())),
+                String::new(),
+            ));
+            RealtimeDispatch::init(api.clone(), cx);
+            DecorationStore::init(api.clone(), cx);
+            api
+        });
+        cx.run_until_parked();
+
+        let publish_decor = |show_pro_badge: Option<bool>| {
+            let mut event = RealtimeEvent::UserDecorationUpdated(Default::default());
+            if let RealtimeEvent::UserDecorationUpdated(e) = &mut event {
+                e.user_id = 42;
+                e.frame = 1;
+                e.pro_plan = true;
+                e.show_pro_badge = show_pro_badge;
+            }
+            api.publish_event(event);
+        };
+
+        publish_decor(Some(false));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let decor = resolve_user_decor(UserId(42), cx);
+            assert!(!decor.pro);
+            assert!(decor.frame.is_some());
+        });
+
+        publish_decor(Some(true));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let decor = resolve_user_decor(UserId(42), cx);
+            assert!(decor.pro);
+            assert!(decor.frame.is_some());
+        });
     }
 }

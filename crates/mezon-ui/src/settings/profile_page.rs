@@ -1,7 +1,7 @@
 use crate::components::compositions::CustomStatusBubble;
 use crate::components::primitives::{
     Avatar, Button as GpuiButton, ButtonVariants, FocusCycle, Icon, IconName, Input, InputEvent,
-    InputState, Label, TextArea, TextAreaEvent, TextAreaField, h_flex, v_flex,
+    InputState, Label, Switch, TextArea, TextAreaEvent, TextAreaField, h_flex, v_flex,
 };
 use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
@@ -130,6 +130,8 @@ pub struct ProfilePage {
     frame_user_id: i64,
     frame_saved: i32,
     frame_draft: i32,
+    show_pro_badge_saved: bool,
+    show_pro_badge_draft: bool,
     frame_pro_plan: bool,
     frame_default_id: &'static str,
     frame_preview_id: Option<&'static str>,
@@ -345,9 +347,15 @@ impl ProfilePage {
             .account
             .as_ref()
             .map_or((0, false), |account| (account.user_id, account.pro_plan));
-        let frame_saved = DecorationStore::try_global(cx)
-            .and_then(|store| store.read(cx).frame(UserId(frame_user_id)))
-            .unwrap_or(0);
+        let (frame_saved, show_pro_badge_saved) = DecorationStore::try_global(cx)
+            .map(|store| {
+                let store = store.read(cx);
+                (
+                    store.frame(UserId(frame_user_id)).unwrap_or(0),
+                    store.show_pro_badge(UserId(frame_user_id)).unwrap_or(true),
+                )
+            })
+            .unwrap_or((0, true));
         let frame_default_id = default_frame_for_user(UserId(frame_user_id));
         let frame_preview_id = user_frame_id(frame_pro_plan, frame_saved, UserId(frame_user_id));
         let decoration_sub = DecorationStore::try_global(cx).map(|store| {
@@ -363,16 +371,28 @@ impl ProfilePage {
                     if !user_ids.contains(&own_id) {
                         return;
                     }
-                    let incoming = store.read(cx).frame(own_id).unwrap_or(0);
+                    let (incoming_frame, incoming_show_pro_badge) = {
+                        let store = store.read(cx);
+                        (
+                            store.frame(own_id).unwrap_or(0),
+                            store.show_pro_badge(own_id).unwrap_or(true),
+                        )
+                    };
                     let pro_plan = this.frame_pro_plan;
-                    let changed = sync_user_frame(
+                    let frame_changed = sync_user_frame(
                         &mut this.frame_draft,
                         &mut this.frame_saved,
                         &mut this.frame_pro_plan,
-                        incoming,
+                        incoming_frame,
                         pro_plan,
                     );
-                    if changed {
+                    let badge_changed = sync_show_pro_badge(
+                        &mut this.show_pro_badge_draft,
+                        &mut this.show_pro_badge_saved,
+                        incoming_show_pro_badge,
+                        this.frame_pro_plan,
+                    );
+                    if frame_changed || badge_changed {
                         this.refresh_frame_preview();
                         cx.notify();
                     }
@@ -408,6 +428,8 @@ impl ProfilePage {
             frame_user_id,
             frame_saved,
             frame_draft: frame_saved,
+            show_pro_badge_saved,
+            show_pro_badge_draft: show_pro_badge_saved,
             frame_pro_plan,
             frame_default_id,
             frame_preview_id,
@@ -627,6 +649,7 @@ impl ProfilePage {
 
     fn discard_frame_changes(&mut self) {
         if discard_user_frame(&mut self.frame_draft, self.frame_saved, self.frame_saving) {
+            self.show_pro_badge_draft = self.show_pro_badge_saved;
             self.frame_error = None;
             self.refresh_frame_preview();
         }
@@ -819,7 +842,8 @@ impl ProfilePage {
             .as_ref()
             .map(|p| UserId(p.user_id))
             .unwrap_or(UserId(self.frame_user_id));
-        let preview_decor = resolve_user_decor(preview_user_id, cx);
+        let mut preview_decor = resolve_user_decor(preview_user_id, cx);
+        preview_decor.pro = self.frame_pro_plan && self.show_pro_badge_draft;
         let preview_pro_badge =
             name_pro_badge("profile-preview-pro", preview_decor.pro, &locale, cx);
         let form = self.render_form(theme, cx, avatar_display.clone());
@@ -837,6 +861,7 @@ impl ProfilePage {
             .items_start()
             .child(div().min_w_0().flex_1().flex_basis(px(0.)).child(form))
             .child(div().min_w_0().flex_1().flex_basis(px(0.)).child(preview));
+        let pro_badge_section = self.render_pro_badge_section(theme, &locale, cx);
         let pro_frame_section = self.render_pro_frame_section(
             theme,
             &locale,
@@ -845,13 +870,19 @@ impl ProfilePage {
             self.avatar_local_preview.clone(),
             cx,
         );
-        v_flex().gap_6().child(top_row).child(pro_frame_section)
+        v_flex()
+            .gap_6()
+            .child(top_row)
+            .child(pro_badge_section)
+            .child(pro_frame_section)
     }
 
     fn reset_frame_state(&mut self) {
         self.frame_user_id = 0;
         self.frame_saved = 0;
         self.frame_draft = 0;
+        self.show_pro_badge_saved = true;
+        self.show_pro_badge_draft = true;
         self.frame_pro_plan = false;
         self.frame_default_id = default_frame_for_user(UserId(0));
         self.frame_preview_id = None;
@@ -878,13 +909,23 @@ impl ProfilePage {
     }
 
     fn sync_frame_from_account(&mut self, account: &UserAccount, cx: &gpui::App) -> bool {
-        let frame = DecorationStore::try_global(cx)
-            .and_then(|store| store.read(cx).frame(UserId(account.user_id)))
-            .unwrap_or(0);
+        let (frame, show_pro_badge) = DecorationStore::try_global(cx)
+            .map(|store| {
+                let store = store.read(cx);
+                (
+                    store.frame(UserId(account.user_id)).unwrap_or(0),
+                    store
+                        .show_pro_badge(UserId(account.user_id))
+                        .unwrap_or(true),
+                )
+            })
+            .unwrap_or((0, true));
         if self.frame_user_id != account.user_id {
             self.frame_user_id = account.user_id;
             self.frame_saved = frame;
             self.frame_draft = frame;
+            self.show_pro_badge_saved = show_pro_badge;
+            self.show_pro_badge_draft = show_pro_badge;
             self.frame_pro_plan = account.pro_plan;
             self.frame_default_id = default_frame_for_user(UserId(account.user_id));
             self.frame_saving = false;
@@ -893,17 +934,23 @@ impl ProfilePage {
             self.refresh_frame_preview();
             return true;
         }
-        let changed = sync_user_frame(
+        let frame_changed = sync_user_frame(
             &mut self.frame_draft,
             &mut self.frame_saved,
             &mut self.frame_pro_plan,
             frame,
             account.pro_plan,
         );
-        if changed {
+        let badge_changed = sync_show_pro_badge(
+            &mut self.show_pro_badge_draft,
+            &mut self.show_pro_badge_saved,
+            show_pro_badge,
+            self.frame_pro_plan,
+        );
+        if frame_changed {
             self.refresh_frame_preview();
         }
-        changed
+        frame_changed || badge_changed
     }
 
     fn select_user_frame(&mut self, frame: i32, cx: &mut Context<Self>) {
@@ -919,37 +966,61 @@ impl ProfilePage {
         cx.notify();
     }
 
+    fn toggle_show_pro_badge(&mut self, next: bool, cx: &mut Context<Self>) {
+        if !is_show_pro_badge_toggle_enabled(self.frame_pro_plan, self.frame_saving)
+            || self.show_pro_badge_draft == next
+        {
+            return;
+        }
+        self.show_pro_badge_draft = next;
+        self.frame_error = None;
+        cx.notify();
+    }
+
     fn frame_has_changes(&self) -> bool {
-        should_show_frame_save_bar(self.frame_saved, self.frame_draft)
+        should_show_decoration_save_bar(
+            self.frame_saved,
+            self.frame_draft,
+            self.show_pro_badge_saved,
+            self.show_pro_badge_draft,
+        )
     }
 
     fn reset_user_frame(&mut self, cx: &mut Context<Self>) {
-        if self.frame_saving || self.frame_draft == self.frame_saved {
+        if self.frame_saving || !self.frame_has_changes() {
             return;
         }
         self.frame_draft = self.frame_saved;
+        self.show_pro_badge_draft = self.show_pro_badge_saved;
         self.frame_error = None;
         self.refresh_frame_preview();
         cx.notify();
     }
 
     fn save_user_frame(&mut self, cx: &mut Context<Self>) {
-        if !can_save_user_frame(
+        if !can_save_user_decoration(
             self.frame_pro_plan,
             self.frame_saved,
             self.frame_draft,
+            self.show_pro_badge_saved,
+            self.show_pro_badge_draft,
             self.frame_saving,
         ) {
             return;
         }
+        let frame_changed = self.frame_draft != self.frame_saved;
+        let badge_changed = self.show_pro_badge_draft != self.show_pro_badge_saved;
         self.frame_saving = true;
         self.frame_error = None;
         cx.notify();
 
         let locale = self.settings.read(cx).language.clone();
         let target_frame = self.frame_draft;
-        let save_task =
-            DecorationStore::global(cx).update(cx, |store, cx| store.save(target_frame, cx));
+        let target_show_pro_badge = self.show_pro_badge_draft;
+        let show_pro_badge_arg = badge_changed.then_some(target_show_pro_badge);
+        let save_task = DecorationStore::global(cx).update(cx, |store, cx| {
+            store.save(target_frame, show_pro_badge_arg, cx)
+        });
         self.frame_save_task = Some(cx.spawn(async move |this, cx| {
             let result = save_task.await;
             match result {
@@ -958,17 +1029,17 @@ impl ProfilePage {
                         this.frame_saving = false;
                         this.frame_saved = target_frame;
                         this.frame_draft = target_frame;
+                        this.show_pro_badge_saved = target_show_pro_badge;
+                        this.show_pro_badge_draft = target_show_pro_badge;
                         this.frame_error = None;
                         this.refresh_frame_preview();
                         cx.notify();
                     });
+                    let success_key =
+                        user_decoration_save_success_key(frame_changed, badge_changed);
                     cx.update(|cx| {
                         Shell::global(cx).update(cx, |shell, cx| {
-                            shell.success(
-                                mezon_i18n::t(&locale, "setting.profile.proFrame.saveSuccess")
-                                    .to_string(),
-                                cx,
-                            );
+                            shell.success(mezon_i18n::t(&locale, success_key).to_string(), cx);
                         });
                     });
                     let _ = this.update(cx, |this, _| {
@@ -976,8 +1047,9 @@ impl ProfilePage {
                     });
                 }
                 Err(err) => {
-                    tracing::error!("save user frame failed: {err}");
-                    let error_key = user_frame_save_error_key(&err);
+                    tracing::error!("save user decoration failed: {err}");
+                    let error_key =
+                        user_decoration_save_error_key(&err, !frame_changed && badge_changed);
                     let message = mezon_i18n::t(&locale, error_key);
                     let _ = this.update(cx, |this, cx| {
                         this.frame_saving = false;
@@ -993,6 +1065,76 @@ impl ProfilePage {
                 }
             }
         }));
+    }
+
+    fn render_pro_badge_section(
+        &self,
+        theme: &Theme,
+        locale: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let tokens = theme.tokens;
+        let enabled = is_show_pro_badge_toggle_enabled(self.frame_pro_plan, self.frame_saving);
+        let badge_only_error = self.frame_error.as_ref().filter(|_| {
+            self.frame_draft == self.frame_saved
+                && self.show_pro_badge_draft != self.show_pro_badge_saved
+        });
+
+        v_flex()
+            .w_full()
+            .pt_6()
+            .border_t_1()
+            .border_color(theme.border)
+            .gap(px(12.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .p_4()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(tokens.border_primary)
+                    .bg(tokens.theme_setting_nav)
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text_theme_primary)
+                                    .child(mezon_i18n::t(locale, "setting.profile.proBadge.title")),
+                            )
+                            .child(div().text_sm().text_color(tokens.text_secondary).child(
+                                mezon_i18n::t(locale, "setting.profile.proBadge.description"),
+                            ))
+                            .when(!self.frame_pro_plan, |el| {
+                                el.child(div().text_xs().text_color(tokens.text_secondary).child(
+                                    mezon_i18n::t(locale, "setting.profile.proBadge.notPro"),
+                                ))
+                            }),
+                    )
+                    .child(
+                        Switch::new("user-show-pro-badge")
+                            .checked(self.show_pro_badge_draft)
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.toggle_show_pro_badge(*checked, cx);
+                            })),
+                    ),
+            )
+            .when_some(badge_only_error, |el, error| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.danger_text)
+                        .child(error.clone()),
+                )
+            })
     }
 
     fn render_frame_avatar(
@@ -1304,14 +1446,20 @@ impl ProfilePage {
                     .child(auto_tile),
             )
             .children(group_sections)
-            .when_some(self.frame_error.as_ref(), |el, error| {
-                el.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.danger_text)
-                        .child(error.clone()),
-                )
-            })
+            .when_some(
+                self.frame_error.as_ref().filter(|_| {
+                    self.frame_draft != self.frame_saved
+                        || self.show_pro_badge_draft == self.show_pro_badge_saved
+                }),
+                |el, error| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.danger_text)
+                            .child(error.clone()),
+                    )
+                },
+            )
     }
 }
 
@@ -1331,32 +1479,80 @@ fn is_frame_tile_enabled(pro_plan: bool, saved_frame: i32, frame: i32, saving: b
     !saving && can_select_user_frame(pro_plan, saved_frame, frame)
 }
 
-fn user_frame_save_error_key(err: &anyhow::Error) -> &'static str {
+fn is_show_pro_badge_toggle_enabled(pro_plan: bool, saving: bool) -> bool {
+    pro_plan && !saving
+}
+
+fn user_decoration_save_success_key(frame_changed: bool, badge_changed: bool) -> &'static str {
+    match (frame_changed, badge_changed) {
+        (false, true) => "setting.profile.proBadge.saveSuccess",
+        (true, false) => "setting.profile.proFrame.saveSuccess",
+        _ => "profileSetting.updateProfileSuccess",
+    }
+}
+
+fn user_decoration_save_error_key(err: &anyhow::Error, badge_only: bool) -> &'static str {
     if mezon_client::is_unknown_api_error(err) {
-        return "setting.profile.proFrame.notAvailable";
+        return if badge_only {
+            "setting.profile.proBadge.notAvailable"
+        } else {
+            "setting.profile.proFrame.notAvailable"
+        };
     }
     if let Some(status) = mezon_client::api_status_from_error(err) {
         if status.is_failed_precondition() {
-            return "setting.profile.proFrame.notPro";
+            return if badge_only {
+                "setting.profile.proBadge.notPro"
+            } else {
+                "setting.profile.proFrame.notPro"
+            };
         }
         if status.is_resource_exhausted() {
             return "setting.profile.proFrame.rateLimited";
         }
         if status.code == mezon_client::ApiStatusError::NOT_FOUND {
-            return "setting.profile.proFrame.notAvailable";
+            return if badge_only {
+                "setting.profile.proBadge.notAvailable"
+            } else {
+                "setting.profile.proFrame.notAvailable"
+            };
         }
     }
-    "setting.profile.proFrame.saveFailed"
+    if badge_only {
+        "setting.profile.proBadge.saveFailed"
+    } else {
+        "setting.profile.proFrame.saveFailed"
+    }
 }
 
-fn can_save_user_frame(pro_plan: bool, saved_frame: i32, draft_frame: i32, saving: bool) -> bool {
-    !saving
-        && draft_frame != saved_frame
-        && can_select_user_frame(pro_plan, saved_frame, draft_frame)
+fn can_save_user_decoration(
+    pro_plan: bool,
+    saved_frame: i32,
+    draft_frame: i32,
+    saved_show_pro_badge: bool,
+    draft_show_pro_badge: bool,
+    saving: bool,
+) -> bool {
+    if saving {
+        return false;
+    }
+    let frame_changed = draft_frame != saved_frame;
+    let badge_changed = draft_show_pro_badge != saved_show_pro_badge;
+    if !frame_changed && !badge_changed {
+        return false;
+    }
+    let frame_ok = !frame_changed || can_select_user_frame(pro_plan, saved_frame, draft_frame);
+    let badge_ok = !badge_changed || pro_plan;
+    frame_ok && badge_ok
 }
 
-fn should_show_frame_save_bar(saved_frame: i32, draft_frame: i32) -> bool {
-    draft_frame != saved_frame
+fn should_show_decoration_save_bar(
+    saved_frame: i32,
+    draft_frame: i32,
+    saved_show_pro_badge: bool,
+    draft_show_pro_badge: bool,
+) -> bool {
+    draft_frame != saved_frame || draft_show_pro_badge != saved_show_pro_badge
 }
 
 fn discard_user_frame(draft: &mut i32, saved: i32, saving: bool) -> bool {
@@ -1386,6 +1582,19 @@ fn sync_user_frame(
         *draft = *saved;
     }
     true
+}
+
+fn sync_show_pro_badge(draft: &mut bool, saved: &mut bool, incoming: bool, pro_plan: bool) -> bool {
+    let prev_draft = *draft;
+    let prev_saved = *saved;
+    if *draft == *saved {
+        *draft = incoming;
+    }
+    *saved = incoming;
+    if !pro_plan && *draft != *saved {
+        *draft = *saved;
+    }
+    *draft != prev_draft || *saved != prev_saved
 }
 
 impl Render for ProfilePage {
@@ -2412,9 +2621,10 @@ mod cover_tests {
 #[cfg(test)]
 mod pro_frame_tests {
     use super::{
-        FRAME_AUTO, FRAME_HIDDEN, can_save_user_frame, can_select_user_frame, discard_user_frame,
-        is_frame_tile_enabled, should_show_frame_save_bar, shows_automatic_frame, sync_user_frame,
-        user_frame_save_error_key,
+        FRAME_AUTO, FRAME_HIDDEN, can_save_user_decoration, can_select_user_frame,
+        discard_user_frame, is_frame_tile_enabled, is_show_pro_badge_toggle_enabled,
+        should_show_decoration_save_bar, shows_automatic_frame, sync_show_pro_badge,
+        sync_user_frame, user_decoration_save_error_key, user_decoration_save_success_key,
     };
 
     #[test]
@@ -2455,24 +2665,35 @@ mod pro_frame_tests {
                 FRAME_HIDDEN
             ));
             assert!(can_select_user_frame(false, retired_or_unknown, FRAME_AUTO));
-            assert!(should_show_frame_save_bar(retired_or_unknown, FRAME_AUTO));
+            assert!(should_show_decoration_save_bar(
+                retired_or_unknown,
+                FRAME_AUTO,
+                true,
+                true
+            ));
         }
     }
 
     #[test]
-    fn can_save_user_frame_requires_change_and_valid_selection() {
-        assert!(!should_show_frame_save_bar(0, 0));
-        assert!(should_show_frame_save_bar(0, 1));
-        assert!(should_show_frame_save_bar(0, -1));
+    fn can_save_user_decoration_requires_change_and_valid_selection() {
+        assert!(!should_show_decoration_save_bar(0, 0, true, true));
+        assert!(should_show_decoration_save_bar(0, 1, true, true));
+        assert!(should_show_decoration_save_bar(0, -1, true, true));
+        assert!(should_show_decoration_save_bar(0, 0, true, false));
 
-        assert!(!can_save_user_frame(true, 0, 0, false));
-        assert!(can_save_user_frame(true, 0, 1, false));
-        assert!(can_save_user_frame(true, 0, -1, false));
-        assert!(!can_save_user_frame(true, 0, 1, true));
-        assert!(!can_save_user_frame(false, 0, -1, false));
-        assert!(can_save_user_frame(false, 5, -1, false));
-        assert!(can_save_user_frame(false, 5, 0, false));
-        assert!(!can_save_user_frame(false, 5, 3, false));
+        assert!(!can_save_user_decoration(true, 0, 0, true, true, false));
+        assert!(can_save_user_decoration(true, 0, 1, true, true, false));
+        assert!(can_save_user_decoration(true, 0, -1, true, true, false));
+        assert!(can_save_user_decoration(true, 0, 0, true, false, false));
+        assert!(can_save_user_decoration(true, 19, 19, true, false, false));
+        assert!(can_save_user_decoration(true, 0, 1, true, false, false));
+        assert!(!can_save_user_decoration(true, 0, 1, true, true, true));
+        assert!(!can_save_user_decoration(true, 0, 0, true, false, true));
+        assert!(!can_save_user_decoration(false, 0, -1, true, true, false));
+        assert!(!can_save_user_decoration(false, 0, 0, true, false, false));
+        assert!(can_save_user_decoration(false, 5, -1, false, false, false));
+        assert!(can_save_user_decoration(false, 5, 0, true, true, false));
+        assert!(!can_save_user_decoration(false, 5, 3, true, true, false));
     }
 
     #[test]
@@ -2494,6 +2715,25 @@ mod pro_frame_tests {
     }
 
     #[test]
+    fn sync_show_pro_badge_preserves_dirty_draft_and_resets_on_downgrade() {
+        let mut draft = true;
+        let mut saved = true;
+        assert!(sync_show_pro_badge(&mut draft, &mut saved, false, true));
+        assert_eq!((draft, saved), (false, false));
+
+        draft = true;
+        assert!(!sync_show_pro_badge(&mut draft, &mut saved, false, true));
+        assert_eq!((draft, saved), (true, false));
+
+        assert!(sync_show_pro_badge(&mut draft, &mut saved, false, false));
+        assert_eq!((draft, saved), (false, false));
+
+        draft = true;
+        assert!(sync_show_pro_badge(&mut draft, &mut saved, true, true));
+        assert_eq!((draft, saved), (true, true));
+    }
+
+    #[test]
     fn discard_user_frame_skips_while_saving() {
         let mut draft = 5;
         assert!(!discard_user_frame(&mut draft, 0, true));
@@ -2512,10 +2752,15 @@ mod pro_frame_tests {
         assert!(!is_frame_tile_enabled(true, 0, 1, true));
         assert!(is_frame_tile_enabled(false, 5, FRAME_HIDDEN, false));
         assert!(!is_frame_tile_enabled(false, 5, FRAME_HIDDEN, true));
+
+        assert!(is_show_pro_badge_toggle_enabled(true, false));
+        assert!(!is_show_pro_badge_toggle_enabled(true, true));
+        assert!(!is_show_pro_badge_toggle_enabled(false, false));
+        assert!(!is_show_pro_badge_toggle_enabled(false, true));
     }
 
     #[test]
-    fn user_frame_save_error_key_maps_status_codes_and_fallback() {
+    fn user_decoration_save_keys_map_status_codes_and_fallback() {
         use mezon_client::ApiStatusError;
 
         let not_pro: anyhow::Error = ApiStatusError {
@@ -2545,32 +2790,61 @@ mod pro_frame_tests {
         let generic = anyhow::anyhow!("offline");
 
         assert_eq!(
-            user_frame_save_error_key(&not_pro),
+            user_decoration_save_success_key(true, false),
+            "setting.profile.proFrame.saveSuccess"
+        );
+        assert_eq!(
+            user_decoration_save_success_key(false, true),
+            "setting.profile.proBadge.saveSuccess"
+        );
+        assert_eq!(
+            user_decoration_save_success_key(true, true),
+            "profileSetting.updateProfileSuccess"
+        );
+
+        assert_eq!(
+            user_decoration_save_error_key(&not_pro, false),
             "setting.profile.proFrame.notPro"
         );
         assert_eq!(
-            user_frame_save_error_key(&rate_limited),
+            user_decoration_save_error_key(&not_pro, true),
+            "setting.profile.proBadge.notPro"
+        );
+        assert_eq!(
+            user_decoration_save_error_key(&rate_limited, false),
             "setting.profile.proFrame.rateLimited"
         );
         assert_eq!(
-            user_frame_save_error_key(&not_found),
+            user_decoration_save_error_key(&rate_limited, true),
+            "setting.profile.proFrame.rateLimited"
+        );
+        assert_eq!(
+            user_decoration_save_error_key(&not_found, false),
             "setting.profile.proFrame.notAvailable"
         );
         assert_eq!(
-            user_frame_save_error_key(&wrapped_not_found),
+            user_decoration_save_error_key(&not_found, true),
+            "setting.profile.proBadge.notAvailable"
+        );
+        assert_eq!(
+            user_decoration_save_error_key(&wrapped_not_found, false),
             "setting.profile.proFrame.notAvailable"
         );
         assert_eq!(
-            user_frame_save_error_key(&invalid_arg),
+            user_decoration_save_error_key(&invalid_arg, false),
             "setting.profile.proFrame.saveFailed"
         );
         assert_eq!(
-            user_frame_save_error_key(&internal),
+            user_decoration_save_error_key(&internal, false),
             "setting.profile.proFrame.saveFailed"
         );
         assert_eq!(
-            user_frame_save_error_key(&generic),
+            user_decoration_save_error_key(&generic, false),
             "setting.profile.proFrame.saveFailed"
+        );
+        assert_eq!(
+            user_decoration_save_error_key(&generic, true),
+            "setting.profile.proBadge.saveFailed"
         );
 
         for key in [
@@ -2578,6 +2852,12 @@ mod pro_frame_tests {
             "setting.profile.proFrame.rateLimited",
             "setting.profile.proFrame.notAvailable",
             "setting.profile.proFrame.saveFailed",
+            "setting.profile.proBadge.title",
+            "setting.profile.proBadge.description",
+            "setting.profile.proBadge.notPro",
+            "setting.profile.proBadge.saveSuccess",
+            "setting.profile.proBadge.saveFailed",
+            "setting.profile.proBadge.notAvailable",
         ] {
             assert_ne!(mezon_i18n::t("en", key), key);
         }

@@ -28,10 +28,21 @@ const STREAM_MODE_DM: i32 = 4;
 const DECORATION_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PERSIST_DEBOUNCE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decoration {
     pub frame: i32,
     pub pro: bool,
+    pub show_pro_badge: bool,
+}
+
+impl Default for Decoration {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            pro: false,
+            show_pro_badge: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +69,7 @@ impl CachedDecoration {
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedDecorations {
     owner: i64,
-    entries: Vec<(i64, i32, bool, u64)>,
+    entries: Vec<(i64, i32, bool, bool, u64)>,
 }
 
 enum PersistOp {
@@ -104,7 +115,7 @@ type ListRequest = Rc<
     ) -> LocalBoxFuture<'static, anyhow::Result<api::UserDecorationList>>,
 >;
 type UpdateRequest =
-    Rc<dyn Fn(i32) -> LocalBoxFuture<'static, anyhow::Result<api::UserDecoration>>>;
+    Rc<dyn Fn(i32, Option<bool>) -> LocalBoxFuture<'static, anyhow::Result<api::UserDecoration>>>;
 type Clock = Rc<dyn Fn() -> Instant>;
 
 pub struct DecorationStore {
@@ -171,9 +182,9 @@ impl DecorationStore {
             Box::pin(async move { api.list_user_decorations(user_ids, clan_id).await })
         });
         let update_api = api.clone();
-        let update_request: UpdateRequest = Rc::new(move |frame| {
+        let update_request: UpdateRequest = Rc::new(move |frame, show_pro_badge| {
             let api = update_api.clone();
-            Box::pin(async move { api.update_user_decoration(frame).await })
+            Box::pin(async move { api.update_user_decoration(frame, show_pro_badge).await })
         });
         Self::new_with_requests(api, list_request, update_request, Rc::new(Instant::now), cx)
     }
@@ -357,6 +368,15 @@ impl DecorationStore {
         self.cache.get(&user_id).map(|cached| cached.decoration.pro)
     }
 
+    pub fn show_pro_badge(&self, user_id: UserId) -> Option<bool> {
+        if user_id.get() <= 0 {
+            return None;
+        }
+        self.cache
+            .get(&user_id)
+            .map(|cached| cached.decoration.show_pro_badge)
+    }
+
     fn is_user_fresh(&self, user_id: &UserId, now_unix: u64) -> bool {
         self.cache
             .get(user_id)
@@ -453,11 +473,17 @@ impl DecorationStore {
         self.kick_fetch(cx);
     }
 
-    pub fn save(&mut self, frame: i32, cx: &mut Context<Self>) -> Task<anyhow::Result<()>> {
+    pub fn save(
+        &mut self,
+        frame: i32,
+        show_pro_badge: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
         let update_request = self.update_request.clone();
         let generation = self.reset_generation;
         cx.spawn(async move |this, cx| {
-            let saved = update_request(frame).await?;
+            let saved = update_request(frame, show_pro_badge).await?;
+            let unsupported_badge = show_pro_badge.is_some() && saved.show_pro_badge.is_none();
             this.update(cx, |this, cx| {
                 if this.reset_generation != generation {
                     return;
@@ -474,10 +500,17 @@ impl DecorationStore {
                     Decoration {
                         frame: saved.frame,
                         pro: saved.pro_plan,
+                        show_pro_badge: saved.show_pro_badge.unwrap_or(true),
                     },
                     cx,
                 );
             })?;
+            if unsupported_badge {
+                return Err(mezon_client::ApiStatusError {
+                    code: mezon_client::ApiStatusError::NOT_FOUND,
+                }
+                .into());
+            }
             Ok(())
         })
     }
@@ -585,6 +618,7 @@ impl DecorationStore {
                             Decoration {
                                 frame: item.frame,
                                 pro: item.pro_plan,
+                                show_pro_badge: item.show_pro_badge.unwrap_or(true),
                             },
                         )
                     })
@@ -691,6 +725,7 @@ impl DecorationStore {
                         Decoration {
                             frame: item.frame,
                             pro: item.pro_plan,
+                            show_pro_badge: item.show_pro_badge.unwrap_or(true),
                         },
                         own_id.as_ref(),
                     ) {
@@ -801,6 +836,7 @@ impl DecorationStore {
             Decoration {
                 frame: e.frame,
                 pro: e.pro_plan,
+                show_pro_badge: e.show_pro_badge.unwrap_or(true),
             },
             cx,
         );
@@ -881,18 +917,22 @@ impl DecorationStore {
     fn merge_persisted(
         &mut self,
         owner: UserId,
-        entries: Vec<(i64, i32, bool, u64)>,
+        entries: Vec<(i64, i32, bool, bool, u64)>,
         cx: &mut Context<Self>,
     ) {
         let now_unix = unix_now();
         let mut loaded: Vec<(UserId, CachedDecoration)> = entries
             .into_iter()
             .filter(|&(user_id, ..)| user_id > 0 && user_id != owner.get())
-            .map(|(user_id, frame, pro, fetched_unix)| {
+            .map(|(user_id, frame, pro, show_pro_badge, fetched_unix)| {
                 (
                     UserId(user_id),
                     CachedDecoration {
-                        decoration: Decoration { frame, pro },
+                        decoration: Decoration {
+                            frame,
+                            pro,
+                            show_pro_badge,
+                        },
                         fetched_unix,
                     },
                 )
@@ -946,6 +986,7 @@ impl DecorationStore {
                     user_id.get(),
                     cached.decoration.frame,
                     cached.decoration.pro,
+                    cached.decoration.show_pro_badge,
                     cached.fetched_unix,
                 )
             })
@@ -1067,7 +1108,7 @@ mod tests {
     struct FakeServer {
         list_calls: Vec<(Vec<i64>, Option<i64>)>,
         list_replies: VecDeque<ListReply>,
-        update_calls: Vec<i32>,
+        update_calls: Vec<(i32, Option<bool>)>,
         update_replies: VecDeque<UpdateReply>,
     }
 
@@ -1081,17 +1122,28 @@ mod tests {
         }
 
         fn answer_list_with_pro(&mut self, items: &[(i64, i32, bool)]) {
+            let items_full: Vec<(i64, i32, bool, Option<bool>)> = items
+                .iter()
+                .map(|&(user_id, frame, pro_plan)| (user_id, frame, pro_plan, Some(true)))
+                .collect();
+            self.answer_list_full(&items_full);
+        }
+
+        fn answer_list_full(&mut self, items: &[(i64, i32, bool, Option<bool>)]) {
             let reply = self
                 .list_replies
                 .pop_front()
                 .expect("a list request is waiting");
             let decorations = items
                 .iter()
-                .map(|&(user_id, frame, pro_plan)| api::UserDecoration {
-                    user_id,
-                    frame,
-                    pro_plan,
-                })
+                .map(
+                    |&(user_id, frame, pro_plan, show_pro_badge)| api::UserDecoration {
+                        user_id,
+                        frame,
+                        pro_plan,
+                        show_pro_badge,
+                    },
+                )
                 .collect();
             let _ = reply.send(Ok(api::UserDecorationList { decorations }));
         }
@@ -1105,10 +1157,16 @@ mod tests {
         }
 
         fn answer_update(&mut self, user_id: i64, frame: i32) {
-            self.answer_update_with_pro(user_id, frame, false);
+            self.answer_update_full(user_id, frame, false, Some(true));
         }
 
-        fn answer_update_with_pro(&mut self, user_id: i64, frame: i32, pro_plan: bool) {
+        fn answer_update_full(
+            &mut self,
+            user_id: i64,
+            frame: i32,
+            pro_plan: bool,
+            show_pro_badge: Option<bool>,
+        ) {
             let reply = self
                 .update_replies
                 .pop_front()
@@ -1117,6 +1175,7 @@ mod tests {
                 user_id,
                 frame,
                 pro_plan,
+                show_pro_badge,
             }));
         }
     }
@@ -1161,10 +1220,10 @@ mod tests {
                     )
                 });
                 let update_server = server.clone();
-                let update_request: UpdateRequest = Rc::new(move |frame| {
+                let update_request: UpdateRequest = Rc::new(move |frame, show_pro_badge| {
                     let (tx, rx) = oneshot::channel();
                     let mut srv = update_server.borrow_mut();
-                    srv.update_calls.push(frame);
+                    srv.update_calls.push((frame, show_pro_badge));
                     srv.update_replies.push_back(tx);
                     Box::pin(
                         async move { rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("dropped"))) },
@@ -1389,6 +1448,7 @@ mod tests {
                 user_id: 8,
                 frame: 0,
                 pro_plan: false,
+                show_pro_badge: None,
             },
         ));
         cx.run_until_parked();
@@ -1412,6 +1472,7 @@ mod tests {
                 user_id: 7,
                 frame: 5,
                 pro_plan: false,
+                show_pro_badge: None,
             },
         ));
         cx.run_until_parked();
@@ -1431,6 +1492,7 @@ mod tests {
                 user_id: 7,
                 frame: 5,
                 pro_plan: false,
+                show_pro_badge: None,
             },
         ));
         cx.run_until_parked();
@@ -1442,6 +1504,7 @@ mod tests {
                 user_id: 7,
                 frame: 0,
                 pro_plan: false,
+                show_pro_badge: None,
             },
         ));
         cx.run_until_parked();
@@ -1461,6 +1524,7 @@ mod tests {
                 user_id: 7,
                 frame: 0,
                 pro_plan: false,
+                show_pro_badge: None,
             },
         ));
         cx.run_until_parked();
@@ -1478,6 +1542,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 5,
                     pro: false,
+                    show_pro_badge: true,
                 }),
                 None,
             );
@@ -1486,6 +1551,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 3,
                     pro: false,
+                    show_pro_badge: true,
                 }),
                 None,
             );
@@ -1524,11 +1590,11 @@ mod tests {
 
         let save_task = h.store.update(cx, |store, cx| {
             store.ensure([UserId(1), UserId(2)], cx);
-            store.save(9, cx)
+            store.save(9, None, cx)
         });
         cx.run_until_parked();
         assert_eq!(h.server.borrow().list_calls.len(), 1);
-        assert_eq!(h.server.borrow().update_calls, vec![9]);
+        assert_eq!(h.server.borrow().update_calls, vec![(9, None)]);
 
         h.store.update(cx, |store, cx| store.reset(cx));
         h.notifies.store(0, Ordering::SeqCst);
@@ -1588,6 +1654,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 5,
                     pro: false,
+                    show_pro_badge: true,
                 }),
                 Some(&UserId(42)),
             );
@@ -1596,6 +1663,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 7,
                     pro: false,
+                    show_pro_badge: true,
                 }),
                 Some(&UserId(42)),
             );
@@ -1669,6 +1737,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 7,
                     pro: false,
+                    show_pro_badge: true,
                 }),
                 None,
             );
@@ -1793,9 +1862,9 @@ mod tests {
         });
 
         h.take_events();
-        let save_task = h.store.update(cx, |store, cx| store.save(15, cx));
+        let save_task = h.store.update(cx, |store, cx| store.save(15, None, cx));
         cx.run_until_parked();
-        assert_eq!(h.server.borrow().update_calls, vec![15]);
+        assert_eq!(h.server.borrow().update_calls, vec![(15, None)]);
         h.server.borrow_mut().answer_update(50, 15);
         cx.run_until_parked();
         drop(save_task);
@@ -1842,6 +1911,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 5,
                     pro: false,
+                    show_pro_badge: true,
                 }),
                 None,
             );
@@ -2027,6 +2097,7 @@ mod tests {
                 user_id: 10,
                 frame: 9,
                 pro_plan: false,
+                show_pro_badge: None,
             },
         ));
         h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
@@ -2034,9 +2105,10 @@ mod tests {
                 user_id: 12,
                 frame: 7,
                 pro_plan: false,
+                show_pro_badge: None,
             },
         ));
-        let save_task = h.store.update(cx, |store, cx| store.save(15, cx));
+        let save_task = h.store.update(cx, |store, cx| store.save(15, None, cx));
         cx.run_until_parked();
         h.server.borrow_mut().answer_update(14, 15);
         cx.run_until_parked();
@@ -2314,9 +2386,9 @@ mod tests {
             &PersistedDecorations {
                 owner: 42,
                 entries: vec![
-                    (70, 3, true, now - 6 * day),
-                    (71, 2, false, now - 8 * day),
-                    (42, 9, true, now),
+                    (70, 3, true, false, now - 6 * day),
+                    (71, 2, false, true, now - 8 * day),
+                    (42, 9, true, true, now),
                 ],
             },
         );
@@ -2327,6 +2399,7 @@ mod tests {
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(70)), Some(3));
             assert_eq!(store.pro(UserId(70)), Some(true));
+            assert_eq!(store.show_pro_badge(UserId(70)), Some(false));
             assert_eq!(store.frame(UserId(71)), None);
             assert_eq!(store.frame(UserId(42)), None);
         });
@@ -2349,6 +2422,7 @@ mod tests {
                 Decoration {
                     frame: 9,
                     pro: true,
+                    show_pro_badge: true,
                 },
                 cx,
             );
@@ -2359,9 +2433,10 @@ mod tests {
         saved.entries.sort_unstable();
         assert_eq!(saved.owner, 42);
         assert_eq!(saved.entries.len(), 2);
-        assert_eq!(saved.entries[0], (70, 3, true, now - 6 * day));
+        assert_eq!(saved.entries[0], (70, 3, true, false, now - 6 * day));
         assert_eq!(saved.entries[1].0, 71);
         assert_eq!(saved.entries[1].1, 5);
+        assert!(saved.entries[1].3);
 
         h.store.update(cx, |store, cx| {
             if let Some(cached) = store.cache.get_mut(&UserId(70)) {
@@ -2385,7 +2460,7 @@ mod tests {
             &path,
             &PersistedDecorations {
                 owner: 7,
-                entries: vec![(70, 3, true, unix_now())],
+                entries: vec![(70, 3, true, true, unix_now())],
             },
         );
         let h = harness_with_account(cx, 42);
@@ -2410,6 +2485,7 @@ mod tests {
                 Decoration {
                     frame: 4,
                     pro: true,
+                    show_pro_badge: true,
                 },
                 cx,
             );
@@ -2425,6 +2501,7 @@ mod tests {
                 Decoration {
                     frame: 1,
                     pro: false,
+                    show_pro_badge: true,
                 },
                 cx,
             );
@@ -2445,7 +2522,10 @@ mod tests {
         let now = unix_now();
         let file = PersistedDecorations {
             owner: 42,
-            entries: vec![(70, 3, true, now), (71, 2, false, now - 8 * 24 * 60 * 60)],
+            entries: vec![
+                (70, 3, true, true, now),
+                (71, 2, false, true, now - 8 * 24 * 60 * 60),
+            ],
         };
         write_persisted(&path, &file);
         let h = harness_with_account(cx, 42);
@@ -2462,10 +2542,11 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 1,
                     pro: false,
+                    show_pro_badge: true,
                 }),
                 None,
             );
-            store.merge_persisted(UserId(42), vec![(72, 6, true, now)], cx);
+            store.merge_persisted(UserId(42), vec![(72, 6, true, false, now)], cx);
         });
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(72)), Some(1));
@@ -2486,7 +2567,7 @@ mod tests {
             &path,
             &PersistedDecorations {
                 owner: 42,
-                entries: vec![(70, 3, true, now)],
+                entries: vec![(70, 3, true, true, now)],
             },
         );
         let h = harness_with_account(cx, 42);
@@ -2497,6 +2578,7 @@ mod tests {
                 Decoration {
                     frame: 2,
                     pro: true,
+                    show_pro_badge: false,
                 },
                 cx,
             );
@@ -2526,7 +2608,7 @@ mod tests {
         let path = temp_cache_path("switch");
         let owned_by_42 = PersistedDecorations {
             owner: 42,
-            entries: vec![(70, 3, true, unix_now())],
+            entries: vec![(70, 3, true, true, unix_now())],
         };
         write_persisted(&path, &owned_by_42);
         let h = harness_with_account(cx, 42);
@@ -2777,14 +2859,19 @@ mod tests {
             assert_eq!(store.pro(UserId(11)), Some(false));
         });
 
-        let save_task = h.store.update(cx, |store, cx| store.save(7, cx));
+        let save_task = h
+            .store
+            .update(cx, |store, cx| store.save(7, Some(false), cx));
         cx.run_until_parked();
-        h.server.borrow_mut().answer_update_with_pro(50, 7, true);
+        h.server
+            .borrow_mut()
+            .answer_update_full(50, 7, true, Some(false));
         cx.run_until_parked();
         drop(save_task);
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(50)), Some(7));
             assert_eq!(store.pro(UserId(50)), Some(true));
+            assert_eq!(store.show_pro_badge(UserId(50)), Some(false));
         });
 
         h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
@@ -2792,12 +2879,14 @@ mod tests {
                 user_id: 60,
                 frame: 3,
                 pro_plan: true,
+                show_pro_badge: Some(false),
             },
         ));
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(60)), Some(3));
             assert_eq!(store.pro(UserId(60)), Some(true));
+            assert_eq!(store.show_pro_badge(UserId(60)), Some(false));
         });
     }
 
@@ -2810,6 +2899,7 @@ mod tests {
                 user_id: 7,
                 frame: 5,
                 pro_plan: false,
+                show_pro_badge: None,
             },
         ));
         cx.run_until_parked();
@@ -2826,12 +2916,14 @@ mod tests {
                 user_id: 7,
                 frame: 5,
                 pro_plan: true,
+                show_pro_badge: Some(true),
             },
         ));
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(7)), Some(5));
             assert_eq!(store.pro(UserId(7)), Some(true));
+            assert_eq!(store.show_pro_badge(UserId(7)), Some(true));
         });
         assert_eq!(h.notifies.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -2846,6 +2938,7 @@ mod tests {
                 user_id: 7,
                 frame: 5,
                 pro_plan: true,
+                show_pro_badge: Some(true),
             },
         ));
         cx.run_until_parked();
@@ -2856,15 +2949,39 @@ mod tests {
             realtime::UserDecorationUpdatedEvent {
                 user_id: 7,
                 frame: 5,
+                pro_plan: true,
+                show_pro_badge: Some(false),
+            },
+        ));
+        cx.run_until_parked();
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(7)), Some(5));
+            assert_eq!(store.pro(UserId(7)), Some(true));
+            assert_eq!(store.show_pro_badge(UserId(7)), Some(false));
+        });
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            h.take_events(),
+            vec![DecorationEvent::Changed {
+                user_ids: vec![UserId(7)],
+            }]
+        );
+
+        h.api.publish_event(RealtimeEvent::UserDecorationUpdated(
+            realtime::UserDecorationUpdatedEvent {
+                user_id: 7,
+                frame: 5,
                 pro_plan: false,
+                show_pro_badge: Some(false),
             },
         ));
         cx.run_until_parked();
         h.store.read_with(cx, |store, _| {
             assert_eq!(store.frame(UserId(7)), Some(5));
             assert_eq!(store.pro(UserId(7)), Some(false));
+            assert_eq!(store.show_pro_badge(UserId(7)), Some(false));
         });
-        assert_eq!(h.notifies.load(Ordering::SeqCst), 3);
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 4);
         assert_eq!(
             h.take_events(),
             vec![DecorationEvent::Changed {
@@ -2893,6 +3010,7 @@ mod tests {
                 CachedDecoration::fetched_now(Decoration {
                     frame: 4,
                     pro: true,
+                    show_pro_badge: true,
                 }),
                 None,
             );
@@ -3142,5 +3260,34 @@ mod tests {
         h.store.update(cx, |store, cx| store.restart_fetches(cx));
         cx.run_until_parked();
         assert_eq!(h.server.borrow().list_calls[5], (vec![50], None));
+    }
+
+    #[gpui::test]
+    fn save_reports_not_found_when_server_omits_requested_show_pro_badge(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        let save_task = h
+            .store
+            .update(cx, |store, cx| store.save(7, Some(false), cx));
+        cx.run_until_parked();
+        h.server.borrow_mut().answer_update_full(50, 7, true, None);
+        let result = Rc::new(RefCell::new(None));
+        let slot = result.clone();
+        let _waiter = cx.update(|cx| {
+            cx.spawn(async move |_| {
+                *slot.borrow_mut() = Some(save_task.await);
+            })
+        });
+        cx.run_until_parked();
+        let err = result
+            .borrow_mut()
+            .take()
+            .expect("save finished")
+            .unwrap_err();
+        let status = mezon_client::api_status_from_error(&err).expect("api status");
+        assert_eq!(status.code, mezon_client::ApiStatusError::NOT_FOUND);
+        h.store.read_with(cx, |store, _| {
+            assert_eq!(store.frame(UserId(50)), Some(7));
+            assert_eq!(store.show_pro_badge(UserId(50)), Some(true));
+        });
     }
 }

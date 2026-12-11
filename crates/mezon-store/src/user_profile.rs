@@ -361,8 +361,17 @@ pub fn is_pro_user(user_id: UserId, cx: &App) -> bool {
             .is_some_and(|store| store.read(cx).user_has_pro_plan(user_id))
 }
 
+pub fn shows_pro_badge(user_id: UserId, cx: &App) -> bool {
+    if !is_pro_user(user_id, cx) {
+        return false;
+    }
+    DecorationStore::try_global(cx)
+        .and_then(|s| s.read(cx).show_pro_badge(user_id))
+        .unwrap_or(true)
+}
+
 pub fn resolve_profile_badges(user_id: UserId, cx: &App) -> Vec<ProfileBadge> {
-    if is_pro_user(user_id, cx) {
+    if shows_pro_badge(user_id, cx) {
         vec![ProfileBadge::Pro]
     } else {
         Vec::new()
@@ -822,6 +831,7 @@ mod tests {
                 user_id: 42,
                 frame: 0,
                 pro_plan: true,
+                show_pro_badge: None,
             },
         ));
         api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(
@@ -829,17 +839,20 @@ mod tests {
                 user_id: 1,
                 frame: 3,
                 pro_plan: true,
+                show_pro_badge: Some(true),
             },
         ));
         cx.run_until_parked();
 
         cx.update(|cx| {
             assert!(super::is_pro_user(UserId(42), cx));
+            assert!(super::shows_pro_badge(UserId(42), cx));
             assert_eq!(
                 super::resolve_profile_badges(UserId(42), cx),
                 vec![super::ProfileBadge::Pro]
             );
             assert!(!super::is_pro_user(UserId(1), cx));
+            assert!(!super::shows_pro_badge(UserId(1), cx));
             assert!(!super::is_pro_user(UserId(99), cx));
         });
 
@@ -847,13 +860,31 @@ mod tests {
             mezon_proto::realtime::UserDecorationUpdatedEvent {
                 user_id: 42,
                 frame: 0,
+                pro_plan: true,
+                show_pro_badge: Some(false),
+            },
+        ));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert!(super::is_pro_user(UserId(42), cx));
+            assert!(!super::shows_pro_badge(UserId(42), cx));
+            assert!(super::resolve_profile_badges(UserId(42), cx).is_empty());
+        });
+
+        api.publish_event(mezon_client::RealtimeEvent::UserDecorationUpdated(
+            mezon_proto::realtime::UserDecorationUpdatedEvent {
+                user_id: 42,
+                frame: 0,
                 pro_plan: false,
+                show_pro_badge: Some(true),
             },
         ));
         cx.run_until_parked();
 
         cx.update(|cx| {
             assert!(!super::is_pro_user(UserId(42), cx));
+            assert!(!super::shows_pro_badge(UserId(42), cx));
             assert!(super::resolve_profile_badges(UserId(42), cx).is_empty());
         });
     }
