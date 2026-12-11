@@ -6796,7 +6796,10 @@ fn device_kind_label(kind: DeviceKind, locale: &str) -> String {
     mezon_i18n::t(locale, key).to_string()
 }
 
-fn active_device_name(entries: &[(Option<String>, String)], active_id: &Option<String>) -> String {
+pub(crate) fn active_device_name(
+    entries: &[(Option<String>, String)],
+    active_id: &Option<String>,
+) -> String {
     entries
         .iter()
         .find(|(id, _)| id == active_id)
