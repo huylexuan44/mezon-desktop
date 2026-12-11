@@ -57,7 +57,8 @@ fn sync_voice_call_pip_auto_open(cx: &mut App) {
     };
     let mode = settings.read(cx).voice_call_pip_auto_open;
     let mode_changed = cx.default_global::<PipAutoOpen>().mode.replace(mode) != Some(mode);
-    let background = observe_background(cx);
+    let picking_share_source = voice.read(cx).screen_share_starting();
+    let background = observe_background(picking_share_source, cx);
     let sharing_own_screen = voice.read(cx).screen_share_enabled();
     if voice.read(cx).pip_dismissed()
         && dismissal_expires(mode, sharing_own_screen, background, mode_changed)
@@ -69,16 +70,13 @@ fn sync_voice_call_pip_auto_open(cx: &mut App) {
         && !store.pip_dismissed()
         && !store.pip_would_be_captured()
         && store.connection().connected_channel().is_some();
-    if !eligible {
+    if !eligible || mode != VoiceCallPipAutoOpen::Always {
         return;
     }
-    if let BackgroundState::Settling(remaining) = background
-        && mode.opens_when_switching_away()
-    {
+    if let BackgroundState::Settling(remaining) = background {
         schedule_recheck(remaining, cx);
     }
-    let should_open = should_auto_open(mode, sharing_own_screen, background);
-    if !should_open {
+    if !should_auto_open(mode, sharing_own_screen, background) {
         return;
     }
     if let Some(handle) = open_voice_call_pip(voice.clone(), cx) {
@@ -91,8 +89,8 @@ fn should_auto_open(
     sharing_own_screen: bool,
     background: BackgroundState,
 ) -> bool {
-    (mode.opens_when_sharing_screen() && sharing_own_screen)
-        || (mode.opens_when_switching_away() && background == BackgroundState::Settled)
+    mode == VoiceCallPipAutoOpen::Always
+        && (sharing_own_screen || background == BackgroundState::Settled)
 }
 
 fn dismissal_expires(
@@ -101,19 +99,22 @@ fn dismissal_expires(
     background: BackgroundState,
     mode_changed: bool,
 ) -> bool {
-    let share_keeps_it_closed = mode.opens_when_sharing_screen() && sharing_own_screen;
     let in_app = background == BackgroundState::Foreground;
-    mode_changed || (in_app && mode.opens_when_switching_away() && !share_keeps_it_closed)
+    mode_changed || (mode == VoiceCallPipAutoOpen::Always && in_app && !sharing_own_screen)
 }
 
-fn observe_background(cx: &mut App) -> BackgroundState {
-    let in_background = no_app_window_active(cx);
+fn observe_background(picking_share_source: bool, cx: &mut App) -> BackgroundState {
+    let in_background = left_the_app(picking_share_source, no_app_window_active(cx));
     let auto_open = cx.default_global::<PipAutoOpen>();
     let state = auto_open.clock.observe(in_background, Instant::now());
     if state == BackgroundState::Foreground {
         auto_open.recheck = None;
     }
     state
+}
+
+fn left_the_app(picking_share_source: bool, no_app_window_active: bool) -> bool {
+    no_app_window_active && !picking_share_source
 }
 
 fn no_app_window_active(cx: &mut App) -> bool {
@@ -144,15 +145,6 @@ pub fn on_call_window_activation_changed(cx: &mut App) {
 pub fn focus_call_from_pip(pip_window: &mut Window, cx: &mut App) {
     activate_call_window(cx);
     pip_window.remove_window();
-}
-
-pub fn share_screen_from_pip(voice: Entity<VoiceStore>, settings: Entity<Settings>, cx: &mut App) {
-    let Some(handle) = activate_call_window(cx) else {
-        return;
-    };
-    let _ = cx.update_window(handle, |_, window, cx| {
-        crate::chat::screen_share_modal::start_screen_share_flow(voice, settings, window, cx);
-    });
 }
 
 pub fn install_voice_call_pip_observers(cx: &mut App) {
@@ -209,8 +201,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn never_opens_on_its_own() {
+        for background in [
+            BackgroundState::Foreground,
+            BackgroundState::Settling(BACKGROUND_GRACE),
+            BackgroundState::Settled,
+        ] {
+            assert!(!should_auto_open(
+                VoiceCallPipAutoOpen::Never,
+                true,
+                background
+            ));
+        }
+    }
+
+    #[test]
+    fn always_opens_when_i_share_or_once_i_have_left_the_app() {
+        let mode = VoiceCallPipAutoOpen::Always;
+        assert!(should_auto_open(mode, true, BackgroundState::Foreground));
+        assert!(should_auto_open(mode, false, BackgroundState::Settled));
+        assert!(!should_auto_open(
+            mode,
+            false,
+            BackgroundState::Settling(BACKGROUND_GRACE)
+        ));
+        assert!(!should_auto_open(mode, false, BackgroundState::Foreground));
+    }
+
+    #[test]
     fn a_closed_pip_comes_back_on_the_next_switch_away() {
-        let mode = VoiceCallPipAutoOpen::WhenSwitchingAway;
+        let mode = VoiceCallPipAutoOpen::Always;
         assert!(dismissal_expires(
             mode,
             false,
@@ -227,7 +247,7 @@ mod tests {
 
     #[test]
     fn returning_to_the_call_from_pip_keeps_it_closed_until_the_app_is_in_front() {
-        let mode = VoiceCallPipAutoOpen::WhenSwitchingAway;
+        let mode = VoiceCallPipAutoOpen::Always;
         assert!(!dismissal_expires(
             mode,
             false,
@@ -239,69 +259,22 @@ mod tests {
 
     #[test]
     fn a_closed_pip_stays_closed_for_the_rest_of_my_share() {
-        for mode in [
+        assert!(!dismissal_expires(
             VoiceCallPipAutoOpen::Always,
-            VoiceCallPipAutoOpen::WhenSharingScreen,
-        ] {
-            assert!(!dismissal_expires(
-                mode,
-                true,
-                BackgroundState::Foreground,
-                false
-            ));
-        }
+            true,
+            BackgroundState::Foreground,
+            false
+        ));
     }
 
     #[test]
     fn picking_another_option_forgets_a_closed_pip() {
         assert!(dismissal_expires(
-            VoiceCallPipAutoOpen::WhenSharingScreen,
+            VoiceCallPipAutoOpen::Never,
             true,
             BackgroundState::Settled,
             true
         ));
-    }
-
-    #[test]
-    fn never_opens_on_its_own() {
-        for background in [
-            BackgroundState::Foreground,
-            BackgroundState::Settling(BACKGROUND_GRACE),
-            BackgroundState::Settled,
-        ] {
-            assert!(!should_auto_open(
-                VoiceCallPipAutoOpen::Never,
-                true,
-                background
-            ));
-        }
-    }
-
-    #[test]
-    fn sharing_my_screen_opens_without_leaving_the_app() {
-        let mode = VoiceCallPipAutoOpen::WhenSharingScreen;
-        assert!(should_auto_open(mode, true, BackgroundState::Foreground));
-        assert!(!should_auto_open(mode, false, BackgroundState::Settled));
-    }
-
-    #[test]
-    fn switching_away_opens_only_once_the_grace_has_passed() {
-        let mode = VoiceCallPipAutoOpen::WhenSwitchingAway;
-        assert!(!should_auto_open(mode, true, BackgroundState::Foreground));
-        assert!(!should_auto_open(
-            mode,
-            false,
-            BackgroundState::Settling(BACKGROUND_GRACE)
-        ));
-        assert!(should_auto_open(mode, false, BackgroundState::Settled));
-    }
-
-    #[test]
-    fn always_opens_on_either_trigger() {
-        let mode = VoiceCallPipAutoOpen::Always;
-        assert!(should_auto_open(mode, true, BackgroundState::Foreground));
-        assert!(should_auto_open(mode, false, BackgroundState::Settled));
-        assert!(!should_auto_open(mode, false, BackgroundState::Foreground));
     }
 
     #[test]
@@ -313,6 +286,13 @@ mod tests {
             clock.observe(false, now + BACKGROUND_GRACE * 2),
             BackgroundState::Foreground
         );
+    }
+
+    #[test]
+    fn the_share_source_picker_never_counts_as_leaving_the_app() {
+        assert!(!left_the_app(true, true));
+        assert!(left_the_app(false, true));
+        assert!(!left_the_app(false, false));
     }
 
     #[test]

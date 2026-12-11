@@ -2347,6 +2347,120 @@ enum InCallBodyLayout {
     Grid {
         cells: Vec<VideoCell>,
     },
+    InPip,
+}
+
+fn render_call_in_pip_illustration(theme: &Theme) -> impl IntoElement {
+    let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
+    let outline: Hsla = theme.tokens.text_secondary.into();
+    div()
+        .relative()
+        .w(px(168.))
+        .h(px(112.))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(136.))
+                .h(px(88.))
+                .rounded(px(10.))
+                .border_2()
+                .border_color(outline.opacity(0.6))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(5.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .children(
+                            (0..3).map(|_| {
+                                div().size(px(6.)).rounded_full().bg(outline.opacity(0.6))
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .w(px(92.))
+                .h(px(62.))
+                .rounded(px(10.))
+                .bg(accent)
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::ScreenShare)
+                        .size(px(28.))
+                        .text_color(gpui::white()),
+                ),
+        )
+}
+
+fn render_call_in_pip_notice(
+    theme: &Theme,
+    locale: &str,
+    voice: &Entity<VoiceStore>,
+) -> AnyElement {
+    let accent: Hsla = gpui::rgb(ACCENT_BLUE).into();
+    let voice = voice.clone();
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .m_3()
+        .rounded(px(12.))
+        .bg(theme.tokens.bg_secondary)
+        .items_center()
+        .justify_center()
+        .gap_4()
+        .px_6()
+        .child(render_call_in_pip_illustration(theme))
+        .child(
+            div()
+                .text_xl()
+                .text_center()
+                .text_color(theme.tokens.text_theme_primary)
+                .child(SharedString::from(mezon_i18n::t(
+                    locale,
+                    "channelVoice.pipNotice.title",
+                ))),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_center()
+                .text_color(theme.tokens.text_secondary)
+                .child(SharedString::from(mezon_i18n::t(
+                    locale,
+                    "channelVoice.pipNotice.description",
+                ))),
+        )
+        .child(
+            div()
+                .id("voice-pip-bring-back")
+                .mt_4()
+                .px_3()
+                .py(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .hover(move |this| this.bg(accent.opacity(0.12)))
+                .on_click(move |_, _, cx| {
+                    voice.update(cx, |store, cx| store.close_pip(cx));
+                })
+                .child(SharedString::from(mezon_i18n::t(
+                    locale,
+                    "channelVoice.pipNotice.bringBack",
+                ))),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2379,6 +2493,9 @@ fn render_in_call<H: CallLayoutHost>(
     let body_layout = (!fullscreen_active).then(|| {
         let store = voice.read(cx);
         let participants = store.participants();
+        if screens_popped_out && participants.iter().any(|p| p.screenshare.is_some()) {
+            return InCallBodyLayout::InPip;
+        }
         let focused = store.focused_tile();
 
         let mut cells: Vec<VideoCell> = Vec::new();
@@ -2477,6 +2594,7 @@ fn render_in_call<H: CallLayoutHost>(
             grid_size,
             cx,
         ),
+        InCallBodyLayout::InPip => render_call_in_pip_notice(cx.theme(), locale, voice),
     });
 
     let emoji_cache = crate::image_cache::shared_emoji_cache(cx);
@@ -3411,6 +3529,50 @@ fn carousel_visible_range(
     )
 }
 
+fn member_strip_toggle_pill(
+    id: &'static str,
+    show_members: bool,
+    member_count: usize,
+    on_toggle: impl Fn(&mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(20.))
+        .bg(gpui::rgb(0x2b2b2b))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            on_toggle(cx)
+        })
+        .child(
+            Icon::new(if show_members {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronUp
+            })
+            .size(px(20.))
+            .text_color(gpui::rgb(0xffffff)),
+        )
+        .child(
+            Icon::new(IconName::Members)
+                .size(px(20.))
+                .text_color(gpui::rgb(0xffffff)),
+        )
+        .child(
+            div()
+                .pl(px(2.))
+                .pr(px(6.))
+                .text_color(gpui::rgb(0xffffff))
+                .child(member_count.to_string()),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_focus_layout<H: CallLayoutHost>(
     locale: &str,
@@ -3446,42 +3608,12 @@ fn render_focus_layout<H: CallLayoutHost>(
     let member_count = cells.iter().filter(|c| !c.is_screen).count();
     let toggle_pill = {
         let host = host.clone();
-        div()
-            .id("voice-member-strip-toggle")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(20.))
-            .bg(gpui::rgb(0x2b2b2b))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                host.update(cx, |layout, cx| layout.toggle_voice_member_strip(cx))
-            })
-            .child(
-                Icon::new(if show_members {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronUp
-                })
-                .size(px(20.))
-                .text_color(gpui::rgb(0xffffff)),
-            )
-            .child(
-                Icon::new(IconName::Members)
-                    .size(px(20.))
-                    .text_color(gpui::rgb(0xffffff)),
-            )
-            .child(
-                div()
-                    .pl(px(2.))
-                    .pr(px(6.))
-                    .text_color(gpui::rgb(0xffffff))
-                    .child(member_count.to_string()),
-            )
+        member_strip_toggle_pill(
+            "voice-member-strip-toggle",
+            show_members,
+            member_count,
+            move |cx| host.update(cx, |layout, cx| layout.toggle_voice_member_strip(cx)),
+        )
     };
 
     let container = div()
@@ -4167,12 +4299,13 @@ fn pip_tile_metadata(
     let text_size = if expanded { px(13.) } else { px(11.) };
 
     div()
-        .flex_none()
-        .w_full()
-        .px_1()
-        .pb_1()
+        .absolute()
+        .left_1()
+        .right_1()
+        .bottom_1()
         .flex()
-        .justify_center()
+        .flex_row()
+        .items_center()
         .overflow_hidden()
         .child(
             div()
@@ -7007,13 +7140,18 @@ pub(crate) fn render_pip_presenter_bar(
     )
 }
 
-pub(crate) fn build_pip_cards(cx: &App, store: &VoiceStore) -> Vec<VideoCell> {
+pub(crate) fn build_pip_cards(
+    cx: &App,
+    store: &VoiceStore,
+    visual: &mut VoiceVisualState,
+    content_width: Pixels,
+) -> Vec<VideoCell> {
     let voice_members = pip_voice_members(cx, store);
     let mut cells = Vec::new();
     for p in store
         .participants()
         .iter()
-        .filter(|p| !p.is_local && p.screenshare.is_some())
+        .filter(|p| p.screenshare.is_some())
     {
         let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
         cells.push(VideoCell::screen(p, name, avatar, raw));
@@ -7022,7 +7160,23 @@ pub(crate) fn build_pip_cards(cx: &App, store: &VoiceStore) -> Vec<VideoCell> {
         let (name, avatar, raw) = pip_participant_identity(cx, store, voice_members, p);
         cells.push(VideoCell::camera(p, name, avatar, raw));
     }
+    let target = target_visual_order(&cells, &|id| store.join_rank(id), &|id| {
+        store.last_spoke_rank(id)
+    });
+    let order = stable_visual_order(visual, &target, pip_visible_card_count(content_width));
+    let ranks: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(rank, id)| (id.as_str(), rank))
+        .collect();
+    cells.sort_by_key(|c| ranks.get(c.id.as_str()).copied().unwrap_or(usize::MAX));
     cells
+}
+
+fn pip_visible_card_count(content_width: Pixels) -> usize {
+    const STRIP_SIDE_PAD: f32 = 16.;
+    let strip_width = (f32::from(content_width) - STRIP_SIDE_PAD).max(0.);
+    carousel_max_visible_tiles(strip_width, CAROUSEL_MAX_ROW_HEIGHT) + 1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7034,6 +7188,8 @@ pub(crate) fn render_pip_pin_layout(
     content_width: Pixels,
     content_height: Pixels,
     on_pin: std::rc::Rc<dyn Fn(String, &mut App)>,
+    show_members: bool,
+    on_toggle_members: std::rc::Rc<dyn Fn(&mut App)>,
     cards: &[VideoCell],
     cx: &App,
 ) -> AnyElement {
@@ -7060,21 +7216,20 @@ pub(crate) fn render_pip_pin_layout(
     };
 
     let strip_cells: Vec<&VideoCell> = cards.iter().filter(|c| c.id != pinned).collect();
+    let has_strip_cells = !strip_cells.is_empty();
+    let show_strip = has_strip_cells && show_members;
+    let member_count = cards.iter().filter(|c| !c.is_screen).count();
 
     const STRIP_GAP: f32 = 8.;
     const STRIP_SIDE_PAD: f32 = 16.;
     let viewport_w = (f32::from(content_width) - STRIP_SIDE_PAD).max(0.);
     let (aside_h, tile_w, strip_overflows) =
         pip_strip_carousel_metrics(viewport_w, strip_cells.len());
-    let strip_h = if strip_cells.is_empty() {
-        px(0.)
-    } else {
-        px(aside_h)
-    };
+    let strip_h = if show_strip { px(aside_h) } else { px(0.) };
     let strip_content_w = carousel_content_width(strip_cells.len(), tile_w, STRIP_GAP);
     let main_h = px((f32::from(content_height)
         - f32::from(strip_h)
-        - if strip_cells.is_empty() { 0. } else { PIP_GAP })
+        - if show_strip { PIP_GAP } else { 0. })
     .max(aside_h));
 
     let pinned_card = render_pip_card(
@@ -7087,41 +7242,75 @@ pub(crate) fn render_pip_pin_layout(
         cx,
     );
 
-    let show_strip = !strip_cells.is_empty();
-    let avatar_size = px((aside_h * 0.6).clamp(24., 80.));
-    let mut strip_row = div()
-        .id("pip-card-strip")
-        .flex()
-        .flex_row()
-        .flex_none()
-        .h(px(aside_h))
-        .gap(px(STRIP_GAP))
-        .w(px(strip_content_w))
-        .when(!strip_overflows, |row| row.justify_center());
-    for cell in strip_cells {
-        strip_row = strip_row.child(render_pip_strip_card(
-            locale,
-            store,
-            cell,
-            tile_w,
-            aside_h,
-            avatar_size,
-            on_pin.clone(),
-            cx,
-        ));
-    }
-    let strip = div().flex().flex_none().w_full().h(strip_h).px_2().child(
+    let toggle_pill = has_strip_cells.then(|| {
+        member_strip_toggle_pill(
+            "pip-member-strip-toggle",
+            show_members,
+            member_count,
+            move |cx| on_toggle_members(cx),
+        )
+    });
+    let pill_row = |pill| {
         div()
-            .id("pip-card-strip-scroll")
+            .absolute()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_row()
+            .justify_center()
+            .child(pill)
+    };
+    let (strip_pill, pinned_pill) = match toggle_pill {
+        Some(pill) if show_strip => (Some(pill_row(pill).top(px(-26.))), None),
+        Some(pill) => (None, Some(pill_row(pill).bottom(px(8.)))),
+        None => (None, None),
+    };
+
+    let strip = show_strip.then(|| {
+        let avatar_size = px((aside_h * 0.6).clamp(24., 80.));
+        let mut strip_row = div()
+            .id("pip-card-strip")
+            .flex()
+            .flex_row()
+            .flex_none()
+            .h(px(aside_h))
+            .gap(px(STRIP_GAP))
+            .w(px(strip_content_w))
+            .when(!strip_overflows, |row| row.justify_center());
+        for cell in strip_cells {
+            strip_row = strip_row.child(render_pip_strip_card(
+                locale,
+                store,
+                cell,
+                tile_w,
+                aside_h,
+                avatar_size,
+                on_pin.clone(),
+                cx,
+            ));
+        }
+        div()
+            .relative()
+            .flex()
+            .flex_none()
             .w_full()
             .h(strip_h)
-            .overflow_x_scroll()
-            .flex()
-            .when(!strip_overflows, |row| row.justify_center())
-            .child(strip_row),
-    );
+            .px_2()
+            .child(
+                div()
+                    .id("pip-card-strip-scroll")
+                    .w_full()
+                    .h(strip_h)
+                    .overflow_x_scroll()
+                    .flex()
+                    .when(!strip_overflows, |row| row.justify_center())
+                    .child(strip_row),
+            )
+            .children(strip_pill)
+    });
 
     div()
+        .relative()
         .flex()
         .flex_col()
         .flex_1()
@@ -7129,7 +7318,8 @@ pub(crate) fn render_pip_pin_layout(
         .w_full()
         .gap(px(PIP_GAP))
         .child(pinned_card)
-        .when(show_strip, |col| col.child(strip))
+        .children(strip)
+        .children(pinned_pill)
         .into_any_element()
 }
 
@@ -7290,12 +7480,10 @@ fn pip_tile_inner(
 pub(crate) fn render_voice_call_pip_compact_bar(
     theme: &Theme,
     voice: &Entity<VoiceStore>,
-    settings: &Entity<Settings>,
     store: &VoiceStore,
 ) -> AnyElement {
     let mic_enabled = store.mic_enabled();
     let camera_enabled = store.camera_enabled();
-    let screen_enabled = store.screen_share_enabled();
     let is_audience = store.is_audience();
     let neutral_bg = theme.bg_secondary;
     let neutral_hover = darken(theme.bg_secondary, 0.1);
@@ -7330,42 +7518,6 @@ pub(crate) fn render_voice_call_pip_compact_bar(
             theme.text_primary,
         )
         .on_click(move |_, _, cx| voice.update(cx, |store, cx| store.toggle_camera(cx)))
-    };
-
-    let screen_button = {
-        let voice = voice.clone();
-        let settings = settings.clone();
-        let (bg, hover, color): (Hsla, Hsla, Hsla) = if screen_enabled {
-            (
-                gpui::rgb(ACCENT_BLUE).into(),
-                darken(gpui::rgb(ACCENT_BLUE), 0.1),
-                gpui::rgb(0xffffff).into(),
-            )
-        } else {
-            (neutral_bg.into(), neutral_hover, theme.text_primary.into())
-        };
-        circle_button(
-            "pip-screen-btn",
-            bg,
-            hover,
-            if screen_enabled {
-                IconName::ScreenShareOff
-            } else {
-                IconName::ScreenShare
-            },
-            color,
-        )
-        .on_click(move |_, _, cx| {
-            if screen_enabled {
-                voice.update(cx, |store, cx| store.stop_screen_share(cx));
-            } else {
-                crate::app::voice_call_pip::share_screen_from_pip(
-                    voice.clone(),
-                    settings.clone(),
-                    cx,
-                );
-            }
-        })
     };
 
     let pop_in = {
@@ -7409,9 +7561,7 @@ pub(crate) fn render_voice_call_pip_compact_bar(
         .border_t_1()
         .border_color(theme.border)
         .when(!is_audience, |this| {
-            this.child(mic_button)
-                .child(camera_button)
-                .child(screen_button)
+            this.child(mic_button).child(camera_button)
         })
         .child(pop_in)
         .child(close)

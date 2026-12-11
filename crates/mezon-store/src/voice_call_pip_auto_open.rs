@@ -5,26 +5,22 @@ use serde::{Deserialize, Serialize};
 pub enum VoiceCallPipAutoOpen {
     #[default]
     Never,
-    WhenSharingScreen,
-    WhenSwitchingAway,
+    #[serde(alias = "when_sharing_screen", alias = "when_switching_away")]
     Always,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VoiceCallPipBounds {
+    #[serde(default)]
+    pub display_id: Option<u64>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 impl VoiceCallPipAutoOpen {
-    pub const ALL: [Self; 4] = [
-        Self::Never,
-        Self::WhenSharingScreen,
-        Self::WhenSwitchingAway,
-        Self::Always,
-    ];
-
-    pub fn opens_when_sharing_screen(self) -> bool {
-        matches!(self, Self::WhenSharingScreen | Self::Always)
-    }
-
-    pub fn opens_when_switching_away(self) -> bool {
-        matches!(self, Self::WhenSwitchingAway | Self::Always)
-    }
+    pub const ALL: [Self; 2] = [Self::Never, Self::Always];
 }
 
 #[cfg(test)]
@@ -32,22 +28,10 @@ mod tests {
     use super::VoiceCallPipAutoOpen;
 
     #[test]
-    fn always_covers_both_triggers_and_never_covers_none() {
-        let triggers = |mode: VoiceCallPipAutoOpen| {
-            (
-                mode.opens_when_sharing_screen(),
-                mode.opens_when_switching_away(),
-            )
-        };
-        assert_eq!(triggers(VoiceCallPipAutoOpen::Never), (false, false));
-        assert_eq!(
-            triggers(VoiceCallPipAutoOpen::WhenSharingScreen),
-            (true, false)
-        );
-        assert_eq!(
-            triggers(VoiceCallPipAutoOpen::WhenSwitchingAway),
-            (false, true)
-        );
-        assert_eq!(triggers(VoiceCallPipAutoOpen::Always), (true, true));
+    fn a_trigger_removed_from_the_dropdown_reads_back_as_always() {
+        for saved in ["\"when_sharing_screen\"", "\"when_switching_away\""] {
+            let mode: VoiceCallPipAutoOpen = serde_json::from_str(saved).expect("legacy mode");
+            assert_eq!(mode, VoiceCallPipAutoOpen::Always);
+        }
     }
 }
