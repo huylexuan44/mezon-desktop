@@ -857,11 +857,17 @@ fn time_remaining_label(expire_at: Option<i64>, now_secs: i64, locale: &str) -> 
     let days = diff / 86_400;
     let hours = (diff % 86_400) / 3_600;
     let minutes = (diff % 3_600) / 60;
-    let label = if days > 0 {
+    let label = if days == 1 {
+        mezon_i18n::t(locale, "message.poll.duration1Day").to_string()
+    } else if days > 1 {
         fmt_count(mezon_i18n::t(locale, "message.poll.durationDays"), days)
-    } else if hours > 0 {
+    } else if hours == 1 {
+        mezon_i18n::t(locale, "message.poll.duration1Hour").to_string()
+    } else if hours > 1 {
         fmt_count(mezon_i18n::t(locale, "message.poll.durationHours"), hours)
-    } else if minutes > 0 {
+    } else if minutes == 1 {
+        mezon_i18n::t(locale, "message.poll.duration1Minute").to_string()
+    } else if minutes > 1 {
         fmt_count(
             mezon_i18n::t(locale, "message.poll.durationMinutes"),
             minutes,
@@ -878,8 +884,43 @@ fn fmt_count(template: &str, count: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::inner_scroll_has_room;
+    use super::{inner_scroll_has_room, time_remaining_label};
     use gpui::px;
+
+    #[test]
+    fn time_remaining_label_uses_singular_and_plural_units() {
+        let now = 1_700_000_000;
+        assert_eq!(
+            time_remaining_label(Some(now + 90_000), now, "en").as_deref(),
+            Some("1 day")
+        );
+        assert_eq!(
+            time_remaining_label(Some(now + 2 * 86_400), now, "en").as_deref(),
+            Some("2 days")
+        );
+        assert_eq!(
+            time_remaining_label(Some(now + 3_700), now, "en").as_deref(),
+            Some("1 hour")
+        );
+        assert_eq!(
+            time_remaining_label(Some(now + 3 * 3_600), now, "en").as_deref(),
+            Some("3 hours")
+        );
+        assert_eq!(
+            time_remaining_label(Some(now + 90), now, "en").as_deref(),
+            Some("1 minute")
+        );
+        assert_eq!(
+            time_remaining_label(Some(now + 5 * 60), now, "en").as_deref(),
+            Some("5 minutes")
+        );
+        assert_eq!(
+            time_remaining_label(Some(now + 30), now, "en").as_deref(),
+            Some("Less than a minute")
+        );
+        assert_eq!(time_remaining_label(Some(now), now, "en"), None);
+        assert_eq!(time_remaining_label(None, now, "en"), None);
+    }
 
     #[test]
     fn holds_scroll_while_inner_list_can_move_down() {
