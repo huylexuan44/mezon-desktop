@@ -246,6 +246,18 @@ mod tests {
     }
 
     #[test]
+    fn returning_to_the_call_from_pip_keeps_it_closed_until_the_app_is_in_front() {
+        let mode = VoiceCallPipAutoOpen::Always;
+        assert!(!dismissal_expires(
+            mode,
+            false,
+            BackgroundState::Settled,
+            false
+        ));
+        assert!(!should_auto_open(mode, false, BackgroundState::Foreground));
+    }
+
+    #[test]
     fn a_closed_pip_stays_closed_for_the_rest_of_my_share() {
         assert!(!dismissal_expires(
             VoiceCallPipAutoOpen::Always,
@@ -266,6 +278,17 @@ mod tests {
     }
 
     #[test]
+    fn foreground_never_settles() {
+        let mut clock = BackgroundClock::default();
+        let now = Instant::now();
+        assert_eq!(clock.observe(false, now), BackgroundState::Foreground);
+        assert_eq!(
+            clock.observe(false, now + BACKGROUND_GRACE * 2),
+            BackgroundState::Foreground
+        );
+    }
+
+    #[test]
     fn the_share_source_picker_never_counts_as_leaving_the_app() {
         assert!(!left_the_app(true, true));
         assert!(left_the_app(false, true));
@@ -280,8 +303,13 @@ mod tests {
             clock.observe(true, now),
             BackgroundState::Settling(BACKGROUND_GRACE)
         );
+        let half = BACKGROUND_GRACE / 2;
         assert_eq!(
-            clock.observe(false, now + BACKGROUND_GRACE / 2),
+            clock.observe(true, now + half),
+            BackgroundState::Settling(BACKGROUND_GRACE - half)
+        );
+        assert_eq!(
+            clock.observe(false, now + half),
             BackgroundState::Foreground
         );
     }

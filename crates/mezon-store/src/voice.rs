@@ -1045,6 +1045,7 @@ pub struct VoiceStore {
     pending_join_role: Option<(String, SfuRole)>,
     join_role_menu_open: bool,
     last_screen_share: Option<(PickedScreen, bool)>,
+    screen_share_pending: bool,
     screen_share_mode: ScreenShareMode,
     link_copied: bool,
     recording: RecordingState,
@@ -1510,6 +1511,7 @@ impl VoiceStore {
             pending_join_role: None,
             join_role_menu_open: false,
             last_screen_share: None,
+            screen_share_pending: false,
             link_copied: false,
             recording: RecordingState::Idle,
             recording_elapsed: Duration::ZERO,
@@ -4296,7 +4298,7 @@ impl VoiceStore {
     }
 
     pub fn screen_share_starting(&self) -> bool {
-        self.last_screen_share.is_some() && !self.screen_share_enabled
+        self.screen_share_pending
     }
 
     pub fn pip_would_be_captured(&self) -> bool {
@@ -5399,6 +5401,7 @@ impl VoiceStore {
         self.close_virtual_background_menu_if_camera_off();
         self.screen_share_enabled = screen_share.is_some();
         self.last_screen_share = screen_share.clone();
+        self.screen_share_pending = false;
 
         if let Some(session) = &self.session {
             // start_session already initialized the microphone with this value.
@@ -5626,6 +5629,9 @@ impl VoiceStore {
                     // explicit moderator events; a queued list must not undo it.
                     self.camera_enabled = local.camera.is_some();
                     self.screen_share_enabled = local.screenshare.is_some();
+                    if self.screen_share_enabled {
+                        self.screen_share_pending = false;
+                    }
                 }
                 self.close_virtual_background_menu_if_camera_off();
                 self.end_desktop_draw_if_unshared(cx);
@@ -5671,6 +5677,7 @@ impl VoiceStore {
                 } else if message.starts_with("screen:") {
                     self.screen_share_enabled = false;
                     self.last_screen_share = None;
+                    self.screen_share_pending = false;
                     self.sync_presentation_pip_dismissed();
                     self.end_desktop_draw(cx);
                 }
@@ -6154,6 +6161,7 @@ impl VoiceStore {
             return;
         }
         self.last_screen_share = Some((pick.clone(), share_audio));
+        self.screen_share_pending = true;
         if let Some(session) = &self.session {
             session.start_screen_share(pick, share_audio, self.screen_share_mode);
         }
@@ -6733,6 +6741,7 @@ impl VoiceStore {
     }
 
     pub fn stop_screen_share(&mut self, cx: &mut Context<Self>) {
+        self.screen_share_pending = false;
         if !self.screen_share_enabled {
             return;
         }
@@ -6815,6 +6824,7 @@ impl VoiceStore {
         self.shown_flowers.clear();
         self.flower_seq = 0;
         self.last_screen_share = None;
+        self.screen_share_pending = false;
         self.link_copied = false;
         self.recording = RecordingState::Idle;
         self.recording_elapsed = Duration::ZERO;
@@ -6943,7 +6953,13 @@ fn pip_presentation_on_open(
     auto_focused_screen: Option<&str>,
     participants: &[VoiceParticipant],
 ) -> Option<u64> {
-    let picked_focus = focused_tile.filter(|focused| Some(*focused) != auto_focused_screen);
+    let my_share_auto_focused = |focused: &str| {
+        auto_focused_screen == Some(focused)
+            && participants.iter().any(|p| {
+                p.is_local && p.screenshare.is_some() && screen_tile_id(&p.session_id) == focused
+            })
+    };
+    let picked_focus = focused_tile.filter(|focused| !my_share_auto_focused(focused));
     next_pip_presentation(
         chosen_screen(fullscreen, picked_focus, participants),
         participants,
@@ -7512,6 +7528,47 @@ mod tests {
                 voice.push_meeting_chat(payload(), true, Sending, cx);
                 voice.fail_pending_meeting_chat(cx);
                 assert_eq!(statuses(voice), [Sent, Failed, Sent, Failed]);
+            });
+        });
+    }
+
+    fn local_echo(screenshare: Option<u64>) -> VoiceEvent {
+        VoiceEvent::Participants(vec![VoiceParticipant {
+            session_id: "s1".into(),
+            identity: ME.to_string(),
+            name: "Me".into(),
+            metadata_name: String::new(),
+            metadata_avatar: String::new(),
+            is_local: true,
+            is_audience: false,
+            is_agent: false,
+            muted: false,
+            speaking: false,
+            camera: None,
+            screenshare,
+            quality: mezon_voice::NetworkQuality::Good,
+        }])
+    }
+
+    #[gpui::test]
+    fn picking_a_share_source_ends_however_the_share_ends(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let voice = init_voice_store(cx);
+            voice.update(cx, |voice, cx| {
+                voice.screen_share_pending = true;
+                assert!(voice.screen_share_starting());
+                voice.handle_engine_event(local_echo(Some(5)), cx);
+                assert!(!voice.screen_share_starting());
+                voice.handle_engine_event(local_echo(None), cx);
+                assert!(!voice.screen_share_starting());
+
+                voice.screen_share_pending = true;
+                voice.handle_engine_event(VoiceEvent::Error("screen: cancelled".into()), cx);
+                assert!(!voice.screen_share_starting());
+
+                voice.screen_share_pending = true;
+                voice.stop_screen_share(cx);
+                assert!(!voice.screen_share_starting());
             });
         });
     }
@@ -8439,40 +8496,130 @@ mod tests {
         );
     }
 
+    struct PipOpenCase {
+        participants: Vec<VoiceParticipant>,
+        auto_focused: Option<String>,
+    }
+
+    impl PipOpenCase {
+        fn new() -> Self {
+            let mut me = voice_participant("me", None);
+            me.is_local = true;
+            Self {
+                participants: vec![
+                    voice_participant("a", None),
+                    me,
+                    voice_participant("b", None),
+                ],
+                auto_focused: None,
+            }
+        }
+
+        fn shares(mut self, identity: &str, key: u64) -> Self {
+            if let Some(p) = self
+                .participants
+                .iter_mut()
+                .find(|p| p.identity == identity)
+            {
+                p.screenshare = Some(key);
+            }
+            match super::screen_auto_focus_transition(
+                &self.participants,
+                self.auto_focused.as_deref(),
+            ) {
+                ScreenAutoFocus::Keep => {}
+                ScreenAutoFocus::Clear => self.auto_focused = None,
+                ScreenAutoFocus::Focus(id) => self.auto_focused = Some(id),
+            }
+            self
+        }
+
+        fn tile_of(&self, identity: &str) -> String {
+            let p = self
+                .participants
+                .iter()
+                .find(|p| p.identity == identity)
+                .expect("participant in case");
+            screen_tile_id(&p.session_id)
+        }
+
+        fn open_on_auto_focus(&self) -> Option<u64> {
+            super::pip_presentation_on_open(
+                None,
+                self.auto_focused.as_deref(),
+                self.auto_focused.as_deref(),
+                &self.participants,
+            )
+        }
+
+        fn open_after_picking(&self, identity: &str) -> Option<u64> {
+            let picked = self.tile_of(identity);
+            super::pip_presentation_on_open(
+                None,
+                Some(&picked),
+                self.auto_focused.as_deref(),
+                &self.participants,
+            )
+        }
+    }
+
+    const MY_SCREEN: u64 = 7;
+    const A_SCREEN: u64 = 1;
+    const B_SCREEN: u64 = 2;
+
     #[test]
-    fn pip_opens_on_the_other_share_unless_i_picked_my_own_in_the_call() {
-        let mut own = voice_participant("me", Some(7));
-        own.is_local = true;
-        let remote = voice_participant("b", Some(2));
-        let both = [own.clone(), remote];
+    fn pip_opens_on_the_share_the_call_shows_unless_that_is_my_own_auto_focused_screen() {
+        let i_shared_first = PipOpenCase::new()
+            .shares("me", MY_SCREEN)
+            .shares("b", B_SCREEN);
+        assert_eq!(i_shared_first.open_on_auto_focus(), Some(B_SCREEN));
+
+        let b_shared_first = PipOpenCase::new()
+            .shares("b", B_SCREEN)
+            .shares("a", A_SCREEN);
+        assert_eq!(b_shared_first.open_on_auto_focus(), Some(B_SCREEN));
+
+        let b_then_me = PipOpenCase::new()
+            .shares("b", B_SCREEN)
+            .shares("me", MY_SCREEN);
+        assert_eq!(b_then_me.open_on_auto_focus(), Some(B_SCREEN));
+
+        let only_me = PipOpenCase::new().shares("me", MY_SCREEN);
+        assert_eq!(only_me.open_on_auto_focus(), Some(MY_SCREEN));
+    }
+
+    #[test]
+    fn a_screen_i_pick_in_the_call_is_the_one_the_pip_opens_on() {
+        let everyone = PipOpenCase::new()
+            .shares("b", B_SCREEN)
+            .shares("me", MY_SCREEN)
+            .shares("a", A_SCREEN);
+        assert_eq!(everyone.open_after_picking("me"), Some(MY_SCREEN));
+        assert_eq!(everyone.open_after_picking("a"), Some(A_SCREEN));
         assert_eq!(
-            super::pip_presentation_on_open(None, None, None, &both),
-            Some(2)
-        );
-        let own_tile = screen_tile_id(&own.session_id);
-        assert_eq!(
-            super::pip_presentation_on_open(None, Some(&own_tile), None, &both),
-            Some(7)
-        );
-        assert_eq!(
-            super::pip_presentation_on_open(Some(7), None, None, &both),
-            Some(7)
+            super::pip_presentation_on_open(
+                Some(MY_SCREEN),
+                None,
+                everyone.auto_focused.as_deref(),
+                &everyone.participants,
+            ),
+            Some(MY_SCREEN)
         );
     }
 
     #[test]
-    fn my_share_focused_only_because_i_shared_first_does_not_win_the_pip() {
-        let mut own = voice_participant("me", Some(7));
-        own.is_local = true;
-        let remote = voice_participant("b", Some(2));
-        let own_tile = screen_tile_id(&own.session_id);
+    fn with_nothing_focused_the_pip_prefers_someone_elses_share() {
+        let case = PipOpenCase::new()
+            .shares("me", MY_SCREEN)
+            .shares("b", B_SCREEN);
         assert_eq!(
-            super::screen_auto_focus_transition(&[own.clone()], None),
-            ScreenAutoFocus::Focus(own_tile.clone())
-        );
-        assert_eq!(
-            super::pip_presentation_on_open(None, Some(&own_tile), Some(&own_tile), &[own, remote]),
-            Some(2)
+            super::pip_presentation_on_open(
+                None,
+                None,
+                case.auto_focused.as_deref(),
+                &case.participants,
+            ),
+            Some(B_SCREEN)
         );
     }
 

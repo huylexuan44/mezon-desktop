@@ -51,6 +51,9 @@ impl VoiceCallPipView {
         })
         .detach();
         let window_bounds = cx.observe_window_bounds(window, |view, window, cx| {
+            if window.is_maximized() || window.is_fullscreen() {
+                return;
+            }
             view.window_bounds = window.bounds();
             view.display_id = window.display(cx).map(|display| display.id());
         });

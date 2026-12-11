@@ -2315,18 +2315,20 @@ fn render_call_in_pip_notice(
                 .text_xl()
                 .text_center()
                 .text_color(theme.tokens.text_theme_primary)
-                .child(SharedString::from(
-                    mezon_i18n::t(locale, "channelVoice.pipNotice.title").to_string(),
-                )),
+                .child(SharedString::from(mezon_i18n::t(
+                    locale,
+                    "channelVoice.pipNotice.title",
+                ))),
         )
         .child(
             div()
                 .text_sm()
                 .text_center()
                 .text_color(theme.tokens.text_secondary)
-                .child(SharedString::from(
-                    mezon_i18n::t(locale, "channelVoice.pipNotice.description").to_string(),
-                )),
+                .child(SharedString::from(mezon_i18n::t(
+                    locale,
+                    "channelVoice.pipNotice.description",
+                ))),
         )
         .child(
             div()
@@ -2343,9 +2345,10 @@ fn render_call_in_pip_notice(
                 .on_click(move |_, _, cx| {
                     voice.update(cx, |store, cx| store.close_pip(cx));
                 })
-                .child(SharedString::from(
-                    mezon_i18n::t(locale, "channelVoice.pipNotice.bringBack").to_string(),
-                )),
+                .child(SharedString::from(mezon_i18n::t(
+                    locale,
+                    "channelVoice.pipNotice.bringBack",
+                ))),
         )
         .into_any_element()
 }
