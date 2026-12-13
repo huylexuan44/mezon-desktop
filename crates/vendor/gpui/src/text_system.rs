@@ -31,7 +31,10 @@ use std::{
     hash::{Hash, Hasher},
     mem,
     ops::{Deref, DerefMut, Range},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// An opaque identifier for a specific font.
@@ -57,6 +60,7 @@ pub struct TextSystem {
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<LineWrapper>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
+    font_generation: AtomicUsize,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +92,7 @@ impl TextSystem {
                 font("DejaVu Sans"),
                 font("Arial"), // macOS, Windows
             ],
+            font_generation: AtomicUsize::new(0),
         }
     }
 
@@ -107,7 +112,10 @@ impl TextSystem {
 
     /// Add a font's data to the text system.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.platform_text_system.add_fonts(fonts)
+        self.platform_text_system.add_fonts(fonts)?;
+        self.font_ids_by_font.write().clear();
+        self.font_generation.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// Get the Font for the Font Id.
@@ -254,13 +262,16 @@ impl TextSystem {
         font_size: Pixels,
         line_height: Pixels,
     ) -> Pixels {
-        let ascent = self.ascent(font_id, font_size);
-        let descent = self.descent(font_id, font_size);
-        let padding_top = (line_height - ascent - descent) / 2.;
-        padding_top + ascent
+        self.read_metrics(font_id, |metrics| {
+            metrics.baseline_offset(font_size, line_height)
+        })
     }
 
     fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
+        if let Some(metrics) = self.font_metrics.read().get(&font_id) {
+            return read(metrics);
+        }
+
         let lock = self.font_metrics.upgradable_read();
 
         if let Some(metrics) = lock.get(&font_id) {
@@ -293,6 +304,10 @@ impl TextSystem {
 
     /// Get the rasterized size and location of a specific, rendered glyph.
     pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        if let Some(bounds) = self.raster_bounds.read().get(params) {
+            return Ok(*bounds);
+        }
+
         let raster_bounds = self.raster_bounds.upgradable_read();
         if let Some(bounds) = raster_bounds.get(params) {
             Ok(*bounds)
@@ -304,11 +319,11 @@ impl TextSystem {
         }
     }
 
-    pub(crate) fn rasterize_glyph(
+    pub(crate) fn rasterize_glyph_with_bounds(
         &self,
         params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        let raster_bounds = self.raster_bounds(params)?;
         self.platform_text_system
             .rasterize_glyph(params, raster_bounds)
     }
@@ -389,11 +404,20 @@ impl TextSystem {
     }
 }
 
+const MAX_DENSE_FONT_METRICS: usize = 256;
+
+struct WindowFontCache {
+    font_generation: usize,
+    font_ids_by_font: FxHashMap<Font, FontId>,
+    font_metrics: Vec<Option<FontMetrics>>,
+}
+
 /// The GPUI text layout subsystem.
 #[derive(Deref)]
 pub struct WindowTextSystem {
     line_layout_cache: LineLayoutCache,
     font_runs_buffer: RefCell<Vec<FontRun>>,
+    font_cache: RefCell<WindowFontCache>,
     #[deref]
     text_system: Arc<TextSystem>,
 }
@@ -401,11 +425,91 @@ pub struct WindowTextSystem {
 impl WindowTextSystem {
     /// Create a new WindowTextSystem with the given TextSystem.
     pub fn new(text_system: Arc<TextSystem>) -> Self {
+        let font_generation = text_system.font_generation.load(Ordering::Acquire);
         Self {
             line_layout_cache: LineLayoutCache::new(text_system.platform_text_system.clone()),
             font_runs_buffer: RefCell::default(),
+            font_cache: RefCell::new(WindowFontCache {
+                font_generation,
+                font_ids_by_font: FxHashMap::default(),
+                font_metrics: Vec::new(),
+            }),
             text_system,
         }
+    }
+
+    pub fn resolve_font(&self, font: &Font) -> FontId {
+        let generation = self.font_generation();
+        {
+            let mut cache = self.font_cache.borrow_mut();
+            if cache.font_generation != generation {
+                cache.font_ids_by_font.clear();
+                cache.font_generation = generation;
+            }
+            if let Some(&font_id) = cache.font_ids_by_font.get(font) {
+                return font_id;
+            }
+        }
+
+        let font_id = self.text_system.resolve_font(font);
+        let mut cache = self.font_cache.borrow_mut();
+        if cache.font_generation == self.font_generation() {
+            cache.font_ids_by_font.insert(font.clone(), font_id);
+        }
+        font_id
+    }
+
+    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+        if let Some(Some(metrics)) = self.font_cache.borrow().font_metrics.get(font_id.0) {
+            return *metrics;
+        }
+        let metrics = self.text_system.read_metrics(font_id, |metrics| *metrics);
+        if font_id.0 < MAX_DENSE_FONT_METRICS {
+            let mut cache = self.font_cache.borrow_mut();
+            if cache.font_metrics.len() <= font_id.0 {
+                cache.font_metrics.resize(font_id.0 + 1, None);
+            }
+            cache.font_metrics[font_id.0] = Some(metrics);
+        }
+        metrics
+    }
+
+    pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
+        self.font_metrics(font_id).bounding_box(font_size)
+    }
+
+    pub fn units_per_em(&self, font_id: FontId) -> u32 {
+        self.font_metrics(font_id).units_per_em
+    }
+
+    pub fn cap_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        self.font_metrics(font_id).cap_height(font_size)
+    }
+
+    pub fn x_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        self.font_metrics(font_id).x_height(font_size)
+    }
+
+    pub fn ascent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        self.font_metrics(font_id).ascent(font_size)
+    }
+
+    pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        self.font_metrics(font_id).descent(font_size)
+    }
+
+    pub fn baseline_offset(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+        line_height: Pixels,
+    ) -> Pixels {
+        self.font_metrics(font_id)
+            .baseline_offset(font_size, line_height)
+    }
+
+    pub(crate) fn font_generation(&self) -> usize {
+        self.text_system.font_generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn layout_index(&self) -> LineLayoutIndex {
@@ -1207,6 +1311,13 @@ impl FontMetrics {
     /// Returns the outer limits of the area that the font covers in pixels.
     pub fn bounding_box(&self, font_size: Pixels) -> Bounds<Pixels> {
         (self.bounding_box / self.units_per_em as f32 * font_size.0).map(px)
+    }
+
+    pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels) -> Pixels {
+        let ascent = self.ascent(font_size);
+        let descent = self.descent(font_size);
+        let padding_top = (line_height - ascent - descent) / 2.;
+        padding_top + ascent
     }
 }
 

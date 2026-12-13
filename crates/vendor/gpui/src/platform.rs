@@ -65,7 +65,10 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use strum::EnumIter;
 use uuid::Uuid;
@@ -1098,6 +1101,22 @@ pub trait PlatformAtlas {
         let _ = (size, bytes);
         self.remove(key);
         Ok(())
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool;
+}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct AtlasInvalidationFlag(AtomicBool);
+
+impl AtlasInvalidationFlag {
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn take(&self) -> bool {
+        self.0.load(Ordering::Acquire) && self.0.swap(false, Ordering::AcqRel)
     }
 }
 

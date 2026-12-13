@@ -2,8 +2,8 @@ use anyhow::{Context as _, Result};
 use collections::FxHashMap;
 use etagere::{BucketedAtlasAllocator, size2};
 use gpui::{
-    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds, DevicePixels,
-    PlatformAtlas, Point, Size,
+    AtlasInvalidationFlag, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTextureList, AtlasTile,
+    Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 use parking_lot::Mutex;
 use std::{borrow::Cow, ops, sync::Arc};
@@ -21,7 +21,10 @@ fn etagere_point_to_device(point: etagere::Point) -> Point<DevicePixels> {
     }
 }
 
-pub struct WgpuAtlas(Mutex<WgpuAtlasState>);
+pub struct WgpuAtlas {
+    state: Mutex<WgpuAtlasState>,
+    glyphs_invalidated: AtlasInvalidationFlag,
+}
 
 struct PendingUpload {
     id: AtlasTextureId,
@@ -56,17 +59,20 @@ impl WgpuAtlas {
         color_texture_format: wgpu::TextureFormat,
     ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
-        WgpuAtlas(Mutex::new(WgpuAtlasState {
-            device,
-            queue,
-            max_texture_size,
-            color_texture_format,
-            storage: WgpuAtlasStorage::default(),
-            tiles_by_key: Default::default(),
-            pending_uploads: Vec::new(),
-            upload_buffer_pool: Vec::new(),
-            upload_pool_idle_flushes: 0,
-        }))
+        Self {
+            state: Mutex::new(WgpuAtlasState {
+                device,
+                queue,
+                max_texture_size,
+                color_texture_format,
+                storage: WgpuAtlasStorage::default(),
+                tiles_by_key: Default::default(),
+                pending_uploads: Vec::new(),
+                upload_buffer_pool: Vec::new(),
+                upload_pool_idle_flushes: 0,
+            }),
+            glyphs_invalidated: AtlasInvalidationFlag::default(),
+        }
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
@@ -78,12 +84,12 @@ impl WgpuAtlas {
     }
 
     pub fn before_frame(&self) {
-        let mut lock = self.0.lock();
+        let mut lock = self.state.lock();
         lock.flush_uploads();
     }
 
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
-        let lock = self.0.lock();
+        let lock = self.state.lock();
         let texture = lock.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
@@ -93,17 +99,18 @@ impl WgpuAtlas {
     /// Clears all cached textures and tiles, forcing them to be recreated.
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
-        let mut lock = self.0.lock();
+        let mut lock = self.state.lock();
         lock.storage.destroy_all();
         lock.tiles_by_key.clear();
         lock.pending_uploads.clear();
         lock.upload_buffer_pool.clear();
+        self.glyphs_invalidated.mark();
     }
 
     /// Handles device lost by clearing all textures and cached tiles.
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
-        let mut lock = self.0.lock();
+        let mut lock = self.state.lock();
         lock.device = context.device.clone();
         lock.queue = context.queue.clone();
         lock.color_texture_format = context.color_texture_format();
@@ -111,6 +118,7 @@ impl WgpuAtlas {
         lock.tiles_by_key.clear();
         lock.pending_uploads.clear();
         lock.upload_buffer_pool.clear();
+        self.glyphs_invalidated.mark();
     }
 }
 
@@ -120,7 +128,7 @@ impl PlatformAtlas for WgpuAtlas {
         key: &AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        let mut lock = self.0.lock();
+        let mut lock = self.state.lock();
         if let Some(tile) = lock.tiles_by_key.get(key) {
             Ok(Some(*tile))
         } else {
@@ -144,7 +152,7 @@ impl PlatformAtlas for WgpuAtlas {
         bytes: &[u8],
     ) -> anyhow::Result<()> {
         {
-            let mut lock = self.0.lock();
+            let mut lock = self.state.lock();
             if let Some(tile) = lock.tiles_by_key.get(key).copied()
                 && tile.bounds.size == size
             {
@@ -158,11 +166,14 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        let mut lock = self.0.lock();
+        let mut lock = self.state.lock();
 
         let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        if matches!(key, AtlasKey::Glyph(_)) {
+            self.glyphs_invalidated.mark();
+        }
         let id = tile.texture_id;
         lock.pending_uploads
             .retain(|upload| !(upload.id == id && upload.bounds == tile.bounds));
@@ -185,6 +196,10 @@ impl PlatformAtlas for WgpuAtlas {
                 *texture_slot = Some(texture);
             }
         }
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 }
 
@@ -726,20 +741,20 @@ mod tests {
             atlas.replace(&key, size, &next)?;
         }
         {
-            let state = atlas.0.lock();
+            let state = atlas.state.lock();
             assert_eq!(state.pending_uploads.len(), 1);
             assert_eq!(state.pending_uploads[0].data[0], 199);
         }
 
         atlas.before_frame();
         {
-            let state = atlas.0.lock();
+            let state = atlas.state.lock();
             assert!(state.pending_uploads.is_empty());
             assert_eq!(state.upload_buffer_pool.len(), 1);
         }
 
         atlas.replace(&key, size, &frame)?;
-        let state = atlas.0.lock();
+        let state = atlas.state.lock();
         assert!(state.upload_buffer_pool.is_empty());
         assert_eq!(state.pending_uploads.len(), 1);
         Ok(())
@@ -766,9 +781,9 @@ mod tests {
         for _ in 1..UPLOAD_POOL_IDLE_FLUSHES {
             atlas.before_frame();
         }
-        assert_eq!(atlas.0.lock().upload_buffer_pool.len(), 1);
+        assert_eq!(atlas.state.lock().upload_buffer_pool.len(), 1);
         atlas.before_frame();
-        assert!(atlas.0.lock().upload_buffer_pool.is_empty());
+        assert!(atlas.state.lock().upload_buffer_pool.is_empty());
         Ok(())
     }
 }

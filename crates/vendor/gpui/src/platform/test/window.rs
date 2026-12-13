@@ -1,6 +1,6 @@
 use crate::{
-    AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTile, Bounds, DevicePixels,
-    DispatchEventResult, GpuSpecs, Pixels, PlatformAtlas, PlatformDisplay,
+    AnyWindowHandle, AtlasInvalidationFlag, AtlasKey, AtlasTextureId, AtlasTile, Bounds,
+    DevicePixels, DispatchEventResult, GpuSpecs, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PromptButton, RequestFrameOptions, Scene, Size, TestPlatform, TileId, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
@@ -395,14 +395,20 @@ pub(crate) struct TestAtlasState {
     tiles: HashMap<AtlasKey, AtlasTile>,
 }
 
-pub(crate) struct TestAtlas(Mutex<TestAtlasState>);
+pub(crate) struct TestAtlas {
+    state: Mutex<TestAtlasState>,
+    glyphs_invalidated: AtlasInvalidationFlag,
+}
 
 impl TestAtlas {
     pub fn new() -> Self {
-        TestAtlas(Mutex::new(TestAtlasState {
-            next_id: 0,
-            tiles: HashMap::default(),
-        }))
+        Self {
+            state: Mutex::new(TestAtlasState {
+                next_id: 0,
+                tiles: HashMap::default(),
+            }),
+            glyphs_invalidated: AtlasInvalidationFlag::default(),
+        }
     }
 }
 
@@ -414,7 +420,7 @@ impl PlatformAtlas for TestAtlas {
             Option<(Size<crate::DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<crate::AtlasTile>> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         if let Some(&tile) = state.tiles.get(key) {
             return Ok(Some(tile));
         }
@@ -424,7 +430,7 @@ impl PlatformAtlas for TestAtlas {
             return Ok(None);
         };
 
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         state.next_id += 1;
         let texture_id = state.next_id;
         state.next_id += 1;
@@ -450,7 +456,13 @@ impl PlatformAtlas for TestAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        let mut state = self.0.lock();
-        state.tiles.remove(key);
+        let mut state = self.state.lock();
+        if state.tiles.remove(key).is_some() && matches!(key, AtlasKey::Glyph(_)) {
+            self.glyphs_invalidated.mark();
+        }
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 }
