@@ -992,26 +992,13 @@ impl App {
         })
     }
 
-    // mezon vendor edit: call site of the insertion-ordered [`AccessedEntities`]
-    // accumulator (see `app/entity_map.rs`). This runs once per view per frame, and
-    // upstream CLONED the whole frame-wide accessed-entity set up front and diffed it
-    // afterwards. Slice the ids added during the callback off an order watermark
-    // instead — no clone, no set difference.
     pub(crate) fn detect_accessed_entities<R>(
         &mut self,
         callback: impl FnOnce(&mut App) -> R,
     ) -> (R, FxHashSet<EntityId>) {
-        let watermark = self.entities.accessed_entities.get_mut().watermark();
+        self.entities.push_access_scope();
         let result = callback(self);
-        let entities_accessed_in_callback = self
-            .entities
-            .accessed_entities
-            .get_mut()
-            .since(watermark)
-            .iter()
-            .copied()
-            .collect::<FxHashSet<EntityId>>();
-        (result, entities_accessed_in_callback)
+        (result, self.entities.pop_access_scope())
     }
 
     pub(crate) fn record_entities_accessed(

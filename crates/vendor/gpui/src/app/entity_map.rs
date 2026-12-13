@@ -11,6 +11,7 @@ use std::{
     fmt::{self, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
+    mem,
     num::NonZeroU64,
     sync::{
         Arc, Weak,
@@ -55,50 +56,18 @@ impl Display for EntityId {
 
 pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Box<dyn Any>>,
-    pub accessed_entities: RefCell<AccessedEntities>,
+    accessed_entities: RefCell<AccessedEntities>,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
 
-/// mezon vendor edit: insertion-ordered accessed-entity accumulator so
-/// `detect_accessed_entities` can slice "what this view touched" from a
-/// watermark instead of cloning + diffing the whole frame set per view.
-#[derive(Default)]
-pub(crate) struct AccessedEntities {
-    set: FxHashSet<EntityId>,
-    order: Vec<EntityId>,
+struct AccessedEntities {
+    frame: FxHashSet<EntityId>,
+    scopes: Vec<FxHashSet<EntityId>>,
 }
 
 impl AccessedEntities {
-    pub fn insert(&mut self, entity_id: EntityId) {
-        if self.set.insert(entity_id) {
-            self.order.push(entity_id);
-        }
-    }
-
-    pub fn watermark(&self) -> usize {
-        self.order.len()
-    }
-
-    pub fn since(&self, watermark: usize) -> &[EntityId] {
-        &self.order[watermark.min(self.order.len())..]
-    }
-
-    pub fn set(&self) -> &FxHashSet<EntityId> {
-        &self.set
-    }
-
-    pub fn remove(&mut self, entity_id: &EntityId) {
-        // Set-only removal: `order` may keep a stale id until the per-frame
-        // clear, but consumers read membership from `set` (record path) or
-        // slice ids captured while the entity was still alive (watermark
-        // path), and compacting `order` here would both shift live
-        // watermarks and make mass teardown O(N^2).
-        self.set.remove(entity_id);
-    }
-
-    pub fn clear(&mut self) {
-        self.set.clear();
-        self.order.clear();
+    fn innermost(&mut self) -> &mut FxHashSet<EntityId> {
+        self.scopes.last_mut().unwrap_or(&mut self.frame)
     }
 }
 
@@ -114,7 +83,10 @@ impl EntityMap {
     pub fn new() -> Self {
         Self {
             entities: SecondaryMap::new(),
-            accessed_entities: RefCell::new(AccessedEntities::default()),
+            accessed_entities: RefCell::new(AccessedEntities {
+                frame: FxHashSet::default(),
+                scopes: Vec::new(),
+            }),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
@@ -164,8 +136,10 @@ impl EntityMap {
     where
         T: 'static,
     {
-        let mut accessed_entities = self.accessed_entities.get_mut();
-        accessed_entities.insert(slot.entity_id);
+        self.accessed_entities
+            .get_mut()
+            .innermost()
+            .insert(slot.entity_id);
 
         let handle = slot.0;
         self.entities.insert(handle.entity_id, Box::new(entity));
@@ -176,8 +150,10 @@ impl EntityMap {
     #[track_caller]
     pub fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {
         self.assert_valid_context(pointer);
-        let mut accessed_entities = self.accessed_entities.get_mut();
-        accessed_entities.insert(pointer.entity_id);
+        self.accessed_entities
+            .get_mut()
+            .innermost()
+            .insert(pointer.entity_id);
 
         let entity = Some(
             self.entities
@@ -198,8 +174,10 @@ impl EntityMap {
 
     pub fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
         self.assert_valid_context(entity);
-        let mut accessed_entities = self.accessed_entities.borrow_mut();
-        accessed_entities.insert(entity.entity_id);
+        self.accessed_entities
+            .borrow_mut()
+            .innermost()
+            .insert(entity.entity_id);
 
         self.entities
             .get(entity.entity_id)
@@ -214,15 +192,49 @@ impl EntityMap {
         );
     }
 
-    pub fn extend_accessed(&mut self, entities: &FxHashSet<EntityId>) {
-        let accessed = self.accessed_entities.get_mut();
-        for entity_id in entities.iter().copied() {
-            accessed.insert(entity_id);
-        }
+    pub fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+        let ref_counts = self.ref_counts.read();
+        self.accessed_entities.get_mut().innermost().extend(
+            entities
+                .into_iter()
+                .filter(|entity_id| ref_counts.counts.contains_key(*entity_id)),
+        );
     }
 
     pub fn clear_accessed(&mut self) {
-        self.accessed_entities.get_mut().clear();
+        let accessed_entities = self.accessed_entities.get_mut();
+        accessed_entities.scopes.clear();
+        accessed_entities.frame.clear();
+    }
+
+    pub fn push_access_scope(&mut self) {
+        self.accessed_entities
+            .get_mut()
+            .scopes
+            .push(FxHashSet::default());
+    }
+
+    pub fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
+        let accessed_entities = self.accessed_entities.get_mut();
+        let Some(scope) = accessed_entities.scopes.pop() else {
+            debug_assert!(false, "popped an access scope that wasn't pushed");
+            return FxHashSet::default();
+        };
+        accessed_entities.innermost().extend(scope.iter().copied());
+        scope
+    }
+
+    pub fn take_accessed(&mut self) -> FxHashSet<EntityId> {
+        let accessed_entities = self.accessed_entities.get_mut();
+        debug_assert!(
+            accessed_entities.scopes.is_empty(),
+            "access scope left open"
+        );
+        mem::take(&mut accessed_entities.frame)
+    }
+
+    pub fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
+        self.accessed_entities.get_mut().frame = entities;
     }
 
     pub fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
@@ -238,7 +250,10 @@ impl EntityMap {
                     0,
                     "dropped an entity that was referenced"
                 );
-                accessed_entities.remove(&entity_id);
+                accessed_entities.frame.remove(&entity_id);
+                for scope in &mut accessed_entities.scopes {
+                    scope.remove(&entity_id);
+                }
                 // If the EntityId was allocated with `Context::reserve`,
                 // the entity may not have been inserted.
                 Some((entity_id, self.entities.remove(entity_id)?))
