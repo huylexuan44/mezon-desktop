@@ -1,6 +1,6 @@
 use anyhow::anyhow;
 use cocoa::appkit::CGFloat;
-use collections::{HashMap, HashSet};
+use collections::{FxHashMap, HashMap, HashSet};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
@@ -71,7 +71,10 @@ struct MacTextSystemState {
     font_ids_by_postscript_name: HashMap<String, FontId>,
     font_ids_by_font_key: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     postscript_names_by_font_id: HashMap<FontId, String>,
+    sized_fonts: FxHashMap<(FontId, u32), CTFont>,
 }
+
+const MAX_SIZED_FONTS: usize = 256;
 
 impl MacTextSystem {
     /// Create a new MacTextSystem.
@@ -84,6 +87,7 @@ impl MacTextSystem {
             font_ids_by_postscript_name: HashMap::default(),
             font_ids_by_font_key: HashMap::default(),
             postscript_names_by_font_id: HashMap::default(),
+            sized_fonts: FxHashMap::default(),
         }))
     }
 }
@@ -529,6 +533,21 @@ impl MacTextSystemState {
         }
     }
 
+    fn sized_font(&mut self, font_id: FontId, size: Pixels) -> CTFont {
+        let key = (font_id, f32::from(size).to_bits());
+        if let Some(font) = self.sized_fonts.get(&key) {
+            return font.clone();
+        }
+        if self.sized_fonts.len() >= MAX_SIZED_FONTS {
+            self.sized_fonts.clear();
+        }
+        let font = self.fonts[font_id.0]
+            .native_font()
+            .clone_with_font_size(size.into());
+        self.sized_fonts.insert(key, font.clone());
+        font
+    }
+
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
@@ -565,7 +584,7 @@ impl MacTextSystemState {
                     string.set_attribute(
                         cf_range,
                         kCTFontAttributeName,
-                        &font.native_font().clone_with_font_size(font_size.into()),
+                        &self.sized_font(run.font_id, font_size),
                     );
                 }
                 break_ligature = !break_ligature;
