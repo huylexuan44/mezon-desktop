@@ -43,10 +43,12 @@ struct WgpuAtlasState {
     pending_uploads: Vec<PendingUpload>,
     upload_buffer_pool: Vec<Vec<u8>>,
     upload_pool_idle_flushes: u32,
+    next_texture_generation: u64,
 }
 
 pub struct WgpuTextureInfo {
     pub view: wgpu::TextureView,
+    pub generation: u64,
 }
 
 impl WgpuAtlas {
@@ -66,6 +68,7 @@ impl WgpuAtlas {
             pending_uploads: Vec::new(),
             upload_buffer_pool: Vec::new(),
             upload_pool_idle_flushes: 0,
+            next_texture_generation: 0,
         }))
     }
 
@@ -87,6 +90,7 @@ impl WgpuAtlas {
         let texture = lock.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
+            generation: texture.generation,
         })
     }
 
@@ -272,12 +276,15 @@ impl WgpuAtlasState {
 
         let texture_list = &mut self.storage[kind];
         let index = texture_list.free_list.pop();
+        let generation = self.next_texture_generation;
+        self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
 
         let atlas_texture = WgpuAtlasTexture {
             id: AtlasTextureId {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
                 kind,
             },
+            generation,
             allocator: BucketedAtlasAllocator::new(device_size_to_etagere(size)),
             format,
             texture,
@@ -513,6 +520,7 @@ impl ops::Index<AtlasTextureId> for WgpuAtlasStorage {
 
 struct WgpuAtlasTexture {
     id: AtlasTextureId,
+    generation: u64,
     allocator: BucketedAtlasAllocator,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
